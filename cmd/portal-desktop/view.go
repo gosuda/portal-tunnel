@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"os"
@@ -92,15 +93,21 @@ func (v *view) agentNotice(msg string) ggui.Widget {
 		return alert
 	}
 	var actions []ggui.Widget
+	command := startCommand
 	hint := "Portal Desktop did not find the portal CLI. Start the agent in a terminal:"
-	if v.m.cli != "" {
+	switch {
+	case v.m.configPath == "":
+		command += " --config config.toml"
+		hint = "The agent config of Portal Desktop names another state directory, so Portal Desktop cannot set up the agent of " +
+			v.m.stateDir + ". Start it in a terminal with its own config:"
+	case v.m.cli != "":
 		actions = append(actions, ui.Button("Set up and start", v.m.openSetup).Size(ui.ButtonSmall).BindDisabled(v.m.Busy))
 		hint = "Or start it in a terminal:"
 	}
 	actions = append(actions,
 		ui.Caption(hint),
-		ui.Mono(startCommand),
-		ui.Button("Copy command", func() { v.copy(startCommand) }).Outline().Size(ui.ButtonSmall),
+		ui.Mono(command),
+		ui.Button("Copy command", func() { v.copy(command) }).Outline().Size(ui.ButtonSmall),
 		ui.Button("Agent guide", func() { v.open(agentGuideURL) }).Ghost().Size(ui.ButtonSmall),
 	)
 	// The actions flow onto more lines in a narrow window instead of
@@ -166,7 +173,7 @@ func (v *view) otherConfigNotice(path string) ggui.Widget {
 		return widget.Box()
 	}
 	dismiss := ui.Button("Dismiss", func() { v.m.OtherConfig.Set("") }).Outline().Size(ui.ButtonSmall)
-	text := "This window shows the agent of " + v.m.configPath + ". To open " + path + ", quit Portal Desktop and open it again."
+	text := "This window shows the agent of " + cmp.Or(v.m.configPath, v.m.stateDir) + ". To open " + path + ", quit Portal Desktop and open it again."
 	return ui.Alert("Portal Desktop is already open", text).Action(dismiss)
 }
 

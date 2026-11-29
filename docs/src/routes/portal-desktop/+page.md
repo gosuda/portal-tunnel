@@ -120,6 +120,10 @@ Portal Desktop looks for the `portal` CLI in its own directory, on `PATH`, and
 in `~/.local/bin` and `~/bin`. If it does not find the CLI, it shows the command
 to run in a terminal.
 
+Portal Desktop sets up only the agent of its config. If `--state-dir` names a
+state directory that the config does not name, Portal Desktop does not offer
+"Set up and start". Start that agent in a terminal with its own config.
+
 On Windows, only administrators can connect to an agent that runs as a Windows
 service. Run Portal Desktop as an administrator to start the agent and to
 manage its tunnels.

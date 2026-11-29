@@ -221,7 +221,8 @@ func TestDesktopNotifiesStateChanges(t *testing.T) {
 // requests, and says how to start the agent again.
 func TestDesktopKeepsContextWhileTheAgentIsAway(t *testing.T) {
 	t.Parallel()
-	m := newModel(t.TempDir(), "", "")
+	dir := t.TempDir()
+	m := newModel(dir, filepath.Join(dir, "config.toml"), "")
 	p := newProbe(t, m)
 	m.apply(p, sampleStatus(), nil)
 	p.Tap("Expose a service")
@@ -288,6 +289,14 @@ func TestDesktopAsksBeforeItSetsUpTheAgent(t *testing.T) {
 	without.apply(q, agent.AgentStatusResponse{}, agent.ErrNotRunning)
 	if _, ok := q.Find("Set up and start"); ok {
 		t.Fatal("setup was offered without a portal CLI to run")
+	}
+
+	// --state-dir named an agent that the config does not describe.
+	elsewhere := newModel(dir, "", filepath.Join(dir, "missing", "portal"))
+	r := newProbe(t, elsewhere)
+	elsewhere.apply(r, agent.AgentStatusResponse{}, agent.ErrNotRunning)
+	if _, ok := r.Find("Set up and start"); ok {
+		t.Fatal("setup was offered for an agent that the config does not describe")
 	}
 }
 

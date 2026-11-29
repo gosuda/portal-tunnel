@@ -46,7 +46,9 @@ const (
 type model struct {
 	stateDir string
 	// configPath is the agent config that the setup creates when it is
-	// missing and gives to portal agent run.
+	// missing and gives to portal agent run. It is "" when --state-dir names
+	// an agent that the config does not describe, which the desktop cannot
+	// set up.
 	configPath string
 	// cli is the portal CLI that starts the agent, or "" when the desktop
 	// found none.

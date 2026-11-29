@@ -107,12 +107,18 @@ func run(o options) error {
 	if err != nil {
 		return err
 	}
-	var configErr error
-	stateDir := o.stateDir
-	if stateDir == "" {
-		stateDir, configErr = agent.StateDir(configPath)
-	} else if stateDir, err = filepath.Abs(stateDir); err != nil {
-		return err
+	stateDir, configErr := agent.StateDir(configPath)
+	if o.stateDir != "" {
+		named, err := filepath.Abs(o.stateDir)
+		if err != nil {
+			return err
+		}
+		// The desktop sets up only the agent of its config, which is not the
+		// agent of a state directory that the config does not name.
+		if configErr != nil || filepath.Clean(stateDir) != named {
+			configPath = ""
+		}
+		stateDir, configErr = named, nil
 	}
 	var cli string
 	if exe, err := os.Executable(); err == nil {
