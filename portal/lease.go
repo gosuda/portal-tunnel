@@ -450,7 +450,7 @@ func (r *leaseRegistry) issueRegisterChallenge(req types.RegisterChallengeReques
 	if err != nil {
 		return types.RegisterChallengeResponse{}, err
 	}
-	if _, _, err := r.resolveRegisterHostnames(challenge.Request); err != nil {
+	if _, _, err := r.resolveRegisterHostnames(challenge.Request.Identity, challenge.Request.Namespace); err != nil {
 		return types.RegisterChallengeResponse{}, err
 	}
 	r.mu.Lock()
@@ -974,26 +974,20 @@ func (r *leaseRegistry) refuseChallengeOverBudget(key types.ServiceIdentityKey, 
 	return nil
 }
 
-func (r *leaseRegistry) resolveRegisterHostnames(req types.RegisterChallengeRequest) (string, string, error) {
-	leaseIdentity := req.Identity
+func (r *leaseRegistry) resolveRegisterHostnames(leaseIdentity types.Identity, namespaceID string) (string, string, error) {
 	var publicHostname string
-	var err error
-	switch {
-	case req.Alias != "" && (leaseIdentity.Name != "" || req.UDPEnabled || req.TCPEnabled):
-		return "", "", errAliasNotAllowed
-	case req.Alias != "":
-		publicHostname, err = namespace.UnnamedAliasHostname(req.Alias, r.rootHostname)
-	case leaseIdentity.Name != "":
+	if leaseIdentity.Name != "" {
+		var err error
 		publicHostname, err = namespace.AliasHostname(leaseIdentity.Name, r.rootHostname)
+		if err != nil {
+			return "", "", err
+		}
 	}
-	if err != nil {
-		return "", "", err
-	}
-	if req.Namespace == "" {
+	if namespaceID == "" {
 		return publicHostname, "", nil
 	}
-	if req.Namespace != types.LocalTLSNamespaceV1 {
-		return "", "", fmt.Errorf("unsupported namespace %q", req.Namespace)
+	if namespaceID != types.LocalTLSNamespaceV1 {
+		return "", "", fmt.Errorf("unsupported namespace %q", namespaceID)
 	}
 	canonicalHostname, err := namespace.LocalTLSHostname(leaseIdentity.Name, leaseIdentity.Address, r.rootHostname)
 	if err != nil {
@@ -1026,12 +1020,12 @@ func (r *leaseRegistry) buildRegisterRecord(req types.RegisterChallengeRequest, 
 	if err != nil {
 		return nil, "", err
 	}
-	publicHostname, canonicalHostname, err := r.resolveRegisterHostnames(req)
+	publicHostname, canonicalHostname, err := r.resolveRegisterHostnames(leaseIdentity, req.Namespace)
 	if err != nil {
 		return nil, "", err
 	}
 	if publicHostname == "" && canonicalHostname == "" && !req.UDPEnabled && !req.TCPEnabled {
-		return nil, "", errUnnamedHTTPNeedsHostname
+		return nil, "", errUnnamedHTTPNeedsLocalTLS
 	}
 	udpEnabled, _ := r.udpPolicy()
 	tcpPortEnabled, _ := r.tcpPortPolicy()
@@ -1178,9 +1172,8 @@ func (r *leaseRegistry) checkRegisterHostnameLocked(record *leaseRecord, identit
 		if existing.Hostname != "" && existing.Hostname == record.Hostname {
 			// Raw endpoints use <root>:<port> and Local TLS has its own canonical
 			// hostname, so only alias-only HTTP leases need the alias.
-			// An automatic alias always conflicts, so the SDK draws a fresh one.
 			aliasOnlyHTTP := req.Namespace != types.LocalTLSNamespaceV1 && !req.UDPEnabled && !req.TCPEnabled
-			if aliasOnlyHTTP || req.Alias != "" {
+			if aliasOnlyHTTP {
 				return errHostnameConflict
 			}
 			record.Hostname = ""

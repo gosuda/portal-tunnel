@@ -22,7 +22,6 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/portal/certmonitor"
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
 	"github.com/gosuda/portal-tunnel/v2/portal/localtls"
-	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
@@ -156,7 +155,7 @@ type Exposure struct {
 
 	startedAt time.Time
 	identity  types.Identity
-	alias     string // Automatic Keyless alias of an unnamed HTTP exposure.
+	nameDraws int // Zero for explicit names, Local TLS, and raw transports.
 	options   options
 	metadata  types.LeaseMetadata
 	cache     *cache.Source
@@ -207,6 +206,8 @@ type options struct {
 type Option func(*options)
 
 // WithReplicas joins independent HTTP leases sharing this service's identity key.
+// Supply the same explicit service name and signing identity on each replica;
+// unnamed Keyless exposures otherwise choose independent random names.
 // Dedicated TCP/UDP ports, relay cache, and overlay cannot be combined with it.
 // Handler state is not shared: embedders must provide their own service-wide
 // login and payment replay guarantees. Built-in appauth supports SIWE, credentials
@@ -321,6 +322,9 @@ func WithDiscovery(maxActiveRelays int) Option {
 // this mode: the resolved explicit-plus-bootstrap membership must still be
 // non-empty, and without WithDiscovery at least one explicit relay is
 // required.
+//
+// An unnamed Keyless HTTP exposure gets a random service name for this run.
+// Explicit names, Local TLS, and raw transports retain their supplied identity.
 func Expose(ctx context.Context, identity types.Identity, relays []string, opts ...Option) (*Exposure, error) {
 	cfg, err := applyExposeOptions(opts)
 	if err != nil {
@@ -348,6 +352,11 @@ func Expose(ctx context.Context, identity types.Identity, relays []string, opts 
 		strings.TrimSpace(identity.PrivateKey) == "" {
 		return nil, errPortalSDKIdentityMustIncludeAddress
 	}
+	nameDraws := 0
+	if strings.TrimSpace(identity.Name) == "" && !cfg.AutomaticTLS && cfg.TLSCertFile == "" && !cfg.UDPEnabled && !cfg.TCPEnabled {
+		identity.Name = utils.RandomServiceName()
+		nameDraws = 1
+	}
 	initialRelays, controller, err := resolveExposeMembership(relayURLs, cfg, identity)
 	if err != nil {
 		return nil, err
@@ -358,7 +367,7 @@ func Expose(ctx context.Context, identity types.Identity, relays []string, opts 
 		done:           exposureCtx.Done(),
 		startedAt:      time.Now().UTC(),
 		identity:       identity,
-		alias:          unnamedAlias(identity, cfg),
+		nameDraws:      nameDraws,
 		options:        cfg,
 		metadata:       cfg.Metadata.Copy(),
 		cache:          source,
@@ -386,15 +395,6 @@ func Expose(ctx context.Context, identity types.Identity, relays []string, opts 
 		_ = exposure.Close()
 	}()
 	return exposure, nil
-}
-
-// unnamedAlias draws the automatic Keyless alias once per exposure, so it
-// stays the same across reconnects and relay restarts of this exposure.
-func unnamedAlias(identity types.Identity, cfg options) string {
-	if strings.TrimSpace(identity.Name) != "" || cfg.UDPEnabled || cfg.TCPEnabled {
-		return ""
-	}
-	return namespace.NewUnnamedAlias()
 }
 
 func validateExposeConfig(cfg options) error {
@@ -636,11 +636,10 @@ func (e *Exposure) closed() bool {
 }
 
 func (e *Exposure) Addr() net.Addr {
-	identity := e.identity
-	if identity.Address == "" {
+	if e.identity.Address == "" {
 		return exposureAddr("portal:exposure")
 	}
-	return exposureAddr("portal:" + identity.Address)
+	return exposureAddr("portal:" + e.identity.Address)
 }
 
 type exposureAddr string
@@ -923,6 +922,9 @@ func (e *Exposure) unblockedRelaySet(relayURLs []string) map[string]struct{} {
 }
 
 func (e *Exposure) publishRelayListenerLocked(relayURL string) (bool, error) {
+	e.mu.RLock()
+	identity := e.identity
+	e.mu.RUnlock()
 	listener, err := newListener(context.Background(), relayURL, listenerConfig{
 		Replica:            e.options.Replica,
 		TLSCertFile:        e.options.TLSCertFile,
@@ -931,8 +933,7 @@ func (e *Exposure) publishRelayListenerLocked(relayURL string) (bool, error) {
 		TLSRequireLocal:    e.options.TLSRequireLocal,
 		CertificateMonitor: e.options.CertificateMonitor,
 		Cache:              e.cache,
-		Identity:           e.identity,
-		Alias:              e.alias,
+		Identity:           identity,
 		Overlay:            e.options.Overlay,
 		UDPEnabled:         e.options.UDPEnabled,
 		TCPEnabled:         e.options.TCPEnabled,
@@ -1055,11 +1056,39 @@ func (e *Exposure) forwardListenerStatuses(listener *listener, relayURL string, 
 	for {
 		select {
 		case status := <-statusUpdates:
+			if status.state == RelayFailed && errors.Is(status.err, &types.APIRequestError{Code: types.APIErrorCodeHostnameConflict}) && e.retryDefaultName(relayURL, listener) {
+				continue
+			}
 			e.applyRelayStatus(relayURL, status, listener)
 		case <-listener.doneCh:
 			return
 		}
 	}
+}
+
+// retryDefaultName changes an automatically chosen service name after a
+// conflict. All listeners use the exposure's name, including future listeners.
+func (e *Exposure) retryDefaultName(relayURL string, owner *listener) bool {
+	e.reconcileMu.Lock()
+	e.mu.Lock()
+	if e.closed() || e.relayListeners[relayURL] != owner || e.nameDraws == 0 || e.nameDraws >= 4 {
+		e.mu.Unlock()
+		e.reconcileMu.Unlock()
+		return false
+	}
+	e.identity.Name = utils.RandomServiceName()
+	e.nameDraws++
+	listeners := e.relayListeners
+	e.relayListeners = make(map[string]*listener)
+	e.notifyStateChangedLocked()
+	e.mu.Unlock()
+	for relay, listener := range listeners {
+		e.applyRelayStatus(relay, listenerStatus{state: RelayConnecting}, nil)
+		_ = listener.Close()
+	}
+	e.reconcileMu.Unlock()
+	_ = e.reconcileRelayListeners(false)
+	return true
 }
 
 func (e *Exposure) pumpListenerDatagrams(listener *listener, relayURL string) {

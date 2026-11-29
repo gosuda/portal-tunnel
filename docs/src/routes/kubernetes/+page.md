@@ -208,12 +208,12 @@ helm install my-app-tunnel oci://ghcr.io/gosuda/charts/portal-tunnel -f tunnel.v
 | Value | Effect |
 |---|---|
 | `target` | Address to expose, such as `my-app.default.svc.cluster.local:8080` |
-| `name` | Service name for the short URL (`--name`). Optional; an unnamed HTTP service gets a random URL that changes when the pod restarts |
+| `name` | Service name for the short URL (`--name`). Optional for Keyless HTTP; a random name is chosen when the pod starts. Set the same explicit name on replicas sharing one service |
 | `relays` | Relay URLs (`--relays`) |
 | `args` | Other `portal expose` flags, such as `--discovery=false`, `--tcp` or `--auth` |
 | `env`, `secretEnv`, `existingSecret` | Environment variables read by `portal expose`; secret ones, such as `AUTH_OIDC_CLIENT_SECRET`, go in a Secret |
 | `identity.existingSecret`, `identity.key` | Secret holding the identity JSON, passed as `IDENTITY_JSON` |
-| `replicaCount` | Clients serving the URL; more than one adds `--replica` and needs `identity.existingSecret` |
+| `replicaCount` | Clients serving the URL; more than one adds `--replica` and needs `identity.existingSecret` plus the same service name on every replica |
 | `persistence` | Volume for a generated identity; unused with `identity.existingSecret` |
 | `metrics` | Prometheus `/metrics` port, liveness probe and optional PodMonitor |
 

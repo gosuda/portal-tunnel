@@ -416,8 +416,11 @@ func publicServiceCanonicalHostname(relay string, lease types.Lease, id types.Id
 			return expected
 		}
 	}
-	if lease.Hostname != "" && namespace.MatchesAlias(lease.Hostname, id.Name, base.Hostname()) {
-		return lease.Hostname
+	if lease.Hostname != "" {
+		expected, err := namespace.AliasHostname(id.Name, base.Hostname())
+		if err == nil && expected == lease.Hostname {
+			return expected
+		}
 	}
 	return ""
 }
@@ -455,10 +458,11 @@ func serviceLocation(relay string, lease types.Lease, id types.Identity, observe
 		return (&url.URL{Scheme: "https", Host: authority, Path: "/"}).String()
 	}
 	if lease.Hostname != "" {
-		if !namespace.MatchesAlias(lease.Hostname, id.Name, base.Hostname()) {
+		expected, err := namespace.AliasHostname(id.Name, base.Hostname())
+		if id.Name == "" || err != nil || expected != lease.Hostname {
 			return types.ServiceLocation{}, false
 		}
-		location.AliasURL = endpoint(lease.Hostname)
+		location.AliasURL = endpoint(expected)
 	}
 	if lease.Namespace == types.LocalTLSNamespaceV1 {
 		expected, err := namespace.LocalTLSHostname(id.Name, id.Address, base.Hostname())

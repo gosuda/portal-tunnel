@@ -57,10 +57,11 @@ report.
 New optional fields must preserve the current meanings when omitted:
 
 - No namespace means Keyless registration using a granted friendly alias.
-  `canonical_hostname` is empty. An unnamed HTTP exposure sends an
-  optional `alias` label and receives it as its automatic alias. Older relays
-  ignore the field and reject the unnamed HTTP lease as before. Never infer Local TLS from a
-  protocol, SDK release, discovery result, or missing field.
+  `canonical_hostname` is empty. For default HTTP exposure, the SDK fills an
+  omitted service name with a random ordinary name before registration, using
+  the existing named-service contract. No additional relay capability is needed;
+  relays must support the generated label's length (up to 31 characters).
+  Never infer Local TLS from a protocol, SDK release, discovery result, or missing field.
 - `local-tls-v1` requires explicit namespace support and confirmation. Its
   `canonical_hostname` is identity bound. The removed
   `legacy_canonical_hostname` field is not used or fabricated. Automatic TLS with
@@ -89,7 +90,7 @@ SDK and relay combinations can complete their lifecycle.
 For SDK v2.7.3/v2.7.4 deployments, retain a relay that provides their required
 canonical response and routing behavior until the clients can be upgraded.
 Named HTTP services can use a granted friendly alias with the current SDK;
-unnamed HTTP services need a relay that accepts the automatic `alias` field.
+default HTTP exposures use a randomly generated ordinary service name.
 Move traffic after replacement clients have registered and are ready, then
 drain old connections before retiring the previous relay.
 
