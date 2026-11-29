@@ -29,10 +29,13 @@ ordinary service name, producing a Keyless URL such as
 with an 80-bit CSPRNG suffix and uses the existing named-service registration,
 ownership, and routing contract. No new protocol field or reserved name shape
 is needed. The signing key is unchanged; the service name is kept in memory.
-The exposure retains its name across reconnects and listener recreation. On a
-hostname conflict it chooses a fresh name for all its relays, up to four draws.
+The exposure retains its name across reconnects and listener recreation. Before
+first readiness, a hostname conflict chooses a fresh name for all relays, up to
+four draws. Once any relay is ready, the name is fixed for the rest of the run;
+a later conflict fails only that relay, even while all other relays are offline.
 No tenant certificate order is needed. Use `--name` for a URL that survives
-restarts or for replicas that share one service. Unnamed Local TLS keeps the
+restarts. Keyless HTTP replicas without a name are rejected; supply the same
+explicit name and signing identity on every replica. Unnamed Local TLS keeps the
 canonical `default.<address>.<relay-root>` and fail-closed behavior; raw TCP/UDP
 leases retain their supplied service names.
 

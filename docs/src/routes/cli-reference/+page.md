@@ -266,10 +266,13 @@ not depend on receiving an alias. Old one-label canonical URLs are removed;
 there are no redirects. Without a service name or Local TLS flags, HTTP exposure
 chooses an ordinary service name such as `sunny-otter-k7m2q6rt3vx5z4ab`, without
 a tenant certificate order. The SDK generates an 80-bit random suffix once per
-run and keeps the name across reconnects and listener recreation. A hostname
-conflict chooses a fresh name for all relays, up to four draws. The name holds
+run and keeps the name across reconnects and listener recreation. Before first
+readiness, a hostname conflict chooses a fresh name for all relays, up to four
+draws. After first readiness the name is fixed for the rest of the run, and a
+conflict fails only that relay, even while other relays are offline. The name holds
 no address and its shape can also be chosen explicitly. Use `--name` for a URL
-that survives restarts or for replicas sharing one service. Clients requiring
+that survives restarts. Unnamed Keyless HTTP replicas are rejected; replicas
+must supply the same name and signing identity. Clients requiring
 the removed URLs must upgrade; alias-capable older clients retain live aliases.
 
 ### Tunnel-owned Local TLS

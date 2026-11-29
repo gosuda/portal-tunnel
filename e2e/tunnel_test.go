@@ -201,47 +201,40 @@ func TestUnnamedKeylessDefault(t *testing.T) {
 	waitServesMarker(t, "first exposure remains available", relay, firstURL, 15*time.Second)
 }
 
-// TestUnnamedAliasCollisionRetry holds the exposure's alias on a second relay
-// for another identity. The exposure must choose a fresh ordinary service
-// name for all its listeners and retain it when a listener is recreated.
+// TestUnnamedAliasCollisionRetry chooses a fresh name while the initial relay
+// still requires approval and no public URL has ever been ready.
 func TestUnnamedAliasCollisionRetry(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	relayA, serverA := startMembershipRelayServer(t, ctx)
+	ctx, baseA, controlA := startPolicyRelay(t, t.TempDir(), "--approval-mode", "manual")
 	relayB, serverB := startMembershipRelayServer(t, ctx)
 	id, err := identity.Generate("")
 	if err != nil {
 		t.Fatal(err)
 	}
-	exposure := exposeUnnamed(t, ctx, id, relayA)
-	aliasURL := waitKeylessAlias(t, serverA, exposure, id, relayA)
-	parsed, _ := url.Parse(aliasURL)
-	label, _, _ := strings.Cut(parsed.Hostname(), ".")
-
+	exposure := exposeUnnamed(t, ctx, id, membershipRelay{relayURL: "https://localhost:" + baseA.Port()})
+	waitRelayApproval(t, exposure, sdk.RelayApprovalPending)
+	pending := waitPendingApproval(t, ctx, controlA, baseA)
+	label, _, ok := strings.Cut(pending.IdentityKey, types.IdentityKeySeparator)
+	if !ok || label == "" {
+		t.Fatalf("pending default service has no generated name: %+v", pending)
+	}
 	squatter, err := identity.Generate(label)
 	if err != nil {
 		t.Fatal(err)
 	}
-	base, _ := url.Parse(relayB.relayURL)
+	baseB, _ := url.Parse(relayB.relayURL)
 	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}, Timeout: 10 * time.Second}
-	held, err := tryRegisterLease(ctx, client, base, types.RegisterChallengeRequest{Identity: squatter})
+	held, err := tryRegisterLease(ctx, client, baseB, types.RegisterChallengeRequest{Identity: squatter})
 	if err != nil || !strings.HasPrefix(held.Hostname, label+".") {
-		t.Fatalf("hold alias %q on relay B = %q, %v", label, held.Hostname, err)
+		t.Fatalf("hold name %q on relay B = %q, %v", label, held.Hostname, err)
 	}
 	if err := exposure.AddRelay(relayB.relayURL); err != nil {
 		t.Fatal(err)
 	}
 	retried := waitKeylessAlias(t, serverB, exposure, id, relayB)
 	retriedHost, _ := url.Parse(retried)
-	if retriedHost.Hostname() == parsed.Hostname() {
-		t.Fatalf("exposure took alias %q held by another identity", retried)
+	if strings.HasPrefix(retriedHost.Hostname(), label+".") {
+		t.Fatalf("exposure took the name held by another identity: %q", retried)
 	}
-	newURL := waitKeylessAlias(t, serverA, exposure, id, relayA)
-	newHost, _ := url.Parse(newURL)
-	if newHost.Hostname() != retriedHost.Hostname() {
-		t.Fatalf("relays use different default names: %q and %q", newURL, retried)
-	}
-	// Recreating the listener must use the name chosen after the collision.
 	if err := exposure.RemoveRelay(relayB.relayURL); err != nil {
 		t.Fatal(err)
 	}
@@ -250,6 +243,69 @@ func TestUnnamedAliasCollisionRetry(t *testing.T) {
 	}
 	if after := waitKeylessAlias(t, serverB, exposure, id, relayB); after != retried {
 		t.Fatalf("recreated listener changed URL from %q to %q", retried, after)
+	}
+}
+
+// TestPublishedDefaultNameSurvivesLateConflict preserves a shared URL when a
+// later relay refuses its name, including after every ready relay is removed.
+func TestPublishedDefaultNameSurvivesLateConflict(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	relayA, serverA := startMembershipRelayServer(t, ctx)
+	relayB, _ := startMembershipRelayServer(t, ctx)
+	id, err := identity.Generate("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exposure := exposeUnnamed(t, ctx, id, relayA)
+	original := waitKeylessAlias(t, serverA, exposure, id, relayA)
+	parsed, _ := url.Parse(original)
+	label, _, _ := strings.Cut(parsed.Hostname(), ".")
+	squatter, err := identity.Generate(label)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseB, _ := url.Parse(relayB.relayURL)
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}, Timeout: 10 * time.Second}
+	if _, err := tryRegisterLease(ctx, client, baseB, types.RegisterChallengeRequest{Identity: squatter}); err != nil {
+		t.Fatal(err)
+	}
+	if err := exposure.AddRelay(relayB.relayURL); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		status, ok := relayStatusOnPort(exposure.Relays(), relayB.sniPort)
+		if ok && status.State == sdk.RelayFailed && errors.Is(status.Err, &types.APIRequestError{Code: types.APIErrorCodeHostnameConflict}) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("late conflict did not fail only relay B: %+v", exposure.Relays())
+		}
+		<-time.After(20 * time.Millisecond)
+	}
+	if after := waitKeylessAlias(t, serverA, exposure, id, relayA); after != original {
+		t.Fatalf("late conflict changed URL from %q to %q", original, after)
+	}
+	if err := exposure.RemoveRelay(relayA.relayURL); err != nil {
+		t.Fatal(err)
+	}
+	if err := exposure.RemoveRelay(relayB.relayURL); err != nil {
+		t.Fatal(err)
+	}
+	if err := exposure.AddRelay(relayB.relayURL); err != nil {
+		t.Fatal(err)
+	}
+	readyCtx, stop := context.WithTimeout(ctx, 15*time.Second)
+	defer stop()
+	if _, err := exposure.WaitReady(readyCtx); !errors.Is(err, &types.APIRequestError{Code: types.APIErrorCodeHostnameConflict}) {
+		t.Fatalf("published name changed while no relay was ready: %v", err)
+	}
+	if err := exposure.AddRelay(relayA.relayURL); err != nil {
+		t.Fatal(err)
+	}
+	if after := waitKeylessAlias(t, serverA, exposure, id, relayA); after != original {
+		t.Fatalf("reconnecting changed published URL from %q to %q", original, after)
 	}
 }
 

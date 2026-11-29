@@ -34,6 +34,7 @@ var (
 	errCertificateMonitorModeUnsupported   = errors.New("TLS certificate monitoring cannot be combined with raw TCP or the browser runtime")
 	errPortalSDKOptionIsNil                = errors.New("portal sdk: option is nil")
 	errReplicaRequiresDirectHTTP           = errors.New("replicas require direct HTTP tunnels without dedicated TCP/UDP ports, relay cache, or overlay")
+	errReplicaServiceNameRequired          = errors.New("Keyless HTTP replicas require an explicit service name")
 	errPortalSDKContextIsNil               = errors.New("portal sdk: context is nil")
 	errPortalSDKThisRuntimeSupportsHTTPS   = errors.New("portal sdk: this runtime supports HTTPS exposure only")
 	errRelayStaticCacheCannotCombinedUDP   = errors.New("relay static cache cannot be combined with UDP, raw TCP, or MITM blocking")
@@ -155,7 +156,7 @@ type Exposure struct {
 
 	startedAt time.Time
 	identity  types.Identity
-	nameDraws int // Zero for explicit names, Local TLS, and raw transports.
+	nameDraws int // Zero once the name is fixed, including after first readiness.
 	options   options
 	metadata  types.LeaseMetadata
 	cache     *cache.Source
@@ -207,7 +208,7 @@ type Option func(*options)
 
 // WithReplicas joins independent HTTP leases sharing this service's identity key.
 // Supply the same explicit service name and signing identity on each replica;
-// unnamed Keyless exposures otherwise choose independent random names.
+// unnamed Keyless replicas are rejected.
 // Dedicated TCP/UDP ports, relay cache, and overlay cannot be combined with it.
 // Handler state is not shared: embedders must provide their own service-wide
 // login and payment replay guarantees. Built-in appauth supports SIWE, credentials
@@ -354,6 +355,9 @@ func Expose(ctx context.Context, identity types.Identity, relays []string, opts 
 	}
 	nameDraws := 0
 	if strings.TrimSpace(identity.Name) == "" && !cfg.AutomaticTLS && cfg.TLSCertFile == "" && !cfg.UDPEnabled && !cfg.TCPEnabled {
+		if cfg.Replica {
+			return nil, errReplicaServiceNameRequired
+		}
 		identity.Name = utils.RandomServiceName()
 		nameDraws = 1
 	}
@@ -1067,7 +1071,8 @@ func (e *Exposure) forwardListenerStatuses(listener *listener, relayURL string, 
 }
 
 // retryDefaultName changes an automatically chosen service name after a
-// conflict. All listeners use the exposure's name, including future listeners.
+// conflict before first readiness. All listeners use the exposure's name,
+// including future listeners. A published name is never changed.
 func (e *Exposure) retryDefaultName(relayURL string, owner *listener) bool {
 	e.reconcileMu.Lock()
 	e.mu.Lock()
@@ -1209,6 +1214,9 @@ func (e *Exposure) applyRelayStatus(relayURL string, update listenerStatus, owne
 	previous := status
 	e.trackBlockedRelayLocked(relayURL, update.err)
 	status = mergeRelayStatusFieldsLocked(previous, update, relayURL)
+	if status.State == RelayReady && status.AliasURL != "" {
+		e.nameDraws = 0
+	}
 	if !relayStatusEqual(previous, status) {
 		e.statuses[relayURL] = status
 		e.notifyStateChangedLocked()

@@ -43,6 +43,9 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- if and (gt (int .Values.replicaCount) 1) (not .Values.identity.existingSecret) }}
 {{- fail "replicaCount above 1 needs identity.existingSecret: replicas serve one URL only with one identity" }}
 {{- end }}
+{{- if and (gt (int .Values.replicaCount) 1) (not (trim (toString .Values.name))) }}
+{{- fail "replicaCount above 1 needs name: set the shared service name explicitly" }}
+{{- end }}
 {{- if and .Values.secretEnv .Values.existingSecret }}
 {{- fail "set secretEnv or existingSecret, not both" }}
 {{- end }}
