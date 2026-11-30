@@ -220,6 +220,28 @@ the default state directory or an explicit `--state-dir`.
 `portal agent run --service` is the internal service entrypoint installed by
 `portal agent run`. Operators normally do not run it directly.
 
+### Windows Service Binary
+
+On Windows, run `portal agent run` and `portal agent restart` from an elevated
+terminal. The service runs as LocalSystem. The installer puts `portal.exe` in
+`%LOCALAPPDATA%\portal\bin`, which the user can write without elevation. For
+this reason, `run` and `restart` copy the `portal.exe` that started them to
+`%ProgramFiles%\Portal Tunnel\portal.exe` and register the copy. Only
+administrators and SYSTEM can write to that directory.
+
+`portal update` does not change the copy. After an update, run
+`portal agent restart` from an elevated terminal, so that the service uses the
+new version.
+
+An elevated `portal` command from `PATH` still runs the per-user file, which
+programs of the same user can replace. To run elevated commands from the
+protected copy instead, call it by its path:
+
+```powershell
+& "$env:ProgramFiles\Portal Tunnel\portal.exe" update
+& "$env:ProgramFiles\Portal Tunnel\portal.exe" agent restart
+```
+
 ### Docker Compose TUI
 
 See the [Portal CLI Docker Compose instructions](https://github.com/gosuda/portal-tunnel/blob/main/cmd/portal-tunnel/README.md#agent-dashboard-tui)

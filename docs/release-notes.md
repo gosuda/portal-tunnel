@@ -22,6 +22,26 @@ when offline and never fall back to cached content.
 
 ## Unreleased
 
+### Agent: the Windows service runs a copy in Program Files
+
+On Windows, `portal agent run` registered the `portal.exe` that started it as a
+LocalSystem service. The installer puts that file in `%LOCALAPPDATA%\portal\bin`,
+which the user can write without elevation. A program of that user was able
+to replace the file and run as SYSTEM at the next service start.
+
+`portal agent run` and `portal agent restart` now copy the binary to
+`%ProgramFiles%\Portal Tunnel\portal.exe` and register the copy. Only
+administrators and SYSTEM can write there. `portal update` does not change the
+copy, so run `portal agent restart` from an elevated terminal after an update.
+
+An existing service keeps the old registration until you run
+`portal agent restart` from an elevated terminal once after the upgrade.
+
+`portal update` now downloads into the directory of the binary that it
+replaces, not into the temporary directory. A file moved on Windows keeps the
+permissions of the directory it came from, so an elevated update of the copy
+keeps it protected. See [Portal Agent](/portal-agent#windows-service-binary).
+
 ### Relay: a per-source budget for ClientHello inspection
 
 `--inspections-per-source` (`INSPECTIONS_PER_SOURCE`, default `16`) bounds the

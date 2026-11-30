@@ -90,8 +90,8 @@ func resolveExecutablePath() (string, error) {
 	return execPath, nil
 }
 
-func fetchUpdateBinary(binURL string) (string, error) {
-	tmpFile, err := os.CreateTemp("", "portal-update-*")
+func fetchUpdateBinary(binURL, dir string) (string, error) {
+	tmpFile, err := os.CreateTemp(dir, ".portal-update-*")
 	if err != nil {
 		return "", fmt.Errorf("failed to create temp file: %w", err)
 	}
@@ -226,7 +226,7 @@ func UpdateCurrentBinary(version string) error {
 		return err
 	}
 
-	tmpPath, err := fetchUpdateBinary(binURL)
+	tmpPath, err := fetchUpdateBinary(binURL, filepath.Dir(execPath))
 	if err != nil {
 		return err
 	}
@@ -236,7 +236,7 @@ func UpdateCurrentBinary(version string) error {
 		return err
 	}
 
-	if err := replaceBinary(tmpPath, execPath); err != nil {
+	if err := utils.ReplaceExecutable(tmpPath, execPath); err != nil {
 		return fmt.Errorf("failed to replace binary: %w", err)
 	}
 
@@ -261,101 +261,4 @@ func assetURLs(version string) (binURL, checksumURL string, ok bool) {
 
 	binURL = baseURL + "/" + filename
 	return binURL, binURL + ".sha256", true
-}
-
-func replaceBinary(srcPath, dstPath string) error {
-	if runtime.GOOS == "windows" {
-		return replaceBinaryWindows(srcPath, dstPath)
-	}
-	return replaceBinaryUnix(srcPath, dstPath)
-}
-
-func replaceBinaryUnix(srcPath, dstPath string) error {
-	done, err := finalizeReplaceBinaryUnixFastPath(srcPath, dstPath)
-	if err != nil {
-		return err
-	}
-	if done {
-		return nil
-	}
-	return fallbackReplaceBinaryUnix(srcPath, dstPath)
-}
-
-func finalizeReplaceBinaryUnixFastPath(srcPath, dstPath string) (bool, error) {
-	if err := os.Chmod(srcPath, 0755); err != nil {
-		return false, fmt.Errorf("failed to set permissions: %w", err)
-	}
-	if err := os.Rename(srcPath, dstPath); err == nil {
-		return true, nil
-	}
-	return false, nil
-}
-
-func fallbackReplaceBinaryUnix(srcPath, dstPath string) error {
-	src, tmp, tmpPath, err := openReplaceBinaryUnixPair(srcPath, dstPath)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = src.Close() }()
-	defer func() { _ = os.Remove(tmpPath) }()
-
-	if err := copyReplaceBinaryUnixPayload(src, tmp); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, dstPath); err != nil {
-		return fmt.Errorf("failed to replace destination: %w", err)
-	}
-	tmpPath = ""
-	return nil
-}
-
-func openReplaceBinaryUnixPair(srcPath, dstPath string) (*os.File, *os.File, string, error) {
-	src, err := os.Open(srcPath)
-	if err != nil {
-		return nil, nil, "", err
-	}
-	dstDir := filepath.Dir(dstPath)
-	tmp, err := os.CreateTemp(dstDir, "."+filepath.Base(dstPath)+".update-*")
-	if err != nil {
-		_ = src.Close()
-		return nil, nil, "", fmt.Errorf("failed to create replacement file: %w", err)
-	}
-	return src, tmp, tmp.Name(), nil
-}
-
-func copyReplaceBinaryUnixPayload(src, tmp *os.File) error {
-	if _, err := io.Copy(tmp, src); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("failed to copy binary: %w", err)
-	}
-	if err := tmp.Chmod(0755); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("failed to set replacement permissions: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("failed to sync replacement binary: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("failed to close replacement binary: %w", err)
-	}
-	return nil
-}
-
-func replaceBinaryWindows(srcPath, dstPath string) error {
-	oldPath := dstPath + ".old"
-
-	_ = os.Remove(oldPath)
-
-	if err := os.Rename(dstPath, oldPath); err != nil {
-		return fmt.Errorf("failed to rename old binary: %w", err)
-	}
-
-	if err := os.Rename(srcPath, dstPath); err != nil {
-		_ = os.Rename(oldPath, dstPath)
-		return fmt.Errorf("failed to place new binary: %w", err)
-	}
-
-	_ = os.Remove(oldPath)
-	return nil
 }

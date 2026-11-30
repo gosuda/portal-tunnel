@@ -731,6 +731,10 @@ The updater resolves the latest GitHub release, compares it with the installed
 version, downloads the matching asset, verifies its SHA256 checksum, and
 replaces the current executable.
 
+On Windows, the agent service runs its own copy of `portal.exe`. After an
+update, run `portal agent restart` from an elevated terminal
+([details](/portal-agent#windows-service-binary)).
+
 ## `portal version`
 
 ```bash
