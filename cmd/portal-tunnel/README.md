@@ -77,7 +77,7 @@ portal expose localhost:25565 --tcp
 
 ### Common Flags
 
-- `--name`: Select a service and request a short URL such as `https://myapp.<relay-domain>/`, without the Ethereum address (normalized DNS label, maximum 63 ASCII characters). When granted, it appears as `short URL` in readiness messages and `alias_url` in JSON logs. An explicit name overrides a legacy saved name without rewriting the key file; omitting it uses that saved default or an unnamed service. Different explicit names can share one signing key and have independent leases and targets.
+- `--name`: Select a service and request a short URL such as `https://myapp.<relay-domain>/`, without the Ethereum address (normalized DNS label, maximum 63 ASCII characters). When granted, it appears as `short URL` in readiness messages and `alias_url` in JSON logs. An explicit name overrides a legacy saved name without rewriting the key file; omitting it uses that saved default or a random name for Keyless HTTP; Local TLS and raw TCP/UDP keep an unnamed service. Different explicit names can share one signing key and have independent leases and targets.
 - `--relays`, `--discovery`, `--overlay`: Select relays and prefer an available overlay path.
 - `--http-route`, `--serve`, `--tcp`, `--udp`: Choose routed HTTP, a static site, raw TCP, or UDP exposure.
 - `--auth siwe`, `--auth credential`, `--auth oidc`, `--auth saml`, or `--auth email`: Protect HTTP application access. `--auth-allow` restricts access for `siwe` (Ethereum wallets) and `credential` (credential subjects); repeatable. `--auth-email-list` is the list for `oidc` and `saml` (verified emails, `@example.com` domains, or `sub:` subjects) and `email` (emails and `@example.com` domains); these three require at least one entry; repeatable. `oidc` and `saml` also read `--auth-allow`. `--auth email` sends a one-time sign-in link through the SMTP server set by `--auth-smtp-addr`, from the sender set by `--auth-smtp-from`.
@@ -179,6 +179,9 @@ The relay root can contain several labels. An unnamed service uses the reserved
 Hostname policy never changes in place:
 
 - `<name>.<root>` remains a first-come friendly alias with Keyless TLS and HTTP/1.1.
+- Without a service name, Keyless HTTP exposure chooses an ordinary name such
+  as `<word>-<word>-<16 base32>` once per run. It follows the same first-come
+  alias policy as `--name`; the shape is not reserved.
 - `<service>.<address>.<root>` uses only tunnel-owned Local TLS. It is advertised
   only after both peers negotiate support and an exact-hostname certificate is
   usable. Issuance failure, expiry, or lost state cannot downgrade it to Keyless.
