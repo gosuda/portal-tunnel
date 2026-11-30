@@ -238,7 +238,8 @@ The identity file supplies the reusable signing key. An explicit `--name`
 selects a service without rewriting that file, including when the file already
 exists or the key comes from `--identity-json`. New identity files store no
 service name. When the option is omitted, a legacy file's saved name remains
-the compatibility default; otherwise the service is unnamed. Use distinct
+the compatibility default; otherwise Keyless HTTP chooses a random service
+name, while Local TLS and raw TCP/UDP remain unnamed. Use distinct
 explicit names to serve independent targets under one signing key.
 
 For example, repeat `--name blog` when restarting a service with a newly created
@@ -250,18 +251,28 @@ portal expose 3000 --identity-path ./identity.json --name blog
 portal expose 3000 --identity-path ./identity.json --name blog
 ```
 
-Omitting `--name` on the later run selects the unnamed service because the new
-file stores only the key identity. This changes the URL even though the signing
-key is unchanged.
+Omitting `--name` on a later Keyless HTTP run chooses a new random service name
+because the new file stores only the key identity. This changes the URL even
+though the signing key is unchanged.
 
 | Endpoint | Hostname | TLS and cache policy |
 |---|---|---|
 | Friendly alias, if granted | `<name>.<relay-root>` | Live Keyless; explicit opt-in relay static cache |
+| Default Keyless HTTP name | `<word>-<word>-<16 base32>.<relay-root>` | Ordinary friendly alias; name drawn at random per run |
 | Local TLS canonical | `<service>.<40-lowercase-hex-address>.<relay-root>` | Exact tunnel-owned certificate; never relay cached |
 
 Local TLS uses reserved `default` for an unnamed service. A canonical URL does
 not depend on receiving an alias. Old one-label canonical URLs are removed;
-there are no redirects. Unnamed HTTP services need Local TLS. Clients requiring
+there are no redirects. Without a service name or Local TLS flags, HTTP exposure
+chooses an ordinary service name such as `sunny-otter-k7m2q6rt3vx5z4ab`, without
+a tenant certificate order. The SDK generates an 80-bit random suffix once per
+run and keeps the name across reconnects and listener recreation. Before first
+readiness, a hostname conflict chooses a fresh name for all relays, up to four
+draws. After first readiness the name is fixed for the rest of the run, and a
+conflict fails only that relay, even while other relays are offline. The name holds
+no address and its shape can also be chosen explicitly. Use `--name` for a URL
+that survives restarts. Unnamed Keyless HTTP replicas are rejected; replicas
+must supply the same name and signing identity. Clients requiring
 the removed URLs must upgrade; alias-capable older clients retain live aliases.
 
 ### Tunnel-owned Local TLS

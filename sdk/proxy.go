@@ -117,7 +117,9 @@ func normalizeProxyTargets(config ProxyConfig) (ProxyConfig, error) {
 }
 
 func (e *Exposure) logTunnelStart(tcpTarget, udpTarget string) {
+	e.mu.RLock()
 	identity := e.identity
+	e.mu.RUnlock()
 	log.Info().
 		Str("release_version", types.ReleaseVersion).
 		Str("tcp_target", tcpTarget).
