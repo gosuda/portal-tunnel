@@ -22,6 +22,32 @@ when offline and never fall back to cached content.
 
 ## Unreleased
 
+### Agent: only administrators control the Windows service config
+
+On Windows, a non-elevated program of the user was able to change the config
+that the LocalSystem agent service reads:
+
+- It set `ProgramData` in `HKCU\Environment`. The next elevated
+  `portal agent run` then registered a config path that the program chose.
+- A user or a program that created `%ProgramData%\Portal Tunnel` without
+  elevation owned it. The owner was able to replace the `Agent` directory with
+  its config, state, and identity.
+- An elevated `portal agent run` gave the user account access to `Agent` and
+  `config.toml` until the service started. A non-elevated program of the user
+  has the same account.
+
+The config decides which files the service reads, writes, and publishes. For
+example, `serve` was able to publish any directory that SYSTEM can read.
+
+The agent now finds `ProgramData` on the drive that holds Windows and ignores
+the environment. It restricts `Portal Tunnel` and `Agent` to SYSTEM and
+Administrators, and one of them becomes the owner. An elevated command no
+longer gives access or ownership to the user account. The agent secures the
+directories and files that it finds and does not change their content. Read
+`config.toml` and make sure that it holds only your settings. Then run
+`portal agent restart` from an elevated terminal. See
+[Portal Agent](/portal-agent#local-control-api).
+
 ### Relay: a per-source budget for ClientHello inspection
 
 `--inspections-per-source` (`INSPECTIONS_PER_SOURCE`, default `16`) bounds the

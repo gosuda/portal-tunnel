@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 )
@@ -138,5 +139,71 @@ func TestWindowsPrivateFilePreservesSafePermissionsAndOwner(t *testing.T) {
 	}
 	if before.String() != after.String() {
 		t.Fatal("safe permissions or ownership changed")
+	}
+}
+
+func TestWindowsPrivatePathExcludesElevatedUser(t *testing.T) {
+	token := windows.GetCurrentProcessToken()
+	user, err := token.GetTokenUser()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !token.IsElevated() || user.User.Sid.String() == localSystemSID {
+		t.Skip("needs an elevated process that is not LocalSystem")
+	}
+	for _, userOwned := range []bool{false, true} {
+		dir := filepath.Join(t.TempDir(), "agent")
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if userOwned {
+			sd, err := windows.SecurityDescriptorFromString(fmt.Sprintf("D:P(A;OICI;FA;;;%s)", user.User.Sid))
+			if err != nil {
+				t.Fatal(err)
+			}
+			acl, _, err := sd.DACL()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := windows.SetNamedSecurityInfo(dir, windows.SE_FILE_OBJECT,
+				windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
+				user.User.Sid, nil, acl, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := EnsurePrivateDir(dir); err != nil {
+			t.Fatal(err)
+		}
+		file := filepath.Join(dir, "identity.json")
+		if err := CreatePrivateFile(file, []byte("secret")); err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range []string{dir, file} {
+			actual, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT,
+				windows.OWNER_SECURITY_INFORMATION|windows.DACL_SECURITY_INFORMATION)
+			if err != nil {
+				t.Fatal(err)
+			}
+			owner, _, err := actual.Owner()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if owner.Equals(user.User.Sid) {
+				t.Fatalf("%q (user-owned=%v) is owned by the user SID of an elevated process", path, userOwned)
+			}
+			acl, _, err := actual.DACL()
+			if err != nil {
+				t.Fatal(err)
+			}
+			for i := uint32(0); i < uint32(acl.AceCount); i++ {
+				var ace *windows.ACCESS_ALLOWED_ACE
+				if err := windows.GetAce(acl, i, &ace); err != nil {
+					t.Fatal(err)
+				}
+				if (*windows.SID)(unsafe.Pointer(&ace.SidStart)).Equals(user.User.Sid) {
+					t.Fatalf("%q (user-owned=%v) grants the user SID of an elevated process", path, userOwned)
+				}
+			}
+		}
 	}
 }

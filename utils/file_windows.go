@@ -117,12 +117,24 @@ const (
 	builtinAdministratorsSID = "S-1-5-32-544"
 )
 
+// privateWindowsDescriptor returns a descriptor that allows SYSTEM,
+// Administrators and the account of this process, and that account, which
+// owns what this process secures. The account of an elevated process is
+// Administrators: its user SID is also the user SID of the non-elevated
+// programs of the same logon, so a grant to that SID would let them change a
+// path that only elevated programs must change.
 func privateWindowsDescriptor(directory bool) (*windows.SECURITY_DESCRIPTOR, *windows.SID, error) {
-	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	token := windows.GetCurrentProcessToken()
+	user, err := token.GetTokenUser()
 	if err != nil {
 		return nil, nil, err
 	}
 	owner := user.User.Sid
+	if owner.String() != localSystemSID && token.IsElevated() {
+		if owner, err = windows.CreateWellKnownSid(windows.WinBuiltinAdministratorsSid); err != nil {
+			return nil, nil, err
+		}
+	}
 	sid := owner.String()
 	inheritanceFlags := ""
 	if directory {
@@ -133,7 +145,7 @@ func privateWindowsDescriptor(directory bool) (*windows.SECURITY_DESCRIPTOR, *wi
 		principals = append(principals, sid)
 	}
 	var sddl strings.Builder
-	sddl.WriteString("D:P")
+	fmt.Fprintf(&sddl, "O:%sD:P", sid)
 	for _, principal := range principals {
 		fmt.Fprintf(&sddl, "(A;%s;FA;;;%s)", inheritanceFlags, principal)
 	}

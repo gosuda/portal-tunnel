@@ -557,11 +557,23 @@ API.
 On Windows, the default service runs as LocalSystem and restricts its state,
 config, and control token to SYSTEM and Administrators. Run dashboard and other
 service-control CLI commands from an elevated terminal. A foreground agent uses
-the account that launched it; its secrets also allow that account.
+the account that launched it; its secrets also allow that account. An elevated
+command, a foreground agent included, allows only SYSTEM and Administrators.
+A non-elevated program of the same user has the same account.
+
+The default directory is `ProgramData\Portal Tunnel\Agent` on the drive that
+holds Windows. The agent does not read the `ProgramData` variable, because a
+user can change it without elevation. Any user can create a directory in
+`ProgramData`, and the owner of `Portal Tunnel` can replace `Agent`. For this
+reason, the agent also restricts `Portal Tunnel` to SYSTEM and Administrators,
+and SYSTEM or Administrators becomes its owner.
 
 Custom identity paths must use a directory that other users cannot modify.
 Portal protects the identity file's ACL but does not change the permissions of
-an arbitrary parent directory.
+an arbitrary parent directory. On Windows, the same applies to a `--config`
+path or a `state_dir` outside the default directory. The service reads them as
+SYSTEM, and the config decides which files it reads, writes, and publishes,
+for example the `serve` directory.
 
 The agent restricts `config.toml` before it stores a credential in it. When the
 tunnels it saves hold an OIDC client secret, an SMTP password, an inline

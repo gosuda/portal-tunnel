@@ -219,4 +219,4 @@ jobs:
 
       - name: Test protected agent state and identities
         if: ${{ !cancelled() && runner.os == 'Windows' && steps.go.outcome == 'success' }}
-        run: go test -count=1 ./utils ./portal/identity ./cmd/portal-tunnel/agent
+        run: go test -count=1 ./utils ./portal/identity ./cmd/portal-tunnel/agent ./cmd/portal-tunnel/agent/service

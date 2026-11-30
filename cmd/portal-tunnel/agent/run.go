@@ -119,7 +119,7 @@ func secureAgentState(cfg Config) (string, string, error) {
 	if endpointStateDir == "" {
 		return "", "", errAgentStateDirIsRequired
 	}
-	if err := utils.EnsurePrivateDir(endpointStateDir); err != nil {
+	if err := ensureAgentDir(endpointStateDir); err != nil {
 		return "", "", fmt.Errorf("secure agent state directory: %w", err)
 	}
 	endpointPath := filepath.Join(endpointStateDir, endpointFilename)

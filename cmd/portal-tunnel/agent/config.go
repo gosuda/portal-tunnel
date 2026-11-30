@@ -89,7 +89,7 @@ func loadConfigDocument(path string) (Config, string, os.FileMode, error) {
 
 func readConfigDocument(absPath string) (Config, os.FileMode, error) {
 	if filepath.Clean(absPath) == filepath.Clean(service.DefaultConfigPath()) {
-		if err := utils.EnsurePrivateDir(filepath.Dir(absPath)); err != nil {
+		if err := ensureAgentDir(filepath.Dir(absPath)); err != nil {
 			return Config{}, 0, fmt.Errorf("secure default agent config directory: %w", err)
 		}
 	}
@@ -109,6 +109,19 @@ func readConfigDocument(absPath string) (Config, os.FileMode, error) {
 		return Config{}, 0, err
 	}
 	return cfg, info.Mode().Perm(), nil
+}
+
+// ensureAgentDir restricts dir before the agent reads or writes in it. The
+// default directory is Agent in a product directory that the agent creates, and
+// the agent restricts that one first: on Windows any user can create a
+// directory in ProgramData, and the owner of Portal Tunnel can replace Agent.
+func ensureAgentDir(dir string) error {
+	if filepath.Clean(dir) == filepath.Clean(service.DefaultDataDir()) {
+		if err := utils.EnsurePrivateDir(filepath.Dir(dir)); err != nil {
+			return err
+		}
+	}
+	return utils.EnsurePrivateDir(dir)
 }
 
 func parseConfigDocument(data []byte, absPath string) (Config, error) {
