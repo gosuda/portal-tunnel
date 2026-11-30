@@ -142,7 +142,16 @@ peers must negotiate `local-tls-v1` before using
 on acquiring a friendly alias. Its exact-host certificate and TLS endpoint
 belong to the tunnel; there is no Keyless or relay cache fallback.
 
-An absent namespace grants only a friendly alias. Negotiating `local-tls-v1`
+An absent namespace grants only a friendly alias. When no service name or Local
+TLS option is supplied for HTTP, `Expose` fills the service name with a random
+ordinary label such as `sunny-otter-k7m2q6rt3vx5z4ab`. It uses the normal named
+registration contract and retains the name across reconnects and listener
+recreation. Before first readiness, a hostname conflict selects a fresh name for
+all relays, up to four draws. Once any relay is ready, the name is fixed for the
+rest of the run; later conflicts fail only the conflicting relay, including
+while other relays are offline. Explicit names are never changed. Unnamed
+Keyless HTTP replicas are rejected. Replicas must supply
+the same explicit name and signing identity to share a service. Negotiating `local-tls-v1`
 adds the independent canonical Local TLS endpoint. Old one-label canonical
 URLs and `legacy_canonical_hostname` / `LegacyURL` have been removed, without
 redirects. SDK v2.7.3 and v2.7.4 require the removed canonical field even when

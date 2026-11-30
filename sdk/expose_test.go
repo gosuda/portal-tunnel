@@ -401,6 +401,27 @@ func checkMetadataRejectsOversize(t *testing.T, fixture *exposureMetadataFixture
 	}
 }
 
+func TestExposeRejectsUnnamedKeylessReplicas(t *testing.T) {
+	baseIdentity, err := identity.Generate("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"", "  "} {
+		t.Run(fmt.Sprintf("name=%q", name), func(t *testing.T) {
+			id := baseIdentity
+			id.Name = name
+			exposure, err := Expose(t.Context(), id, []string{"https://127.0.0.1:1"}, WithReplicas())
+			if exposure != nil {
+				_ = exposure.Close()
+				t.Fatal("unnamed Keyless replica unexpectedly started")
+			}
+			if !errors.Is(err, errReplicaServiceNameRequired) {
+				t.Fatalf("Expose() = %v, want explicit service name requirement", err)
+			}
+		})
+	}
+}
+
 func TestExposeRejectsInvalidLocalTLSOptions(t *testing.T) {
 	for _, tc := range []struct {
 		name string
