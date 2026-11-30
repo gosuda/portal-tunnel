@@ -80,8 +80,9 @@ session cookie.
 Credentials contain a subject, tunnel identity, host, and expiry and are signed
 with a key derived locally from the tunnel identity. A session never outlives
 the credential it redeemed. The credential remains redeemable until expiry; operators can pass `--auth-allow <subject>`
-(or `auth_allowed_wallets` in `config.toml`) to restrict allowed credential subjects
-and revoke individual subjects on both active sessions and bearer requests after restarting with the changed list. Keep that list non-empty: with no `--auth-allow`, every unexpired credential is accepted, so removing the last subject reopens access instead of ending it.
+(or `auth_allowed_wallets` in `config.toml`) to restrict allowed credential subjects.
+For subject revocation, including the restart it requires and the non-empty list rule, see the
+[credential section of the agent skill reference](https://github.com/gosuda/portal-tunnel/blob/main/plugins/portal-tunnel/skills/portal-expose/references/application-auth.md#credential).
 
 API clients can present the same credential on each request:
 
@@ -125,9 +126,8 @@ unverified checks. See the
 for secret-safe issuance, verification, handoff, and owned-process cleanup.
 
 Stop the owned preview at review end or cancellation, preserving unrelated
-services. Credential expiry does not stop the tunnel, and links cannot be revoked
-one by one; the linked workflow describes expiry, subject revocation, and cleanup
-limits.
+services. For expiry, subject revocation, and cleanup limits, see the linked
+workflow.
 
 ## SIWE Application Access
 
