@@ -22,6 +22,25 @@ when offline and never fall back to cached content.
 
 ## Unreleased
 
+### Agent: a root service on Linux and macOS runs a protected copy
+
+On Linux and macOS, `portal agent run` as root registered the `portal` that
+started it as a systemd unit or a LaunchDaemon that runs as root. The installer
+puts that file in `~/.local/bin` or `~/bin`, which the user owns. A program of
+that user was able to replace the file and run as root at the next service
+start.
+
+`portal agent run` and `portal agent restart` as root now copy the binary to a
+directory that only root can write, and register the copy. The copy is
+`/usr/local/lib/portal-tunnel/portal` on Linux and
+`/Library/Application Support/Portal Tunnel/portal` on macOS. `portal update`
+does not change the copy, so run `portal agent restart` as root after an
+update. A user service does not change.
+
+An existing root service keeps the old registration until you run
+`portal agent restart` as root once after the upgrade. See
+[Portal Agent](/portal-agent#service-binary).
+
 ### Agent: the Windows service runs a copy in Program Files
 
 On Windows, `portal agent run` registered the `portal.exe` that started it as a
@@ -40,7 +59,7 @@ An existing service keeps the old registration until you run
 `portal update` now downloads into the directory of the binary that it
 replaces, not into the temporary directory. A file moved on Windows keeps the
 permissions of the directory it came from, so an elevated update of the copy
-keeps it protected. See [Portal Agent](/portal-agent#windows-service-binary).
+keeps it protected. See [Portal Agent](/portal-agent#service-binary).
 
 ### Relay: a per-source budget for ClientHello inspection
 

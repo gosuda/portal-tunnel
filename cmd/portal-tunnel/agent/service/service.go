@@ -1,10 +1,14 @@
 package service
 
 import (
+	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
+
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 const defaultConfigFilename = "config.toml"
@@ -98,4 +102,32 @@ func windowsProgramDataDir() string {
 		return `C:\ProgramData`
 	}
 	return programData
+}
+
+// installExecutable copies the binary at source to target, which must be in a
+// directory that only root or administrators can write. A service that runs as
+// root or LocalSystem must not run a file that the user can replace without
+// elevation, such as a per-user install in the home directory.
+func installExecutable(source, target string) error {
+	data, err := os.ReadFile(source)
+	if err != nil {
+		return err
+	}
+	if current, err := os.ReadFile(target); err == nil && bytes.Equal(current, data) {
+		return nil
+	}
+	dir := filepath.Dir(target)
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "portal-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer func() { _ = os.Remove(tmp.Name()) }()
+	_, writeErr := tmp.Write(data)
+	if err := errors.Join(writeErr, tmp.Close()); err != nil {
+		return err
+	}
+	return utils.ReplaceExecutable(tmp.Name(), target)
 }

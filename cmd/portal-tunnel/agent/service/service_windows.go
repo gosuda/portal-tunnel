@@ -1,10 +1,8 @@
 package service
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"os"
 	"path/filepath"
 	"syscall"
 	"time"
@@ -12,8 +10,6 @@ import (
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
-
-	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 func Install(ctx context.Context, def Definition) error {
@@ -22,10 +18,18 @@ func Install(ctx context.Context, def Definition) error {
 		return err
 	}
 	defer m.Disconnect()
-	def.Executable, err = installWindowsExecutable(def.Executable)
+	// The new directory inherits the Program Files ACL, which lets only
+	// administrators and SYSTEM write. The known folder comes from the registry
+	// because the user can change the ProgramFiles variable.
+	programFiles, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, windows.KF_FLAG_DEFAULT)
 	if err != nil {
 		return err
 	}
+	executable := filepath.Join(programFiles, "Portal Tunnel", "portal.exe")
+	if err := installExecutable(def.Executable, executable); err != nil {
+		return err
+	}
+	def.Executable = executable
 
 	cfg := mgr.Config{
 		StartType:        mgr.StartAutomatic,
@@ -43,44 +47,6 @@ func Install(ctx context.Context, def Definition) error {
 		return err
 	}
 	return installWindowsService(ctx, m, def, cfg)
-}
-
-// installWindowsExecutable copies the service binary into Program Files and
-// returns the path of the copy. The service runs as LocalSystem, so it must not
-// run a file that the user can replace without elevation, such as a per-user
-// install in %LOCALAPPDATA%. The new directory inherits the Program Files ACL,
-// which lets only administrators and SYSTEM write. The known folder comes from
-// the registry because the user can change the ProgramFiles variable.
-func installWindowsExecutable(source string) (string, error) {
-	programFiles, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, windows.KF_FLAG_DEFAULT)
-	if err != nil {
-		return "", err
-	}
-	dir := filepath.Join(programFiles, "Portal Tunnel")
-	target := filepath.Join(dir, "portal.exe")
-	data, err := os.ReadFile(source)
-	if err != nil {
-		return "", err
-	}
-	if current, err := os.ReadFile(target); err == nil && bytes.Equal(current, data) {
-		return target, nil
-	}
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return "", err
-	}
-	tmp, err := os.CreateTemp(dir, "portal-*.tmp")
-	if err != nil {
-		return "", err
-	}
-	defer func() { _ = os.Remove(tmp.Name()) }()
-	_, writeErr := tmp.Write(data)
-	if err := errors.Join(writeErr, tmp.Close()); err != nil {
-		return "", err
-	}
-	if err := utils.ReplaceExecutable(tmp.Name(), target); err != nil {
-		return "", err
-	}
-	return target, nil
 }
 
 func installWindowsService(ctx context.Context, m *mgr.Mgr, def Definition, cfg mgr.Config) error {
