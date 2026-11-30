@@ -9,8 +9,7 @@ only an alias. They pass protocol negotiation but cannot complete registration
 with the current response contract. Keeping protocol 10 preserves main's
 version negotiation behavior; it does not repair this existing limitation. See
 [the compatibility matrix and rollout](maintainer/sdk-compatibility.md).
-Unnamed HTTP services require Local TLS. Dedicated raw TCP/UDP addresses use
-the relay control hostname.
+Dedicated raw TCP/UDP addresses use the relay control hostname.
 
 `--cache` / `--cache-ttl` now target the currently granted friendly alias and
 can coexist with canonical Local TLS. An absent alias makes caching unavailable.
@@ -47,6 +46,24 @@ directories and files that it finds and does not change their content. Read
 `config.toml` and make sure that it holds only your settings. Then run
 `portal agent restart` from an elevated terminal. See
 [Portal Agent](/portal-agent#local-control-api).
+
+### Default HTTP exposures get a random service name
+
+`portal expose 3000` without a service name or Local TLS flags chooses a random
+ordinary service name, producing a Keyless URL such as
+`https://sunny-otter-k7m2q6rt3vx5z4ab.<relay-root>/`. The SDK generates the name
+with an 80-bit CSPRNG suffix and uses the existing named-service registration,
+ownership, and routing contract. No new protocol field or reserved name shape
+is needed. The signing key is unchanged; the service name is kept in memory.
+The exposure retains its name across reconnects and listener recreation. Before
+first readiness, a hostname conflict chooses a fresh name for all relays, up to
+four draws. Once any relay is ready, the name is fixed for the rest of the run;
+a later conflict fails only that relay, even while all other relays are offline.
+No tenant certificate order is needed. Use `--name` for a URL that survives
+restarts. Keyless HTTP replicas without a name are rejected; supply the same
+explicit name and signing identity on every replica. Unnamed Local TLS keeps the
+canonical `default.<address>.<relay-root>` and fail-closed behavior; raw TCP/UDP
+leases retain their supplied service names.
 
 ### Relay: a per-source budget for ClientHello inspection
 

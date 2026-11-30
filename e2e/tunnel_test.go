@@ -4,14 +4,21 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/gosuda/portal-tunnel/v2/portal"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
+	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
 	"github.com/gosuda/portal-tunnel/v2/sdk"
 	"github.com/gosuda/portal-tunnel/v2/types"
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 func assertFriendlyTunnelServes(t *testing.T, h *harness, friendlyURL string) {
@@ -94,6 +101,234 @@ func assertUnnamedCanonicalTunnel(t *testing.T, h *harness, publicURL string) {
 	}
 }
 
+// assertRandomServiceName checks that the default is an ordinary short service
+// name that does not carry the signing address.
+func assertRandomServiceName(t *testing.T, hostname, address string) string {
+	t.Helper()
+	label, _, _ := strings.Cut(hostname, ".")
+	if normalized, err := namespace.NormalizeServiceName(label); err != nil || normalized != label || len(label) > 40 {
+		t.Fatalf("alias %q is not a short service name: %v", hostname, err)
+	}
+	if strings.Contains(hostname, strings.ToLower(strings.TrimPrefix(address, "0x"))) {
+		t.Fatalf("random service name %q exposes the signing address", hostname)
+	}
+	return label
+}
+
+func exposeUnnamed(t *testing.T, ctx context.Context, id types.Identity, relays ...membershipRelay) *sdk.Exposure {
+	t.Helper()
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, marker)
+	}))
+	t.Cleanup(service.Close)
+	target, _ := url.Parse(service.URL)
+	relayURLs := make([]string, 0, len(relays))
+	for _, relay := range relays {
+		relayURLs = append(relayURLs, relay.relayURL)
+	}
+	exposure, err := sdk.Expose(ctx, id, relayURLs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- sdk.Proxy(ctx, exposure, target.Host) }()
+	t.Cleanup(func() {
+		_ = exposure.Close()
+		select {
+		case <-done:
+		case <-time.After(5 * time.Second):
+			t.Error("unnamed proxy did not stop")
+		}
+	})
+	return exposure
+}
+
+// waitKeylessAlias waits for a ready alias on one relay and checks that it
+// serves and that the lease never entered the Local TLS namespace.
+func waitKeylessAlias(t *testing.T, server *portal.Server, exposure *sdk.Exposure, id types.Identity, relay membershipRelay) string {
+	t.Helper()
+	publicURL := waitPublicURLOnPort(t, exposure, relay.sniPort, time.Now().Add(15*time.Second))
+	status, _ := relayStatusOnPort(exposure.Relays(), relay.sniPort)
+	if status.AliasURL != publicURL || status.CertificateError != nil {
+		t.Fatalf("unnamed readiness = %+v, want a Keyless alias URL", status)
+	}
+	parsed, _ := url.Parse(publicURL)
+	label := assertRandomServiceName(t, parsed.Hostname(), id.Address)
+	found := false
+	for _, lease := range server.PublicLeases() {
+		if lease.Address != id.Address || lease.Hostname != parsed.Hostname() {
+			continue
+		}
+		found = true
+		if lease.Name != label || lease.Namespace != "" || lease.CanonicalHostname != "" {
+			t.Fatalf("default Keyless lease is not an ordinary named service: %+v", lease)
+		}
+	}
+	if !found {
+		t.Fatalf("no public lease for %q owned by %s", publicURL, id.Address)
+	}
+	waitServesMarker(t, "random service name", relay, publicURL, 15*time.Second)
+	return publicURL
+}
+
+// TestUnnamedKeylessDefault protects the one-command default on a relay
+// without tenant certificate issuance: an unnamed HTTP exposure gets a short
+// random Keyless URL, distinct exposures get distinct URLs, and no URL is
+// derived from the identity.
+func TestUnnamedKeylessDefault(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	relay, server := startMembershipRelayServer(t, ctx)
+	first, err := identity.Generate("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := identity.Generate("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	firstURL := waitKeylessAlias(t, server, exposeUnnamed(t, ctx, first, relay), first, relay)
+	secondURL := waitKeylessAlias(t, server, exposeUnnamed(t, ctx, second, relay), second, relay)
+	if firstURL == secondURL {
+		t.Fatalf("two unnamed exposures share %q", firstURL)
+	}
+	// A new exposure of the same identity draws a new name; the URL is per
+	// exposure, not per identity.
+	again := exposeUnnamed(t, ctx, first, relay)
+	if againURL := waitKeylessAlias(t, server, again, first, relay); againURL == firstURL || againURL == secondURL {
+		t.Fatalf("new exposure reused alias %q", againURL)
+	}
+	waitServesMarker(t, "first exposure remains available", relay, firstURL, 15*time.Second)
+}
+
+// TestUnnamedAliasCollisionRetry chooses a fresh name while the initial relay
+// still requires approval and no public URL has ever been ready.
+func TestUnnamedAliasCollisionRetry(t *testing.T) {
+	ctx, baseA, controlA := startPolicyRelay(t, t.TempDir(), "--approval-mode", "manual")
+	relayB, serverB := startMembershipRelayServer(t, ctx)
+	id, err := identity.Generate("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exposure := exposeUnnamed(t, ctx, id, membershipRelay{relayURL: "https://localhost:" + baseA.Port()})
+	waitRelayApproval(t, exposure, sdk.RelayApprovalPending)
+	pending := waitPendingApproval(t, ctx, controlA, baseA)
+	label, _, ok := strings.Cut(pending.IdentityKey, types.IdentityKeySeparator)
+	if !ok || label == "" {
+		t.Fatalf("pending default service has no generated name: %+v", pending)
+	}
+	squatter, err := identity.Generate(label)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseB, _ := url.Parse(relayB.relayURL)
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}, Timeout: 10 * time.Second}
+	held, err := tryRegisterLease(ctx, client, baseB, types.RegisterChallengeRequest{Identity: squatter})
+	if err != nil || !strings.HasPrefix(held.Hostname, label+".") {
+		t.Fatalf("hold name %q on relay B = %q, %v", label, held.Hostname, err)
+	}
+	if err := exposure.AddRelay(relayB.relayURL); err != nil {
+		t.Fatal(err)
+	}
+	retried := waitKeylessAlias(t, serverB, exposure, id, relayB)
+	retriedHost, _ := url.Parse(retried)
+	if strings.HasPrefix(retriedHost.Hostname(), label+".") {
+		t.Fatalf("exposure took the name held by another identity: %q", retried)
+	}
+	if err := exposure.RemoveRelay(relayB.relayURL); err != nil {
+		t.Fatal(err)
+	}
+	if err := exposure.AddRelay(relayB.relayURL); err != nil {
+		t.Fatal(err)
+	}
+	if after := waitKeylessAlias(t, serverB, exposure, id, relayB); after != retried {
+		t.Fatalf("recreated listener changed URL from %q to %q", retried, after)
+	}
+}
+
+// TestPublishedDefaultNameSurvivesLateConflict preserves a shared URL when a
+// later relay refuses its name, including after every ready relay is removed.
+func TestPublishedDefaultNameSurvivesLateConflict(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	relayA, serverA := startMembershipRelayServer(t, ctx)
+	relayB, _ := startMembershipRelayServer(t, ctx)
+	id, err := identity.Generate("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exposure := exposeUnnamed(t, ctx, id, relayA)
+	original := waitKeylessAlias(t, serverA, exposure, id, relayA)
+	parsed, _ := url.Parse(original)
+	label, _, _ := strings.Cut(parsed.Hostname(), ".")
+	squatter, err := identity.Generate(label)
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseB, _ := url.Parse(relayB.relayURL)
+	client := &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}, Timeout: 10 * time.Second}
+	if _, err := tryRegisterLease(ctx, client, baseB, types.RegisterChallengeRequest{Identity: squatter}); err != nil {
+		t.Fatal(err)
+	}
+	if err := exposure.AddRelay(relayB.relayURL); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		status, ok := relayStatusOnPort(exposure.Relays(), relayB.sniPort)
+		if ok && status.State == sdk.RelayFailed && errors.Is(status.Err, &types.APIRequestError{Code: types.APIErrorCodeHostnameConflict}) {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("late conflict did not fail only relay B: %+v", exposure.Relays())
+		}
+		<-time.After(20 * time.Millisecond)
+	}
+	if after := waitKeylessAlias(t, serverA, exposure, id, relayA); after != original {
+		t.Fatalf("late conflict changed URL from %q to %q", original, after)
+	}
+	if err := exposure.RemoveRelay(relayA.relayURL); err != nil {
+		t.Fatal(err)
+	}
+	if err := exposure.RemoveRelay(relayB.relayURL); err != nil {
+		t.Fatal(err)
+	}
+	if err := exposure.AddRelay(relayB.relayURL); err != nil {
+		t.Fatal(err)
+	}
+	readyCtx, stop := context.WithTimeout(ctx, 15*time.Second)
+	defer stop()
+	if _, err := exposure.WaitReady(readyCtx); !errors.Is(err, &types.APIRequestError{Code: types.APIErrorCodeHostnameConflict}) {
+		t.Fatalf("published name changed while no relay was ready: %v", err)
+	}
+	if err := exposure.AddRelay(relayA.relayURL); err != nil {
+		t.Fatal(err)
+	}
+	if after := waitKeylessAlias(t, serverA, exposure, id, relayA); after != original {
+		t.Fatalf("reconnecting changed published URL from %q to %q", original, after)
+	}
+}
+
+// TestUnnamedAliasSurvivesRelayRestart protects reconnect continuity: the
+// same exposure registers its alias again after the relay loses all leases.
+func TestUnnamedAliasSurvivesRelayRestart(t *testing.T) {
+	h := newHarnessWithName(t, "", "127.0.0.1", "")
+	publicURL := h.waitForPublicURL()
+	if relays := h.exposure.Relays(); len(relays) != 1 || relays[0].AliasURL != publicURL {
+		t.Fatalf("unnamed readiness = %+v, want the alias as PublicURL", relays)
+	}
+	parsed, _ := url.Parse(publicURL)
+	assertRandomServiceName(t, parsed.Hostname(), h.server.PublicLeases()[0].Address)
+	if got := h.get(publicURL); got != marker {
+		t.Fatalf("alias response before restart = %q", got)
+	}
+	shutdownRelayForRestart(t, h)
+	startRestartedRelay(t, h)
+	if !awaitExposureRouted(t, h, publicURL) {
+		t.Fatal("unnamed exposure did not route its alias again after relay restart")
+	}
+}
+
 func TestUnnamedCanonicalTunnel(t *testing.T) {
 	for _, host := range []string{"127.0.0.1", "::1"} {
 		t.Run(host, func(t *testing.T) {
@@ -172,4 +407,32 @@ func TestTunnelRemainsUsableAfterFailedTenantHandshake(t *testing.T) {
 	if got := h.get(publicURL); got != marker {
 		t.Fatalf("tenant response after failed handshake = %q, want %q", got, marker)
 	}
+}
+
+// TestChosenRandomShapedName uses the exact same public registration contract
+// as an automatically generated name: users can explicitly choose this shape.
+func TestChosenRandomShapedName(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	relay, server := startMembershipRelayServer(t, ctx)
+	id, err := identity.Generate(utils.RandomServiceName())
+	if err != nil {
+		t.Fatal(err)
+	}
+	publicURL := waitKeylessAlias(t, server, exposeUnnamed(t, ctx, id, relay), id, relay)
+	parsed, _ := url.Parse(publicURL)
+	if !strings.HasPrefix(parsed.Hostname(), id.Name+".") {
+		t.Fatalf("explicit name changed: %q", publicURL)
+	}
+	other, err := identity.Generate(id.Name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conflict := exposeUnnamed(t, ctx, other, relay)
+	readyCtx, stop := context.WithTimeout(ctx, 15*time.Second)
+	defer stop()
+	if _, err := conflict.WaitReady(readyCtx); !errors.Is(err, &types.APIRequestError{Code: types.APIErrorCodeHostnameConflict}) {
+		t.Fatalf("explicit name collision = %v, want hostname conflict without renaming", err)
+	}
+	waitServesMarker(t, "explicit owner remains available", relay, publicURL, 15*time.Second)
 }
