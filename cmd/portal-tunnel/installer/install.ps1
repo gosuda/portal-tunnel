@@ -55,6 +55,17 @@ function Get-PortalService($Paths) {
     }
 }
 
+# New-StageDir creates the directory for downloads: a new directory beside
+# $InstallDir, which only administrators can change, so the files that pass
+# the checksum are the files that the installer moves into place. It is not
+# in the temporary directory of the user, where any program of the user can
+# swap a file between the checksum and the install.
+function New-StageDir($InstallDir) {
+    $Dir = Join-Path (Split-Path -Parent $InstallDir) ("install-" + [Guid]::NewGuid().ToString())
+    New-Item -ItemType Directory -Force -Path $Dir | Out-Null
+    $Dir
+}
+
 # Remove-LegacyInstall removes what older installers put in $Dir, in the user
 # profile, where any program of the user can replace it, and $Shortcut, the
 # Start menu shortcut of the user that started Portal Desktop there.
@@ -130,11 +141,7 @@ try {
     }
     $ChecksumUrl = if ($env:CHECKSUM_URL) { $env:CHECKSUM_URL } else { "$BinUrl.sha256" }
     $DesktopUrl = if ($env:DESKTOP_URL) { $env:DESKTOP_URL } else { "$BaseUrl/portal-desktop-windows-$PortalArch.exe" }
-    # Downloads go in a new directory beside Portal\bin, which only
-    # administrators can change, so the files that pass the checksum are the
-    # files that the installer moves into place.
-    $StageDir = Join-Path (Split-Path -Parent $InstallDir) ("install-" + [Guid]::NewGuid().ToString())
-    New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+    $StageDir = New-StageDir $InstallDir
     $BinPath = Join-Path $StageDir "portal.exe"
     $DesktopDownload = Join-Path $StageDir "portal-desktop.exe"
 

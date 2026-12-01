@@ -75,16 +75,56 @@ func TestRelayScript_EmptyPortalURL(t *testing.T) {
 	}
 }
 
+// runInstallerFunction runs the function name of install.ps1 with pwsh and
+// args, and returns what it writes.
+func runInstallerFunction(t *testing.T, name string, args ...string) string {
+	t.Helper()
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh is not installed")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "install.ps1")
+	harness := filepath.Join(dir, "harness.ps1")
+	if err := os.WriteFile(script, []byte(installPowerShellScript), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const harnessScript = `param($Script, $Name)
+$ErrorActionPreference = "Stop"
+$Ast = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$null)
+$Function = $Ast.Find({ param($Node) $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $Node.Name -eq $Name }, $true)
+if (-not $Function) { throw "install.ps1 has no $Name" }
+Invoke-Expression $Function.Extent.Text
+& $Name @args
+`
+	if err := os.WriteFile(harness, []byte(harnessScript), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cmdArgs := append([]string{"-NoProfile", "-NonInteractive", "-File", harness, script, name}, args...)
+	out, err := exec.CommandContext(t.Context(), pwsh, cmdArgs...).CombinedOutput()
+	if err != nil {
+		t.Fatalf("%s: %v: %s", name, err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
 // install.ps1 runs as administrator and installs what it downloads into
 // Program Files. Any program of the user can swap a file in the temporary
 // directory of the user between the checksum and the install, so the
-// installer never downloads there.
-func TestPowerShellInstallerDoesNotStageInTheUserTemp(t *testing.T) {
-	script := strings.ToLower(installPowerShellScript)
-	for _, temp := range []string{"$env:temp", "$env:tmp", "gettemppath", "new-temporaryfile"} {
-		if strings.Contains(script, temp) {
-			t.Errorf("install.ps1 uses %s", temp)
-		}
+// installer downloads into a new directory beside Portal\bin, which only
+// administrators can change.
+func TestPowerShellInstallerStagesBesideTheInstallDirectory(t *testing.T) {
+	portal := filepath.Join(t.TempDir(), "Program Files", "Portal")
+	userTemp := t.TempDir()
+	for _, name := range []string{"TEMP", "TMP", "TMPDIR"} {
+		t.Setenv(name, userTemp)
+	}
+	stage := runInstallerFunction(t, "New-StageDir", filepath.Join(portal, "bin"))
+	if filepath.Dir(stage) != portal {
+		t.Fatalf("New-StageDir = %s; want a new directory in %s", stage, portal)
+	}
+	if info, err := os.Stat(stage); err != nil || !info.IsDir() {
+		t.Fatalf("New-StageDir did not create %s: %v", stage, err)
 	}
 }
 
@@ -92,10 +132,6 @@ func TestPowerShellInstallerDoesNotStageInTheUserTemp(t *testing.T) {
 // any program of the user can replace it: the CLI, Portal Desktop, and the
 // Start menu shortcut of the user that starts that desktop.
 func TestPowerShellInstallerRemovesTheLegacyInstall(t *testing.T) {
-	pwsh, err := exec.LookPath("pwsh")
-	if err != nil {
-		t.Skip("pwsh is not installed")
-	}
 	root := t.TempDir()
 	legacy := filepath.Join(root, "portal", "bin")
 	shortcut := filepath.Join(root, "Programs", "Portal Desktop.lnk")
@@ -111,26 +147,7 @@ func TestPowerShellInstallerRemovesTheLegacyInstall(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	script := filepath.Join(root, "install.ps1")
-	harness := filepath.Join(root, "harness.ps1")
-	if err := os.WriteFile(script, []byte(installPowerShellScript), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	const harnessScript = `param($Script, $Dir, $Shortcut)
-$ErrorActionPreference = "Stop"
-$Ast = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$null)
-$Function = $Ast.Find({ param($Node) $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $Node.Name -eq "Remove-LegacyInstall" }, $true)
-if (-not $Function) { throw "install.ps1 has no Remove-LegacyInstall" }
-Invoke-Expression $Function.Extent.Text
-Remove-LegacyInstall $Dir $Shortcut
-`
-	if err := os.WriteFile(harness, []byte(harnessScript), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	out, err := exec.CommandContext(t.Context(), pwsh, "-NoProfile", "-NonInteractive", "-File", harness, script, legacy, shortcut).CombinedOutput()
-	if err != nil {
-		t.Fatalf("Remove-LegacyInstall: %v: %s", err, out)
-	}
+	runInstallerFunction(t, "Remove-LegacyInstall", legacy, shortcut)
 	for _, left := range append(files, legacy, filepath.Dir(legacy)) {
 		if _, err := os.Stat(left); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("%s is still there: %v", left, err)
