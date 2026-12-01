@@ -287,15 +287,16 @@ type Server struct {
 	group        *errgroup.Group
 	shutdownOnce sync.Once
 
-	ingressCtx        context.Context
-	ingressMu         sync.Mutex
-	ingressClosed     bool
-	ingressConns      map[net.Conn]netip.Prefix
-	ingressSources    map[netip.Prefix]int
-	ingressSourceWarn time.Time
-	ingressInspecting int
-	ingressTenants    int
-	ingressWorkers    sync.WaitGroup
+	ingressCtx         context.Context
+	ingressMu          sync.Mutex
+	ingressClosed      bool
+	ingressConns       map[net.Conn]netip.Prefix
+	ingressSources     map[netip.Prefix]int
+	ingressSourceWarn  time.Time
+	ingressInspectWarn time.Time
+	ingressInspecting  int
+	ingressTenants     int
+	ingressWorkers     sync.WaitGroup
 
 	cfg         *utils.Snapshot[ServerConfig]
 	identity    identity.RelayIdentity
@@ -1305,10 +1306,15 @@ func (s *Server) admitIngress(conn net.Conn, inspecting bool) bool {
 	}
 	source := netip.Prefix{}
 	if inspecting {
+		source, _ = remoteSourcePrefix(conn.RemoteAddr())
 		if s.ingressInspecting >= publicInspectionLimit {
+			if now := time.Now(); now.Sub(s.ingressInspectWarn) >= time.Minute {
+				s.ingressInspectWarn = now
+				log.Warn().Str("source", source.String()).Int("limit", publicInspectionLimit).
+					Msg("public ingress reached the aggregate inspection budget; closing new connections until handshakes finish")
+			}
 			return false
 		}
-		source, _ = remoteSourcePrefix(conn.RemoteAddr())
 		if limit := s.config().InspectionsPerSource; limit > 0 && s.ingressSources[source] >= limit {
 			if now := time.Now(); now.Sub(s.ingressSourceWarn) >= time.Minute {
 				s.ingressSourceWarn = now
