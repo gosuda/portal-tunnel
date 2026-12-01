@@ -71,3 +71,16 @@ func TestRelayScript_EmptyPortalURL(t *testing.T) {
 		t.Errorf("expected errPortalURLIsRequired, got %v", err)
 	}
 }
+
+// install.ps1 runs as administrator and installs what it downloads into
+// Program Files. Any program of the user can swap a file in the temporary
+// directory of the user between the checksum and the install, so the
+// installer never downloads there.
+func TestPowerShellInstallerDoesNotStageInTheUserTemp(t *testing.T) {
+	script := strings.ToLower(installPowerShellScript)
+	for _, temp := range []string{"$env:temp", "$env:tmp", "gettemppath", "new-temporaryfile"} {
+		if strings.Contains(script, temp) {
+			t.Errorf("install.ps1 uses %s", temp)
+		}
+	}
+}

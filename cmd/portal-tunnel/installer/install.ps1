@@ -19,7 +19,7 @@ $LegacyDir = Join-Path $env:LOCALAPPDATA "portal\bin"
 $LegacyPath = Join-Path $LegacyDir "portal.exe"
 $OriginalSecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol
 [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
-$WorkDir = $null
+$StageDir = $null
 
 function Assert-Checksum($Path, $ChecksumUrl, $Label) {
     $ChecksumResponse = Invoke-WebRequest -UseBasicParsing -Uri $ChecksumUrl
@@ -99,10 +99,13 @@ try {
     }
     $ChecksumUrl = if ($env:CHECKSUM_URL) { $env:CHECKSUM_URL } else { "$BinUrl.sha256" }
     $DesktopUrl = if ($env:DESKTOP_URL) { $env:DESKTOP_URL } else { "$BaseUrl/portal-desktop-windows-$PortalArch.exe" }
-    $WorkDir = Join-Path $env:TEMP ("portal-install-" + [Guid]::NewGuid().ToString())
-    New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
-    $BinPath = Join-Path $WorkDir "portal.exe"
-    $DesktopDownload = Join-Path $WorkDir "portal-desktop.exe"
+    # Downloads go in a new directory beside Portal\bin, which only
+    # administrators can change, so the files that pass the checksum are the
+    # files that the installer moves into place.
+    $StageDir = Join-Path (Split-Path -Parent $InstallDir) ("install-" + [Guid]::NewGuid().ToString())
+    New-Item -ItemType Directory -Force -Path $StageDir | Out-Null
+    $BinPath = Join-Path $StageDir "portal.exe"
+    $DesktopDownload = Join-Path $StageDir "portal-desktop.exe"
 
     Write-Host "Downloading portal (windows/$PortalArch)..."
     Invoke-WebRequest -UseBasicParsing -Uri $BinUrl -OutFile $BinPath
@@ -151,7 +154,7 @@ try {
                 Move-Item -Force $DesktopPath $DesktopBackup
             }
             try {
-                Copy-Item -Force $DesktopDownload $DesktopPath
+                Move-Item -Force $DesktopDownload $DesktopPath
             } catch {
                 if ($DesktopBackup) { Move-Item -Force $DesktopBackup $DesktopPath }
                 throw
@@ -165,7 +168,7 @@ try {
                 Move-Item -Force $InstallPath "$InstallPath.old"
                 $CliBackup = "$InstallPath.old"
             }
-            Copy-Item -Force $BinPath $InstallPath
+            Move-Item -Force $BinPath $InstallPath
         } catch {
             if ($CliBackup) {
                 Remove-Item -Force -ErrorAction SilentlyContinue $InstallPath
@@ -253,7 +256,7 @@ try {
     }
 } finally {
     [System.Net.ServicePointManager]::SecurityProtocol = $OriginalSecurityProtocol
-    if ($WorkDir -and (Test-Path $WorkDir)) {
-        Remove-Item -Recurse -Force $WorkDir
+    if ($StageDir -and (Test-Path $StageDir)) {
+        Remove-Item -Recurse -Force $StageDir
     }
 }

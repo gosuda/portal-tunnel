@@ -31,6 +31,10 @@ directory. The agent service and Portal Desktop run the CLI with administrator
 rights, so they use only the CLI there, and `portal agent run` installs the
 service only from that CLI.
 
+The installer downloads and checks the programs in a new directory in
+`%ProgramFiles%\Portal`, which only administrators can change, and moves them
+into `%ProgramFiles%\Portal\bin` from there.
+
 Older installers put `portal.exe` in `%LOCALAPPDATA%\portal\bin`, where any
 program of the user can replace it. If the installer finds that CLI, it moves
 the agent service to the new CLI, removes the old CLI, and removes its

@@ -25,12 +25,14 @@ when offline and never fall back to cached content.
 
 `install.ps1` now puts `portal.exe`, and `portal-desktop.exe` when you opt in,
 in `%ProgramFiles%\Portal\bin` and adds that directory to the `PATH` of the
-machine. Run it in PowerShell run as administrator. Older installers put
-`portal.exe` in `%LOCALAPPDATA%\portal\bin`, where any program of the user can
-replace it, and `portal agent run` from an elevated terminal registered that
-file as a LocalSystem service. The installer moves such an installation: it
-points its agent service at the new CLI, removes the old CLI, and removes its
-directory from the `PATH` of the user.
+machine. Run it in PowerShell run as administrator. It downloads and checks the
+programs in a directory that only administrators can change, not in the
+temporary directory of the user. Older installers put `portal.exe` in
+`%LOCALAPPDATA%\portal\bin`, where any program of the user can replace it, and
+`portal agent run` from an elevated terminal registered that file as a
+LocalSystem service. The installer moves such an installation: it points its
+agent service at the new CLI, removes the old CLI, and removes its directory
+from the `PATH` of the user.
 
 On Windows, `portal agent run` installs the service only from the CLI in
 `%ProgramFiles%\Portal\bin`, Portal Desktop uses only that CLI, and
