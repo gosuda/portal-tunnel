@@ -27,7 +27,9 @@ irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1
 Run the command in PowerShell run as administrator. The installer puts
 `portal.exe` in `%ProgramFiles%\Portal\bin` and adds that directory to the
 `PATH` of the machine. Only administrators can change the files in that
-directory.
+directory. The agent service and Portal Desktop run the CLI with administrator
+rights, so they use only the CLI there, and `portal agent run` installs the
+service only from that CLI.
 
 Older installers put `portal.exe` in `%LOCALAPPDATA%\portal\bin`, where any
 program of the user can replace it. If the installer finds that CLI, it moves
@@ -792,6 +794,10 @@ If Portal Desktop is installed with the CLI, the updater updates it to the same
 release. It verifies both downloads before it replaces either, and it puts the
 old Portal Desktop back if it cannot replace the CLI. An installation without
 Portal Desktop stays CLI-only.
+
+On Windows, run the updater in a terminal that runs as administrator. It
+updates only the CLI in `%ProgramFiles%\Portal\bin`. For a CLI in another
+directory, it stops and shows the install command.
 
 | Flag | Default | Description |
 |------|---------|-------------|

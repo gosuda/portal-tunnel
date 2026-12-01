@@ -32,6 +32,11 @@ file as a LocalSystem service. The installer moves such an installation: it
 points its agent service at the new CLI, removes the old CLI, and removes its
 directory from the `PATH` of the user.
 
+On Windows, `portal agent run` installs the service only from the CLI in
+`%ProgramFiles%\Portal\bin`, Portal Desktop uses only that CLI, and
+`portal update` updates only that CLI from a terminal that runs as
+administrator.
+
 ### Portal Desktop: a desktop window for the agent
 
 Portal Desktop shows the tunnels that the Portal agent runs. It adds, changes,

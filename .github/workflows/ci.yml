@@ -218,6 +218,10 @@ jobs:
       - name: Test application-owned expose lifetime
         run: go test -count=1 -timeout=10m ./e2e -run '^TestPortalExposeStdinLifetime$'
 
-      - name: Test protected agent state and identities
+      - name: Test protected agent state, identities, and CLI paths
         if: ${{ !cancelled() && runner.os == 'Windows' && steps.go.outcome == 'success' }}
-        run: go test -count=1 ./utils ./portal/identity ./cmd/portal-tunnel/agent
+        run: go test -count=1 ./utils ./portal/identity ./cmd/portal-tunnel/agent ./cmd/portal-tunnel/installer
+
+      - name: Test that the agent service refuses an unprotected CLI
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.go.outcome == 'success' }}
+        run: go test -count=1 -run '^TestAgentServiceRefusesACLIOutsideProgramFiles$' ./cmd/portal-tunnel

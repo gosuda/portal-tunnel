@@ -120,9 +120,13 @@ The service runs the agent, not Portal Desktop. The agent and its tunnels keep
 running after you quit Portal Desktop. To stop the agent and keep it from
 starting again, run `portal agent stop`.
 
-Portal Desktop looks for the `portal` CLI in its own directory, on `PATH`, and
-in `~/.local/bin` and `~/bin`. If it does not find the CLI, it shows the command
-to run in a terminal.
+On macOS and Linux, Portal Desktop looks for the `portal` CLI in its own
+directory, on `PATH`, and in `~/.local/bin` and `~/bin`. On Windows, Portal
+Desktop runs the CLI with administrator rights, so it uses only
+`%ProgramFiles%\Portal\bin\portal.exe`. It does not use a CLI in another
+directory, because another program of the user could replace that file. If
+Portal Desktop does not find the CLI, it shows the command to run in a
+terminal.
 
 Portal Desktop sets up only the agent of its config. If `--state-dir` names a
 state directory that the config does not name, Portal Desktop does not offer
@@ -190,6 +194,10 @@ replaces Portal Desktop first, and it puts the old Portal Desktop back if it
 cannot replace the CLI. An installation without Portal Desktop stays CLI-only.
 A Portal Desktop that is open keeps the old version until you open it again.
 The agent and its tunnels keep running.
+
+On Windows, run `portal update` in a terminal that runs as administrator. It
+updates only the CLI in `%ProgramFiles%\Portal\bin`, and Portal Desktop beside
+it.
 
 If `portal update` cannot update Portal Desktop, it changes nothing and says
 why. For example, a new release publishes Portal Desktop shortly after the CLI,

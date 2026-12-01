@@ -565,6 +565,12 @@ config, and control token to SYSTEM and Administrators. Run dashboard and other
 service-control CLI commands from an elevated terminal. A foreground agent uses
 the account that launched it; its secrets also allow that account.
 
+On Windows, `portal agent run` installs the service only from the CLI in
+`%ProgramFiles%\Portal\bin`, where the installer puts it and only
+administrators can change it. It refuses a CLI in another directory, because
+another program of the user could replace that file and then run as
+LocalSystem. `--foreground` runs the agent without a service.
+
 Custom identity paths must use a directory that other users cannot modify.
 Portal protects the identity file's ACL but does not change the permissions of
 an arbitrary parent directory.
