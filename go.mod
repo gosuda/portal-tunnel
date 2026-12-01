@@ -26,7 +26,8 @@ require (
 	github.com/miekg/dns v1.1.73
 	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/prometheus/client_golang v1.25.0
-	github.com/quic-go/quic-go v0.65.0
+	// Hold at v0.64.0 until cloudflared supports quic-go v0.65.0+ (removed qlog.PacketDropKeyUnavailable).
+	github.com/quic-go/quic-go v0.64.0
 	github.com/rs/zerolog v1.35.1
 	github.com/russellhaering/gosaml2 v0.12.0
 	github.com/russellhaering/goxmldsig v1.6.1
