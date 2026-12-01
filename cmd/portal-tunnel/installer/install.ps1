@@ -5,6 +5,18 @@ $RelayUrl = if ($env:RELAY_URL) { $env:RELAY_URL } else { "https://your-relay.ex
 # Portal Desktop is opt-in: set PORTAL_WITH_GUI=1 before the installer runs.
 # Without it the installer installs the CLI alone.
 $WithGui = -not [string]::IsNullOrWhiteSpace($env:PORTAL_WITH_GUI) -and @("0", "false") -notcontains $env:PORTAL_WITH_GUI.Trim().ToLowerInvariant()
+# portal goes in Portal\bin of the Program Files folder. The files there take
+# the permissions of that folder, so only administrators and SYSTEM can change
+# them, and the agent service and an elevated Portal Desktop can run them.
+# The 64-bit view of the registry names the folder of 64-bit programs, also
+# in a 32-bit PowerShell.
+$ProgramFiles = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64).OpenSubKey("SOFTWARE\Microsoft\Windows\CurrentVersion").GetValue("ProgramFilesDir")
+$InstallDir = Join-Path $ProgramFiles "Portal\bin"
+$InstallPath = Join-Path $InstallDir "portal.exe"
+# Older installers put portal in the user profile, where any program of the
+# user can replace it. The installer moves such an installation.
+$LegacyDir = Join-Path $env:LOCALAPPDATA "portal\bin"
+$LegacyPath = Join-Path $LegacyDir "portal.exe"
 $OriginalSecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol
 [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
 $WorkDir = $null
@@ -28,7 +40,26 @@ function Assert-Checksum($Path, $ChecksumUrl, $Label) {
     }
 }
 
+# Get-PortalService finds the services whose program is one of $Paths. The
+# program is the first word of the command line of a service, in quotes when
+# it holds a space.
+function Get-PortalService($Paths) {
+    foreach ($Service in Get-CimInstance -ClassName Win32_Service) {
+        if ($Service.PathName -match '^\s*(?:"([^"]+)"|(\S+))(.*)$') {
+            $Program = if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+            if ($Paths -contains $Program) {
+                [pscustomobject]@{ Service = $Service; Program = $Program; Arguments = $Matches[3] }
+            }
+        }
+    }
+}
+
 try {
+    $Principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
+    if (-not $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+        throw "Run the installer in PowerShell run as administrator. It installs portal in $InstallDir, where only administrators can change it."
+    }
+
     $Arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
     if ($Arch -eq "ARM64") {
         $PortalArch = "arm64"
@@ -92,69 +123,120 @@ try {
         Assert-Checksum $DesktopDownload "$DesktopUrl.sha256" "Portal Desktop"
     }
 
-    $InstallDir = Join-Path $env:LOCALAPPDATA "portal\bin"
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    $InstallPath = Join-Path $InstallDir "portal.exe"
     $DesktopPath = Join-Path $InstallDir "portal-desktop.exe"
     $DesktopBackup = $null
+    $CliBackup = $null
 
-    # The desktop goes in first, beside the CLI; the one it replaces, which
-    # may be running, is moved aside until the CLI is installed too.
-    if ($WithGui) {
-        # Portal Desktop needs the CLI of its own release, so an older CLI is
-        # updated with it.
-        if ($Release -and (Test-Path $InstallPath)) {
-            Write-Host "Replacing portal at $InstallPath with portal $Release, the release of Portal Desktop."
+    # A service that runs portal stops while its program is replaced, and
+    # starts again from the new one. A service of an older installation is
+    # moved to the CLI here.
+    $Services = @(Get-PortalService @($InstallPath, $LegacyPath))
+    $Running = @($Services | Where-Object { $_.Service.State -eq "Running" })
+    try {
+        foreach ($Entry in $Running) {
+            Stop-Service -Name $Entry.Service.Name
         }
-        if (Test-Path $DesktopPath) {
-            $DesktopBackup = "$DesktopPath.old"
-            Remove-Item -Force -ErrorAction SilentlyContinue $DesktopBackup
-            Move-Item -Force $DesktopPath $DesktopBackup
+        # The desktop goes in first, beside the CLI; the one it replaces,
+        # which may be running, is moved aside until the CLI is installed too.
+        if ($WithGui) {
+            # Portal Desktop needs the CLI of its own release, so an older CLI
+            # is updated with it.
+            if ($Release -and (Test-Path $InstallPath)) {
+                Write-Host "Replacing portal at $InstallPath with portal $Release, the release of Portal Desktop."
+            }
+            if (Test-Path $DesktopPath) {
+                $DesktopBackup = "$DesktopPath.old"
+                Remove-Item -Force -ErrorAction SilentlyContinue $DesktopBackup
+                Move-Item -Force $DesktopPath $DesktopBackup
+            }
+            try {
+                Copy-Item -Force $DesktopDownload $DesktopPath
+            } catch {
+                if ($DesktopBackup) { Move-Item -Force $DesktopBackup $DesktopPath }
+                throw
+            }
         }
         try {
-            Copy-Item -Force $DesktopDownload $DesktopPath
+            # Windows renames a running program but does not overwrite it, so
+            # the CLI is moved aside too.
+            if (Test-Path $InstallPath) {
+                Remove-Item -Force -ErrorAction SilentlyContinue "$InstallPath.old"
+                Move-Item -Force $InstallPath "$InstallPath.old"
+                $CliBackup = "$InstallPath.old"
+            }
+            Copy-Item -Force $BinPath $InstallPath
         } catch {
-            if ($DesktopBackup) { Move-Item -Force $DesktopBackup $DesktopPath }
+            if ($CliBackup) {
+                Remove-Item -Force -ErrorAction SilentlyContinue $InstallPath
+                Move-Item -Force $CliBackup $InstallPath
+            }
+            if ($WithGui) {
+                Remove-Item -Force -ErrorAction SilentlyContinue $DesktopPath
+                if ($DesktopBackup) { Move-Item -Force $DesktopBackup $DesktopPath }
+            }
             throw
         }
-    }
-    try {
-        Copy-Item -Force $BinPath $InstallPath
-    } catch {
-        if ($WithGui) {
-            Remove-Item -Force -ErrorAction SilentlyContinue $DesktopPath
-            if ($DesktopBackup) { Move-Item -Force $DesktopBackup $DesktopPath }
+        foreach ($Entry in $Services) {
+            if ($Entry.Program -ne $InstallPath) {
+                $Result = Invoke-CimMethod -InputObject $Entry.Service -MethodName Change -Arguments @{ PathName = "`"$InstallPath`"$($Entry.Arguments)" }
+                if ($Result.ReturnValue -ne 0) {
+                    throw "Could not move the service $($Entry.Service.Name) to $InstallPath. Win32_Service.Change returned $($Result.ReturnValue)."
+                }
+                Write-Host "Moved the service $($Entry.Service.Name) to $InstallPath."
+            }
         }
-        throw
+    } finally {
+        foreach ($Entry in $Running) {
+            try {
+                Start-Service -Name $Entry.Service.Name
+            } catch {
+                Write-Warning "Could not start the service $($Entry.Service.Name) again: $_"
+            }
+        }
     }
-    if ($DesktopBackup) {
-        # A desktop that is still running keeps its file until it exits.
-        Remove-Item -Force -ErrorAction SilentlyContinue $DesktopBackup
+    foreach ($Backup in @($CliBackup, $DesktopBackup)) {
+        # A program that is still running keeps its file until it exits.
+        if ($Backup) { Remove-Item -Force -ErrorAction SilentlyContinue $Backup }
     }
 
-    $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
-    $UserEntries = @()
-    if (-not [string]::IsNullOrWhiteSpace($UserPath)) {
-        $UserEntries = @($UserPath -split ';' | Where-Object { $_ -ne "" })
-    }
-    if (-not ($UserEntries -contains $InstallDir)) {
-        $NewUserPath = if ([string]::IsNullOrWhiteSpace($UserPath)) {
-            $InstallDir
-        } else {
-            "$InstallDir;$UserPath"
+    # The services of an older installation run the CLI here now, so its CLI
+    # goes, and the PATH of the user no longer names its directory.
+    foreach ($Legacy in @($LegacyPath, "$LegacyPath.old")) {
+        if (Test-Path $Legacy) {
+            try {
+                Remove-Item -Force $Legacy
+                Write-Host "Removed $Legacy, which other programs of your user could replace."
+            } catch {
+                Write-Warning "Could not remove $Legacy, which other programs of your user can replace. Quit the portal that runs from it, then run the installer again."
+            }
         }
-        [Environment]::SetEnvironmentVariable("Path", $NewUserPath, "User")
+    }
+    foreach ($Dir in @($LegacyDir, (Split-Path -Parent $LegacyDir))) {
+        if ((Test-Path $Dir) -and -not (Get-ChildItem -Force $Dir)) {
+            Remove-Item -Force $Dir
+        }
     }
 
-    $SessionEntries = @($env:Path -split ';' | Where-Object { $_ -ne "" })
-    if (-not ($SessionEntries -contains $InstallDir)) {
-        $env:Path = "$InstallDir;$env:Path"
+    # The PATH of the machine comes before the PATH of the user, so a program
+    # of the user cannot put another portal first.
+    $MachineEntries = @([Environment]::GetEnvironmentVariable("Path", "Machine") -split ';' | Where-Object { $_ -ne "" })
+    if (-not ($MachineEntries -contains $InstallDir)) {
+        [Environment]::SetEnvironmentVariable("Path", (($MachineEntries + $InstallDir) -join ';'), "Machine")
     }
+    $UserEntries = @([Environment]::GetEnvironmentVariable("Path", "User") -split ';' | Where-Object { $_ -ne "" })
+    if ($UserEntries -contains $LegacyDir) {
+        [Environment]::SetEnvironmentVariable("Path", ((@($UserEntries | Where-Object { $_ -ne $LegacyDir })) -join ';'), "User")
+    }
+    $SessionEntries = @($env:Path -split ';' | Where-Object { $_ -ne "" -and $_ -ne $InstallDir -and $_ -ne $LegacyDir })
+    $env:Path = (@($InstallDir) + $SessionEntries) -join ';'
 
     Write-Host "Installed portal to $InstallPath"
     if ($WithGui) {
+        # Only administrators can change the Start menu of all users, so no
+        # program of the user can point this shortcut at another program.
         $Shell = New-Object -ComObject WScript.Shell
-        $Shortcut = $Shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath("Programs")) "Portal Desktop.lnk"))
+        $Shortcut = $Shell.CreateShortcut((Join-Path ([Environment]::GetFolderPath("CommonPrograms")) "Portal Desktop.lnk"))
         $Shortcut.TargetPath = $DesktopPath
         $Shortcut.WorkingDirectory = $InstallDir
         $Shortcut.Description = "Portal Desktop"

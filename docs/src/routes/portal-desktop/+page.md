@@ -26,7 +26,7 @@ On macOS and Linux:
 curl -fsSL https://github.com/gosuda/portal-tunnel/releases/latest/download/install.sh | sh -s -- --with-gui
 ```
 
-On Windows, in PowerShell:
+On Windows, in PowerShell run as administrator:
 
 ```powershell
 $env:PORTAL_WITH_GUI = '1'; irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 | iex
@@ -46,7 +46,11 @@ Portal Desktop back.
 |----|---------------------------|
 | macOS | `~/Applications/Portal Desktop.app` |
 | Linux | `portal-desktop` in the directory of `portal`, a menu entry in `~/.local/share/applications`, and icons in `~/.local/share/icons` |
-| Windows | `portal-desktop.exe` in `%LOCALAPPDATA%\portal\bin`, and a Start menu shortcut |
+| Windows | `portal-desktop.exe` beside `portal.exe` in `%ProgramFiles%\Portal\bin`, and a Start menu shortcut for all users |
+
+On Windows, only administrators can change the files in
+`%ProgramFiles%\Portal\bin`, so the installer needs administrator rights. See
+[Windows install](/cli-reference#windows-powershell).
 
 If the release does not have Portal Desktop yet, the installer stops and
 changes nothing. A release publishes Portal Desktop shortly after the CLI.

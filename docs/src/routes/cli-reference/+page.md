@@ -24,6 +24,17 @@ $ProgressPreference = 'SilentlyContinue';
 irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 | iex;
 ```
 
+Run the command in PowerShell run as administrator. The installer puts
+`portal.exe` in `%ProgramFiles%\Portal\bin` and adds that directory to the
+`PATH` of the machine. Only administrators can change the files in that
+directory.
+
+Older installers put `portal.exe` in `%LOCALAPPDATA%\portal\bin`, where any
+program of the user can replace it. If the installer finds that CLI, it moves
+the agent service to the new CLI, removes the old CLI, and removes its
+directory from the `PATH` of the user. If you run the installer again, it does
+the same steps.
+
 ### From A Relay
 
 If your relay publishes its own installer:
