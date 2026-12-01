@@ -3,8 +3,9 @@ $OfficialBaseUrl = "https://github.com/gosuda/portal-tunnel/releases/latest/down
 $BaseUrl = if ($env:BASE_URL) { $env:BASE_URL } else { $OfficialBaseUrl }
 $RelayUrl = if ($env:RELAY_URL) { $env:RELAY_URL } else { "https://your-relay.example.com" }
 # Portal Desktop is opt-in: set PORTAL_WITH_GUI=1 before the installer runs.
-# Without it the installer installs the CLI alone.
-$WithGui = -not [string]::IsNullOrWhiteSpace($env:PORTAL_WITH_GUI) -and @("0", "false") -notcontains $env:PORTAL_WITH_GUI.Trim().ToLowerInvariant()
+# Without it the installer installs the CLI alone, and Portal Desktop too when
+# it moves an older installation that has it.
+$GuiChoice = if ($env:PORTAL_WITH_GUI) { $env:PORTAL_WITH_GUI.Trim().ToLowerInvariant() } else { "" }
 # portal goes in Portal\bin of the Program Files folder. The files there take
 # the permissions of that folder, so only administrators and SYSTEM can change
 # them, and the agent service and an elevated Portal Desktop can run them.
@@ -54,6 +55,29 @@ function Get-PortalService($Paths) {
     }
 }
 
+# Remove-LegacyInstall removes what older installers put in $Dir, in the user
+# profile, where any program of the user can replace it, and $Shortcut, the
+# Start menu shortcut of the user that started Portal Desktop there.
+function Remove-LegacyInstall($Dir, $Shortcut) {
+    foreach ($Name in @("portal.exe", "portal.exe.old", "portal-desktop.exe", "portal-desktop.exe.old")) {
+        $Legacy = Join-Path $Dir $Name
+        if (Test-Path $Legacy) {
+            try {
+                Remove-Item -Force $Legacy
+                Write-Host "Removed $Legacy, which other programs of your user could replace."
+            } catch {
+                Write-Warning "Could not remove $Legacy, which other programs of your user can replace. Quit the program that runs from it, then run the installer again."
+            }
+        }
+    }
+    Remove-Item -Force -ErrorAction SilentlyContinue $Shortcut
+    foreach ($Empty in @($Dir, (Split-Path -Parent $Dir))) {
+        if ((Test-Path $Empty) -and -not (Get-ChildItem -Force $Empty)) {
+            Remove-Item -Force $Empty
+        }
+    }
+}
+
 try {
     $Principal = New-Object Security.Principal.WindowsPrincipal([Security.Principal.WindowsIdentity]::GetCurrent())
     if (-not $Principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
@@ -70,6 +94,13 @@ try {
     }
 
     $BinPathPrefix = if ($env:BIN_PATH_PREFIX) { $env:BIN_PATH_PREFIX.Trim() } else { "" }
+    $HadLegacyDesktop = Test-Path (Join-Path $LegacyDir "portal-desktop.exe")
+    if ($GuiChoice) {
+        $WithGui = @("0", "false") -notcontains $GuiChoice
+    } else {
+        # Only the official release has Portal Desktop.
+        $WithGui = $HadLegacyDesktop -and [string]::IsNullOrWhiteSpace($BinPathPrefix)
+    }
     if ($WithGui -and -not [string]::IsNullOrWhiteSpace($BinPathPrefix)) {
         throw "This relay serves the portal CLI only, not Portal Desktop. Install both from the official release: `$env:PORTAL_WITH_GUI = '1'; irm $OfficialBaseUrl/install.ps1 | iex"
     }
@@ -119,7 +150,7 @@ try {
         try {
             Invoke-WebRequest -UseBasicParsing -Uri $DesktopUrl -OutFile $DesktopDownload
         } catch {
-            throw "Could not download Portal Desktop from $DesktopUrl. Nothing was installed. A release publishes Portal Desktop shortly after the CLI. Try again later, or install the CLI alone without PORTAL_WITH_GUI."
+            throw "Could not download Portal Desktop from $DesktopUrl. Nothing was installed. A release publishes Portal Desktop shortly after the CLI. Try again later, or set `$env:PORTAL_WITH_GUI = '0' to install the CLI alone."
         }
 
         Write-Host "Verifying SHA256 checksum..."
@@ -203,22 +234,11 @@ try {
         if ($Backup) { Remove-Item -Force -ErrorAction SilentlyContinue $Backup }
     }
 
-    # The services of an older installation run the CLI here now, so its CLI
-    # goes, and the PATH of the user no longer names its directory.
-    foreach ($Legacy in @($LegacyPath, "$LegacyPath.old")) {
-        if (Test-Path $Legacy) {
-            try {
-                Remove-Item -Force $Legacy
-                Write-Host "Removed $Legacy, which other programs of your user could replace."
-            } catch {
-                Write-Warning "Could not remove $Legacy, which other programs of your user can replace. Quit the portal that runs from it, then run the installer again."
-            }
-        }
-    }
-    foreach ($Dir in @($LegacyDir, (Split-Path -Parent $LegacyDir))) {
-        if ((Test-Path $Dir) -and -not (Get-ChildItem -Force $Dir)) {
-            Remove-Item -Force $Dir
-        }
+    # The services of an older installation run the CLI here now, and the
+    # PATH of the user no longer names its directory.
+    Remove-LegacyInstall $LegacyDir (Join-Path ([Environment]::GetFolderPath("Programs")) "Portal Desktop.lnk")
+    if ($HadLegacyDesktop -and -not $WithGui) {
+        Write-Host "Portal Desktop of the older installation is not in $InstallDir. To install it there: `$env:PORTAL_WITH_GUI = '1'; irm $OfficialBaseUrl/install.ps1 | iex"
     }
 
     # The PATH of the machine comes before the PATH of the user, so a program

@@ -31,8 +31,10 @@ temporary directory of the user. Older installers put `portal.exe` in
 `%LOCALAPPDATA%\portal\bin`, where any program of the user can replace it, and
 `portal agent run` from an elevated terminal registered that file as a
 LocalSystem service. The installer moves such an installation: it points its
-agent service at the new CLI, removes the old CLI, and removes its directory
-from the `PATH` of the user.
+agent service at the new CLI, installs Portal Desktop in Program Files when the
+old installation has it, and removes the old programs, the Start menu shortcut
+of the user for the old desktop, and the old directory in the `PATH` of the
+user.
 
 On Windows, `portal agent run` installs the service only from the CLI in
 `%ProgramFiles%\Portal\bin`, Portal Desktop uses only that CLI, and

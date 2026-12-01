@@ -35,11 +35,14 @@ The installer downloads and checks the programs in a new directory in
 `%ProgramFiles%\Portal`, which only administrators can change, and moves them
 into `%ProgramFiles%\Portal\bin` from there.
 
-Older installers put `portal.exe` in `%LOCALAPPDATA%\portal\bin`, where any
-program of the user can replace it. If the installer finds that CLI, it moves
-the agent service to the new CLI, removes the old CLI, and removes its
-directory from the `PATH` of the user. If you run the installer again, it does
-the same steps.
+Older installers put `portal.exe`, and `portal-desktop.exe` when you opted in,
+in `%LOCALAPPDATA%\portal\bin`, where any program of the user can replace
+them. The installer moves such an installation. It points the agent service at
+the new CLI. If the old installation has Portal Desktop and `PORTAL_WITH_GUI`
+is not set, it installs Portal Desktop in `%ProgramFiles%\Portal\bin` too. It
+removes the old programs, the Start menu shortcut of the user for the old
+Portal Desktop, and the old directory in the `PATH` of the user. If you run the
+installer again, it does the same steps.
 
 ### From A Relay
 
