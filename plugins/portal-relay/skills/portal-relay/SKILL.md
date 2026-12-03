@@ -130,10 +130,10 @@ Most public relays do not enable raw transport. If the user wants to support gam
 TCP_ENABLED=true
 UDP_ENABLED=true
 MIN_PORT=40000
-MAX_PORT=40009
+MAX_PORT=49000
 ```
 
-`40000-40009` are the compose defaults; any range works because the published ports interpolate the same variables. Then uncomment the lease-port lines already present in the bundled `docker-compose.yml`: they expand to `${MIN_PORT:-40000}-${MAX_PORT:-40009}` for TCP and `/udp`, so the published range follows `.env`. For UDP also uncomment `443:443/udp`; the tunnel carries UDP lease traffic over a QUIC backhaul to the public `PORTAL_URL` port, so UDP leases do not work without it.
+`40000-49000` are the compose defaults; any range works because the published ports interpolate the same variables. Then uncomment the lease-port lines already present in the bundled `docker-compose.yml`: they expand to `${MIN_PORT:-40000}-${MAX_PORT:-49000}` for TCP and `/udp`, so the published range follows `.env`. For UDP also uncomment `443:443/udp`; the tunnel carries UDP lease traffic over a QUIC backhaul to the public `PORTAL_URL` port, so UDP leases do not work without it.
 
 The host's cloud firewall or security group must allow the same ports. See the [Game Server Hosting guide](https://gosuda.github.io/portal-tunnel/game-server-hosting) for game-specific knowledge.
 

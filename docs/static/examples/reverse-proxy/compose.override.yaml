@@ -30,8 +30,8 @@ services:
       - "${EMBEDDED_DNS_PORT:-53}:${EMBEDDED_DNS_PORT:-53}/tcp"
       - "${EMBEDDED_DNS_PORT:-53}:${EMBEDDED_DNS_PORT:-53}/udp"
       # - "443:443/udp"
-      # - "${MIN_PORT:-40000}-${MAX_PORT:-40009}:${MIN_PORT:-40000}-${MAX_PORT:-40009}/udp"
-      # - "${MIN_PORT:-40000}-${MAX_PORT:-40009}:${MIN_PORT:-40000}-${MAX_PORT:-40009}"
+      # - "${MIN_PORT:-40000}-${MAX_PORT:-49000}:${MIN_PORT:-40000}-${MAX_PORT:-49000}/udp"
+      # - "${MIN_PORT:-40000}-${MAX_PORT:-49000}:${MIN_PORT:-40000}-${MAX_PORT:-49000}"
       # - "${PPROF_PORT:-6060}:${PPROF_PORT:-6060}"
     networks: [edge]
 

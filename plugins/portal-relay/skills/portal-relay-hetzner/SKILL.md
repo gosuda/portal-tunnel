@@ -30,7 +30,7 @@ Collect and show, then wait for approval:
 
 ## Apply
 
-1. `hcloud firewall create --name <name> --rules-file rules.json`, where each rule is `{"direction": "in", "protocol": "tcp" | "udp", "port": "443" | "40000-40009", "source_ips": ["0.0.0.0/0", "::/0"]}` (restrict SSH to the operator's address when known).
+1. `hcloud firewall create --name <name> --rules-file rules.json`, where each rule is `{"direction": "in", "protocol": "tcp" | "udp", "port": "443" | "40000-49000", "source_ips": ["0.0.0.0/0", "::/0"]}` (restrict SSH to the operator's address when known).
 2. `hcloud server create --name <name> --type <type> --image <image> --location <location> --ssh-key <key> --firewall <firewall> --primary-ipv4 <ip>`.
 3. Read the address with `hcloud server ip <name>`.
 
