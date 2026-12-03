@@ -133,9 +133,13 @@ MIN_PORT=40000
 MAX_PORT=49000
 ```
 
-`40000-49000` are the compose defaults; any range works because the published ports interpolate the same variables. Then uncomment the lease-port lines already present in the bundled `docker-compose.yml`: they expand to `${MIN_PORT:-40000}-${MAX_PORT:-49000}` for TCP and `/udp`, so the published range follows `.env`. For UDP also uncomment `443:443/udp`; the tunnel carries UDP lease traffic over a QUIC backhaul to the public `PORTAL_URL` port, so UDP leases do not work without it.
+`40000-49000` are the compose defaults. Do not publish the lease range with `ports:`. Docker writes NAT rules one port at a time, so a large range keeps the relay down for many minutes at every start. Run the relay on the host network instead:
 
-Before `docker compose up` with a large range such as `40000-49000`, set `"userland-proxy": false` in the host's `/etc/docker/daemon.json` and restart Docker. Otherwise Docker starts one `docker-proxy` process for each published port, which can exhaust the host's memory and thread limit.
+1. In the bundled `docker-compose.yml`, remove the `ports:` section and uncomment `network_mode: host` and `user: "0:0"`. On the host network only root can bind 443 and 53, because `cap_add` does not reach the image's non-root user.
+2. If `sudo ss -lntp 'sport = :53'` shows `systemd-resolve`, turn off its stub listener with `DNSStubListener=no` in `/etc/systemd/resolved.conf.d/` and restart `systemd-resolved`. If `/etc/resolv.conf` uses `127.0.0.53`, link it to `/run/systemd/resolve/resolv.conf` first, or the host loses name resolution.
+3. Reserve the lease range from outgoing connections with `net.ipv4.ip_local_reserved_ports = 40000-49000` in `/etc/sysctl.d/`, then run `sudo sysctl --system`.
+
+The relay then binds `443/udp`, the QUIC backhaul that UDP leases need, and the lease range directly. See the [TCP/UDP Tunneling guide](https://gosuda.github.io/portal-tunnel/tcp-udp-tunneling#run-the-relay-on-the-host-network) for the full steps.
 
 The host's cloud firewall or security group must allow the same ports. See the [Game Server Hosting guide](https://gosuda.github.io/portal-tunnel/game-server-hosting) for game-specific knowledge.
 

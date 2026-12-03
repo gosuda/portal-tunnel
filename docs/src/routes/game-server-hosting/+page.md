@@ -33,33 +33,33 @@ That is why Valheim and Rust are not ready yet.
 
 ## Relay Setup
 
-For TCP game servers, enable TCP allocation and publish the lease range:
+For TCP game servers, enable TCP allocation and run the relay on the host
+network:
 
 ```yaml
+network_mode: host
+user: "0:0"
 environment:
   TCP_ENABLED: "true"
   MIN_PORT: "50000"
   MAX_PORT: "50009"
-ports:
-  - "443:443"
-  - "50000-50009:50000-50009/tcp"
 ```
 
-For UDP game servers, also enable UDP, publish the UDP lease range, and expose
-the relay's QUIC backhaul port:
+For UDP game servers, also enable UDP. The relay then binds its QUIC backhaul
+port (`443/udp`) and the UDP lease range directly:
 
 ```yaml
+network_mode: host
+user: "0:0"
 environment:
   UDP_ENABLED: "true"
   MIN_PORT: "50000"
   MAX_PORT: "50009"
-ports:
-  - "443:443"
-  - "443:443/udp"
-  - "50000-50009:50000-50009/udp"
 ```
 
-Your cloud firewall or security group must allow the same public ports.
+Your cloud firewall or security group must allow the same public ports. Host
+networking also needs root, a free port 53, and a reserved lease range. See
+[TCP/UDP Tunneling](/tcp-udp-tunneling#run-the-relay-on-the-host-network).
 
 ## Minecraft Java Edition
 

@@ -45,6 +45,66 @@ lease at the same time.
 Your firewall or cloud security group must allow inbound traffic on the exposed
 range for each protocol you enable.
 
+### Run the Relay on the Host Network
+
+If the relay runs in Docker with TCP or UDP leases, use host networking. Do not
+publish the lease range with `ports:`.
+
+Docker writes NAT rules for each published port, one rule at a time. With
+thousands of ports, the relay container needs many minutes to start, and Docker
+repeats this work at every restart. On the host network, the relay binds 443, 53,
+and each lease port itself. Docker writes no port rules, and the relay starts in
+seconds.
+
+Remove `ports:` from the relay service and add these two lines:
+
+```yaml
+services:
+  portal:
+    network_mode: host
+    user: "0:0"
+```
+
+The relay must run as root on the host network. The image runs as a non-root
+user, and Docker does not give `cap_add` capabilities to a non-root process. In
+a bridge network, Docker lets any container user bind low ports. On the host
+network, only root can bind 443 and 53.
+
+The embedded DNS server binds port 53 on all host addresses. On hosts with
+systemd-resolved, such as Ubuntu, the stub listener holds `127.0.0.53:53`. The
+relay then fails to start with `address already in use`.
+
+Before you turn off the stub listener, look at `/etc/resolv.conf`. If it
+contains `nameserver 127.0.0.53`, link it to the upstream servers first.
+Otherwise the host loses name resolution:
+
+```bash
+sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
+```
+
+Then turn off the stub listener:
+
+```bash
+sudo mkdir -p /etc/systemd/resolved.conf.d
+printf '[Resolve]\nDNSStubListener=no\n' | sudo tee /etc/systemd/resolved.conf.d/portal-relay-no-stub.conf
+sudo systemctl restart systemd-resolved
+```
+
+The kernel gives outgoing connections a local port from the ephemeral range,
+usually `32768-60999`. If that range overlaps the lease range, an outgoing
+connection can hold a lease port, and the lease on that port fails. Reserve the
+lease range:
+
+```bash
+echo 'net.ipv4.ip_local_reserved_ports = 40000-49000' | sudo tee /etc/sysctl.d/90-portal-relay-lease-ports.conf
+sudo sysctl -p /etc/sysctl.d/90-portal-relay-lease-ports.conf
+```
+
+Replace `40000-49000` with your `MIN_PORT-MAX_PORT` range.
+
+On the host network, the relay listens on all host addresses. Use the host
+firewall to limit which networks reach the relay ports.
+
 ## Dedicated Raw TCP
 
 Raw TCP mode allocates a public TCP port on the relay. Incoming connections to
@@ -106,16 +166,8 @@ is still used for stream traffic on the same lease.
 
 The relay also needs its QUIC backhaul reachable over UDP on the public
 `PORTAL_URL` port (normally `443/udp`), in addition to the lease port range.
-Publish both in Docker and allow both through the firewall:
-
-```yaml
-ports:
-  - "443:443/udp"
-  - "10000-10100:10000-10100/udp"
-```
-
-Use a matching `MIN_PORT=10000` / `MAX_PORT=10100` range. Keep the relay
-HTTPS and DNS mappings from the deployment guide.
+On the [host network](#run-the-relay-on-the-host-network), the relay binds both
+directly. Allow both through the firewall.
 
 ## Minecraft Server Example
 
@@ -127,33 +179,16 @@ Relay docker-compose snippet:
 services:
   relay:
     image: ghcr.io/gosuda/portal:latest
+    network_mode: host
+    user: "0:0"
     environment:
       TCP_ENABLED: "true"
       MIN_PORT: "10000"
       MAX_PORT: "20000"
-    ports:
-      - "443:443"
-      - "10000-20000:10000-20000"
 ```
 
-Docker's port range syntax creates one mapping per port. By default, Docker
-also starts one `docker-proxy` process for each published port and protocol.
-A range of thousands of ports therefore starts thousands of processes, which
-can use a large part of the host's memory and thread limit.
-
-If the range has more than a few hundred ports, turn off the userland proxy on
-the Docker host. Docker then forwards the published ports with NAT rules only.
-Put this in `/etc/docker/daemon.json`:
-
-```json
-{
-  "userland-proxy": false
-}
-```
-
-Then restart Docker with `sudo systemctl restart docker`. The restart stops
-every container on the host, unless `live-restore` is on. Large ranges still
-slow container startup, because Docker writes firewall rules for each port.
+The host also needs a free port 53 and a reserved lease range. See
+[Run the Relay on the Host Network](#run-the-relay-on-the-host-network).
 
 Expose the server:
 

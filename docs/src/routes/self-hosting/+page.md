@@ -309,21 +309,23 @@ Separate discovery and registration budgets are not currently provided.
 To relay raw TCP or UDP traffic (game servers, databases, etc.), enable the transports and set a port range:
 
 ```yaml
+network_mode: host
+user: "0:0"
 environment:
   TCP_ENABLED: "true"
   UDP_ENABLED: "true"
   MIN_PORT: "10000"
   MAX_PORT: "10100"
-ports:
-  - "443:443/udp" # QUIC backhaul; match the public PORTAL_URL port
-  - "10000-10100:10000-10100/tcp"
-  - "10000-10100:10000-10100/udp"
 ```
 
-Allow both the public QUIC backhaul UDP port and the allocated UDP range
-through the firewall. The TCP dashboard/SNI mapping remains required.
+Run the relay on the host network and remove its `ports:` section. Docker
+writes NAT rules one port at a time, so a published lease range slows every
+relay start. On the host network, the relay binds the QUIC backhaul port
+(`443/udp`) and the lease range directly. Allow both through the firewall.
 
-See [TCP/UDP Tunneling](/tcp-udp-tunneling) for usage details.
+Host networking needs root, a free port 53, and a reserved lease range. See
+[TCP/UDP Tunneling](/tcp-udp-tunneling#run-the-relay-on-the-host-network) for
+these steps and for usage details.
 
 ## Troubleshooting
 
