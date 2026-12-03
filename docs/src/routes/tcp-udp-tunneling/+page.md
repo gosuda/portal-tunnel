@@ -136,8 +136,24 @@ services:
       - "10000-20000:10000-20000"
 ```
 
-Docker's port range syntax creates one mapping per port. Keep ranges reasonably
-small because very large ranges can slow Docker startup.
+Docker's port range syntax creates one mapping per port. By default, Docker
+also starts one `docker-proxy` process for each published port and protocol.
+A range of thousands of ports therefore starts thousands of processes, which
+can use a large part of the host's memory and thread limit.
+
+If the range has more than a few hundred ports, turn off the userland proxy on
+the Docker host. Docker then forwards the published ports with NAT rules only.
+Put this in `/etc/docker/daemon.json`:
+
+```json
+{
+  "userland-proxy": false
+}
+```
+
+Then restart Docker with `sudo systemctl restart docker`. The restart stops
+every container on the host, unless `live-restore` is on. Large ranges still
+slow container startup, because Docker writes firewall rules for each port.
 
 Expose the server:
 

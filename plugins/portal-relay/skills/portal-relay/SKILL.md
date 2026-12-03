@@ -135,6 +135,8 @@ MAX_PORT=49000
 
 `40000-49000` are the compose defaults; any range works because the published ports interpolate the same variables. Then uncomment the lease-port lines already present in the bundled `docker-compose.yml`: they expand to `${MIN_PORT:-40000}-${MAX_PORT:-49000}` for TCP and `/udp`, so the published range follows `.env`. For UDP also uncomment `443:443/udp`; the tunnel carries UDP lease traffic over a QUIC backhaul to the public `PORTAL_URL` port, so UDP leases do not work without it.
 
+Before `docker compose up` with a large range such as `40000-49000`, set `"userland-proxy": false` in the host's `/etc/docker/daemon.json` and restart Docker. Otherwise Docker starts one `docker-proxy` process for each published port, which can exhaust the host's memory and thread limit.
+
 The host's cloud firewall or security group must allow the same ports. See the [Game Server Hosting guide](https://gosuda.github.io/portal-tunnel/game-server-hosting) for game-specific knowledge.
 
 ### 5. Publish the DS

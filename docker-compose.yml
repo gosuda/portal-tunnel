@@ -15,6 +15,7 @@ services:
       - "${EMBEDDED_DNS_PORT:-53}:${EMBEDDED_DNS_PORT:-53}/tcp"
       - "${EMBEDDED_DNS_PORT:-53}:${EMBEDDED_DNS_PORT:-53}/udp"
       # Uncomment for UDP backhaul, public UDP lease ports, and raw TCP lease ports as needed.
+      # For large lease ranges, set "userland-proxy": false in /etc/docker/daemon.json first.
       # - "443:443/udp"
       # - "${MIN_PORT:-40000}-${MAX_PORT:-49000}:${MIN_PORT:-40000}-${MAX_PORT:-49000}/udp"
       # - "${MIN_PORT:-40000}-${MAX_PORT:-49000}:${MIN_PORT:-40000}-${MAX_PORT:-49000}"
