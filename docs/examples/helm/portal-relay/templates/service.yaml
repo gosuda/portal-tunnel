@@ -1,6 +1,5 @@
+{{- if not .Values.hostNetwork }}
 {{- $httpsPort := include "portal-relay.httpsPort" . | int }}
-{{- $udp := eq (include "portal-relay.udp" .) "true" }}
-{{- $tcp := eq (include "portal-relay.tcp" .) "true" }}
 apiVersion: v1
 kind: Service
 metadata:
@@ -29,12 +28,6 @@ spec:
       port: {{ $httpsPort }}
       targetPort: https
       protocol: TCP
-    {{- if $udp }}
-    - name: quic
-      port: {{ $httpsPort }}
-      targetPort: quic
-      protocol: UDP
-    {{- end }}
     {{- if eq (include "portal-relay.embeddedDNS" .) "true" }}
     - name: dns-tcp
       port: 53
@@ -51,20 +44,4 @@ spec:
       targetPort: http
       protocol: TCP
     {{- end }}
-    {{- if or $udp $tcp }}
-    {{- /* Lease ports are announced to clients as-is, so each one is published unchanged. */}}
-    {{- range $port := untilStep (int .Values.env.MIN_PORT) (int .Values.env.MAX_PORT | add1 | int) 1 }}
-    {{- if $tcp }}
-    - name: tcp-{{ $port }}
-      port: {{ $port }}
-      targetPort: {{ $port }}
-      protocol: TCP
-    {{- end }}
-    {{- if $udp }}
-    - name: udp-{{ $port }}
-      port: {{ $port }}
-      targetPort: {{ $port }}
-      protocol: UDP
-    {{- end }}
-    {{- end }}
-    {{- end }}
+{{- end }}

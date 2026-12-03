@@ -77,6 +77,9 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- fail "set secretEnv or existingSecret, not both" }}
 {{- end }}
 {{- if or (eq (include "portal-relay.udp" .) "true") (eq (include "portal-relay.tcp" .) "true") }}
+{{- if not .Values.hostNetwork }}
+{{- fail "UDP_ENABLED and TCP_ENABLED need hostNetwork: true, so that the relay binds each lease port on its node" }}
+{{- end }}
 {{- if not (and .Values.env.MIN_PORT .Values.env.MAX_PORT) }}
 {{- fail "UDP_ENABLED and TCP_ENABLED need env.MIN_PORT and env.MAX_PORT for the lease port range" }}
 {{- end }}

@@ -105,6 +105,9 @@ Replace `40000-49000` with your `MIN_PORT-MAX_PORT` range.
 On the host network, the relay listens on all host addresses. Use the host
 firewall to limit which networks reach the relay ports.
 
+On Kubernetes, set `hostNetwork: true` in the relay chart. See
+[Run the relay on the node network](/kubernetes#run-the-relay-on-the-node-network).
+
 ## Dedicated Raw TCP
 
 Raw TCP mode allocates a public TCP port on the relay. Incoming connections to
