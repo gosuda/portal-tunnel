@@ -5,7 +5,9 @@ package direct
 import (
 	"context"
 	"crypto/ecdh"
+	"crypto/mlkem"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -46,21 +48,22 @@ var (
 )
 
 type directServerUDPSession struct {
-	id            udpSessionID
-	netName       string
-	peerKey       string
-	clientNonce   [udpNonceSize]byte
-	clientPub     [udpPubKeySize]byte
-	helloAckBytes [udpHelloAckSize]byte
-	localConn     net.Conn
-	clientRawAddr net.Addr
-	fastConn      *ivnpnet.UnauthPacketConn
-	c2s           *udpCipher
-	s2c           *udpCipher
-	replay        replayWindow
-	sendCounter   atomic.Uint64
-	lastActive    atomic.Int64
-	closeOnce     sync.Once
+	id                udpSessionID
+	netName           string
+	peerKey           string
+	clientNonce       [udpNonceSize]byte
+	clientPub         [udpPubKeySize]byte
+	clientMLKEMEKHash [32]byte
+	helloAckBytes     [udpHelloAckSize]byte
+	localConn         net.Conn
+	clientRawAddr     net.Addr
+	fastConn          *ivnpnet.UnauthPacketConn
+	c2s               *udpCipher
+	s2c               *udpCipher
+	replay            replayWindow
+	sendCounter       atomic.Uint64
+	lastActive        atomic.Int64
+	closeOnce         sync.Once
 }
 
 func (s *directServerUDPSession) touch() {
@@ -74,9 +77,10 @@ func (s *directServerUDPSession) close() {
 }
 
 // ProxyUDP serves Direct Connect UDP sessions for l by authenticating each peer
-// once over IVNP Datagram2 (protocol 19) with an ephemeral X25519 handshake and
-// forwarding all data packets over IVNP Datagram3 (protocol 20) with 32-byte
-// AES-128-GCM framing and a 64-packet sliding anti-replay window.
+// once over IVNP Datagram2 (protocol 19) with a hybrid ephemeral X25519 +
+// ML-KEM-1024 handshake and forwarding all data packets over IVNP Datagram3
+// (protocol 20) with 32-byte AES-256-GCM framing and a 64-packet sliding
+// anti-replay window.
 func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 	if l == nil || len(l.packetConns) == 0 || len(l.fastPacketConns) == 0 {
 		return errDirectUDPDisabled
@@ -204,12 +208,13 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 			return
 		}
 		peerKey := netName + "\x00" + clientDest + ":" + strconv.Itoa(int(hello.ClientRawPort))
+		clientEKHash := sha256.Sum256(hello.ClientMLKEMEK[:])
 
 		// Idempotent HELLO retry: resend the cached HELLO_ACK without disturbing the active session.
 		mu.RLock()
 		existing := byPeer[peerKey]
 		mu.RUnlock()
-		if existing != nil && existing.clientNonce == hello.ClientNonce && existing.clientPub == hello.ClientPub {
+		if existing != nil && existing.clientNonce == hello.ClientNonce && existing.clientPub == hello.ClientPub && existing.clientMLKEMEKHash == clientEKHash {
 			existing.touch()
 			if _, werr := ctrlConn.WriteTo(existing.helloAckBytes[:], peerAddr); werr != nil && ctx.Err() == nil {
 				log.Debug().Err(werr).Str("network", netName).Str("peer", clientDest).Msg("direct connect udp hello ack resend failed")
@@ -221,6 +226,14 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 		if err != nil {
 			return
 		}
+		clientMLKEMEK, err := mlkem.NewEncapsulationKey1024(hello.ClientMLKEMEK[:])
+		if err != nil {
+			return
+		}
+		mlkemShared, mlkemCT := clientMLKEMEK.Encapsulate()
+		defer clear(mlkemShared)
+		var serverMLKEMCT [udpMLKEMCTSize]byte
+		copy(serverMLKEMCT[:], mlkemCT)
 
 		serverPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
 		if err != nil {
@@ -244,7 +257,7 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 		)
 		mu.Lock()
 		if cur, exists := byPeer[peerKey]; exists {
-			if cur.clientNonce == hello.ClientNonce && cur.clientPub == hello.ClientPub {
+			if cur.clientNonce == hello.ClientNonce && cur.clientPub == hello.ClientPub && cur.clientMLKEMEKHash == clientEKHash {
 				cur.touch()
 				ack := cur.helloAckBytes
 				mu.Unlock()
@@ -265,11 +278,13 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 			_ = localConn.Close()
 			return
 		}
-		c2s, s2c, err := deriveUDPSessionCiphers(serverPriv, hello.ClientPub, udpSessionParams{
+		c2s, s2c, err := deriveUDPSessionCiphers(serverPriv, hello.ClientPub, mlkemShared, udpSessionParams{
 			SessionID:     sessionID,
 			ClientNonce:   hello.ClientNonce,
 			ClientPub:     hello.ClientPub,
 			ServerPub:     serverPub,
+			ClientMLKEMEK: hello.ClientMLKEMEK,
+			ServerMLKEMCT: serverMLKEMCT,
 			ClientRawPort: hello.ClientRawPort,
 			ServerRawPort: serverRawPort,
 			ClientDest:    clientDest,
@@ -285,19 +300,21 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 			ClientNonce:   hello.ClientNonce,
 			SessionID:     sessionID,
 			ServerPub:     serverPub,
+			ServerMLKEMCT: serverMLKEMCT,
 		})
 		sess = &directServerUDPSession{
-			id:            sessionID,
-			netName:       netName,
-			peerKey:       peerKey,
-			clientNonce:   hello.ClientNonce,
-			clientPub:     hello.ClientPub,
-			helloAckBytes: ack,
-			localConn:     localConn,
-			clientRawAddr: clientRawAddr,
-			fastConn:      fastConn,
-			c2s:           c2s,
-			s2c:           s2c,
+			id:                sessionID,
+			netName:           netName,
+			peerKey:           peerKey,
+			clientNonce:       hello.ClientNonce,
+			clientPub:         hello.ClientPub,
+			clientMLKEMEKHash: clientEKHash,
+			helloAckBytes:     ack,
+			localConn:         localConn,
+			clientRawAddr:     clientRawAddr,
+			fastConn:          fastConn,
+			c2s:               c2s,
+			s2c:               s2c,
 		}
 		sess.touch()
 		if replaced != nil {
@@ -379,7 +396,7 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 		readers.Add(1)
 		go func(name string, ctrlConn net.PacketConn, fastConn *ivnpnet.UnauthPacketConn) {
 			defer readers.Done()
-			buf := make([]byte, 2048)
+			buf := make([]byte, 4096)
 			for {
 				n, peerAddr, err := ctrlConn.ReadFrom(buf)
 				if err != nil {
@@ -658,20 +675,29 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 			removeSession(sess)
 			return
 		}
+		clientMLKEMDK, err := mlkem.GenerateKey1024()
+		if err != nil {
+			log.Warn().Err(err).Msg("direct connect udp client mlkem keygen failed")
+			removeSession(sess)
+			return
+		}
 		var (
-			clientNonce [udpNonceSize]byte
-			clientPub   [udpPubKeySize]byte
+			clientNonce   [udpNonceSize]byte
+			clientPub     [udpPubKeySize]byte
+			clientMLKEMEK [udpMLKEMEKSize]byte
 		)
 		if _, err := rand.Read(clientNonce[:]); err != nil {
 			removeSession(sess)
 			return
 		}
 		copy(clientPub[:], clientPriv.PublicKey().Bytes())
+		copy(clientMLKEMEK[:], clientMLKEMDK.EncapsulationKey().Bytes())
 
 		helloBytes := encodeUDPHello(udpHello{
 			ClientRawPort: clientRawPort,
 			ClientNonce:   clientNonce,
 			ClientPub:     clientPub,
+			ClientMLKEMEK: clientMLKEMEK,
 		})
 
 		deadline := time.Now().Add(directUDPHandshakeTimeout)
@@ -681,7 +707,7 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 		_ = ctrlConn.SetWriteDeadline(deadline)
 
 		var ack udpHelloAck
-		ackBuf := make([]byte, 2048)
+		ackBuf := make([]byte, 4096)
 		attempt := 0
 		established := false
 		for !established {
@@ -741,11 +767,21 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 			return
 		}
 
-		c2s, s2c, err := deriveUDPSessionCiphers(clientPriv, ack.ServerPub, udpSessionParams{
+		mlkemShared, err := clientMLKEMDK.Decapsulate(ack.ServerMLKEMCT[:])
+		if err != nil {
+			log.Warn().Err(err).Str("destination", expectedDest).Msg("direct connect udp mlkem decapsulation failed")
+			removeSession(sess)
+			return
+		}
+		defer clear(mlkemShared)
+
+		c2s, s2c, err := deriveUDPSessionCiphers(clientPriv, ack.ServerPub, mlkemShared, udpSessionParams{
 			SessionID:     ack.SessionID,
 			ClientNonce:   clientNonce,
 			ClientPub:     clientPub,
 			ServerPub:     ack.ServerPub,
+			ClientMLKEMEK: clientMLKEMEK,
+			ServerMLKEMCT: ack.ServerMLKEMCT,
 			ClientRawPort: clientRawPort,
 			ServerRawPort: ack.ServerRawPort,
 			ClientDest:    clientDest,

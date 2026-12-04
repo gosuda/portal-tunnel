@@ -3,6 +3,7 @@ package direct
 import (
 	"bytes"
 	"crypto/ecdh"
+	"crypto/mlkem"
 	"crypto/rand"
 	"encoding/binary"
 	"errors"
@@ -15,6 +16,8 @@ func TestUDPHelloAndAckCodec(t *testing.T) {
 	var (
 		nonce [udpNonceSize]byte
 		pub   [udpPubKeySize]byte
+		ek    [udpMLKEMEKSize]byte
+		ct    [udpMLKEMCTSize]byte
 		id    udpSessionID
 	)
 	for i := range nonce {
@@ -23,18 +26,24 @@ func TestUDPHelloAndAckCodec(t *testing.T) {
 	for i := range pub {
 		pub[i] = byte(i + 0x20)
 	}
+	for i := range ek {
+		ek[i] = byte((i * 7) & 0xff)
+	}
+	for i := range ct {
+		ct[i] = byte((i * 11) & 0xff)
+	}
 	for i := range id {
 		id[i] = byte(i + 0x80)
 	}
 
-	hello := udpHello{ClientRawPort: 51234, ClientNonce: nonce, ClientPub: pub}
+	hello := udpHello{ClientRawPort: 51234, ClientNonce: nonce, ClientPub: pub, ClientMLKEMEK: ek}
 	encodedHello := encodeUDPHello(hello)
 	if len(encodedHello) != udpHelloSize {
 		t.Fatalf("encoded hello len = %d, want %d", len(encodedHello), udpHelloSize)
 	}
 	gotHello, ok := decodeUDPHello(encodedHello[:])
 	if !ok || gotHello != hello {
-		t.Fatalf("decodeUDPHello() = (%+v, %v), want (%+v, true)", gotHello, ok, hello)
+		t.Fatalf("decodeUDPHello() = (%+v, %v), want match", gotHello, ok)
 	}
 	if _, ok := decodeUDPHello(encodedHello[:len(encodedHello)-1]); ok {
 		t.Fatal("truncated HELLO unexpectedly decoded")
@@ -44,21 +53,21 @@ func TestUDPHelloAndAckCodec(t *testing.T) {
 	if _, ok := decodeUDPHello(badMagic[:]); ok {
 		t.Fatal("wrong-magic HELLO unexpectedly decoded")
 	}
-	zeroPort := encodeUDPHello(udpHello{ClientRawPort: 0, ClientNonce: nonce, ClientPub: pub})
+	zeroPort := encodeUDPHello(udpHello{ClientRawPort: 0, ClientNonce: nonce, ClientPub: pub, ClientMLKEMEK: ek})
 	if _, ok := decodeUDPHello(zeroPort[:]); ok {
 		t.Fatal("zero-port HELLO unexpectedly decoded")
 	}
 
-	ack := udpHelloAck{ServerRawPort: 4020, ClientNonce: nonce, SessionID: id, ServerPub: pub}
+	ack := udpHelloAck{ServerRawPort: 4020, ClientNonce: nonce, SessionID: id, ServerPub: pub, ServerMLKEMCT: ct}
 	encodedAck := encodeUDPHelloAck(ack)
 	if len(encodedAck) != udpHelloAckSize {
 		t.Fatalf("encoded ack len = %d, want %d", len(encodedAck), udpHelloAckSize)
 	}
 	gotAck, ok := decodeUDPHelloAck(encodedAck[:])
 	if !ok || gotAck != ack {
-		t.Fatalf("decodeUDPHelloAck() = (%+v, %v), want (%+v, true)", gotAck, ok, ack)
+		t.Fatalf("decodeUDPHelloAck() = (%+v, %v), want match", gotAck, ok)
 	}
-	zeroID := encodeUDPHelloAck(udpHelloAck{ServerRawPort: 4020, ClientNonce: nonce, ServerPub: pub})
+	zeroID := encodeUDPHelloAck(udpHelloAck{ServerRawPort: 4020, ClientNonce: nonce, ServerPub: pub, ServerMLKEMCT: ct})
 	if _, ok := decodeUDPHelloAck(zeroID[:]); ok {
 		t.Fatal("zero-sessionID HELLO_ACK unexpectedly decoded")
 	}
@@ -78,10 +87,21 @@ func TestUDPSessionCiphersTranscriptBindingAndTamperRejection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	clientDK, err := mlkem.GenerateKey1024()
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverMLKEMShared, serverCT := clientDK.EncapsulationKey().Encapsulate()
+	clientMLKEMShared, err := clientDK.Decapsulate(serverCT)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	var params udpSessionParams
 	copy(params.ClientPub[:], clientPriv.PublicKey().Bytes())
 	copy(params.ServerPub[:], serverPriv.PublicKey().Bytes())
+	copy(params.ClientMLKEMEK[:], clientDK.EncapsulationKey().Bytes())
+	copy(params.ServerMLKEMCT[:], serverCT)
 	if _, err := rand.Read(params.SessionID[:]); err != nil {
 		t.Fatal(err)
 	}
@@ -94,11 +114,11 @@ func TestUDPSessionCiphersTranscriptBindingAndTamperRejection(t *testing.T) {
 	params.ClientDest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.b32.i2p"
 	params.ServerDest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba.b32.i2p"
 
-	cliC2S, cliS2C, err := deriveUDPSessionCiphers(clientPriv, params.ServerPub, params)
+	cliC2S, cliS2C, err := deriveUDPSessionCiphers(clientPriv, params.ServerPub, clientMLKEMShared, params)
 	if err != nil {
 		t.Fatalf("client deriveUDPSessionCiphers: %v", err)
 	}
-	srvC2S, srvS2C, err := deriveUDPSessionCiphers(serverPriv, params.ClientPub, params)
+	srvC2S, srvS2C, err := deriveUDPSessionCiphers(serverPriv, params.ClientPub, serverMLKEMShared, params)
 	if err != nil {
 		t.Fatalf("server deriveUDPSessionCiphers: %v", err)
 	}
@@ -159,16 +179,34 @@ func TestUDPSessionCiphersTranscriptBindingAndTamperRejection(t *testing.T) {
 		}
 	}
 
-	// Transcript binding: mutating ServerDest or ClientRawPort produces incompatible keys.
+	// Transcript binding: mutating ClientRawPort or ML-KEM ciphertext produces incompatible keys.
 	badParams := params
 	badParams.ClientRawPort++
-	badC2S, _, err := deriveUDPSessionCiphers(serverPriv, params.ClientPub, badParams)
+	badC2S, _, err := deriveUDPSessionCiphers(serverPriv, params.ClientPub, serverMLKEMShared, badParams)
 	if err != nil {
 		t.Fatal(err)
 	}
 	copyFrame := append([]byte(nil), goodFrame...)
 	if _, ok := badC2S.openInPlace(copyFrame, &nonce); ok {
 		t.Fatal("mismatched transcript cipher unexpectedly opened frame")
+	}
+
+	// Tampered ML-KEM-1024 ciphertext triggers implicit rejection and incompatible session keys.
+	tamperedCT := append([]byte(nil), serverCT...)
+	tamperedCT[0] ^= 0xff
+	tamperedShared, err := clientDK.Decapsulate(tamperedCT)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tamperedParams := params
+	copy(tamperedParams.ServerMLKEMCT[:], tamperedCT)
+	tamperedC2S, _, err := deriveUDPSessionCiphers(clientPriv, params.ServerPub, tamperedShared, tamperedParams)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copyFrame2 := append([]byte(nil), goodFrame...)
+	if _, ok := tamperedC2S.openInPlace(copyFrame2, &nonce); ok {
+		t.Fatal("tampered ML-KEM-1024 ciphertext unexpectedly derived compatible session keys")
 	}
 }
 
@@ -241,16 +279,23 @@ func TestUDPSealOpenZeroAllocations(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	clientDK, err := mlkem.GenerateKey1024()
+	if err != nil {
+		t.Fatal(err)
+	}
+	mlkemShared, serverCT := clientDK.EncapsulationKey().Encapsulate()
 	var params udpSessionParams
 	copy(params.ClientPub[:], clientPriv.PublicKey().Bytes())
 	copy(params.ServerPub[:], serverPriv.PublicKey().Bytes())
+	copy(params.ClientMLKEMEK[:], clientDK.EncapsulationKey().Bytes())
+	copy(params.ServerMLKEMCT[:], serverCT)
 	params.SessionID = udpSessionID{1, 2, 3, 4, 5, 6, 7, 8}
 	params.ClientRawPort = 50000
 	params.ServerRawPort = 4020
 	params.ClientDest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.b32.i2p"
 	params.ServerDest = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba.b32.i2p"
 
-	c2s, _, err := deriveUDPSessionCiphers(clientPriv, params.ServerPub, params)
+	c2s, _, err := deriveUDPSessionCiphers(clientPriv, params.ServerPub, mlkemShared, params)
 	if err != nil {
 		t.Fatal(err)
 	}

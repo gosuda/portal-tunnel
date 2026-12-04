@@ -652,6 +652,7 @@ func buildRouterAndDestination(cfg Config, ident *ivnp.Identity) (ivnp.RouterCon
 
 	destOpts := []ivnp.DestinationOption{
 		ivnp.WithIdentity(ident),
+		ivnp.WithCryptoTypes(ivnp.CryptoMLKEM1024X25519, ivnp.CryptoMLKEM768X25519, ivnp.CryptoX25519),
 		ivnp.WithReadyMode(ivnp.ReadyAsync),
 		ivnp.WithDialSchedule(ivnp.DialAdvanceFastFail, dialLegs...),
 	}
@@ -927,7 +928,7 @@ func applyKeepalives(netCfg *ivnp.NetworkConfig) {
 
 func loadOrCreateIdentity(stateDir string) (*ivnp.Identity, error) {
 	if stateDir == "" {
-		return ivnp.GenerateIdentity()
+		return ivnp.GenerateP384Identity()
 	}
 	ivnpDir := filepath.Join(stateDir, ivnpStateSubdir)
 	if err := os.MkdirAll(ivnpDir, 0o700); err != nil {
@@ -945,7 +946,7 @@ func loadOrCreateIdentity(stateDir string) (*ivnp.Identity, error) {
 		return nil, fmt.Errorf("ivnpnet: read %s: %w", keyPath, err)
 	}
 
-	ident, err := ivnp.GenerateIdentity()
+	ident, err := ivnp.GenerateP384Identity()
 	if err != nil {
 		return nil, fmt.Errorf("ivnpnet: generate identity: %w", err)
 	}

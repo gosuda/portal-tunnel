@@ -6,6 +6,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"encoding/asn1"
 	"encoding/hex"
@@ -38,9 +39,10 @@ var (
 	errTenantCertificateMissing = errors.New("issuer returned no tenant certificate")
 )
 
-// ParseTenantCSR accepts an ECDSA P-256 key and one exact authorized canonical
-// DNS name, not wildcard, IP, email or URI identities. The common name cannot add
-// an order identifier.
+// ParseTenantCSR accepts an ECDSA P-384 (preferred), transitional ECDSA P-256,
+// or RSA >= 3072-bit key and one exact authorized canonical DNS name, not
+// wildcard, IP, email or URI identities. The common name cannot add an order
+// identifier.
 func ParseTenantCSR(encoded string, allowed []string) (*x509.CertificateRequest, error) {
 	block, rest := pem.Decode([]byte(encoded))
 	if block == nil || block.Type != "CERTIFICATE REQUEST" || len(strings.TrimSpace(string(rest))) != 0 {
@@ -89,11 +91,21 @@ func ParseTenantCSR(encoded string, allowed []string) (*x509.CertificateRequest,
 			}
 		}
 	}
-	key, ok := csr.PublicKey.(*ecdsa.PublicKey)
-	if !ok || key.Curve != elliptic.P256() {
+	if !supportedTenantCSRPublicKey(csr.PublicKey) {
 		return nil, errTenantCSRKey
 	}
 	return csr, nil
+}
+
+func supportedTenantCSRPublicKey(pub any) bool {
+	switch key := pub.(type) {
+	case *ecdsa.PublicKey:
+		return key != nil && (key.Curve == elliptic.P384() || key.Curve == elliptic.P256())
+	case *rsa.PublicKey:
+		return key != nil && key.N != nil && key.N.BitLen() >= 3072
+	default:
+		return false
+	}
 }
 
 // TenantIssuanceConfigured reports whether the relay can offer issuance.

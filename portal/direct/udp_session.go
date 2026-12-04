@@ -4,7 +4,8 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/ecdh"
-	"crypto/sha256"
+	"crypto/mlkem"
+	"crypto/sha512"
 	"encoding/binary"
 	"errors"
 	"sync"
@@ -15,9 +16,9 @@ import (
 const (
 	// DirectUDPFrameOverhead is the per-packet framing and AEAD tag overhead on
 	// the IVNP Datagram3 (protocol 20) fast path: 8-byte SessionID + 8-byte
-	// Counter + 16-byte AES-128-GCM authentication tag = 32 bytes (combined
-	// with Datagram3's 34-byte header = 66 bytes total, down from 457 bytes for
-	// per-packet Datagram2 Ed25519 signatures).
+	// Counter + 16-byte AES-256-GCM authentication tag = 32 bytes (combined
+	// with Datagram3's 34-byte header = 66 bytes total, down from 457+ bytes for
+	// per-packet Datagram2 identity signatures).
 	DirectUDPFrameOverhead = udpFrameHeaderSize + udpGCMTagSize
 
 	// DirectUDPMaxPayload is the maximum application UDP payload carried in one
@@ -27,20 +28,23 @@ const (
 	udpSessionIDSize   = 8
 	udpCounterSize     = 8
 	udpFrameHeaderSize = udpSessionIDSize + udpCounterSize
-	udpGCMKeySize      = 16
+	udpGCMKeySize      = 32
 	udpGCMNonceSalt    = 4
 	udpGCMNonceSize    = udpGCMNonceSalt + udpCounterSize
 	udpGCMTagSize      = 16
 
-	udpNonceSize    = 16
-	udpPubKeySize   = 32
-	udpMsgHello     = 0x01
-	udpMsgHelloAck  = 0x02
-	udpHelloSize    = 4 + 1 + 2 + udpNonceSize + udpPubKeySize
-	udpHelloAckSize = 4 + 1 + 2 + udpNonceSize + udpSessionIDSize + udpPubKeySize
+	udpNonceSize       = 16
+	udpPubKeySize      = 32
+	udpMLKEMEKSize     = mlkem.EncapsulationKeySize1024
+	udpMLKEMCTSize     = mlkem.CiphertextSize1024
+	udpMLKEMSharedSize = mlkem.SharedKeySize
+	udpMsgHello        = 0x01
+	udpMsgHelloAck     = 0x02
+	udpHelloSize       = 4 + 1 + 2 + udpNonceSize + udpPubKeySize + udpMLKEMEKSize
+	udpHelloAckSize    = 4 + 1 + 2 + udpNonceSize + udpSessionIDSize + udpPubKeySize + udpMLKEMCTSize
 
-	udpC2SKeyLabel = "portal-direct-udp-v1:c2s\x00"
-	udpS2CKeyLabel = "portal-direct-udp-v1:s2c\x00"
+	udpC2SKeyLabel = "portal-direct-udp-v1:pq-c2s\x00"
+	udpS2CKeyLabel = "portal-direct-udp-v1:pq-s2c\x00"
 )
 
 var (
@@ -56,20 +60,24 @@ func (id udpSessionID) isZero() bool {
 }
 
 // udpHello is sent once per session over authenticated IVNP Datagram2 (protocol 19).
-// Wire layout (55 bytes): Magic(4) | Type=0x01(1) | ClientRawPort(2 BE) | ClientNonce(16) | ClientPub(32).
+// Wire layout (1623 bytes):
+// Magic(4) | Type=0x01(1) | ClientRawPort(2 BE) | ClientNonce(16) | ClientX25519Pub(32) | ClientMLKEM1024EK(1568).
 type udpHello struct {
 	ClientRawPort uint16
 	ClientNonce   [udpNonceSize]byte
 	ClientPub     [udpPubKeySize]byte
+	ClientMLKEMEK [udpMLKEMEKSize]byte
 }
 
 // udpHelloAck is sent once per session over authenticated IVNP Datagram2 (protocol 19).
-// Wire layout (63 bytes): Magic(4) | Type=0x02(1) | ServerRawPort(2 BE) | ClientNonce(16) | SessionID(8) | ServerPub(32).
+// Wire layout (1631 bytes):
+// Magic(4) | Type=0x02(1) | ServerRawPort(2 BE) | ClientNonce(16) | SessionID(8) | ServerX25519Pub(32) | ServerMLKEM1024CT(1568).
 type udpHelloAck struct {
 	ServerRawPort uint16
 	ClientNonce   [udpNonceSize]byte
 	SessionID     udpSessionID
 	ServerPub     [udpPubKeySize]byte
+	ServerMLKEMCT [udpMLKEMCTSize]byte
 }
 
 func encodeUDPHello(h udpHello) [udpHelloSize]byte {
@@ -79,6 +87,7 @@ func encodeUDPHello(h udpHello) [udpHelloSize]byte {
 	binary.BigEndian.PutUint16(out[5:7], h.ClientRawPort)
 	copy(out[7:23], h.ClientNonce[:])
 	copy(out[23:55], h.ClientPub[:])
+	copy(out[55:udpHelloSize], h.ClientMLKEMEK[:])
 	return out
 }
 
@@ -97,6 +106,7 @@ func decodeUDPHello(b []byte) (udpHello, bool) {
 	out.ClientRawPort = port
 	copy(out.ClientNonce[:], b[7:23])
 	copy(out.ClientPub[:], b[23:55])
+	copy(out.ClientMLKEMEK[:], b[55:udpHelloSize])
 	return out, true
 }
 
@@ -108,6 +118,7 @@ func encodeUDPHelloAck(a udpHelloAck) [udpHelloAckSize]byte {
 	copy(out[7:23], a.ClientNonce[:])
 	copy(out[23:31], a.SessionID[:])
 	copy(out[31:63], a.ServerPub[:])
+	copy(out[63:udpHelloAckSize], a.ServerMLKEMCT[:])
 	return out
 }
 
@@ -127,6 +138,7 @@ func decodeUDPHelloAck(b []byte) (udpHelloAck, bool) {
 	copy(out.ClientNonce[:], b[7:23])
 	copy(out.SessionID[:], b[23:31])
 	copy(out.ServerPub[:], b[31:63])
+	copy(out.ServerMLKEMCT[:], b[63:udpHelloAckSize])
 	if out.SessionID.isZero() {
 		return udpHelloAck{}, false
 	}
@@ -138,6 +150,8 @@ type udpSessionParams struct {
 	ClientNonce   [udpNonceSize]byte
 	ClientPub     [udpPubKeySize]byte
 	ServerPub     [udpPubKeySize]byte
+	ClientMLKEMEK [udpMLKEMEKSize]byte
+	ServerMLKEMCT [udpMLKEMCTSize]byte
 	ClientRawPort uint16
 	ServerRawPort uint16
 	ClientDest    string
@@ -163,12 +177,16 @@ func newUDPCipher(key, salt []byte) (*udpCipher, error) {
 	return c, nil
 }
 
-// deriveUDPSessionCiphers performs an ephemeral X25519 key agreement and derives
-// independent directional AES-128-GCM keys and 4-byte nonce salts bound to the
-// complete handshake transcript and both authenticated .b32.i2p identities.
-func deriveUDPSessionCiphers(localPriv *ecdh.PrivateKey, remotePubBytes [udpPubKeySize]byte, params udpSessionParams) (c2s, s2c *udpCipher, err error) {
+// deriveUDPSessionCiphers performs a hybrid ephemeral X25519 + FIPS 203
+// ML-KEM-1024 key agreement and derives independent directional AES-256-GCM
+// keys and 4-byte nonce salts bound to the complete handshake transcript and
+// both authenticated .b32.i2p identities.
+func deriveUDPSessionCiphers(localPriv *ecdh.PrivateKey, remotePubBytes [udpPubKeySize]byte, mlkemShared []byte, params udpSessionParams) (c2s, s2c *udpCipher, err error) {
 	if localPriv == nil {
 		return nil, nil, errors.New("direct: ephemeral X25519 private key is required")
+	}
+	if len(mlkemShared) != udpMLKEMSharedSize {
+		return nil, nil, errors.New("direct: ML-KEM-1024 shared secret is required")
 	}
 	remotePub, err := ecdh.X25519().NewPublicKey(remotePubBytes[:])
 	if err != nil {
@@ -181,13 +199,16 @@ func deriveUDPSessionCiphers(localPriv *ecdh.PrivateKey, remotePubBytes [udpPubK
 	defer clear(shared)
 
 	derive := func(label string) (*udpCipher, error) {
-		h := sha256.New()
+		h := sha512.New()
 		_, _ = h.Write([]byte(label))
 		_, _ = h.Write(shared)
+		_, _ = h.Write(mlkemShared)
 		_, _ = h.Write(params.SessionID[:])
 		_, _ = h.Write(params.ClientNonce[:])
 		_, _ = h.Write(params.ClientPub[:])
 		_, _ = h.Write(params.ServerPub[:])
+		_, _ = h.Write(params.ClientMLKEMEK[:])
+		_, _ = h.Write(params.ServerMLKEMCT[:])
 		var ports [4]byte
 		binary.BigEndian.PutUint16(ports[0:2], params.ClientRawPort)
 		binary.BigEndian.PutUint16(ports[2:4], params.ServerRawPort)

@@ -4,8 +4,14 @@ package ivnpnet
 
 import (
 	"context"
+	"crypto/ecdsa"
+	"crypto/ed25519"
+	"crypto/elliptic"
 	"errors"
 	"io"
+	"os"
+	"path/filepath"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -409,5 +415,92 @@ func TestNodeDatagram3RoundTripAndDatagram2Coexistence(t *testing.T) {
 	}
 	if err := <-echoErr; err != nil {
 		t.Fatalf("datagram3 echo server error: %v", err)
+	}
+}
+
+func TestIdentityGeneratesP384AndPreservesLegacyEd25519(t *testing.T) {
+	t.Parallel()
+
+	// 1. New persisted identities generate ECDSA P-384 (SigType 2) and survive reload.
+	p384Dir := t.TempDir()
+	ident, err := loadOrCreateIdentity(p384Dir)
+	if err != nil {
+		t.Fatalf("loadOrCreateIdentity(new): %v", err)
+	}
+	pub, err := ident.SigningPublicKey()
+	if err != nil {
+		ident.ReleaseSensitive()
+		t.Fatalf("SigningPublicKey(): %v", err)
+	}
+	ecPub, ok := pub.(*ecdsa.PublicKey)
+	if !ok || ecPub.Curve != elliptic.P384() {
+		ident.ReleaseSensitive()
+		t.Fatalf("new identity signing key = %T (%v), want *ecdsa.PublicKey(P-384)", pub, pub)
+	}
+	wantB32 := ident.B32()
+	ident.ReleaseSensitive()
+
+	reloaded, err := loadOrCreateIdentity(p384Dir)
+	if err != nil {
+		t.Fatalf("loadOrCreateIdentity(reload): %v", err)
+	}
+	defer reloaded.ReleaseSensitive()
+	if reloaded.B32() != wantB32 {
+		t.Fatalf("reloaded B32 = %q, want %q", reloaded.B32(), wantB32)
+	}
+
+	// 2. Destination options advertise ML-KEM-1024 ahead of ML-KEM-768 and X25519.
+	cfg, err := (Config{
+		Role:           RoleRelay,
+		DisableAutoNAT: true,
+		DisableReseed:  true,
+	}).Normalize()
+	if err != nil {
+		t.Fatalf("Normalize(): %v", err)
+	}
+	_, destOpts, err := buildRouterAndDestination(cfg, reloaded)
+	if err != nil {
+		t.Fatalf("buildRouterAndDestination(): %v", err)
+	}
+	destCfg := ivnp.DefaultDestinationConfig(destOpts...)
+	wantCrypto := []ivnp.CryptoKeyType{ivnp.CryptoMLKEM1024X25519, ivnp.CryptoMLKEM768X25519, ivnp.CryptoX25519}
+	if !slices.Equal(destCfg.Policy.CryptoTypes, wantCrypto) {
+		t.Fatalf("Policy.CryptoTypes = %v, want %v", destCfg.Policy.CryptoTypes, wantCrypto)
+	}
+
+	// 3. Legacy persisted Ed25519 destination.key continues loading without changing .b32.i2p.
+	legacyDir := t.TempDir()
+	legacyIdent, err := ivnp.GenerateIdentity()
+	if err != nil {
+		t.Fatalf("GenerateIdentity(): %v", err)
+	}
+	legacyB32 := legacyIdent.B32()
+	raw, err := ivnp.ExportIdentity(legacyIdent)
+	legacyIdent.ReleaseSensitive()
+	if err != nil {
+		t.Fatalf("ExportIdentity(): %v", err)
+	}
+	ivnpDir := filepath.Join(legacyDir, ivnpStateSubdir)
+	if err := os.MkdirAll(ivnpDir, 0o700); err != nil {
+		t.Fatalf("MkdirAll: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ivnpDir, destinationKeyFile), raw, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+
+	loadedLegacy, err := loadOrCreateIdentity(legacyDir)
+	if err != nil {
+		t.Fatalf("loadOrCreateIdentity(legacy): %v", err)
+	}
+	defer loadedLegacy.ReleaseSensitive()
+	if loadedLegacy.B32() != legacyB32 {
+		t.Fatalf("legacy B32 = %q, want %q", loadedLegacy.B32(), legacyB32)
+	}
+	legacyPub, err := loadedLegacy.SigningPublicKey()
+	if err != nil {
+		t.Fatalf("legacy SigningPublicKey(): %v", err)
+	}
+	if _, ok := legacyPub.(ed25519.PublicKey); !ok {
+		t.Fatalf("legacy signing key = %T, want ed25519.PublicKey", legacyPub)
 	}
 }

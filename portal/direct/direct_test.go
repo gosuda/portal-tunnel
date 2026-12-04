@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdh"
+	"crypto/mlkem"
 	"crypto/rand"
 	"errors"
 	"io"
@@ -434,16 +435,21 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	retryDK, err := mlkem.GenerateKey1024()
+	if err != nil {
+		t.Fatal(err)
+	}
 	var retryHello udpHello
 	retryHello.ClientRawPort = forgedFast.LocalPort()
 	if _, err := rand.Read(retryHello.ClientNonce[:]); err != nil {
 		t.Fatal(err)
 	}
 	copy(retryHello.ClientPub[:], retryPriv.PublicKey().Bytes())
+	copy(retryHello.ClientMLKEMEK[:], retryDK.EncapsulationKey().Bytes())
 	helloWire := encodeUDPHello(retryHello)
 
 	var firstAck udpHelloAck
-	ackBuf := make([]byte, 512)
+	ackBuf := make([]byte, 4096)
 	for attempt := range 2 {
 		if _, err := retryCtrl.WriteTo(helloWire[:], serverFastAddr); err != nil {
 			t.Fatalf("HELLO attempt %d write: %v", attempt, err)

@@ -19,7 +19,7 @@ require (
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1
 	github.com/go-acme/lego/v4 v4.35.2
 	github.com/go-jose/go-jose/v4 v4.1.9
-	github.com/gosuda/keyless_tls v0.0.6
+	github.com/gosuda/keyless_tls v0.0.7-0.20261204224132-f4222d2418fc
 	github.com/gosuda/x402-facilitator v0.0.6-0.20261114131219-7c523e6478da
 	github.com/hashicorp/yamux v0.1.2
 	github.com/hetznercloud/hcloud-go/v2 v2.53.0
@@ -40,7 +40,7 @@ require (
 	golang.org/x/sys v0.50.0
 	golang.org/x/time v0.16.0
 	google.golang.org/api v0.316.0
-	gosuda.org/ivnp v0.13.0
+	gosuda.org/ivnp v0.14.0
 )
 
 require (

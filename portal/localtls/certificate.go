@@ -100,7 +100,7 @@ func (c *automaticSource) readBundle() (certificateBundle, error) {
 	if err != nil {
 		return bundle, fmt.Errorf("%w: %w", errAutomaticBundleInvalid, err)
 	}
-	if signer, ok := key.(*ecdsa.PrivateKey); !ok || signer.Curve != elliptic.P256() {
+	if signer, ok := key.(*ecdsa.PrivateKey); !ok || (signer.Curve != elliptic.P384() && signer.Curve != elliptic.P256()) {
 		return bundle, errAutomaticBundleInvalid
 	}
 	return bundle, nil
@@ -214,7 +214,7 @@ func (c *automaticSource) acquire(ctx context.Context) (*pinnedChain, error) {
 	defer lock.Close()
 	bundle, err := c.readBundle()
 	if errors.Is(err, os.ErrNotExist) {
-		key, genErr := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		key, genErr := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 		if genErr != nil {
 			return nil, genErr
 		}
@@ -242,6 +242,22 @@ func (c *automaticSource) acquire(ctx context.Context) (*pinnedChain, error) {
 	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
 	if err != nil {
 		return nil, err
+	}
+	// Rotate legacy P-256 tenant keys to P-384 upon renewal. The new key is only
+	// persisted alongside the verified certificate so a failed issuance never
+	// corrupts or downgrades the live pin on disk.
+	activeKeyPEM := bundle.KeyPEM
+	if existingEC, ok := key.(*ecdsa.PrivateKey); ok && existingEC.Curve == elliptic.P256() && bundle.CertificatePEM != "" {
+		upgradedKey, genErr := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		if genErr != nil {
+			return nil, genErr
+		}
+		der, marshalErr := x509.MarshalPKCS8PrivateKey(upgradedKey)
+		if marshalErr != nil {
+			return nil, marshalErr
+		}
+		key = upgradedKey
+		activeKeyPEM = string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
 	}
 	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{DNSNames: []string{c.hostname}}, key)
 	if err != nil {
@@ -295,7 +311,7 @@ func (c *automaticSource) acquire(ctx context.Context) (*pinnedChain, error) {
 		return nil, errAutomaticCertificateMissing
 	}
 	chain := []byte(envelope.Data.CertificatePEM)
-	pair, err := tls.X509KeyPair(chain, []byte(bundle.KeyPEM))
+	pair, err := tls.X509KeyPair(chain, []byte(activeKeyPEM))
 	if err != nil {
 		return nil, err
 	}
@@ -316,10 +332,11 @@ func (c *automaticSource) acquire(ctx context.Context) (*pinnedChain, error) {
 	if _, err := leaf.Verify(x509.VerifyOptions{DNSName: c.hostname, Roots: tlsConfig.RootCAs, Intermediates: intermediates}); err != nil {
 		return nil, fmt.Errorf("verify issued tenant certificate: %w", err)
 	}
-	pin, err := newLocalPin(chain, []byte(bundle.KeyPEM), c.hostname)
+	pin, err := newLocalPin(chain, []byte(activeKeyPEM), c.hostname)
 	if err != nil {
 		return nil, err
 	}
+	bundle.KeyPEM = activeKeyPEM
 	bundle.CertificatePEM = string(chain)
 	if err := c.saveBundle(bundle); err != nil {
 		return nil, err

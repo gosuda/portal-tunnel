@@ -263,7 +263,8 @@ when another gateway or the direct path is available.
 The reverse capability and admin bearer token cannot replace the lease token.
 
 Request: `TenantCertificateRequest` contains `csr_pem`, a signed PEM certificate
-request with an ECDSA P-256 public key. The request body is limited to 16 KiB.
+request with an ECDSA P-384 (default), transitional ECDSA P-256, or RSA
+(>= 3072-bit) public key. The request body is limited to 16 KiB.
 The CSR must contain exactly the active lease's canonical DNS SAN. Wildcards,
 friendly aliases, sibling services, IP/email/URI identities, and extra
 extensions are rejected. A common name, if present, must match that same SAN.
