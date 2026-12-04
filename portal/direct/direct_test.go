@@ -3,12 +3,16 @@
 package direct
 
 import (
+	"bytes"
 	"context"
+	"crypto/ecdh"
+	"crypto/rand"
 	"errors"
 	"io"
 	"net"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -262,20 +266,22 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 		t.Fatalf("ResolvePacketPort(bare) = (%q, %v), want (%q, nil)", port, err, types.DirectConnectPacketPort)
 	}
 
-	// Start a local UDP echo upstream that prefixes each reply with the client's source port
-	// so we can verify per-client session isolation across IVNP Datagram2.
+	// Start a local UDP echo upstream that counts every received datagram so we
+	// can verify both multi-client isolation and silent drop of forged Raw packets.
+	var upstreamCount atomic.Int64
 	upstreamConn, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen upstream UDP: %v", err)
 	}
 	defer upstreamConn.Close()
 	go func() {
-		buf := make([]byte, 4096)
+		buf := make([]byte, 16384)
 		for {
 			n, from, rerr := upstreamConn.ReadFrom(buf)
 			if rerr != nil {
 				return
 			}
+			upstreamCount.Add(1)
 			reply := append([]byte("udp-echo:"), buf[:n]...)
 			_, _ = upstreamConn.WriteTo(reply, from)
 		}
@@ -358,26 +364,106 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 		fwdErr <- dialer.ServeUDPForward(fwdCtx, localFwdConn, target)
 	}()
 
-	// Exercise two independent local UDP clients concurrently through the same forwarder.
-	for _, msg := range []string{"client-alpha-datagram", "client-beta-datagram"} {
+	// Inject forged / unauthenticated IVNP Raw (protocol 18) packets directly at
+	// server port 4020 and verify they are silently dropped before reaching upstream.
+	forgedRaw, err := dialer.Node().ListenRawPacket(ctx, ":0")
+	if err != nil {
+		t.Fatalf("dialer.Node().ListenRawPacket(): %v", err)
+	}
+	defer forgedRaw.Close()
+	serverRawAddr, err := ivnpnet.ParsePacketAddr(serverLn.Destination(), types.DirectConnectPacketPort)
+	if err != nil {
+		t.Fatalf("ParsePacketAddr(server): %v", err)
+	}
+	for _, badFrame := range [][]byte{
+		[]byte("short"),
+		bytes.Repeat([]byte{0xde}, DirectUDPFrameOverhead+16),
+		bytes.Repeat([]byte{0x00}, DirectUDPFrameOverhead+16),
+	} {
+		if _, err := forgedRaw.WriteTo(badFrame, serverRawAddr); err != nil {
+			t.Fatalf("send forged raw packet: %v", err)
+		}
+	}
+
+	// Exercise two independent local UDP clients sending multiple datagrams
+	// (including a larger 8 KiB datagram) over the 1-RTT Datagram2 -> Raw AES-128-GCM path.
+	expectedUpstream := int64(0)
+	largePayload := bytes.Repeat([]byte("L"), 8192)
+	for _, payloads := range [][][]byte{
+		{[]byte("client-alpha-first"), []byte("client-alpha-second"), largePayload},
+		{[]byte("client-beta-first"), []byte("client-beta-second")},
+	} {
 		clientConn, err := (&net.Dialer{}).DialContext(ctx, "udp4", localFwdConn.LocalAddr().String())
 		if err != nil {
-			t.Fatalf("dial local UDP forwarder (%s): %v", msg, err)
+			t.Fatalf("dial local UDP forwarder: %v", err)
 		}
-		if _, err := clientConn.Write([]byte(msg)); err != nil {
-			_ = clientConn.Close()
-			t.Fatalf("write UDP (%s): %v", msg, err)
+		buf := make([]byte, 16384)
+		for _, payload := range payloads {
+			if _, err := clientConn.Write(payload); err != nil {
+				_ = clientConn.Close()
+				t.Fatalf("write UDP (len=%d): %v", len(payload), err)
+			}
+			_ = clientConn.SetReadDeadline(time.Now().Add(10 * time.Second))
+			n, err := clientConn.Read(buf)
+			if err != nil {
+				_ = clientConn.Close()
+				t.Fatalf("read UDP echo (len=%d): %v", len(payload), err)
+			}
+			want := append([]byte("udp-echo:"), payload...)
+			if !bytes.Equal(buf[:n], want) {
+				_ = clientConn.Close()
+				t.Fatalf("UDP echo len=%d mismatch, want len=%d", n, len(want))
+			}
+			expectedUpstream++
 		}
-		_ = clientConn.SetReadDeadline(time.Now().Add(10 * time.Second))
-		buf := make([]byte, 2048)
-		n, err := clientConn.Read(buf)
 		_ = clientConn.Close()
-		if err != nil {
-			t.Fatalf("read UDP echo (%s): %v", msg, err)
+	}
+
+	if got := upstreamCount.Load(); got != expectedUpstream {
+		t.Fatalf("upstream received %d packets, want %d (forged Raw packets must be dropped)", got, expectedUpstream)
+	}
+
+	// Verify HELLO retry idempotency: resending the exact same HELLO over Datagram2
+	// must return the identical SessionID and ServerPub without leaking sessions.
+	retryCtrl, err := dialer.Node().ListenPacket(ctx, ":0")
+	if err != nil {
+		t.Fatalf("dialer.Node().ListenPacket(retry): %v", err)
+	}
+	defer retryCtrl.Close()
+	retryPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retryHello udpHello
+	retryHello.ClientRawPort = forgedRaw.LocalPort()
+	if _, err := rand.Read(retryHello.ClientNonce[:]); err != nil {
+		t.Fatal(err)
+	}
+	copy(retryHello.ClientPub[:], retryPriv.PublicKey().Bytes())
+	helloWire := encodeUDPHello(retryHello)
+
+	var firstAck udpHelloAck
+	ackBuf := make([]byte, 512)
+	for attempt := range 2 {
+		if _, err := retryCtrl.WriteTo(helloWire[:], serverRawAddr); err != nil {
+			t.Fatalf("HELLO attempt %d write: %v", attempt, err)
 		}
-		want := "udp-echo:" + msg
-		if string(buf[:n]) != want {
-			t.Fatalf("UDP echo = %q, want %q", string(buf[:n]), want)
+		_ = retryCtrl.SetReadDeadline(time.Now().Add(5 * time.Second))
+		rn, from, err := retryCtrl.ReadFrom(ackBuf)
+		if err != nil {
+			t.Fatalf("HELLO_ACK attempt %d read: %v", attempt, err)
+		}
+		if src, perr := ivnpnet.PacketSourceDestination(from); perr != nil || src != serverLn.Destination() {
+			t.Fatalf("HELLO_ACK source = (%q, %v), want %q", src, perr, serverLn.Destination())
+		}
+		ack, ok := decodeUDPHelloAck(ackBuf[:rn])
+		if !ok || ack.ClientNonce != retryHello.ClientNonce {
+			t.Fatalf("invalid HELLO_ACK attempt %d: %+v", attempt, ack)
+		}
+		if attempt == 0 {
+			firstAck = ack
+		} else if ack != firstAck {
+			t.Fatalf("idempotent HELLO retry returned different ack: got %+v, want %+v", ack, firstAck)
 		}
 	}
 

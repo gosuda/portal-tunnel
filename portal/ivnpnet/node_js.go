@@ -5,7 +5,20 @@ package ivnpnet
 import (
 	"context"
 	"net"
+	"time"
 )
+
+// RawPacketConn is unavailable on js/wasm.
+type RawPacketConn struct{}
+
+func (*RawPacketConn) ReadPacket([]byte) (int, error)        { return 0, ErrUnsupportedPlatform }
+func (*RawPacketConn) WriteTo([]byte, net.Addr) (int, error) { return 0, ErrUnsupportedPlatform }
+func (*RawPacketConn) LocalPort() uint16                     { return 0 }
+func (*RawPacketConn) MaxPayloadSize() int                   { return 0 }
+func (*RawPacketConn) SetDeadline(time.Time) error           { return ErrUnsupportedPlatform }
+func (*RawPacketConn) SetReadDeadline(time.Time) error       { return ErrUnsupportedPlatform }
+func (*RawPacketConn) SetWriteDeadline(time.Time) error      { return ErrUnsupportedPlatform }
+func (*RawPacketConn) Close() error                          { return nil }
 
 // Node is unavailable on js/wasm; browser SDKs continue using HTTPS/WebSocket ReverseMux.
 type Node struct{}
@@ -29,6 +42,12 @@ func (*Node) ListenPacket(context.Context, string) (net.PacketConn, error) {
 	return nil, ErrUnsupportedPlatform
 }
 func (*Node) ListenPacketNetwork(context.Context, string, string) (net.PacketConn, error) {
+	return nil, ErrUnsupportedPlatform
+}
+func (*Node) ListenRawPacket(context.Context, string) (*RawPacketConn, error) {
+	return nil, ErrUnsupportedPlatform
+}
+func (*Node) ListenRawPacketNetwork(context.Context, string, string) (*RawPacketConn, error) {
 	return nil, ErrUnsupportedPlatform
 }
 func (*Node) Stats() Stats                { return Stats{} }

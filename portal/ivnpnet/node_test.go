@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"strconv"
 	"testing"
 	"time"
 
@@ -293,5 +294,120 @@ func TestNodeDatagram2RoundTripAndAuthenticatedSource(t *testing.T) {
 	}
 	if err := <-echoErr; err != nil {
 		t.Fatalf("echo server error: %v", err)
+	}
+}
+
+func TestNodeRawPacketRoundTripAndDatagram2Coexistence(t *testing.T) {
+	if MaxRawDatagramSize != ivnp.MaxSendDatagramSize {
+		t.Fatalf("MaxRawDatagramSize = %d, want %d", MaxRawDatagramSize, ivnp.MaxSendDatagramSize)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	cfgA := Config{
+		Role:              RoleRelay,
+		Listen:            "127.0.0.1:0",
+		Advertise:         "127.0.0.1:0",
+		Participation:     ParticipationContributor,
+		AllowPrivatePeers: true,
+		DisableReseed:     true,
+	}
+	cfgB := cfgA
+
+	nodeA, err := New(ctx, cfgA)
+	if err != nil {
+		t.Fatalf("New(A): %v", err)
+	}
+	defer nodeA.Close()
+
+	nodeB, err := New(ctx, cfgB)
+	if err != nil {
+		t.Fatalf("New(B): %v", err)
+	}
+	defer nodeB.Close()
+
+	riA, err := nodeA.ExportLocalRouterInfo(NetworkNameIVNP)
+	if err != nil {
+		t.Fatalf("ExportLocalRouterInfo(A): %v", err)
+	}
+	riB, err := nodeB.ExportLocalRouterInfo(NetworkNameIVNP)
+	if err != nil {
+		t.Fatalf("ExportLocalRouterInfo(B): %v", err)
+	}
+	if _, err := nodeA.ImportRouterInfo(ctx, NetworkNameIVNP, riB); err != nil {
+		t.Fatalf("A.ImportRouterInfo(B): %v", err)
+	}
+	if _, err := nodeB.ImportRouterInfo(ctx, NetworkNameIVNP, riA); err != nil {
+		t.Fatalf("B.ImportRouterInfo(A): %v", err)
+	}
+	if err := nodeA.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady(A): %v", err)
+	}
+	if err := nodeB.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady(B): %v", err)
+	}
+
+	// Bind BOTH Datagram2 (proto 19) and Raw (proto 18) on the exact same virtual port 4020.
+	dgA, err := nodeA.ListenPacket(ctx, "4020")
+	if err != nil {
+		t.Fatalf("nodeA.ListenPacket(4020): %v", err)
+	}
+	defer dgA.Close()
+
+	rawA, err := nodeA.ListenRawPacket(ctx, "4020")
+	if err != nil {
+		t.Fatalf("nodeA.ListenRawPacket(4020): %v", err)
+	}
+	defer rawA.Close()
+	if rawA.LocalPort() != 4020 || rawA.MaxPayloadSize() != MaxRawDatagramSize {
+		t.Fatalf("rawA = (port=%d, max=%d), want (4020, %d)", rawA.LocalPort(), rawA.MaxPayloadSize(), MaxRawDatagramSize)
+	}
+
+	rawB, err := nodeB.ListenRawPacket(ctx, ":0")
+	if err != nil {
+		t.Fatalf("nodeB.ListenRawPacket(:0): %v", err)
+	}
+	defer rawB.Close()
+	if rawB.LocalPort() == 0 {
+		t.Fatal("expected non-zero ephemeral rawB port")
+	}
+
+	addrA, err := ParsePacketAddr(nodeA.Destination(), "4020")
+	if err != nil {
+		t.Fatalf("ParsePacketAddr(A): %v", err)
+	}
+	addrB, err := ParsePacketAddr(nodeB.Destination(), strconv.Itoa(int(rawB.LocalPort())))
+	if err != nil {
+		t.Fatalf("ParsePacketAddr(B): %v", err)
+	}
+
+	echoErr := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		n, rerr := rawA.ReadPacket(buf)
+		if rerr != nil {
+			echoErr <- rerr
+			return
+		}
+		_, rerr = rawA.WriteTo(buf[:n], addrB)
+		echoErr <- rerr
+	}()
+
+	payload := []byte("ivnp-raw-proto18-zero-overhead-ping")
+	if _, err := rawB.WriteTo(payload, addrA); err != nil {
+		t.Fatalf("rawB.WriteTo(): %v", err)
+	}
+
+	reply := make([]byte, 4096)
+	_ = rawB.SetReadDeadline(time.Now().Add(10 * time.Second))
+	rn, err := rawB.ReadPacket(reply)
+	if err != nil {
+		t.Fatalf("rawB.ReadPacket(): %v", err)
+	}
+	if string(reply[:rn]) != string(payload) {
+		t.Fatalf("raw reply = %q, want %q", string(reply[:rn]), string(payload))
+	}
+	if err := <-echoErr; err != nil {
+		t.Fatalf("raw echo server error: %v", err)
 	}
 }

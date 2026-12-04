@@ -44,8 +44,8 @@ type connectFlags struct {
 
 func registerConnectFlags(fs *flag.FlagSet, flags *connectFlags, env *cli.Env) {
 	fs.StringVar(&flags.listenAddr, "listen", "127.0.0.1:0", "Local listen address to forward to the remote Direct Connect service (TCP by default, or UDP with --udp)")
-	fs.BoolVar(&flags.udp, "udp", false, "Forward UDP datagrams over IVNP Datagram2 on --listen instead of TCP")
-	fs.StringVar(&flags.udpListenAddr, "udp-listen", "", "Optional local UDP listen address to forward over IVNP Datagram2 in parallel with TCP --listen (cannot be combined with --udp)")
+	fs.BoolVar(&flags.udp, "udp", false, "Forward UDP datagrams over IVNP Direct Connect UDP on --listen instead of TCP")
+	fs.StringVar(&flags.udpListenAddr, "udp-listen", "", "Optional local UDP listen address to forward over IVNP Direct Connect UDP in parallel with TCP --listen (cannot be combined with --udp)")
 	fs.StringVar(&flags.relayCSV, "relays", "", "Additional Portal relay API URLs (comma-separated) for resolving Portal addresses/names")
 	fs.BoolVar(&flags.defaultRelays, "default-relays", true, "Include default Portal bootstrap relays when resolving 0x... / name:0x... targets")
 	fs.StringVar(&flags.expectedAddress, "expected-address", "", "Pin expected Portal 0x... service identity address and verify it against the DirectStatement signature")

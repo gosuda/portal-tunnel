@@ -51,16 +51,17 @@ type ListenerConfig struct {
 // Listener accepts end-to-end encrypted, peer-authenticated IVNP Direct Connect streams
 // and implements net.Listener.
 type Listener struct {
-	node         *ivnpnet.Node
-	ln           net.Listener
-	packetConns  map[string]net.PacketConn
-	authority    identity.Authority
-	streamPort   string
-	packetPort   string
-	relayedOnly  bool
-	statementTTL time.Duration
-	closeOnce    sync.Once
-	closeErr     error
+	node           *ivnpnet.Node
+	ln             net.Listener
+	packetConns    map[string]net.PacketConn
+	rawPacketConns map[string]*ivnpnet.RawPacketConn
+	authority      identity.Authority
+	streamPort     string
+	packetPort     string
+	relayedOnly    bool
+	statementTTL   time.Duration
+	closeOnce      sync.Once
+	closeErr       error
 }
 
 // Listen starts an embedded IVNP node and listens for Direct Connect streams on StreamPort.
@@ -111,32 +112,51 @@ func Listen(ctx context.Context, cfg ListenerConfig) (*Listener, error) {
 		_ = node.Close()
 		return nil, fmt.Errorf("direct: listen stream %s: %w", streamPort, err)
 	}
-	var packetConns map[string]net.PacketConn
+	var (
+		packetConns    map[string]net.PacketConn
+		rawPacketConns map[string]*ivnpnet.RawPacketConn
+	)
 	if packetPort != "" {
 		nets := node.Networks()
 		packetConns = make(map[string]net.PacketConn, len(nets))
+		rawPacketConns = make(map[string]*ivnpnet.RawPacketConn, len(nets))
+		closePacketListeners := func() {
+			for _, opened := range packetConns {
+				_ = opened.Close()
+			}
+			for _, opened := range rawPacketConns {
+				_ = opened.Close()
+			}
+		}
 		for _, netName := range nets {
 			pc, pktErr := node.ListenPacketNetwork(ctx, netName, packetPort)
 			if pktErr != nil {
-				for _, opened := range packetConns {
-					_ = opened.Close()
-				}
+				closePacketListeners()
 				_ = ln.Close()
 				_ = node.Close()
 				return nil, fmt.Errorf("direct: listen datagram2 %s on %s: %w", packetPort, netName, pktErr)
 			}
 			packetConns[netName] = pc
+			rc, rawErr := node.ListenRawPacketNetwork(ctx, netName, packetPort)
+			if rawErr != nil {
+				closePacketListeners()
+				_ = ln.Close()
+				_ = node.Close()
+				return nil, fmt.Errorf("direct: listen raw packet %s on %s: %w", packetPort, netName, rawErr)
+			}
+			rawPacketConns[netName] = rc
 		}
 	}
 	return &Listener{
-		node:         node,
-		ln:           ln,
-		packetConns:  packetConns,
-		authority:    authority,
-		streamPort:   streamPort,
-		packetPort:   packetPort,
-		relayedOnly:  cfg.RelayedOnly,
-		statementTTL: statementTTL,
+		node:           node,
+		ln:             ln,
+		packetConns:    packetConns,
+		rawPacketConns: rawPacketConns,
+		authority:      authority,
+		streamPort:     streamPort,
+		packetPort:     packetPort,
+		relayedOnly:    cfg.RelayedOnly,
+		statementTTL:   statementTTL,
 	}, nil
 }
 
@@ -260,6 +280,11 @@ func (l *Listener) Close() error {
 		}
 		for _, pc := range l.packetConns {
 			if err := pc.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				errs = append(errs, err)
+			}
+		}
+		for _, rc := range l.rawPacketConns {
+			if err := rc.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 				errs = append(errs, err)
 			}
 		}

@@ -223,6 +223,126 @@ func (n *Node) ListenPacketNetwork(ctx context.Context, network, port string) (n
 	return n.dest.ListenPacketContext(ctx, netName+"-datagram2", addr)
 }
 
+// RawPacketConn wraps an IVNP Raw (protocol 18) datagram socket with zero
+// per-packet IVNP signature overhead (up to MaxRawDatagramSize bytes).
+// Callers must provide their own session authentication and anti-replay layer.
+type RawPacketConn struct {
+	conn *ivnp.UnauthPacketConn
+}
+
+// ReadPacket reads one Raw datagram payload into p.
+func (c *RawPacketConn) ReadPacket(p []byte) (int, error) {
+	if c == nil || c.conn == nil {
+		return 0, net.ErrClosed
+	}
+	n, _, err := c.conn.ReadPacket(p)
+	return n, err
+}
+
+// WriteTo sends one Raw datagram payload to addr (created via ParsePacketAddr).
+func (c *RawPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+	if c == nil || c.conn == nil {
+		return 0, net.ErrClosed
+	}
+	var target ivnp.Addr
+	switch v := addr.(type) {
+	case ivnp.Addr:
+		target = v
+	case *ivnp.Addr:
+		if v != nil {
+			target = *v
+		}
+	default:
+		return 0, ErrMissingPeerIdentity
+	}
+	if target.Hash == (ivnp.Hash{}) || target.Port == 0 {
+		return 0, ErrMissingPeerIdentity
+	}
+	return c.conn.WriteTo(p, target)
+}
+
+// LocalPort returns the local virtual IVNP port bound by this Raw socket.
+func (c *RawPacketConn) LocalPort() uint16 {
+	if c == nil || c.conn == nil {
+		return 0
+	}
+	return c.conn.LocalAddr().Port
+}
+
+// MaxPayloadSize returns the maximum payload size accepted by WriteTo.
+func (c *RawPacketConn) MaxPayloadSize() int {
+	if c == nil || c.conn == nil {
+		return 0
+	}
+	return c.conn.MaxPayloadSize()
+}
+
+// SetDeadline sets both read and write deadlines on the underlying Raw socket.
+func (c *RawPacketConn) SetDeadline(t time.Time) error {
+	if c == nil || c.conn == nil {
+		return net.ErrClosed
+	}
+	return c.conn.SetDeadline(t)
+}
+
+// SetReadDeadline sets the read deadline on the underlying Raw socket.
+func (c *RawPacketConn) SetReadDeadline(t time.Time) error {
+	if c == nil || c.conn == nil {
+		return net.ErrClosed
+	}
+	return c.conn.SetReadDeadline(t)
+}
+
+// SetWriteDeadline sets the write deadline on the underlying Raw socket.
+func (c *RawPacketConn) SetWriteDeadline(t time.Time) error {
+	if c == nil || c.conn == nil {
+		return net.ErrClosed
+	}
+	return c.conn.SetWriteDeadline(t)
+}
+
+// Close closes the underlying Raw packet socket.
+func (c *RawPacketConn) Close() error {
+	if c == nil || c.conn == nil {
+		return nil
+	}
+	return c.conn.Close()
+}
+
+// ListenRawPacket opens an IVNP Raw (protocol 18) packet socket on the node's
+// primary overlay network, matching ListenPacket's network selection.
+func (n *Node) ListenRawPacket(ctx context.Context, port string) (*RawPacketConn, error) {
+	if n == nil || n.dest == nil {
+		return nil, net.ErrClosed
+	}
+	netName := n.primaryPacketNetwork()
+	if netName == "" {
+		return nil, errors.New("ivnpnet: no IVNP network available for raw packet listener")
+	}
+	return n.ListenRawPacketNetwork(ctx, netName, port)
+}
+
+// ListenRawPacketNetwork opens an IVNP Raw (protocol 18) packet socket on a
+// specific configured IVNP network handle (e.g. "ivnp_net", "lan", "mesh_200").
+func (n *Node) ListenRawPacketNetwork(ctx context.Context, network, port string) (*RawPacketConn, error) {
+	if n == nil || n.dest == nil {
+		return nil, net.ErrClosed
+	}
+	netName := strings.TrimSpace(network)
+	if netName == "" {
+		return nil, errors.New("ivnpnet: network name is required for raw packet listener")
+	}
+	addr := strings.TrimSpace(port)
+	if !strings.HasPrefix(addr, ":") {
+		addr = ":" + addr
+	}
+	conn, err := n.dest.ListenUnauthPacketContext(ctx, netName+"-raw", addr)
+	if err != nil {
+		return nil, err
+	}
+	return &RawPacketConn{conn: conn}, nil
+}
+
 func (n *Node) primaryPacketNetwork() string {
 	if n == nil || len(n.networks) == 0 {
 		return ""
