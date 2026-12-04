@@ -353,5 +353,5 @@ gopkg.in/yaml.v2 v2.4.0 h1:D8xgwECY7CYvx+Y2n4sBz93Jn9JRvxdiyyo8CTfuKaY=
 gopkg.in/yaml.v2 v2.4.0/go.mod h1:RDklbk79AGWmwhnvt/jBztapEOGDOx6ZbXqjP6csGnQ=
 gopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
 gopkg.in/yaml.v3 v3.0.0-20200615113413-eeeca48fe776/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
-gosuda.org/ivnp v0.11.0 h1:ZH/F/VKMC2NT1PA6HfyhS7JBbl2ecD38a39h7ZEkUxw=
-gosuda.org/ivnp v0.11.0/go.mod h1:GOmLmnbId++bBZYZ2hZPZZHqN42YPj6JidEup9kH6UA=
+gosuda.org/ivnp v0.12.0 h1:GPrH4easFa/wS5UoI6Cxdvo1Lqn9jUY3SuxDHdb7kxY=
+gosuda.org/ivnp v0.12.0/go.mod h1:GOmLmnbId++bBZYZ2hZPZZHqN42YPj6JidEup9kH6UA=

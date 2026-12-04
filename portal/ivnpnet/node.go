@@ -539,8 +539,8 @@ func buildIVNPNetwork(cfg Config, bindAddr, advAddr netip.AddrPort) ivnp.Network
 			}),
 		)
 	} else {
-		// Mandatory SSRF defense on public internet overlays: IVNPNetwork() uses
-		// NetworkProfileDedicated, which otherwise defaults to PeerAddressPolicyAny.
+		// Explicit SSRF defense on public internet overlays (defense-in-depth alongside
+		// IVNP v0.12.0's default PeerAddressPolicyPublicOnly on IVNPNetwork()).
 		opts = append(opts, ivnp.WithPeerAddressPolicy(ivnp.PeerAddressPolicyPublicOnly))
 	}
 	if cfg.DisableReseed {
