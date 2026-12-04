@@ -233,7 +233,10 @@ func newTunnelConfig(req AgentTunnelRequest) (TunnelConfig, error) {
 		InspectBodies:       req.InspectBodies,
 		RelayURLs:           req.RelayURLs,
 		Discovery:           req.Discovery,
-		Overlay:             req.Overlay,
+		Overlay:             req.Overlay || req.OverlayRequire,
+		OverlayRequire:      req.OverlayRequire,
+		Direct:              req.Direct || req.DirectRelayedOnly,
+		DirectRelayedOnly:   req.DirectRelayedOnly,
 		Replica:             req.Replica,
 		MaxActiveRelays:     req.MaxActiveRelays,
 		AuthConfig:          req.AuthConfig,
@@ -553,6 +556,9 @@ func (cfg TunnelConfig) renderTunnelStatus(runtime *tunnel.Runtime, done chan st
 		InspectBodies:           cfg.InspectBodies,
 		Discovery:               cfg.DiscoveryEnabled(),
 		Overlay:                 cfg.Overlay,
+		OverlayRequire:          cfg.OverlayRequire,
+		Direct:                  cfg.Direct,
+		DirectRelayedOnly:       cfg.DirectRelayedOnly,
 		Replica:                 cfg.Replica,
 		MaxActiveRelays:         cfg.RelayLimit(),
 		Metadata:                cfg.Copy(),
@@ -582,7 +588,13 @@ func attachTunnelLiveStatus(status *AgentTunnelStatus, provider string, runtime 
 	}
 	if runtime != nil {
 		status.InspectorURL = runtime.InspectorURL
-		status.Relays = agentRelayStatuses(runtime.Exposure.Relays())
+		if runtime.Exposure != nil {
+			status.Relays = agentRelayStatuses(runtime.Exposure.Relays())
+		}
+		if runtime.Direct != nil {
+			status.DirectDestination = runtime.Direct.Destination()
+			status.DirectStatement = runtime.DirectStatement
+		}
 	}
 }
 

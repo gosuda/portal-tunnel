@@ -7,28 +7,35 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/rs/zerolog/log"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gateway"
+	"github.com/gosuda/portal-tunnel/v2/portal/direct"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
+	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
 	"github.com/gosuda/portal-tunnel/v2/sdk"
 	"github.com/gosuda/portal-tunnel/v2/sdk/appauth"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
-// Runtime owns the assembled Portal tunnel and its low-level exposure.
+// Runtime owns the assembled Portal tunnel, its low-level exposure, and any
+// parallel Direct Connect IVNP listener.
 type Runtime struct {
-	Identity     types.Identity
-	Exposure     *sdk.Exposure
-	InspectorURL string
-	gateway      *gateway.HTTPGateway
-	handler      http.Handler
-	target       string
-	udpTarget    string
-	authProvider atomic.Pointer[authProviderCheck]
+	Identity        types.Identity
+	Exposure        *sdk.Exposure
+	Direct          *direct.Listener
+	DirectStatement string
+	InspectorURL    string
+	gateway         *gateway.HTTPGateway
+	handler         http.Handler
+	target          string
+	udpTarget       string
+	authProvider    atomic.Pointer[authProviderCheck]
 }
 
 type authProviderCheck struct{ err error }
@@ -78,7 +85,9 @@ func buildExposureOptions(resolved Config) []sdk.Option {
 	if resolved.TCPEnabled {
 		opts = append(opts, sdk.WithTCP())
 	}
-	if resolved.Overlay {
+	if resolved.OverlayRequire {
+		opts = append(opts, sdk.WithOverlayRequire())
+	} else if resolved.Overlay {
 		opts = append(opts, sdk.WithOverlay())
 	}
 	if resolved.DiscoveryEnabled() {
@@ -132,11 +141,23 @@ func Start(ctx context.Context, config Config) (*Runtime, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve identity: %w", err)
 	}
-	exposure, err := sdk.Expose(ctx, listenerIdentity, config.RelayURLs, buildExposureOptions(config)...)
-	if err != nil {
-		return nil, fmt.Errorf("failed to start relays: %w", err)
+	var exposure *sdk.Exposure
+	if config.DiscoveryEnabled() || len(config.RelayURLs) > 0 || !config.Direct {
+		exposure, err = sdk.Expose(ctx, listenerIdentity, config.RelayURLs, buildExposureOptions(config)...)
+		if err != nil {
+			return nil, fmt.Errorf("failed to start relays: %w", err)
+		}
 	}
 	runtime := &Runtime{Identity: listenerIdentity, Exposure: exposure, target: config.TargetAddr}
+	if config.Direct {
+		directLn, statementToken, directErr := startDirectListener(ctx, config, listenerIdentity)
+		if directErr != nil {
+			_ = runtime.Close()
+			return nil, fmt.Errorf("failed to start direct connect listener: %w", directErr)
+		}
+		runtime.Direct = directLn
+		runtime.DirectStatement = statementToken
+	}
 	if config.UDPEnabled {
 		runtime.udpTarget = cmp.Or(config.UDPAddr, config.TargetAddr)
 	}
@@ -160,7 +181,45 @@ func Start(ctx context.Context, config Config) (*Runtime, error) {
 	}
 	return runtime, nil
 }
+
+func startDirectListener(ctx context.Context, config Config, listenerIdentity types.Identity) (*direct.Listener, string, error) {
+	part, err := ivnpnet.NormalizeParticipation(config.DirectParticipation)
+	if err != nil {
+		return nil, "", err
+	}
+	lanEnabled := config.DirectLANEnabled()
+	ln, err := direct.Listen(ctx, direct.ListenerConfig{
+		Identity:       listenerIdentity,
+		StateDir:       config.DirectStateDir,
+		Listen:         config.DirectListen,
+		Participation:  part,
+		LAN:            &lanEnabled,
+		RelayedOnly:    config.DirectRelayedOnly,
+		MeshConfigPath: config.DirectMeshConfig,
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	statementToken, err := ln.StatementToken()
+	if err != nil {
+		_ = ln.Close()
+		return nil, "", err
+	}
+	log.Info().
+		Str("event", "direct_ready").
+		Str("address", listenerIdentity.Address).
+		Str("direct_destination", ln.Destination()).
+		Str("direct_stream_port", ln.StreamPort()).
+		Bool("relayed_only", config.DirectRelayedOnly).
+		Str("direct_statement", statementToken).
+		Msg("direct connect listener ready")
+	return ln, statementToken, nil
+}
+
 func (runtime *Runtime) publicHosts() []appauth.PublicHost {
+	if runtime.Exposure == nil {
+		return nil
+	}
 	var hosts []appauth.PublicHost
 	for _, relay := range runtime.Exposure.Relays() {
 		if relay.PublicURL != relay.AliasURL {
@@ -180,7 +239,14 @@ func (runtime *Runtime) AuthProviderCheck() (checked bool, err error) {
 	return false, nil
 }
 
-func (runtime *Runtime) Run(ctx context.Context) error {
+func (runtime *Runtime) runDirect(ctx context.Context) error {
+	if runtime.handler != nil {
+		return direct.ServeHTTP(ctx, runtime.Direct, runtime.handler)
+	}
+	return direct.ProxyTCP(ctx, runtime.Direct, runtime.target)
+}
+
+func (runtime *Runtime) runExposure(ctx context.Context) error {
 	if runtime.handler != nil {
 		return sdk.RunHTTP(ctx, runtime.Exposure, runtime.handler, "")
 	}
@@ -190,8 +256,57 @@ func (runtime *Runtime) Run(ctx context.Context) error {
 	})
 }
 
-// Close stops the exposure and releases the gateway's payment runtime, such
-// as RPC connections and claim logs.
+func (runtime *Runtime) Run(ctx context.Context) error {
+	switch {
+	case runtime.Direct == nil && runtime.Exposure != nil:
+		return runtime.runExposure(ctx)
+	case runtime.Direct != nil && runtime.Exposure == nil:
+		return runtime.runDirect(ctx)
+	case runtime.Direct == nil && runtime.Exposure == nil:
+		return nil
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		wg          sync.WaitGroup
+		exposureErr error
+		directErr   error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		exposureErr = runtime.runExposure(runCtx)
+		cancel()
+	}()
+	go func() {
+		defer wg.Done()
+		directErr = runtime.runDirect(runCtx)
+		if directErr != nil && ctx.Err() == nil {
+			log.Warn().Err(directErr).Msg("direct connect listener stopped")
+		}
+	}()
+	wg.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return errors.Join(exposureErr, directErr)
+}
+
+// Close stops the exposure, drains/closes any Direct Connect listener, and
+// releases the gateway's payment runtime, such as RPC connections and claim logs.
 func (runtime *Runtime) Close() error {
-	return errors.Join(runtime.Exposure.Close(), runtime.gateway.Close())
+	var errs []error
+	if runtime.Direct != nil {
+		drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = runtime.Direct.Drain(drainCtx)
+		cancel()
+		errs = append(errs, runtime.Direct.Close())
+	}
+	if runtime.Exposure != nil {
+		errs = append(errs, runtime.Exposure.Close())
+	}
+	if runtime.gateway != nil {
+		errs = append(errs, runtime.gateway.Close())
+	}
+	return errors.Join(errs...)
 }

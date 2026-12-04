@@ -48,17 +48,19 @@ func main() {
 	zerolog.SetGlobalLevel(zerolog.InfoLevel)
 	log.Logger = log.Output(zerolog.NewConsoleWriter())
 	if err := cli.RunCommands(os.Args[1:], os.Stdout, os.Stderr, printRootUsage, map[string]cli.CommandFunc{
-		"expose": runExposeCommand,
-		"agent":  runAgentCommand,
-		"auth":   runAuthCommand,
-		"list":   runListCommand,
-		"update": runUpdateCommand,
+		"expose":  runExposeCommand,
+		"connect": runConnectCommand,
+		"agent":   runAgentCommand,
+		"auth":    runAuthCommand,
+		"list":    runListCommand,
+		"update":  runUpdateCommand,
 		"version": func(args []string) error {
 			fmt.Fprintln(os.Stdout, types.ReleaseVersion)
 			return nil
 		},
 		"help": cli.MakeHelpCommand(printRootUsage, []cli.HelpTopic{
 			{Name: "expose", Usage: printExposeUsage},
+			{Name: "connect", Usage: printConnectUsage},
 			{Name: "agent", Usage: printAgentUsage},
 			{Name: "auth", Usage: printAuthUsage},
 			{Name: "list", Usage: printListUsage},
@@ -77,6 +79,7 @@ type exposeFlags struct {
 	httpRoutes     []string
 	x402Options    []string
 	discovery      bool
+	directLAN      bool
 	banMITM        bool
 	cache          bool
 	cacheTTL       time.Duration
@@ -89,6 +92,14 @@ func registerIdentityAuthFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *expo
 	fs.StringVar(&flags.relayCSV, "relays", "", "Additional Portal relay server API URLs (comma-separated; scheme omitted defaults to https)")
 	fs.BoolVar(&flags.discovery, "discovery", true, "Include bootstrap relays and discover additional relays")
 	env.Bool(fs, &cfg.Overlay, "overlay", false, "Prefer IVNP overlay transport when available", "OVERLAY_ENABLED")
+	env.Bool(fs, &cfg.OverlayRequire, "overlay-require", false, "Require IVNP overlay transport (fail closed; never fall back to direct reverse transport)", "OVERLAY_REQUIRE")
+	env.Bool(fs, &cfg.Direct, "direct", false, "Enable parallel IVNP Direct Connect listener alongside the tunnel (does not alter the HTTPS relay path)", "DIRECT_ENABLED")
+	env.Bool(fs, &cfg.DirectRelayedOnly, "direct-relayed-only", false, "Restrict Direct Connect to relayed IVNP paths (disables 0-hop and LAN shortcuts)", "DIRECT_RELAYED_ONLY")
+	env.Bool(fs, &flags.directLAN, "direct-lan", true, "Allow 0-hop local LAN direct discovery for Direct Connect (ignored with --direct-relayed-only)", "DIRECT_LAN")
+	env.String(fs, &cfg.DirectListen, "direct-listen", "", "Optional bind address (host:port) for Direct Connect IVNP transport", "DIRECT_LISTEN")
+	env.String(fs, &cfg.DirectStateDir, "direct-state-dir", "", "Persistent state directory for Direct Connect IVNP identity and NetDB", "DIRECT_STATE_DIR")
+	env.String(fs, &cfg.DirectParticipation, "direct-participation", "", "Direct Connect IVNP transit participation: off (default), light, warm, or contributor", "DIRECT_PARTICIPATION")
+	env.String(fs, &cfg.DirectMeshConfig, "direct-mesh-config", "", "Optional dedicated IVNP mesh JSON file for Direct Connect", "DIRECT_MESH_CONFIG")
 	env.Bool(fs, &flags.banMITM, "ban-mitm", false, "Ban relay when the MITM self-probe detects TLS termination", "BAN_MITM")
 	env.String(fs, &cfg.IdentityPath, "identity-path", "identity.json", "identity json file path", "IDENTITY_PATH")
 	env.String(fs, &cfg.IdentityJSON, "identity-json", "", "identity json payload kept in memory; takes precedence over --identity-path", "IDENTITY_JSON")
@@ -220,7 +231,7 @@ func runExposeCommand(args []string) error {
 	defer runtime.Close()
 	runCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	if !flags.discovery {
+	if !flags.discovery && runtime.Exposure != nil {
 		// Without discovery the relay set never changes, so a failed relay stays
 		// failed. Exit once every relay has failed so a supervisor sees it.
 		go func() { cancel(waitRelaysFailed(runCtx, runtime.Exposure)) }()
@@ -298,6 +309,7 @@ func tunnelConfigFromExposeFlags(fs *flag.FlagSet, cfg tunnel.Config, flags expo
 	cfg.RelayURLs = utils.SplitCSV(flags.relayCSV)
 	cfg.Tags = utils.SplitCSV(flags.tags)
 	cfg.Discovery = &flags.discovery
+	cfg.DirectLAN = &flags.directLAN
 	cfg.BanMITM = &flags.banMITM
 	if flags.cache {
 		cfg.Cache = &tunnel.CacheConfig{TTL: flags.cacheTTL}
@@ -507,6 +519,7 @@ func printRootUsage(w io.Writer) {
 		[]string{
 			"portal expose [flags] <target>",
 			"portal expose [flags] --http-route \"PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT]\" [...]",
+			"portal connect [flags] <direct-statement | b32.i2p[:port]>",
 			"portal agent run [flags]",
 			"portal auth issue [flags] <host>",
 			"portal agent dashboard [flags]",
@@ -559,6 +572,8 @@ func printExposeUsage(w io.Writer) {
 			"portal expose --http-route /api=3001 --http-route /=5173",
 			"portal expose localhost:25565 --tcp",
 			"portal expose 3000 --overlay",
+			"portal expose 3000 --direct",
+			"portal connect portal-direct-v1.... --listen 127.0.0.1:8080",
 		},
 	)
 	fs := cli.NewFlagSet("expose", nil)
@@ -568,7 +583,7 @@ func printExposeUsage(w io.Writer) {
 	fs.VisitAll(func(f *flag.Flag) {
 		group := advanced
 		switch f.Name {
-		case "name", "relays", "discovery", "overlay", "http-route", "serve", "tcp", "udp",
+		case "name", "relays", "discovery", "overlay", "overlay-require", "direct", "direct-relayed-only", "http-route", "serve", "tcp", "udp",
 			"auth", "auth-allow", "auth-email-list", "x402-pay-to", "ban-mitm", "identity-path":
 			group = common
 		}
