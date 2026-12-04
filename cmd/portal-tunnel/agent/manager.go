@@ -506,10 +506,12 @@ func (t *managedTunnel) updateSettings() error {
 	if runtime == nil {
 		return nil
 	}
-	return errors.Join(
-		runtime.Exposure.UpdateMetadata(cfg.LeaseMetadata),
-		runtime.Exposure.SetMaxActiveRelays(cfg.RelayLimit()),
-	)
+	var errs []error
+	errs = append(errs, runtime.UpdateMetadata(cfg.LeaseMetadata))
+	if runtime.Exposure != nil {
+		errs = append(errs, runtime.Exposure.SetMaxActiveRelays(cfg.RelayLimit()))
+	}
+	return errors.Join(errs...)
 }
 
 func (t *managedTunnel) Snapshot() AgentTunnelStatus {
@@ -593,7 +595,7 @@ func attachTunnelLiveStatus(status *AgentTunnelStatus, provider string, runtime 
 		}
 		if runtime.Direct != nil {
 			status.DirectDestination = runtime.Direct.Destination()
-			status.DirectStatement = runtime.DirectStatement
+			status.DirectStatement = runtime.CurrentDirectStatement()
 		}
 	}
 }

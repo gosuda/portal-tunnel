@@ -36,6 +36,9 @@ type Runtime struct {
 	target          string
 	udpTarget       string
 	authProvider    atomic.Pointer[authProviderCheck]
+
+	metadataMu sync.RWMutex
+	metadata   types.LeaseMetadata
 }
 
 type authProviderCheck struct{ err error }
@@ -141,22 +144,34 @@ func Start(ctx context.Context, config Config) (*Runtime, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve identity: %w", err)
 	}
+	var (
+		directLn       *direct.Listener
+		statementToken string
+	)
+	if config.Direct {
+		directLn, statementToken, err = startDirectListener(ctx, config, listenerIdentity)
+		if err != nil {
+			return nil, fmt.Errorf("failed to start direct connect listener: %w", err)
+		}
+		config.DirectStatement = statementToken
+	}
 	var exposure *sdk.Exposure
 	if config.DiscoveryEnabled() || len(config.RelayURLs) > 0 || !config.Direct {
 		exposure, err = sdk.Expose(ctx, listenerIdentity, config.RelayURLs, buildExposureOptions(config)...)
 		if err != nil {
+			if directLn != nil {
+				_ = directLn.Close()
+			}
 			return nil, fmt.Errorf("failed to start relays: %w", err)
 		}
 	}
-	runtime := &Runtime{Identity: listenerIdentity, Exposure: exposure, target: config.TargetAddr}
-	if config.Direct {
-		directLn, statementToken, directErr := startDirectListener(ctx, config, listenerIdentity)
-		if directErr != nil {
-			_ = runtime.Close()
-			return nil, fmt.Errorf("failed to start direct connect listener: %w", directErr)
-		}
-		runtime.Direct = directLn
-		runtime.DirectStatement = statementToken
+	runtime := &Runtime{
+		Identity:        listenerIdentity,
+		Exposure:        exposure,
+		Direct:          directLn,
+		DirectStatement: statementToken,
+		target:          config.TargetAddr,
+		metadata:        config.Copy(),
 	}
 	if config.UDPEnabled {
 		runtime.udpTarget = cmp.Or(config.UDPAddr, config.TargetAddr)
@@ -256,6 +271,69 @@ func (runtime *Runtime) runExposure(ctx context.Context) error {
 	})
 }
 
+// CurrentDirectStatement returns the latest signed DirectStatement token.
+func (runtime *Runtime) CurrentDirectStatement() string {
+	if runtime == nil {
+		return ""
+	}
+	runtime.metadataMu.RLock()
+	defer runtime.metadataMu.RUnlock()
+	if runtime.metadata.DirectStatement != "" {
+		return runtime.metadata.DirectStatement
+	}
+	return runtime.DirectStatement
+}
+
+// UpdateMetadata updates lease metadata on the running exposure while preserving
+// any active Direct Connect statement published by this runtime.
+func (runtime *Runtime) UpdateMetadata(meta types.LeaseMetadata) error {
+	if runtime == nil {
+		return nil
+	}
+	runtime.metadataMu.Lock()
+	next := meta.Copy()
+	if runtime.Direct != nil && strings.TrimSpace(next.DirectStatement) == "" {
+		next.DirectStatement = runtime.metadata.DirectStatement
+	}
+	runtime.metadata = next
+	runtime.metadataMu.Unlock()
+	if runtime.Exposure == nil {
+		return nil
+	}
+	return runtime.Exposure.UpdateMetadata(next)
+}
+
+func (runtime *Runtime) runDirectStatementRefresh(ctx context.Context) {
+	if runtime == nil || runtime.Direct == nil || runtime.Exposure == nil {
+		return
+	}
+	interval := direct.DefaultStatementTTL / 2
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			token, err := runtime.Direct.StatementToken()
+			if err != nil {
+				log.Warn().Err(err).Msg("failed to refresh direct connect statement")
+				continue
+			}
+			runtime.metadataMu.Lock()
+			runtime.metadata.DirectStatement = token
+			next := runtime.metadata.Copy()
+			runtime.metadataMu.Unlock()
+			if err := runtime.Exposure.UpdateMetadata(next); err != nil {
+				log.Warn().Err(err).Msg("failed to publish refreshed direct connect statement")
+			}
+		}
+	}
+}
+
 func (runtime *Runtime) Run(ctx context.Context) error {
 	switch {
 	case runtime.Direct == nil && runtime.Exposure != nil:
@@ -272,7 +350,11 @@ func (runtime *Runtime) Run(ctx context.Context) error {
 		exposureErr error
 		directErr   error
 	)
-	wg.Add(2)
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		runtime.runDirectStatementRefresh(runCtx)
+	}()
 	go func() {
 		defer wg.Done()
 		exposureErr = runtime.runExposure(runCtx)

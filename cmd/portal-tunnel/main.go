@@ -519,7 +519,7 @@ func printRootUsage(w io.Writer) {
 		[]string{
 			"portal expose [flags] <target>",
 			"portal expose [flags] --http-route \"PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT]\" [...]",
-			"portal connect [flags] <direct-statement | b32.i2p[:port]>",
+			"portal connect [flags] <portal-url | name:0xaddr | 0xaddr | direct-statement | b32.i2p[:port]>",
 			"portal agent run [flags]",
 			"portal auth issue [flags] <host>",
 			"portal agent dashboard [flags]",
@@ -573,7 +573,7 @@ func printExposeUsage(w io.Writer) {
 			"portal expose localhost:25565 --tcp",
 			"portal expose 3000 --overlay",
 			"portal expose 3000 --direct",
-			"portal connect portal-direct-v1.... --listen 127.0.0.1:8080",
+			"portal connect https://my-app.gosunuts.xyz --listen 127.0.0.1:8080",
 		},
 	)
 	fs := cli.NewFlagSet("expose", nil)

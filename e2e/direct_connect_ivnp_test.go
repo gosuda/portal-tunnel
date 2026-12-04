@@ -7,13 +7,17 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/gosuda/portal-tunnel/v2/portal"
 	"github.com/gosuda/portal-tunnel/v2/portal/direct"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
 	"github.com/gosuda/portal-tunnel/v2/sdk"
+	"github.com/gosuda/portal-tunnel/v2/types"
 )
 
 func TestDirectConnectParallelWithUntouchedHTTPSPath(t *testing.T) {
@@ -147,6 +151,189 @@ func TestDirectConnectParallelWithUntouchedHTTPSPath(t *testing.T) {
 
 	fwdCancel()
 	directCancel()
+	if err := <-fwdErr; err != nil {
+		t.Fatalf("ServeTCPForward(): %v", err)
+	}
+	if err := <-directProxyErr; err != nil {
+		t.Fatalf("ProxyTCP(): %v", err)
+	}
+}
+
+func TestDirectConnectViaPortalAddressMetadataAndIVNPNet(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	// 1. Boot a real Portal relay serving /api/services and standard HTTPS/SNI.
+	service, originURL := listenOriginService(t, "127.0.0.1")
+	defer service.Close()
+
+	port := harnessPort(t, "127.0.0.1")
+	sniAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	relayURL := "https://" + sniAddr
+	stateDir := t.TempDir()
+
+	relay, err := portal.NewServer(portal.ServerConfig{
+		PortalURL:     relayURL,
+		StateDir:      stateDir,
+		SNIListenAddr: sniAddr,
+		SNIPort:       port,
+	})
+	if err != nil {
+		t.Fatalf("portal.NewServer(): %v", err)
+	}
+	apiMux := http.NewServeMux()
+	apiMux.HandleFunc(types.PathServices, relay.HandleServices)
+	if err := relay.Start(ctx, relayHandler(relay, apiMux)); err != nil {
+		t.Fatalf("relay.Start(): %v", err)
+	}
+	t.Cleanup(func() { stopRelay(t, relay) })
+
+	// 2. Start parallel IVNP Direct Connect listener and publish its signed
+	// DirectStatement inside the Portal lease metadata (same flow as `portal expose --direct`).
+	serviceID, err := identity.Generate("meta-app")
+	if err != nil {
+		t.Fatalf("identity.Generate(): %v", err)
+	}
+	disableLAN := false
+	directLn, err := direct.Listen(ctx, direct.ListenerConfig{
+		Identity:          serviceID,
+		Listen:            "127.0.0.1:0",
+		Advertise:         "127.0.0.1:0",
+		DisableAutoNAT:    true,
+		Participation:     ivnpnet.ParticipationContributor,
+		LAN:               &disableLAN,
+		AllowPrivatePeers: true,
+		DisableReseed:     true,
+	})
+	if err != nil {
+		t.Fatalf("direct.Listen(): %v", err)
+	}
+	defer directLn.Close()
+
+	statementToken, err := directLn.StatementToken()
+	if err != nil {
+		t.Fatalf("StatementToken(): %v", err)
+	}
+
+	exposure, err := sdk.Expose(ctx, serviceID, []string{relayURL}, sdk.WithMetadata(types.LeaseMetadata{
+		Description:     "direct-enabled service",
+		DirectStatement: statementToken,
+	}))
+	if err != nil {
+		t.Fatalf("sdk.Expose(): %v", err)
+	}
+	defer exposure.Close()
+
+	proxyCtx, proxyCancel := context.WithCancel(ctx)
+	defer proxyCancel()
+	go func() {
+		_ = sdk.Proxy(proxyCtx, exposure, originURL.Host)
+	}()
+	directProxyErr := make(chan error, 1)
+	go func() {
+		directProxyErr <- direct.ProxyTCP(proxyCtx, directLn, originURL.Host)
+	}()
+
+	readyRelays, err := exposure.WaitReady(ctx)
+	if err != nil || len(readyRelays) == 0 || readyRelays[0].PublicURL == "" {
+		t.Fatalf("exposure.WaitReady() = %+v, %v", readyRelays, err)
+	}
+	publicURL := readyRelays[0].PublicURL
+
+	// 3. Client receives ONLY the existing Portal URL (never given .b32.i2p out-of-band),
+	// resolves and verifies DirectStatement from the Portal relay's metadata, and
+	// connects internally over ivnp_net!
+	resolvedFromURL, err := direct.ResolveTarget(ctx, publicURL, direct.ResolveOptions{})
+	if err != nil {
+		t.Fatalf("ResolveTarget(%q): %v", publicURL, err)
+	}
+	if resolvedFromURL.Destination != directLn.Destination() || !strings.EqualFold(resolvedFromURL.ExpectedAddress, serviceID.Address) {
+		t.Fatalf("resolved target from Portal URL = %+v, want dest=%s addr=%s", resolvedFromURL, directLn.Destination(), serviceID.Address)
+	}
+
+	// Also verify resolution by existing Portal identity (`name:0x...`).
+	resolvedFromIdentity, err := direct.ResolveTarget(ctx, "meta-app:"+serviceID.Address, direct.ResolveOptions{
+		Relays: []string{relayURL},
+	})
+	if err != nil {
+		t.Fatalf("ResolveTarget(name:address): %v", err)
+	}
+	if resolvedFromIdentity.Destination != directLn.Destination() {
+		t.Fatalf("resolved target from name:address = %+v, want dest=%s", resolvedFromIdentity, directLn.Destination())
+	}
+
+	// Pair client IVNP node over loopback ivnp_net and verify end-to-end HTTP over Direct Connect.
+	dialer, err := direct.NewDialer(ctx, direct.DialerConfig{
+		Listen:              "127.0.0.1:0",
+		Advertise:           "127.0.0.1:0",
+		DisableAutoNAT:      true,
+		Participation:       ivnpnet.ParticipationContributor,
+		EnableInboundDirect: true,
+		AllowPrivatePeers:   true,
+		DisableReseed:       true,
+	})
+	if err != nil {
+		t.Fatalf("direct.NewDialer(): %v", err)
+	}
+	defer dialer.Close()
+
+	riServer, err := directLn.Node().ExportLocalRouterInfo(ivnpnet.NetworkNameIVNP)
+	if err != nil {
+		t.Fatalf("ExportLocalRouterInfo(server): %v", err)
+	}
+	riClient, err := dialer.Node().ExportLocalRouterInfo(ivnpnet.NetworkNameIVNP)
+	if err != nil {
+		t.Fatalf("ExportLocalRouterInfo(client): %v", err)
+	}
+	if _, err := directLn.Node().ImportRouterInfo(ctx, ivnpnet.NetworkNameIVNP, riClient); err != nil {
+		t.Fatalf("server ImportRouterInfo(client): %v", err)
+	}
+	if _, err := dialer.Node().ImportRouterInfo(ctx, ivnpnet.NetworkNameIVNP, riServer); err != nil {
+		t.Fatalf("client ImportRouterInfo(server): %v", err)
+	}
+	if err := directLn.WaitReady(ctx); err != nil {
+		t.Fatalf("directLn.WaitReady(): %v", err)
+	}
+	if err := dialer.WaitReady(ctx); err != nil {
+		t.Fatalf("dialer.WaitReady(): %v", err)
+	}
+
+	localLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen local TCP: %v", err)
+	}
+	fwdCtx, fwdCancel := context.WithCancel(ctx)
+	defer fwdCancel()
+	fwdErr := make(chan error, 1)
+	go func() {
+		fwdErr <- dialer.ServeTCPForward(fwdCtx, localLn, resolvedFromURL)
+	}()
+
+	httpClient := &http.Client{Timeout: 10 * time.Second}
+	resp, err := httpClient.Get("http://" + localLn.Addr().String() + "/marker")
+	if err != nil {
+		t.Fatalf("Direct Connect GET failed: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read Direct Connect body: %v", err)
+	}
+	if resp.StatusCode != http.StatusOK || string(body) != marker {
+		t.Fatalf("Direct Connect response = (%d, %q), want (200, %q)", resp.StatusCode, string(body), marker)
+	}
+
+	// Existing HTTPS relay path continues serving the exact same origin untouched.
+	waitServesMarker(t, "untouched HTTPS relay path", membershipRelay{
+		relayURL: relayURL,
+		sniAddr:  sniAddr,
+		sniPort:  port,
+		certPath: stateDir + "/fullchain.pem",
+		stateDir: stateDir,
+	}, publicURL, 15*time.Second)
+
+	fwdCancel()
+	proxyCancel()
 	if err := <-fwdErr; err != nil {
 		t.Fatalf("ServeTCPForward(): %v", err)
 	}

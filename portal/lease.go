@@ -20,6 +20,7 @@ import (
 
 	"github.com/gosuda/portal-tunnel/v2/portal/acme"
 	"github.com/gosuda/portal-tunnel/v2/portal/cache"
+	"github.com/gosuda/portal-tunnel/v2/portal/direct"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/portal/keyless"
 	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
@@ -1007,6 +1008,29 @@ func clampRegisterStartedAt(requested time.Time, issuedAt time.Time) time.Time {
 	return firstSeenAt
 }
 
+func validateLeaseDirectStatement(leaseIdentity types.Identity, raw string, now time.Time) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	stmt, err := direct.DecodeStatement(trimmed)
+	if err != nil {
+		return fmt.Errorf("invalid direct_statement metadata: %w", err)
+	}
+	verified, err := direct.VerifyStatement(stmt, now)
+	if err != nil {
+		return fmt.Errorf("invalid direct_statement metadata: %w", err)
+	}
+	if !strings.EqualFold(verified.Address, leaseIdentity.Address) {
+		return errors.New("direct_statement signer does not match lease identity address")
+	}
+	leaseName := strings.TrimSpace(leaseIdentity.Name)
+	if leaseName != "" && verified.Name != "" && !strings.EqualFold(verified.Name, leaseName) {
+		return errors.New("direct_statement service name does not match lease identity name")
+	}
+	return nil
+}
+
 func (r *leaseRegistry) buildRegisterRecord(req types.RegisterChallengeRequest, sourceAddr netip.Addr, reportedIP string, served *acme.TLSMaterial) (*leaseRecord, string, error) {
 	leaseIdentity := req.Identity
 	useOverlay := req.Overlay || req.OverlayRequire
@@ -1015,6 +1039,9 @@ func (r *leaseRegistry) buildRegisterRecord(req types.RegisterChallengeRequest, 
 		return nil, "", errReplicaMode
 	}
 	if err := req.Metadata.Validate(); err != nil {
+		return nil, "", err
+	}
+	if err := validateLeaseDirectStatement(leaseIdentity, req.Metadata.DirectStatement, time.Now().UTC()); err != nil {
 		return nil, "", err
 	}
 	ttl, err := requestedLeaseTTL(req.TTL)
@@ -1362,6 +1389,9 @@ func (r *leaseRegistry) verifyRenewClaim(req types.RenewRequest) (identity.Lease
 		return identity.LeaseAccessTokenClaims{}, 0, types.ServiceIdentityKey{}, errUnauthorized
 	}
 	if err := req.Metadata.Validate(); err != nil {
+		return identity.LeaseAccessTokenClaims{}, 0, types.ServiceIdentityKey{}, err
+	}
+	if err := validateLeaseDirectStatement(claims.Identity, req.Metadata.DirectStatement, time.Now().UTC()); err != nil {
 		return identity.LeaseAccessTokenClaims{}, 0, types.ServiceIdentityKey{}, err
 	}
 	ttl, err := requestedLeaseTTL(req.TTL)

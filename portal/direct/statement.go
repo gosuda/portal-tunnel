@@ -58,13 +58,14 @@ type Statement struct {
 
 // Target represents a resolved Direct Connect dial target.
 type Target struct {
-	Destination     string
-	StreamPort      string
-	PacketPort      string
-	RelayedOnly     bool
-	ExpectedAddress string
-	Name            string
-	Statement       *Statement
+	Destination       string
+	StreamPort        string
+	PacketPort        string
+	RelayedOnly       bool
+	ExpectedAddress   string
+	Name              string
+	ResolvedFromRelay string
+	Statement         *Statement
 }
 
 // NormalizeStatement validates and canonicalizes stmt without checking its signature.

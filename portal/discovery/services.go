@@ -215,6 +215,8 @@ func (s *ServiceLookup) lookup(ctx context.Context, self string, local []types.L
 				metadata := lease.Metadata.Copy()
 				metadata.Thumbnail = "" // Remote observations must not trigger browser image requests.
 				response.Services = append(response.Services, types.DiscoveredService{Name: id.Name, Address: id.Address, Metadata: metadata, Locations: []types.ServiceLocation{}})
+			} else if response.Services[index].Metadata.DirectStatement == "" && lease.Metadata.DirectStatement != "" {
+				response.Services[index].Metadata.DirectStatement = lease.Metadata.DirectStatement
 			}
 			locations := response.Services[index].Locations
 			relayIndex := slices.IndexFunc(locations, func(existing types.ServiceLocation) bool { return existing.RelayURL == relay })
