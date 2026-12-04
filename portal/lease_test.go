@@ -2613,3 +2613,35 @@ func TestReplicaSelectionStaysInOneNamespace(t *testing.T) {
 		}
 	}
 }
+
+func TestRegisterOverlayRequireFailsClosedWithoutOverlay(t *testing.T) {
+	registry := newTestRegistry(t, false, false)
+	id := newTestLeaseIdentity(t, "strict-overlay")
+
+	// Best-effort overlay still succeeds with direct fallback when overlay is disabled.
+	record, _, resp, err := registry.Register(types.RegisterChallengeRequest{
+		Identity: id,
+		Overlay:  true,
+	}, netip.MustParseAddr("203.0.113.10"), "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatalf("best-effort overlay register failed: %v", err)
+	}
+	t.Cleanup(record.Close)
+	if resp.ReverseEndpoint.Overlay {
+		t.Fatalf("best-effort fallback ReverseEndpoint.Overlay = true, want false")
+	}
+
+	// Strict overlay requirement must fail closed and leave no dangling lease.
+	strictID := newTestLeaseIdentity(t, "strict-overlay-fail")
+	_, _, _, err = registry.Register(types.RegisterChallengeRequest{
+		Identity:       strictID,
+		Overlay:        true,
+		OverlayRequire: true,
+	}, netip.MustParseAddr("203.0.113.11"), "", types.RelayDescriptor{}, nil, nil)
+	if !errors.Is(err, errOverlayUnavailable) {
+		t.Fatalf("strict overlay register error = %v, want %v", err, errOverlayUnavailable)
+	}
+	if existing := registry.recordByKey(strictID.ServiceKey(), time.Now()); existing != nil {
+		t.Fatalf("failed strict overlay registration left a lease record behind: %+v", existing)
+	}
+}

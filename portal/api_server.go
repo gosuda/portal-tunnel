@@ -62,6 +62,7 @@ func (e *apiError) Error() string { return e.msg }
 
 var (
 	errFeatureUnavailable       = &apiError{types.APIErrorCodeFeatureUnavailable, "feature unavailable", http.StatusServiceUnavailable}
+	errOverlayUnavailable       = &apiError{types.APIErrorCodeFeatureUnavailable, "relay overlay is unavailable", http.StatusServiceUnavailable}
 	errHostnameConflict         = &apiError{types.APIErrorCodeHostnameConflict, "hostname conflict", http.StatusConflict}
 	errUnnamedHTTPNeedsLocalTLS = &apiError{types.APIErrorCodeInvalidRequest, "unnamed HTTP services require Local TLS", http.StatusBadRequest}
 	errLeaseNotFound            = &apiError{types.APIErrorCodeLeaseNotFound, "lease not found", http.StatusNotFound}
@@ -300,6 +301,7 @@ func (s *Server) DomainReport() types.DomainResponse {
 		TenantCertificateIssuance: &issuance,
 		Namespaces:                []string{types.LocalTLSNamespaceV1},
 		Cache:                     s.registry.cache.Limits(),
+		Overlay:                   s.overlay.Capabilities(),
 		ProtocolVersion:           types.SDKVersion,
 		ReleaseVersion:            types.ReleaseVersion,
 		ENS:                       s.acmeManager.ENSStatus(),
@@ -395,7 +397,7 @@ func (s *Server) HandleRegister(w http.ResponseWriter, r *http.Request, begin fu
 }
 
 func (s *Server) issueHandleRegisterDescriptors(challenge *identity.RegisterChallenge) (types.RelayDescriptor, []types.RelayDescriptor) {
-	if !challenge.Request.Overlay {
+	if !challenge.Request.Overlay && !challenge.Request.OverlayRequire {
 		return types.RelayDescriptor{}, nil
 	}
 	self, descriptors, err := s.overlayIssueDescriptors(time.Now().UTC())
@@ -647,9 +649,9 @@ func (s *Server) HandleConnect(w http.ResponseWriter, r *http.Request, sourceAdd
 
 	capability := strings.TrimSpace(r.Header.Get(types.HeaderReverseCapability))
 	if s.overlay != nil && s.overlay.Handles(capability) {
-		client, gateway := s.overlay.HandleConnect(w, r, capability, sourceAddr)
+		client, gateway, serviceKey := s.overlay.HandleConnect(w, r, capability, sourceAddr)
 		if client != nil {
-			s.proxy.bridge(s.ingressCtx, client, gateway, types.ServiceIdentityKey{}, s.registry.bps)
+			s.proxy.bridge(s.ingressCtx, client, gateway, serviceKey, s.registry.bps)
 		}
 		return
 	}

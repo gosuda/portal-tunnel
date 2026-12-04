@@ -1,0 +1,190 @@
+//go:build !js
+
+package ivnpnet
+
+import (
+	"context"
+	"errors"
+	"io"
+	"testing"
+	"time"
+
+	"gosuda.org/ivnp"
+)
+
+func TestBuildRouterEnforcesPublicPeerPolicyAndI2POnDemand(t *testing.T) {
+	t.Parallel()
+
+	ident, err := ivnp.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ident.ReleaseSensitive()
+
+	cfg, err := (Config{
+		Role:           RoleRelay,
+		I2PFallback:    true,
+		DisableAutoNAT: true,
+		DisableReseed:  true,
+	}).Normalize()
+	if err != nil {
+		t.Fatal(err)
+	}
+	rCfg, _, err := buildRouterAndDestination(cfg, ident)
+	if err != nil {
+		t.Fatalf("buildRouterAndDestination: %v", err)
+	}
+	if len(rCfg.Networks) != 2 {
+		t.Fatalf("network count = %d, want 2", len(rCfg.Networks))
+	}
+	ivnpNet := rCfg.Networks[0]
+	if ivnpNet.Name != NetworkNameIVNP || ivnpNet.PeerAddressPolicy != ivnp.PeerAddressPolicyPublicOnly {
+		t.Fatalf("ivnp_net policy = (%q, %q), want (%q, public)", ivnpNet.Name, ivnpNet.PeerAddressPolicy, NetworkNameIVNP)
+	}
+	if ivnpNet.Participation != ivnp.ParticipationContributor {
+		t.Fatalf("ivnp_net participation = %v, want ParticipationContributor", ivnpNet.Participation)
+	}
+	if ivnpNet.TransitLimits.MaxTunnels != DefaultRelayMaxTransitTunnels || ivnpNet.TransitLimits.MaxBandwidthBytesS != DefaultRelayMaxTransitBPS {
+		t.Fatalf("ivnp_net transit limits = %+v, want (%d, %d)", ivnpNet.TransitLimits, DefaultRelayMaxTransitTunnels, DefaultRelayMaxTransitBPS)
+	}
+	i2pNet := rCfg.Networks[1]
+	if i2pNet.Name != NetworkNamePublicI2P || i2pNet.Participation != ivnp.ParticipationOnDemand {
+		t.Fatalf("i2p fallback = (%q, %v), want (%q, ParticipationOnDemand)", i2pNet.Name, i2pNet.Participation, NetworkNamePublicI2P)
+	}
+	if i2pNet.PeerAddressPolicy != ivnp.PeerAddressPolicyPublicOnly {
+		t.Fatalf("i2p policy = %q, want public", i2pNet.PeerAddressPolicy)
+	}
+}
+
+func TestNodePersistsDestinationIdentityAndStreamsOverLoopback(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+
+	cfgA := Config{
+		Role:              RoleRelay,
+		StateDir:          dirA,
+		Listen:            "127.0.0.1:0",
+		Advertise:         "127.0.0.1:0",
+		AllowPrivatePeers: true,
+		DisableAutoNAT:    true,
+		DisableReseed:     true,
+		Mesh: &MeshConfig{
+			NetID: 88,
+		},
+	}
+	nodeA, err := New(ctx, cfgA)
+	if err != nil {
+		t.Fatalf("New(A): %v", err)
+	}
+	destA := nodeA.Destination()
+	if err := nodeA.Close(); err != nil {
+		t.Fatalf("Close(A): %v", err)
+	}
+
+	// Re-opening with the same StateDir must retain the exact .b32.i2p address.
+	nodeA, err = New(ctx, cfgA)
+	if err != nil {
+		t.Fatalf("New(A restart): %v", err)
+	}
+	defer nodeA.Close()
+	if nodeA.Destination() != destA {
+		t.Fatalf("destination changed across restart: got %q, want %q", nodeA.Destination(), destA)
+	}
+
+	cfgB := cfgA
+	cfgB.StateDir = dirB
+	nodeB, err := New(ctx, cfgB)
+	if err != nil {
+		t.Fatalf("New(B): %v", err)
+	}
+	defer nodeB.Close()
+
+	// Exchange signed RouterInfos directly on the dedicated mesh network.
+	meshName := "mesh_88"
+	riA, err := nodeA.ExportLocalRouterInfo(meshName)
+	if err != nil {
+		t.Fatalf("ExportLocalRouterInfo(A): %v", err)
+	}
+	riB, err := nodeB.ExportLocalRouterInfo(meshName)
+	if err != nil {
+		t.Fatalf("ExportLocalRouterInfo(B): %v", err)
+	}
+	if _, err := nodeB.ImportRouterInfo(ctx, meshName, riA); err != nil {
+		t.Fatalf("ImportRouterInfo(B<-A): %v", err)
+	}
+	if _, err := nodeA.ImportRouterInfo(ctx, meshName, riB); err != nil {
+		t.Fatalf("ImportRouterInfo(A<-B): %v", err)
+	}
+
+	if err := nodeA.WaitReadyNetwork(ctx, meshName); err != nil {
+		t.Fatalf("WaitReady(A): %v", err)
+	}
+	if err := nodeB.WaitReadyNetwork(ctx, meshName); err != nil {
+		t.Fatalf("WaitReady(B): %v", err)
+	}
+
+	ln, err := nodeA.ListenStream(ctx, "4017")
+	if err != nil {
+		t.Fatalf("ListenStream(A): %v", err)
+	}
+	defer ln.Close()
+
+	accepted := make(chan string, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		peer, err := PeerDestination(conn)
+		if err == nil {
+			accepted <- peer
+		}
+		_, _ = io.Copy(conn, conn)
+	}()
+
+	conn, err := nodeB.DialStream(ctx, nodeA.Destination(), "4017")
+	if err != nil {
+		t.Fatalf("DialStream(B->A): %v", err)
+	}
+	defer conn.Close()
+
+	if gotNet := StreamNetwork(conn); gotNet != meshName {
+		t.Fatalf("StreamNetwork = %q, want %q", gotNet, meshName)
+	}
+	msg := []byte("portal-ivnp-v011-echo")
+	if _, err := conn.Write(msg); err != nil {
+		t.Fatalf("Write: %v", err)
+	}
+	reply := make([]byte, len(msg))
+	if _, err := io.ReadFull(conn, reply); err != nil {
+		t.Fatalf("ReadFull: %v", err)
+	}
+	if string(reply) != string(msg) {
+		t.Fatalf("echo = %q, want %q", reply, msg)
+	}
+	if gotPeer := <-accepted; gotPeer != nodeB.Destination() {
+		t.Fatalf("accepted peer = %q, want %q", gotPeer, nodeB.Destination())
+	}
+
+	stats := nodeA.Stats()
+	if !stats.Ready || stats.Destination != destA || len(stats.Networks) != 1 {
+		t.Fatalf("unexpected stats: %+v", stats)
+	}
+
+	// Because nodeB holds active 1-hop participating tunnels through nodeA, a short
+	// bounded Drain must enter draining state and return cleanly when its budget expires.
+	drainCtx, drainCancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer drainCancel()
+	if err := nodeA.Drain(drainCtx); err != nil && !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Drain(A): %v", err)
+	}
+	if !nodeA.Stats().Networks[0].Draining {
+		t.Fatal("expected nodeA to enter draining state after Drain")
+	}
+}

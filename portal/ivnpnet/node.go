@@ -1,0 +1,857 @@
+//go:build !js
+
+package ivnpnet
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"gosuda.org/ivnp"
+)
+
+const (
+	ivnpStateSubdir     = "ivnp"
+	destinationKeyFile  = "destination.key"
+	i2pFallbackStagger  = 100 * time.Millisecond
+	desktopTCPKeepalive = 45 * time.Second
+	desktopUDPKeepalive = 22 * time.Second
+	defaultDrainTimeout = 15 * time.Second
+)
+
+// Node owns one embedded IVNP v0.11+ Router and one multi-network Destination
+// sharing a single cryptographic .b32.i2p identity across all active networks.
+type Node struct {
+	cfg      Config
+	router   *ivnp.Router
+	dest     *ivnp.Destination
+	networks []string
+	destB32  string
+	ready    atomic.Bool
+
+	ctx       context.Context
+	cancel    context.CancelFunc
+	wg        sync.WaitGroup
+	closeOnce sync.Once
+	closeErr  error
+}
+
+// New builds and starts an embedded IVNP router and destination according to cfg.
+// Destination convergence runs asynchronously (ReadyAsync) so callers never block
+// startup while tunnels or reseed converge.
+func New(ctx context.Context, cfg Config) (*Node, error) {
+	normalized, err := cfg.Normalize()
+	if err != nil {
+		return nil, err
+	}
+	ident, err := loadOrCreateIdentity(normalized.StateDir)
+	if err != nil {
+		return nil, err
+	}
+	defer ident.ReleaseSensitive()
+
+	routerCfg, destOpts, err := buildRouterAndDestination(normalized, ident)
+	if err != nil {
+		return nil, err
+	}
+	router, err := ivnp.NewRouter(ctx, routerCfg)
+	if err != nil {
+		return nil, fmt.Errorf("ivnpnet: start router: %w", err)
+	}
+	dest, err := router.NewDestination(ctx, ivnp.DefaultDestinationConfig(destOpts...))
+	if err != nil {
+		_ = router.Close()
+		return nil, fmt.Errorf("ivnpnet: create destination: %w", err)
+	}
+	destB32, err := ParseDestination(dest.B32())
+	if err != nil {
+		_ = dest.Close()
+		_ = router.Close()
+		return nil, fmt.Errorf("ivnpnet: invalid local destination %q: %w", dest.B32(), err)
+	}
+
+	nodeCtx, nodeCancel := context.WithCancel(context.Background())
+	node := &Node{
+		cfg:      normalized,
+		router:   router,
+		dest:     dest,
+		networks: router.Networks(),
+		destB32:  destB32,
+		ctx:      nodeCtx,
+		cancel:   nodeCancel,
+	}
+	node.startReadinessTrackers()
+	return node, nil
+}
+
+func (n *Node) startReadinessTrackers() {
+	if n == nil || n.router == nil {
+		return
+	}
+	// Mark ready once any configured network converges.
+	for _, netName := range n.networks {
+		n.wg.Add(1)
+		go func(name string) {
+			defer n.wg.Done()
+			if err := n.router.WaitReadyNetwork(n.ctx, name); err == nil {
+				n.ready.Store(true)
+			}
+		}(netName)
+	}
+}
+
+// Destination returns the node's canonical .b32.i2p address.
+func (n *Node) Destination() string {
+	if n == nil {
+		return ""
+	}
+	return n.destB32
+}
+
+// Networks returns configured IVNP network names in dial priority order.
+func (n *Node) Networks() []string {
+	if n == nil {
+		return nil
+	}
+	return slices.Clone(n.networks)
+}
+
+// Ready reports whether at least one configured IVNP network has converged.
+func (n *Node) Ready() bool {
+	return n != nil && n.ready.Load()
+}
+
+// WaitReady blocks until the default IVNP network converges or ctx expires.
+func (n *Node) WaitReady(ctx context.Context) error {
+	if n == nil || n.router == nil {
+		return net.ErrClosed
+	}
+	if err := n.router.WaitReady(ctx); err != nil {
+		return err
+	}
+	n.ready.Store(true)
+	return nil
+}
+
+// WaitReadyNetwork blocks until the named IVNP network converges or ctx expires.
+func (n *Node) WaitReadyNetwork(ctx context.Context, network string) error {
+	if n == nil || n.router == nil {
+		return net.ErrClosed
+	}
+	if err := n.router.WaitReadyNetwork(ctx, network); err != nil {
+		return err
+	}
+	n.ready.Store(true)
+	return nil
+}
+
+// ListenStream opens a merged multi-network streaming listener on virtual port.
+func (n *Node) ListenStream(ctx context.Context, port string) (net.Listener, error) {
+	if n == nil || n.dest == nil {
+		return nil, net.ErrClosed
+	}
+	addr := strings.TrimSpace(port)
+	if !strings.HasPrefix(addr, ":") {
+		addr = ":" + addr
+	}
+	return n.dest.ListenStream(ctx, addr)
+}
+
+// DialStream dials a peer .b32.i2p destination on virtual port across bound networks
+// using the node's configured DialAdvanceFastFail schedule.
+func (n *Node) DialStream(ctx context.Context, destination, port string) (net.Conn, error) {
+	if n == nil || n.dest == nil {
+		return nil, net.ErrClosed
+	}
+	dest, err := ParseDestination(destination)
+	if err != nil {
+		return nil, err
+	}
+	conn, err := n.dest.DialStream(ctx, net.JoinHostPort(dest, strings.TrimPrefix(strings.TrimSpace(port), ":")))
+	if err != nil {
+		return nil, err
+	}
+	peer, err := PeerDestination(conn)
+	if err != nil || peer != dest {
+		_ = conn.Close()
+		return nil, fmt.Errorf("%w: remote peer mismatch", ErrMissingPeerIdentity)
+	}
+	return conn, nil
+}
+
+// ListenPacket opens an authenticated Datagram2 listener on virtual port.
+func (n *Node) ListenPacket(ctx context.Context, port string) (net.PacketConn, error) {
+	if n == nil || n.dest == nil {
+		return nil, net.ErrClosed
+	}
+	addr := strings.TrimSpace(port)
+	if !strings.HasPrefix(addr, ":") {
+		addr = ":" + addr
+	}
+	return n.dest.ListenPacketContext(ctx, "datagram2", addr)
+}
+
+// ListenAddrs returns the active transport endpoints bound for network.
+func (n *Node) ListenAddrs(network string) ([]ivnp.TransportAddr, error) {
+	if n == nil || n.router == nil {
+		return nil, net.ErrClosed
+	}
+	return n.router.ListenAddrs(network)
+}
+
+// ExportLocalRouterInfo returns the signed RouterInfo wire bytes for network.
+func (n *Node) ExportLocalRouterInfo(network string) ([]byte, error) {
+	if n == nil || n.router == nil {
+		return nil, net.ErrClosed
+	}
+	return n.router.ExportLocalRouterInfo(network)
+}
+
+// ImportRouterInfo admits one signed peer RouterInfo into network's NetDB.
+func (n *Node) ImportRouterInfo(ctx context.Context, network string, wire []byte) (ivnp.Hash, error) {
+	if n == nil || n.router == nil {
+		return ivnp.Hash{}, net.ErrClosed
+	}
+	return n.router.ImportRouterInfo(ctx, network, wire)
+}
+
+// NotifyNetworkChange informs the embedded IVNP router of OS link/topology changes.
+func (n *Node) NotifyNetworkChange(ctx context.Context, event ivnp.NetworkChangeEvent) error {
+	if n == nil || n.router == nil {
+		return net.ErrClosed
+	}
+	return n.router.NotifyNetworkChange(ctx, event)
+}
+
+// UpdateAdvertisedAddrs updates the advertised transport endpoints for network.
+func (n *Node) UpdateAdvertisedAddrs(ctx context.Context, network string, addrs []ivnp.TransportAddr) error {
+	if n == nil || n.router == nil {
+		return net.ErrClosed
+	}
+	return n.router.UpdateAdvertisedAddrs(ctx, network, addrs)
+}
+
+// Stats returns a point-in-time observability snapshot across all configured networks.
+func (n *Node) Stats() Stats {
+	if n == nil || n.router == nil {
+		return Stats{}
+	}
+	out := Stats{
+		Destination:   n.destB32,
+		Ready:         n.ready.Load(),
+		Participation: n.cfg.Participation,
+		Floodfill:     n.cfg.Participation == ParticipationContributor || (n.cfg.Mesh != nil && n.cfg.Role != RoleEphemeralCLI),
+		Networks:      make([]NetworkMetrics, 0, len(n.networks)),
+	}
+	for _, netName := range n.networks {
+		snap, err := n.router.Metrics(netName)
+		if err != nil {
+			continue
+		}
+		out.Networks = append(out.Networks, NetworkMetrics{
+			Network:                netName,
+			Running:                snap.Lifecycle.Running != 0,
+			Draining:               snap.Lifecycle.Draining != 0,
+			Reachable:              snap.Bootstrap.RouterReachable != 0,
+			NetDBRouters:           snap.NetDB.Routers,
+			NetDBFloodfills:        snap.NetDB.Floodfills,
+			Sessions:               snap.Transport.Sessions,
+			NTCP2Sessions:          snap.Transport.NTCP2Sessions,
+			SSU2Sessions:           snap.Transport.SSU2Sessions,
+			VTLSSessions:           snap.Transport.VTLSSessions,
+			VQUICSessions:          snap.Transport.VQUICSessions,
+			SentBytes:              snap.Transport.SentBytes,
+			ReceivedBytes:          snap.Transport.ReceivedBytes,
+			ActiveTunnels:          snap.Tunnel.Active,
+			ParticipatingTunnels:   snap.Tunnel.ParticipatingActive,
+			ParticipatingForwarded: snap.Tunnel.ParticipatingForwarded,
+			RouteMigrations:        snap.Route.Migrations,
+			RouteFailovers:         snap.Route.Failovers,
+			RouteUpgrades:          snap.Route.Upgrades,
+		})
+	}
+	return out
+}
+
+// Drain gracefully drains active transit tunnels before shutdown.
+// It is a fast no-op when transit participation is disabled.
+func (n *Node) Drain(ctx context.Context) error {
+	if n == nil || n.router == nil || !n.cfg.EffectiveTransit() {
+		return nil
+	}
+	if ctx == nil {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(context.Background(), defaultDrainTimeout)
+		defer cancel()
+	}
+	err := n.router.Drain(ctx)
+	if errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
+}
+
+// Close shuts down the destination and router. Call Drain before Close on long-lived nodes.
+func (n *Node) Close() error {
+	if n == nil {
+		return nil
+	}
+	n.closeOnce.Do(func() {
+		n.ready.Store(false)
+		if n.cancel != nil {
+			n.cancel()
+		}
+		var errs []error
+		if n.dest != nil {
+			if err := n.dest.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				errs = append(errs, err)
+			}
+		}
+		if n.router != nil {
+			if err := n.router.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				errs = append(errs, err)
+			}
+		}
+		n.wg.Wait()
+		n.closeErr = errors.Join(errs...)
+	})
+	return n.closeErr
+}
+
+// PeerDestination extracts the cryptographically authenticated peer .b32.i2p address
+// from an IVNP stream connection using only the root ivnp facade (ConnInfo / ivnp.Addr).
+func PeerDestination(conn net.Conn) (string, error) {
+	if conn == nil {
+		return "", ErrMissingPeerIdentity
+	}
+	if info, ok := ivnp.ConnInfo(conn); ok && info.RemoteAddr.Hash != (ivnp.Hash{}) && info.RemoteAddr.Port != 0 {
+		host, _, err := net.SplitHostPort(info.RemoteAddr.String())
+		if err == nil {
+			return ParseDestination(host)
+		}
+	}
+	peer, ok := conn.RemoteAddr().(ivnp.Addr)
+	if !ok || peer.Hash == (ivnp.Hash{}) || peer.Port == 0 {
+		return "", ErrMissingPeerIdentity
+	}
+	host, _, err := net.SplitHostPort(peer.String())
+	if err != nil {
+		return "", ErrMissingPeerIdentity
+	}
+	return ParseDestination(host)
+}
+
+// StreamNetwork returns the IVNP overlay network handle carrying conn, or "" if unavailable.
+func StreamNetwork(conn net.Conn) string {
+	if conn == nil {
+		return ""
+	}
+	if info, ok := ivnp.ConnInfo(conn); ok {
+		return info.Network
+	}
+	return ""
+}
+
+func buildRouterAndDestination(cfg Config, ident *ivnp.Identity) (ivnp.RouterConfig, []ivnp.DestinationOption, error) {
+	bindAddr, advAddr, err := resolveListenAdvertise(cfg)
+	if err != nil {
+		return ivnp.RouterConfig{}, nil, err
+	}
+
+	var nets []ivnp.NetworkConfig
+	var dialLegs []ivnp.DialLeg
+	var roamNets []string
+
+	// 1. Optional local direct LAN network (RoleAgent only).
+	if cfg.Role == RoleAgent && cfg.LAN {
+		lanBind := netip.AddrPortFrom(netip.IPv4Unspecified(), DefaultLANPort)
+		if cfg.Listen != "" {
+			lanBind = bindAddr
+		}
+		lanOpts := []ivnp.NetworkOption{
+			ivnp.WithVTLS(ivnp.VeilTransportConfig{Enabled: true, DisableAutoPin: true}),
+			ivnp.WithVQUIC(ivnp.VeilTransportConfig{Enabled: true, DisableAutoPin: true}),
+			ivnp.WithListen(lanBind),
+			ivnp.WithDisableReseed(),
+			ivnp.WithParticipation(ivnp.ParticipationContributor),
+		}
+		if cfg.Listen == "" {
+			lanOpts = append(lanOpts, ivnp.WithSharedPort())
+		}
+		lanNet := ivnp.NewDirectNetwork(NetworkNameLAN, NetworkIDLAN, lanOpts...)
+		nets = append(nets, lanNet)
+		dialLegs = append(dialLegs, ivnp.DialLeg{Network: NetworkNameLAN, After: 0})
+		if !cfg.RelayedOnly {
+			roamNets = append(roamNets, NetworkNameLAN)
+		}
+	}
+
+	// 2. Optional dedicated self-hosted mesh.
+	if cfg.Mesh != nil {
+		meshNet, err := buildMeshNetwork(cfg, cfg.Mesh, bindAddr, advAddr)
+		if err != nil {
+			return ivnp.RouterConfig{}, nil, err
+		}
+		meshName := cfg.Mesh.NetworkName()
+		nets = append(nets, meshNet)
+		dialLegs = append(dialLegs, ivnp.DialLeg{Network: meshName, After: 0})
+		if !cfg.RelayedOnly {
+			roamNets = append(roamNets, meshName)
+		}
+	}
+
+	includePublic := cfg.Mesh == nil || !cfg.Mesh.ExclusiveEffective()
+
+	// 3. Official IVNP dedicated overlay (ivnp_net, netId=105).
+	if includePublic {
+		ivnpNet := buildIVNPNetwork(cfg, bindAddr, advAddr)
+		nets = append(nets, ivnpNet)
+		dialLegs = append(dialLegs, ivnp.DialLeg{Network: NetworkNameIVNP, After: 0})
+		if !cfg.RelayedOnly {
+			roamNets = append(roamNets, NetworkNameIVNP)
+		}
+
+		// 4. Optional public I2P fallback (netId=2), always non-contributing.
+		if cfg.I2PFallback {
+			i2pNet := buildI2PFallbackNetwork(cfg, bindAddr, advAddr)
+			nets = append(nets, i2pNet)
+			dialLegs = append(dialLegs, ivnp.DialLeg{Network: NetworkNamePublicI2P, After: i2pFallbackStagger})
+		}
+	}
+
+	if len(nets) == 0 {
+		return ivnp.RouterConfig{}, nil, errors.New("ivnpnet: no IVNP networks configured")
+	}
+
+	routerCfg := ivnp.NewRouterConfig(nets[0], nets[1:]...)
+	routerCfg.Logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	if !isOutboundOnly(cfg) && cfg.Listen != "" {
+		routerCfg.SharedPorts = true
+	}
+	if cfg.StateDir != "" {
+		ivnpDir := filepath.Join(cfg.StateDir, ivnpStateSubdir)
+		tmpDir := filepath.Join(ivnpDir, ".tmp")
+		if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+			return ivnp.RouterConfig{}, nil, fmt.Errorf("ivnpnet: prepare state dir: %w", err)
+		}
+		routerCfg.Persistence = &ivnp.PersistenceConfig{
+			Directory: ivnpDir,
+			TempDir:   tmpDir,
+			LockMode:  ivnp.PersistenceTaintedCopy,
+		}
+	}
+
+	destOpts := []ivnp.DestinationOption{
+		ivnp.WithIdentity(ident),
+		ivnp.WithReadyMode(ivnp.ReadyAsync),
+		ivnp.WithDialSchedule(ivnp.DialAdvanceFastFail, dialLegs...),
+	}
+	if cfg.Role == RoleAgent && cfg.LAN {
+		destOpts = append(destOpts, ivnp.WithTunnelsOn(NetworkNameLAN, ivnp.TunnelPoolConfig{
+			Inbound:  ivnp.TunnelDirectionConfig{ZeroHop: true, Count: 1, Backup: 2},
+			Outbound: ivnp.TunnelDirectionConfig{ZeroHop: true, Count: 1, Backup: 2},
+		}))
+	}
+	if cfg.Mesh != nil {
+		destOpts = append(destOpts, overlayTunnelOptions(cfg, cfg.Mesh.NetworkName())...)
+	}
+	if includePublic {
+		destOpts = append(destOpts, overlayTunnelOptions(cfg, NetworkNameIVNP)...)
+		if cfg.I2PFallback {
+			destOpts = append(destOpts, ivnp.WithTunnelsOn(NetworkNamePublicI2P, ivnp.TunnelPoolConfig{
+				Inbound:  ivnp.TunnelDirectionConfig{Count: 2, Backup: 1},
+				Outbound: ivnp.TunnelDirectionConfig{Count: 2, Backup: 1},
+			}))
+		}
+	}
+	if !cfg.RelayedOnly && len(roamNets) >= 2 {
+		destOpts = append(destOpts, ivnp.WithMigrationDomain(ivnp.MigrationDomain{
+			Name:     MigrationDomainName,
+			Networks: roamNets,
+			Policy:   ivnp.BalancedRoutePolicy(ivnp.DefaultBalancedRoutePolicyConfig()),
+		}))
+	}
+	return routerCfg, destOpts, nil
+}
+
+func resolveListenAdvertise(cfg Config) (bindAddr, advAddr netip.AddrPort, err error) {
+	if cfg.Advertise != "" {
+		advAddr, err = parseHostPort(cfg.Advertise, true)
+		if err != nil {
+			return netip.AddrPort{}, netip.AddrPort{}, err
+		}
+	}
+	if cfg.Listen != "" {
+		bindAddr, err = parseHostPort(cfg.Listen, true)
+		if err != nil {
+			return netip.AddrPort{}, netip.AddrPort{}, err
+		}
+	} else if advAddr.IsValid() && advAddr.Addr().Is6() {
+		bindAddr = netip.AddrPortFrom(netip.IPv6Unspecified(), 0)
+	} else {
+		bindAddr = netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
+	}
+	if advAddr.IsValid() && advAddr.Port() == 0 && bindAddr.Port() != 0 {
+		advAddr = netip.AddrPortFrom(advAddr.Addr(), bindAddr.Port())
+	}
+	return bindAddr, advAddr, nil
+}
+
+func isOutboundOnly(cfg Config) bool {
+	return cfg.Role == RoleEphemeralCLI && !cfg.EnableInboundDirect
+}
+
+func overlayListenOptions(cfg Config, bindAddr netip.AddrPort) []ivnp.NetworkOption {
+	if cfg.Listen != "" {
+		return []ivnp.NetworkOption{ivnp.WithListen(bindAddr)}
+	}
+	return []ivnp.NetworkOption{ivnp.WithListen(bindAddr), ivnp.WithPortGroup("overlay")}
+}
+
+func buildIVNPNetwork(cfg Config, bindAddr, advAddr netip.AddrPort) ivnp.NetworkConfig {
+	part := mapParticipation(cfg.Participation)
+	opts := []ivnp.NetworkOption{
+		ivnp.WithParticipation(part),
+	}
+	if cfg.AllowPrivatePeers {
+		opts = append(opts,
+			ivnp.WithPeerAddressPolicy(ivnp.PeerAddressPolicyAny),
+			ivnp.WithBucketSubnetQuota(0),
+			ivnp.WithIPRestriction(0),
+			ivnp.WithNetDBConfig(ivnp.NetDBConfig{
+				MinRouters:           1,
+				RouterInfoFloodfillK: 1,
+				LeaseSetFloodfillK:   1,
+			}),
+		)
+	} else {
+		// Mandatory SSRF defense on public internet overlays: IVNPNetwork() uses
+		// NetworkProfileDedicated, which otherwise defaults to PeerAddressPolicyAny.
+		opts = append(opts, ivnp.WithPeerAddressPolicy(ivnp.PeerAddressPolicyPublicOnly))
+	}
+	if cfg.DisableReseed {
+		opts = append(opts, ivnp.WithDisableReseed())
+	}
+	if cfg.MaxTransitTunnels > 0 || cfg.MaxTransitBPS > 0 {
+		opts = append(opts, ivnp.WithTransitLimits(ivnp.TransitLimits{
+			MaxTunnels:         cfg.MaxTransitTunnels,
+			MaxBandwidthBytesS: cfg.MaxTransitBPS,
+		}))
+	}
+	if isOutboundOnly(cfg) {
+		opts = append(opts,
+			ivnp.WithNetworkProfile(ivnp.NetworkProfileClient),
+			ivnp.WithParticipation(ivnp.ParticipationClient),
+			ivnp.WithOutboundOnly(),
+		)
+	} else {
+		opts = append(opts, overlayListenOptions(cfg, bindAddr)...)
+		if advAddr.IsValid() {
+			opts = append(opts, ivnp.WithAdvertise(advAddr))
+		} else if !cfg.DisableAutoNAT && !cfg.AllowPrivatePeers {
+			opts = append(opts, ivnp.WithAutoNAT())
+		}
+	}
+	netCfg := ivnp.IVNPNetwork(opts...)
+	applyKeepalives(&netCfg)
+	return netCfg
+}
+
+func buildI2PFallbackNetwork(cfg Config, bindAddr, advAddr netip.AddrPort) ivnp.NetworkConfig {
+	// Public I2P (netId=2) never inherits ivnp_net transit contribution.
+	part := ivnp.ParticipationOnDemand
+	if isOutboundOnly(cfg) {
+		part = ivnp.ParticipationClient
+	}
+	opts := []ivnp.NetworkOption{
+		ivnp.WithParticipation(part),
+	}
+	if cfg.AllowPrivatePeers {
+		opts = append(opts, ivnp.WithPeerAddressPolicy(ivnp.PeerAddressPolicyAny))
+	} else {
+		opts = append(opts, ivnp.WithPeerAddressPolicy(ivnp.PeerAddressPolicyPublicOnly))
+	}
+	if cfg.DisableReseed {
+		opts = append(opts, ivnp.WithDisableReseed())
+	}
+	if isOutboundOnly(cfg) {
+		opts = append(opts, ivnp.WithOutboundOnly())
+	} else {
+		opts = append(opts, overlayListenOptions(cfg, bindAddr)...)
+		if advAddr.IsValid() {
+			opts = append(opts, ivnp.WithAdvertise(advAddr))
+		} else if !cfg.DisableAutoNAT && !cfg.AllowPrivatePeers {
+			opts = append(opts, ivnp.WithAutoNAT())
+		}
+	}
+	netCfg := ivnp.I2PNetwork(opts...)
+	applyKeepalives(&netCfg)
+	return netCfg
+}
+
+func buildMeshNetwork(cfg Config, mesh *MeshConfig, bindAddr, advAddr netip.AddrPort) (ivnp.NetworkConfig, error) {
+	opts := []ivnp.NetworkOption{
+		ivnp.WithNetDBConfig(ivnp.NetDBConfig{MinRouters: 1, RouterInfoFloodfillK: 1, LeaseSetFloodfillK: 1}),
+		ivnp.WithVTLS(ivnp.VeilTransportConfig{Enabled: true, DisableAutoPin: true}),
+		ivnp.WithVQUIC(ivnp.VeilTransportConfig{Enabled: true, DisableAutoPin: true}),
+	}
+	if cfg.AllowPrivatePeers {
+		opts = append(opts, ivnp.WithPeerAddressPolicy(ivnp.PeerAddressPolicyAny), ivnp.WithBucketSubnetQuota(0), ivnp.WithIPRestriction(0))
+	}
+	if isOutboundOnly(cfg) {
+		opts = append(opts,
+			ivnp.WithNetworkProfile(ivnp.NetworkProfileClient),
+			ivnp.WithParticipation(ivnp.ParticipationClient),
+			ivnp.WithOutboundOnly(),
+		)
+	} else {
+		// Every non-ephemeral node in a closed mesh contributes floodfill + transit.
+		opts = append(opts, ivnp.WithParticipation(ivnp.ParticipationContributor))
+		opts = append(opts, overlayListenOptions(cfg, bindAddr)...)
+		meshAdv := advAddr
+		if strings.TrimSpace(mesh.Advertise) != "" {
+			parsed, err := parseHostPort(mesh.Advertise, true)
+			if err != nil {
+				return ivnp.NetworkConfig{}, fmt.Errorf("%w: invalid mesh advertise: %w", ErrInvalidMeshConfig, err)
+			}
+			meshAdv = parsed
+		}
+		if meshAdv.IsValid() {
+			opts = append(opts, ivnp.WithAdvertise(meshAdv))
+		} else if !cfg.DisableAutoNAT && !cfg.AllowPrivatePeers {
+			opts = append(opts, ivnp.WithAutoNAT())
+		}
+	}
+
+	if len(mesh.ReseedURLs) > 0 {
+		certs, err := loadMeshCerts(mesh.ReseedCerts)
+		if err != nil {
+			return ivnp.NetworkConfig{}, err
+		}
+		opts = append(opts,
+			ivnp.WithReseedURLs(mesh.ReseedURLs...),
+			ivnp.WithTrustedReseedCerts(certs...),
+		)
+	} else {
+		opts = append(opts, ivnp.WithDisableReseed())
+	}
+
+	if len(mesh.Floodfills) > 0 {
+		seeds, err := loadMeshRouterInfos(mesh.Floodfills)
+		if err != nil {
+			return ivnp.NetworkConfig{}, err
+		}
+		if len(seeds) > 0 {
+			opts = append(opts, ivnp.WithPeerSeeds(seeds...))
+		}
+	}
+
+	if strings.EqualFold(strings.TrimSpace(mesh.Admission), MeshAdmissionAllowlist) || len(mesh.AllowRouters) > 0 {
+		allowed := make([]ivnp.Hash, 0, len(mesh.AllowRouters))
+		for _, entry := range mesh.AllowRouters {
+			h, err := decodeI2PHash(entry)
+			if err != nil {
+				return ivnp.NetworkConfig{}, fmt.Errorf("%w: %w", ErrInvalidMeshConfig, err)
+			}
+			allowed = append(allowed, h)
+		}
+		opts = append(opts, ivnp.WithPeerAdmission(ivnp.AdmitPeers(allowed...)))
+	}
+
+	netCfg := ivnp.NewDedicatedNetwork(mesh.NetworkName(), mesh.NetID, opts...)
+	applyKeepalives(&netCfg)
+	return netCfg, nil
+}
+
+func overlayTunnelOptions(cfg Config, network string) []ivnp.DestinationOption {
+	hops := cfg.Hops
+	if hops <= 0 {
+		hops = DefaultOverlayHops
+	}
+	inCnt, outCnt := 2, 2
+	if !cfg.RelayedOnly {
+		outCnt = 1
+	}
+	pool := ivnp.WithTunnelsOn(network, ivnp.TunnelPoolConfig{
+		Inbound:  ivnp.TunnelDirectionConfig{Count: inCnt, Backup: 2},
+		Outbound: ivnp.TunnelDirectionConfig{Count: outCnt, Backup: 2},
+	})
+	switch {
+	case cfg.RelayedOnly:
+		return []ivnp.DestinationOption{ivnp.WithHopsOn(network, hops, hops), pool}
+	case isOutboundOnly(cfg):
+		return []ivnp.DestinationOption{ivnp.WithHopsOn(network, hops, 0), ivnp.WithDirectOutboundOn(network), pool}
+	default:
+		return []ivnp.DestinationOption{ivnp.WithHopsOn(network, hops, 0), ivnp.WithDirectFirstOn(network), pool}
+	}
+}
+
+func mapParticipation(mode Participation) ivnp.Participation {
+	switch mode {
+	case ParticipationClient:
+		return ivnp.ParticipationClient
+	case ParticipationLight:
+		return ivnp.ParticipationLight
+	case ParticipationWarm:
+		return ivnp.ParticipationWarm
+	case ParticipationContributor:
+		return ivnp.ParticipationContributor
+	default:
+		return ivnp.ParticipationOnDemand
+	}
+}
+
+func applyKeepalives(netCfg *ivnp.NetworkConfig) {
+	if netCfg.NTCP2.Enabled {
+		netCfg.NTCP2.Keepalive = desktopTCPKeepalive
+	}
+	if netCfg.VTLS.Enabled {
+		netCfg.VTLS.Keepalive = desktopTCPKeepalive
+	}
+	if netCfg.SSU2.Enabled {
+		netCfg.SSU2.Keepalive = desktopUDPKeepalive
+	}
+	if netCfg.VQUIC.Enabled {
+		netCfg.VQUIC.Keepalive = desktopUDPKeepalive
+	}
+}
+
+func loadOrCreateIdentity(stateDir string) (*ivnp.Identity, error) {
+	if stateDir == "" {
+		return ivnp.GenerateIdentity()
+	}
+	ivnpDir := filepath.Join(stateDir, ivnpStateSubdir)
+	if err := os.MkdirAll(ivnpDir, 0o700); err != nil {
+		return nil, fmt.Errorf("ivnpnet: prepare identity dir: %w", err)
+	}
+	keyPath := filepath.Join(ivnpDir, destinationKeyFile)
+	if raw, err := os.ReadFile(keyPath); err == nil {
+		ident, importErr := ivnp.ImportIdentity(raw)
+		clear(raw)
+		if importErr != nil {
+			return nil, fmt.Errorf("ivnpnet: load %s: %w", keyPath, importErr)
+		}
+		return ident, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("ivnpnet: read %s: %w", keyPath, err)
+	}
+
+	ident, err := ivnp.GenerateIdentity()
+	if err != nil {
+		return nil, fmt.Errorf("ivnpnet: generate identity: %w", err)
+	}
+	raw, err := ivnp.ExportIdentity(ident)
+	if err != nil {
+		ident.ReleaseSensitive()
+		return nil, fmt.Errorf("ivnpnet: export identity: %w", err)
+	}
+	defer clear(raw)
+
+	tmpPath := keyPath + ".tmp"
+	if err := os.WriteFile(tmpPath, raw, 0o600); err != nil {
+		ident.ReleaseSensitive()
+		return nil, fmt.Errorf("ivnpnet: write %s: %w", tmpPath, err)
+	}
+	if err := os.Rename(tmpPath, keyPath); err != nil {
+		_ = os.Remove(tmpPath)
+		ident.ReleaseSensitive()
+		return nil, fmt.Errorf("ivnpnet: persist %s: %w", keyPath, err)
+	}
+	return ident, nil
+}
+
+func loadMeshCerts(entries []string) ([][]byte, error) {
+	out := make([][]byte, 0, len(entries))
+	for i, entry := range entries {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, "-----BEGIN ") {
+			out = append(out, []byte(trimmed))
+			continue
+		}
+		info, err := os.Stat(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("%w: reseed_certs[%d]: %w", ErrInvalidMeshConfig, i, err)
+		}
+		if info.Size() > maxMeshCertBytes {
+			return nil, fmt.Errorf("%w: reseed_certs[%d] exceeds %d bytes", ErrInvalidMeshConfig, i, maxMeshCertBytes)
+		}
+		data, err := os.ReadFile(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("%w: reseed_certs[%d]: %w", ErrInvalidMeshConfig, i, err)
+		}
+		out = append(out, data)
+	}
+	return out, nil
+}
+
+type meshRouterRecord struct {
+	RouterInfo string `json:"router_info"`
+}
+
+func loadMeshRouterInfos(entries []string) ([][]byte, error) {
+	out := make([][]byte, 0, len(entries))
+	for i, entry := range entries {
+		trimmed := strings.TrimSpace(entry)
+		if trimmed == "" {
+			continue
+		}
+		data, err := readMeshSeedEntry(trimmed)
+		if err != nil {
+			return nil, fmt.Errorf("%w: floodfills[%d]: %w", ErrInvalidMeshConfig, i, err)
+		}
+		out = append(out, data)
+	}
+	return out, nil
+}
+
+func readMeshSeedEntry(entry string) ([]byte, error) {
+	if info, err := os.Stat(entry); err == nil {
+		if info.Size() > maxMeshSeedBytes {
+			return nil, fmt.Errorf("seed file exceeds %d bytes", maxMeshSeedBytes)
+		}
+		raw, err := os.ReadFile(entry)
+		if err != nil {
+			return nil, err
+		}
+		if bytes.HasPrefix(bytes.TrimSpace(raw), []byte("{")) {
+			var rec meshRouterRecord
+			if err := json.Unmarshal(raw, &rec); err != nil {
+				return nil, fmt.Errorf("decode mesh router JSON: %w", err)
+			}
+			return decodeSeedBytes(rec.RouterInfo)
+		}
+		return raw, nil
+	}
+	return decodeSeedBytes(entry)
+}
+
+func decodeSeedBytes(encoded string) ([]byte, error) {
+	trimmed := strings.TrimSpace(encoded)
+	if trimmed == "" {
+		return nil, errors.New("empty router_info")
+	}
+	if decoded, err := base64.StdEncoding.DecodeString(trimmed); err == nil && len(decoded) > 0 {
+		return decoded, nil
+	}
+	if decoded, err := i2pBase64.DecodeString(trimmed); err == nil && len(decoded) > 0 {
+		return decoded, nil
+	}
+	return nil, errors.New("invalid base64 router_info")
+}

@@ -1009,7 +1009,8 @@ func clampRegisterStartedAt(requested time.Time, issuedAt time.Time) time.Time {
 
 func (r *leaseRegistry) buildRegisterRecord(req types.RegisterChallengeRequest, sourceAddr netip.Addr, reportedIP string, served *acme.TLSMaterial) (*leaseRecord, string, error) {
 	leaseIdentity := req.Identity
-	hasExclusiveTransport := req.UDPEnabled || req.TCPEnabled || req.Cache || req.Overlay
+	useOverlay := req.Overlay || req.OverlayRequire
+	hasExclusiveTransport := req.UDPEnabled || req.TCPEnabled || req.Cache || useOverlay
 	if req.Replica && hasExclusiveTransport {
 		return nil, "", errReplicaMode
 	}
@@ -1049,7 +1050,8 @@ func (r *leaseRegistry) buildRegisterRecord(req types.RegisterChallengeRequest, 
 		Hostname:          publicHostname,
 		CanonicalHostname: canonicalHostname,
 		Metadata:          req.Metadata.Copy(),
-		Overlay:           req.Overlay,
+		Overlay:           useOverlay,
+		OverlayRequire:    req.OverlayRequire,
 		replica:           req.Replica,
 		ExpiresAt:         expiresAt,
 		FirstSeenAt:       clampRegisterStartedAt(req.StartedAt, issuedAt),
@@ -1262,10 +1264,11 @@ func (r *leaseRegistry) Register(req types.RegisterChallengeRequest, sourceAddr 
 	}
 
 	reverseEndpoint, err := r.issueReverseEndpoint(reverseEndpointInput{
-		leaseIdentity: record.Identity,
-		leaseID:       record.id,
-		expiresAt:     record.ExpiresAt,
-		useOverlay:    record.Overlay,
+		leaseIdentity:  record.Identity,
+		leaseID:        record.id,
+		expiresAt:      record.ExpiresAt,
+		useOverlay:     record.Overlay,
+		overlayRequire: record.OverlayRequire,
 	}, self, descriptors)
 	if err != nil {
 		r.mu.Lock()
@@ -1345,11 +1348,12 @@ func (r *leaseRegistry) admitLeaseIdentity(key types.ServiceIdentityKey, leaseID
 }
 
 type reverseEndpointInput struct {
-	leaseIdentity types.Identity
-	leaseID       string
-	expiresAt     time.Time
-	failedURL     string
-	useOverlay    bool
+	leaseIdentity  types.Identity
+	leaseID        string
+	expiresAt      time.Time
+	failedURL      string
+	useOverlay     bool
+	overlayRequire bool
 }
 
 func (r *leaseRegistry) verifyRenewClaim(req types.RenewRequest) (identity.LeaseAccessTokenClaims, time.Duration, types.ServiceIdentityKey, error) {
@@ -1367,7 +1371,7 @@ func (r *leaseRegistry) verifyRenewClaim(req types.RenewRequest) (identity.Lease
 	return claims, ttl, claims.Identity.ServiceKey(), nil
 }
 
-func (r *leaseRegistry) refreshRenewRecordLocked(record *leaseRecord, req types.RenewRequest, ttl time.Duration, sourceAddr netip.Addr) (types.Identity, string, bool, time.Time) {
+func (r *leaseRegistry) refreshRenewRecordLocked(record *leaseRecord, req types.RenewRequest, ttl time.Duration, sourceAddr netip.Addr) (types.Identity, string, bool, bool, time.Time) {
 	now := time.Now()
 	expiresAt := now.Add(ttl).UTC().Truncate(time.Second)
 	record.ExpiresAt = expiresAt
@@ -1383,7 +1387,7 @@ func (r *leaseRegistry) refreshRenewRecordLocked(record *leaseRecord, req types.
 		record.localTLSNotAfter = req.LocalTLSNotAfter
 	}
 	r.cache.Renew(record.cacheLeaseLocked())
-	return record.Identity, record.id, record.Overlay, expiresAt
+	return record.Identity, record.id, record.Overlay, record.OverlayRequire, expiresAt
 }
 
 func (r *leaseRegistry) Renew(req types.RenewRequest, sourceAddr netip.Addr, current *acme.TLSMaterial) (types.RenewResponse, reverseEndpointInput, error) {
@@ -1404,7 +1408,7 @@ func (r *leaseRegistry) Renew(req types.RenewRequest, sourceAddr netip.Addr, cur
 		r.mu.Unlock()
 		return types.RenewResponse{}, reverseEndpointInput{}, errLeaseNotFound
 	}
-	recordIdentity, leaseID, useOverlay, expiresAt := r.refreshRenewRecordLocked(record, req, ttl, sourceAddr)
+	recordIdentity, leaseID, useOverlay, overlayRequire, expiresAt := r.refreshRenewRecordLocked(record, req, ttl, sourceAddr)
 	r.mu.Unlock()
 
 	nextAccessToken, _, err := identity.IssueLeaseAccessToken(r.tokenAuthority, r.tokenIssuer, recordIdentity, leaseID, ttl)
@@ -1415,10 +1419,11 @@ func (r *leaseRegistry) Renew(req types.RenewRequest, sourceAddr netip.Addr, cur
 		ExpiresAt:   expiresAt,
 		AccessToken: nextAccessToken,
 	}, reverseEndpointInput{
-		leaseIdentity: recordIdentity,
-		leaseID:       leaseID,
-		expiresAt:     expiresAt,
-		useOverlay:    useOverlay,
+		leaseIdentity:  recordIdentity,
+		leaseID:        leaseID,
+		expiresAt:      expiresAt,
+		useOverlay:     useOverlay,
+		overlayRequire: overlayRequire,
 	}, nil
 }
 
@@ -1457,6 +1462,9 @@ func (r *leaseRegistry) tryRenewOverlayEndpoint(input reverseEndpointInput, self
 func (r *leaseRegistry) issueReverseEndpoint(input reverseEndpointInput, self types.RelayDescriptor, descriptors []types.RelayDescriptor) (types.ReverseEndpoint, error) {
 	endpoint := r.tryRenewOverlayEndpoint(input, self, descriptors)
 	if endpoint.URL == "" {
+		if input.overlayRequire {
+			return types.ReverseEndpoint{}, errOverlayUnavailable
+		}
 		capability, claims, err := identity.IssueReverseCapability(r.tokenAuthority, r.tokenIssuer, input.leaseIdentity, input.leaseID, input.expiresAt)
 		if err != nil {
 			return types.ReverseEndpoint{}, err
@@ -1498,13 +1506,15 @@ func (r *leaseRegistry) resolveReverseEndpoint(req types.ReverseEndpointRequest)
 	leaseID := record.id
 	expiresAt := record.ExpiresAt
 	useOverlay := record.Overlay
+	overlayRequire := record.OverlayRequire
 	r.mu.RUnlock()
 	return reverseEndpointInput{
-		leaseIdentity: leaseIdentity,
-		leaseID:       leaseID,
-		expiresAt:     expiresAt,
-		failedURL:     strings.TrimSpace(req.FailedURL),
-		useOverlay:    useOverlay,
+		leaseIdentity:  leaseIdentity,
+		leaseID:        leaseID,
+		expiresAt:      expiresAt,
+		failedURL:      strings.TrimSpace(req.FailedURL),
+		useOverlay:     useOverlay,
+		overlayRequire: overlayRequire,
 	}, nil
 }
 

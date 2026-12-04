@@ -1,6 +1,6 @@
 module github.com/gosuda/portal-tunnel/v2
 
-go 1.27.3
+go 1.27.4
 
 require (
 	cloud.google.com/go/compute/metadata v0.10.0
@@ -40,12 +40,13 @@ require (
 	golang.org/x/sys v0.50.0
 	golang.org/x/time v0.16.0
 	google.golang.org/api v0.316.0
-	gosuda.org/ivnp v0.5.3
+	gosuda.org/ivnp v0.11.0
 )
 
 require (
 	cloud.google.com/go/auth v0.24.1-0.20261001053825-dbc26066f70a // indirect
 	cloud.google.com/go/auth/oauth2adapt v0.3.1 // indirect
+	filippo.io/bigmod v0.1.1-0.20260103110540-f8a47775ebe5 // indirect
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/KyleBanks/depth v1.2.1 // indirect
 	github.com/PuerkitoBio/purell v1.1.1 // indirect

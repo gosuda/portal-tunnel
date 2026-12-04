@@ -1,11 +1,14 @@
 package overlay
 
 import (
+	"bufio"
 	"context"
 	"crypto/sha256"
+	"encoding/base32"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -13,14 +16,16 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"gosuda.org/ivnp"
-	"gosuda.org/ivnp/foundation"
 
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
+	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
 
@@ -30,6 +35,15 @@ type peerConn struct {
 }
 
 func (c peerConn) RemoteAddr() net.Addr { return c.remote }
+
+type hijackRecorder struct {
+	*httptest.ResponseRecorder
+	conn net.Conn
+}
+
+func (h *hijackRecorder) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return h.conn, bufio.NewReadWriter(bufio.NewReader(h.conn), bufio.NewWriter(h.conn)), nil
+}
 
 func TestGatewayKeepsTheRefusalReason(t *testing.T) {
 	t.Parallel()
@@ -48,9 +62,9 @@ func TestGatewayKeepsTheRefusalReason(t *testing.T) {
 	}
 }
 
-func newRefusalReasonEndpoint(t *testing.T, status byte) endpointStub {
+func newRefusalReasonCarrier(t *testing.T, status byte) carrierStub {
 	t.Helper()
-	return endpointStub{
+	return carrierStub{
 		destination: testDestination("gateway"),
 		dial: func(context.Context, string, string) (net.Conn, error) {
 			local, remote := net.Pipe()
@@ -73,8 +87,9 @@ func newRefusalReasonEndpoint(t *testing.T, status byte) endpointStub {
 func checkRefusalReasonCase(t *testing.T, status byte, code int, api string) {
 	t.Helper()
 	gate, capability := testGateway(t)
+	gate.disableMux = true
 	gate.sourceLimiter = newSourceLimiter(1000, 1000)
-	gate.endpoint = newRefusalReasonEndpoint(t, status)
+	gate.carrier = newRefusalReasonCarrier(t, status)
 	response := httptest.NewRecorder()
 	gate.HandleConnect(response, httptest.NewRequest(http.MethodGet, "/sdk/connect", nil), capability, netip.MustParseAddr("192.0.2.1"))
 	var body struct {
@@ -93,8 +108,9 @@ func checkRefusalReasonCase(t *testing.T, status byte, code int, api string) {
 func TestGatewayTruncatedUpstreamResponseIsUnavailable(t *testing.T) {
 	t.Parallel()
 	gate, capability := testGateway(t)
+	gate.disableMux = true
 	gate.sourceLimiter = newSourceLimiter(1000, 1000)
-	gate.endpoint = endpointStub{
+	gate.carrier = carrierStub{
 		destination: testDestination("gateway"),
 		dial: func(context.Context, string, string) (net.Conn, error) {
 			local, remote := net.Pipe()
@@ -126,16 +142,32 @@ func TestGatewayTruncatedUpstreamResponseIsUnavailable(t *testing.T) {
 
 var errDialFailed = errors.New("dial failed")
 
-type endpointStub struct {
+type carrierStub struct {
 	destination string
+	networks    []string
 	dial        func(context.Context, string, string) (net.Conn, error)
 }
 
-func (e endpointStub) B32() string { return e.destination }
-
-func (e endpointStub) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	return e.dial(ctx, network, address)
+func (c carrierStub) Destination() string { return c.destination }
+func (c carrierStub) Networks() []string {
+	if len(c.networks) == 0 {
+		return []string{ivnpnet.NetworkNameIVNP}
+	}
+	return c.networks
 }
+func (c carrierStub) Ready() bool                     { return true }
+func (c carrierStub) WaitReady(context.Context) error { return nil }
+func (c carrierStub) ListenStream(context.Context, string) (net.Listener, error) {
+	return nil, errors.New("listen stub")
+}
+func (c carrierStub) DialStream(ctx context.Context, destination, port string) (net.Conn, error) {
+	return c.dial(ctx, destination, port)
+}
+func (c carrierStub) Stats() ivnpnet.Stats {
+	return ivnpnet.Stats{Destination: c.destination, Ready: true}
+}
+func (c carrierStub) Drain(context.Context) error { return nil }
+func (c carrierStub) Close() error                { return nil }
 
 func testGateway(t *testing.T) (*Runtime, string) {
 	t.Helper()
@@ -156,7 +188,8 @@ func testGateway(t *testing.T) (*Runtime, string) {
 	}
 	runtime := &Runtime{
 		config:        Config{Authority: gatewayAuthority},
-		activeSources: make(map[netip.Addr]int),
+		ctx:           context.Background(),
+		activeSources: make(map[netip.Prefix]int),
 	}
 	runtime.ready.Store(true)
 	return runtime, capability
@@ -165,8 +198,9 @@ func testGateway(t *testing.T) (*Runtime, string) {
 func TestGatewayLimitsSourceRequestsBeforeDial(t *testing.T) {
 	t.Parallel()
 	gate, capability := testGateway(t)
+	gate.disableMux = true
 	dials := 0
-	gate.endpoint = endpointStub{
+	gate.carrier = carrierStub{
 		destination: testDestination("gateway"),
 		dial: func(context.Context, string, string) (net.Conn, error) {
 			dials++
@@ -191,13 +225,31 @@ func TestGatewayLimitsSourceRequestsBeforeDial(t *testing.T) {
 	}
 }
 
+func TestSourceLimiterSharesIPv6PrefixBudget(t *testing.T) {
+	t.Parallel()
+	limiter := newSourceLimiter(1, 2)
+	if retry := limiter.Allow(netip.MustParseAddr("2001:db8:1:2::1"), 1); retry != 0 {
+		t.Fatalf("first IPv6 addr denied: %v", retry)
+	}
+	if retry := limiter.Allow(netip.MustParseAddr("2001:db8:1:2:ffff::2"), 1); retry != 0 {
+		t.Fatalf("second IPv6 addr in same /64 denied: %v", retry)
+	}
+	if retry := limiter.Allow(netip.MustParseAddr("2001:db8:1:2:aaaa::3"), 1); retry == 0 {
+		t.Fatal("third IPv6 addr in same /64 bypassed shared /64 budget")
+	}
+	if retry := limiter.Allow(netip.MustParseAddr("2001:db8:1:3::1"), 1); retry != 0 {
+		t.Fatalf("different IPv6 /64 denied: %v", retry)
+	}
+}
+
 func TestGatewayReservesCapacityForOtherSources(t *testing.T) {
 	t.Parallel()
 	gate, capability := testGateway(t)
+	gate.disableMux = true
 	gate.sourceLimiter = newSourceLimiter(1000, 1000)
 	entered := make(chan struct{}, sourceConnectionLimit+1)
 	release := make(chan struct{})
-	gate.endpoint = newBlockingGatewayEndpoint(t, entered, release)
+	gate.carrier = newBlockingGatewayCarrier(t, entered, release)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan struct{}, sourceConnectionLimit+1)
@@ -215,9 +267,9 @@ func TestGatewayReservesCapacityForOtherSources(t *testing.T) {
 	checkGatewayCapacityReleased(t, gate, capability)
 }
 
-func newBlockingGatewayEndpoint(t *testing.T, entered chan struct{}, release chan struct{}) endpointStub {
+func newBlockingGatewayCarrier(t *testing.T, entered chan struct{}, release chan struct{}) carrierStub {
 	t.Helper()
-	return endpointStub{
+	return carrierStub{
 		destination: testDestination("gateway"),
 		dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			entered <- struct{}{}
@@ -279,7 +331,7 @@ func checkGatewayCapacityReleased(t *testing.T, gate *Runtime, capability string
 
 func TestDialRequiresAuthenticatedIVNPPeer(t *testing.T) {
 	hash := sha256.Sum256([]byte("ingress"))
-	destination := foundation.B32(hash)
+	destination := testDestination("ingress")
 	for _, tc := range []struct {
 		name   string
 		remote net.Addr
@@ -303,11 +355,11 @@ func TestDialRequiresAuthenticatedIVNPPeer(t *testing.T) {
 
 func newAuthenticatedPeerRuntime(t *testing.T, destination string, local net.Conn, remoteAddr net.Addr) *Runtime {
 	t.Helper()
-	return &Runtime{endpoint: endpointStub{
+	return &Runtime{carrier: carrierStub{
 		destination: testDestination("gateway"),
-		dial: func(_ context.Context, network, address string) (net.Conn, error) {
-			if network != "i2p" || address != net.JoinHostPort(destination, types.OverlayStreamPort) {
-				t.Fatalf("dial = %q %q, want destination-owned I2P stream", network, address)
+		dial: func(_ context.Context, target, port string) (net.Conn, error) {
+			if target != destination || port != types.OverlayStreamPort {
+				t.Fatalf("dial = %q %q, want %q %q", target, port, destination, types.OverlayStreamPort)
 			}
 			return peerConn{Conn: local, remote: remoteAddr}, nil
 		},
@@ -347,23 +399,26 @@ func checkAuthenticatedDialRejected(t *testing.T, destination string, remoteAddr
 	}
 }
 
-func TestStartRejectsInvalidRouterConfiguration(t *testing.T) {
+func TestStartRejectsInvalidMeshConfiguration(t *testing.T) {
 	for _, content := range []string{
-		"", "null", "[router]\n", `{"Unknown":true}`, `{} {}`,
-		`{"NetworkID":256}`, `{"Logger":{}}`,
+		"", "null", `{"unknown":true}`, `{"net_id": 42} {}`,
+		`{"net_id": 256}`, `{"net_id": 105}`,
 	} {
 		t.Run(content, func(t *testing.T) {
-			path := filepath.Join(t.TempDir(), "ivnp.json")
+			path := filepath.Join(t.TempDir(), "mesh.json")
 			if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			runtime := &Runtime{config: Config{ConfigPath: path}}
+			runtime := &Runtime{config: Config{
+				Authority: testAuthority(t, "relay"),
+				IVNP:      ivnpnet.Config{Role: ivnpnet.RoleRelay, MeshConfigPath: path},
+			}}
 			defer runtime.Close()
 			if err := runtime.Start(t.Context()); err == nil {
-				t.Fatal("invalid IVNP configuration was accepted")
+				t.Fatal("invalid mesh configuration was accepted")
 			}
-			if runtime.router != nil {
-				t.Fatal("invalid configuration started a router")
+			if runtime.activeCarrier() != nil {
+				t.Fatal("invalid configuration started a carrier")
 			}
 		})
 	}
@@ -377,28 +432,33 @@ func TestUnavailableOverlayStartsAndShutsDownWithoutPeers(t *testing.T) {
 	}
 }
 
-func writeUnavailableOverlayConfig(t *testing.T) string {
+func checkUnavailableOverlayMode(t *testing.T, mode string) {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "ivnp.json")
-	config := `{"Bootstrap":{"ReseedURLs":[]},"NTCP2":{"Bind":"127.0.0.1:0"},"SSU2":{"Bind":"127.0.0.1:0"}}`
-	if err := os.WriteFile(path, []byte(config), 0o600); err != nil {
-		t.Fatal(err)
+	runtime, err := New(Config{
+		Authority: testAuthority(t, "relay"),
+		IVNP: ivnpnet.Config{
+			Role:              ivnpnet.RoleRelay,
+			Listen:            "127.0.0.1:0",
+			Advertise:         "127.0.0.1:0",
+			AllowPrivatePeers: true,
+			DisableAutoNAT:    true,
+			DisableReseed:     true,
+		},
+	})
+	if err != nil {
+		t.Fatalf("New: %v", err)
 	}
-	return path
-}
+	defer runtime.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
 
-func startUnavailableOverlay(t *testing.T, ctx context.Context, runtime *Runtime) {
-	t.Helper()
 	if err := runtime.Start(ctx); err != nil {
 		t.Fatalf("local startup without peers: %v", err)
 	}
 	if endpoint, useOverlay, err := runtime.IssueEndpoint(IssueInput{}); err != nil || useOverlay || endpoint.URL != "" {
 		t.Fatalf("unavailable overlay must retain direct fallback: %v, %v, %v", endpoint, useOverlay, err)
 	}
-}
 
-func checkUnavailableOverlayShutdown(t *testing.T, ctx context.Context, runtime *Runtime, mode string) {
-	t.Helper()
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 	done := make(chan error, 1)
@@ -421,15 +481,246 @@ func checkUnavailableOverlayShutdown(t *testing.T, ctx context.Context, runtime 
 	}
 }
 
-func checkUnavailableOverlayMode(t *testing.T, mode string) {
-	t.Helper()
-	path := writeUnavailableOverlayConfig(t)
-	runtime := &Runtime{config: Config{ConfigPath: path}}
-	defer runtime.Close()
-	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+func TestGatewayTieBreakDistributesAcrossLeases(t *testing.T) {
+	t.Parallel()
+	ingressAuthority := testAuthority(t, "ingress")
+	gwA := testAuthority(t, "gw-a")
+	gwB := testAuthority(t, "gw-b")
+	gwC := testAuthority(t, "gw-c")
+
+	ingressDest := testDestination("ingress")
+	ingress := testDescriptor(t, ingressAuthority, "https://ingress.example", ingressDest, 0)
+	descriptors := []types.RelayDescriptor{
+		testDescriptor(t, gwA, "https://a.example", testDestination("gw-a"), 0),
+		testDescriptor(t, gwB, "https://b.example", testDestination("gw-b"), 0),
+		testDescriptor(t, gwC, "https://c.example", testDestination("gw-c"), 0),
+	}
+
+	chosen := make(map[string]int)
+	for i := range 60 {
+		runtime := newRotationRuntime(t, ingressAuthority, ingressDest)
+		ep, ok, err := runtime.IssueEndpoint(IssueInput{
+			LeaseIdentity: types.Identity{Name: "lease", Address: ingressAuthority.Identity().Address},
+			LeaseID:       fmt.Sprintf("lease_%d", i),
+			ExpiresAt:     time.Now().UTC().Add(time.Minute),
+			Self:          ingress,
+			Descriptors:   descriptors,
+		})
+		if err != nil || !ok {
+			t.Fatalf("IssueEndpoint(%d) = %v, %v", i, ok, err)
+		}
+		chosen[ep.URL]++
+	}
+	if len(chosen) < 2 {
+		t.Fatalf("equal-load gateways herded onto a single gateway: %v", chosen)
+	}
+}
+
+func TestRealTwoRelayOverlayMultiplexedStreams(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	startUnavailableOverlay(t, ctx, runtime)
-	checkUnavailableOverlayShutdown(t, ctx, runtime, mode)
+
+	ingressAuth := testAuthority(t, "ingress")
+	gatewayAuth := testAuthority(t, "gateway")
+	var ingressNode, gatewayNode *ivnpnet.Node
+
+	ingressRuntime, err := New(Config{
+		Authority: ingressAuth,
+		IVNP: ivnpnet.Config{
+			Role:              ivnpnet.RoleRelay,
+			StateDir:          t.TempDir(),
+			Listen:            "127.0.0.1:0",
+			Advertise:         "127.0.0.1:0",
+			AllowPrivatePeers: true,
+			DisableAutoNAT:    true,
+			DisableReseed:     true,
+			Mesh:              &ivnpnet.MeshConfig{NetID: 91},
+		},
+		CarrierFactory: func(ctx context.Context, cfg ivnpnet.Config) (Carrier, error) {
+			n, err := ivnpnet.New(ctx, cfg)
+			ingressNode = n
+			return n, err
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(ingress): %v", err)
+	}
+	defer ingressRuntime.Close()
+
+	gatewayRuntime, err := New(Config{
+		Authority: gatewayAuth,
+		IVNP: ivnpnet.Config{
+			Role:              ivnpnet.RoleRelay,
+			StateDir:          t.TempDir(),
+			Listen:            "127.0.0.1:0",
+			Advertise:         "127.0.0.1:0",
+			AllowPrivatePeers: true,
+			DisableAutoNAT:    true,
+			DisableReseed:     true,
+			Mesh:              &ivnpnet.MeshConfig{NetID: 91},
+		},
+		CarrierFactory: func(ctx context.Context, cfg ivnpnet.Config) (Carrier, error) {
+			n, err := ivnpnet.New(ctx, cfg)
+			gatewayNode = n
+			return n, err
+		},
+	})
+	if err != nil {
+		t.Fatalf("New(gateway): %v", err)
+	}
+	defer gatewayRuntime.Close()
+
+	if err := ingressRuntime.Start(ctx); err != nil {
+		t.Fatalf("Start(ingress): %v", err)
+	}
+	if err := gatewayRuntime.Start(ctx); err != nil {
+		t.Fatalf("Start(gateway): %v", err)
+	}
+
+	const meshName = "mesh_91"
+	riIn, err := ingressNode.ExportLocalRouterInfo(meshName)
+	if err != nil {
+		t.Fatalf("ExportLocalRouterInfo(ingress): %v", err)
+	}
+	riGw, err := gatewayNode.ExportLocalRouterInfo(meshName)
+	if err != nil {
+		t.Fatalf("ExportLocalRouterInfo(gateway): %v", err)
+	}
+	if _, err := gatewayNode.ImportRouterInfo(ctx, meshName, riIn); err != nil {
+		t.Fatalf("ImportRouterInfo(gw<-in): %v", err)
+	}
+	if _, err := ingressNode.ImportRouterInfo(ctx, meshName, riGw); err != nil {
+		t.Fatalf("ImportRouterInfo(in<-gw): %v", err)
+	}
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	defer runCancel()
+	go func() { _ = ingressRuntime.Run(runCtx) }()
+	go func() { _ = gatewayRuntime.Run(runCtx) }()
+
+	deadline := time.Now().Add(20 * time.Second)
+	for ingressRuntime.Destination() == "" || gatewayRuntime.Destination() == "" {
+		if time.Now().After(deadline) {
+			t.Fatalf("overlay runtimes did not become ready (in=%q gw=%q)", ingressRuntime.Destination(), gatewayRuntime.Destination())
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	ingressDesc := testDescriptor(t, ingressAuth, "https://ingress.example", ingressRuntime.Destination(), 0)
+	gatewayDesc := testDescriptor(t, gatewayAuth, "https://gateway.example", gatewayRuntime.Destination(), 0)
+	tenantID := types.Identity{Name: "app", Address: ingressAuth.Identity().Address}
+	ep, ok, err := ingressRuntime.IssueEndpoint(IssueInput{
+		LeaseIdentity: tenantID,
+		LeaseID:       "lease_e2e",
+		ExpiresAt:     time.Now().UTC().Add(time.Minute),
+		Self:          ingressDesc,
+		Descriptors:   []types.RelayDescriptor{gatewayDesc},
+	})
+	if err != nil || !ok || !ep.Overlay || ep.OverlayNetwork != meshName {
+		t.Fatalf("IssueEndpoint = (%+v, %v, %v)", ep, ok, err)
+	}
+
+	// Echo accepted reverse offers on the ingress side.
+	go func() {
+		for {
+			select {
+			case <-runCtx.Done():
+				return
+			case offer := <-ingressRuntime.ReverseOffers():
+				go func(o ReverseOffer) {
+					defer o.Close()
+					if err := o.Accept(); err != nil {
+						return
+					}
+					_, _ = io.Copy(o.Connection(), o.Connection())
+				}(offer)
+			}
+		}
+	}()
+
+	// Exercise 24 concurrent streams (> old 16-connection source cap) over the
+	// internal yamux session between gateway and ingress.
+	const streamCount = 24
+	var wg sync.WaitGroup
+	errCh := make(chan error, streamCount)
+	for i := range streamCount {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			clientEnd, serverEnd := net.Pipe()
+			defer clientEnd.Close()
+			rec := &hijackRecorder{ResponseRecorder: httptest.NewRecorder(), conn: serverEnd}
+			req := httptest.NewRequest(http.MethodGet, "/sdk/connect", nil).WithContext(ctx)
+
+			doneBridge := make(chan struct{})
+			go func() {
+				defer close(doneBridge)
+				c, up, svcKey := gatewayRuntime.HandleConnect(rec, req, ep.Capability, netip.MustParseAddr("192.0.2.50"))
+				if c == nil || up == nil {
+					errCh <- fmt.Errorf("stream %d: HandleConnect rejected status=%d body=%s", idx, rec.Code, rec.Body.String())
+					return
+				}
+				if svcKey != tenantID.ServiceKey() {
+					errCh <- fmt.Errorf("stream %d: serviceKey=%v, want %v", idx, svcKey, tenantID.ServiceKey())
+				}
+				defer c.Close()
+				defer up.Close()
+				go func() { _, _ = io.Copy(up, c); _ = up.Close() }()
+				_, _ = io.Copy(c, up)
+			}()
+
+			// Read HTTP/1.1 101 upgrade response on client side.
+			br := bufio.NewReader(clientEnd)
+			line, err := br.ReadString('\n')
+			if err != nil || !strings.Contains(line, "101 Switching Protocols") {
+				errCh <- fmt.Errorf("stream %d: upgrade line = %q: %w", idx, line, err)
+				return
+			}
+			for {
+				hdr, err := br.ReadString('\n')
+				if err != nil {
+					errCh <- fmt.Errorf("stream %d: upgrade header: %w", idx, err)
+					return
+				}
+				if hdr == "\r\n" {
+					break
+				}
+			}
+			payload := fmt.Sprintf("stream-payload-%02d", idx)
+			if _, err := io.WriteString(clientEnd, payload); err != nil {
+				errCh <- fmt.Errorf("stream %d: write: %w", idx, err)
+				return
+			}
+			reply := make([]byte, len(payload))
+			if _, err := io.ReadFull(br, reply); err != nil {
+				errCh <- fmt.Errorf("stream %d: read: %w", idx, err)
+				return
+			}
+			if string(reply) != payload {
+				errCh <- fmt.Errorf("stream %d: echo=%q, want %q", idx, reply, payload)
+			}
+			_ = clientEnd.Close()
+			<-doneBridge
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	gatewayRuntime.muxMu.Lock()
+	muxCount := len(gatewayRuntime.muxSessions)
+	gatewayRuntime.muxMu.Unlock()
+	if muxCount != 1 {
+		t.Fatalf("pooled mux sessions = %d, want 1", muxCount)
+	}
+
+	if caps := ingressRuntime.Capabilities(); caps == nil || !caps.Mux || !caps.FailClosed || len(caps.Networks) != 1 || caps.Networks[0] != meshName {
+		t.Fatalf("unexpected Capabilities: %+v", caps)
+	}
 }
 
 func testAuthority(t *testing.T, name string) identity.Authority {
@@ -443,7 +734,9 @@ func testAuthority(t *testing.T, name string) identity.Authority {
 }
 
 func testDestination(seed string) string {
-	return foundation.B32(sha256.Sum256([]byte(seed)))
+	sum := sha256.Sum256([]byte(seed))
+	enc := base32.StdEncoding.WithPadding(base32.NoPadding)
+	return strings.ToLower(enc.EncodeToString(sum[:])) + ".b32.i2p"
 }
 
 func testDescriptor(t *testing.T, authority identity.Authority, rawURL, destination string, connections int64) types.RelayDescriptor {
@@ -542,7 +835,7 @@ func newRotationRuntime(t *testing.T, authority identity.Authority, ingressDesti
 	t.Helper()
 	runtime := &Runtime{
 		config:      Config{Authority: authority},
-		endpoint:    endpointStub{destination: ingressDestination},
+		carrier:     carrierStub{destination: ingressDestination},
 		assignments: make(map[string]string),
 		failures:    make(map[string]map[string]time.Time),
 	}

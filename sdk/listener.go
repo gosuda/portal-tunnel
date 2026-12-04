@@ -39,6 +39,7 @@ var (
 	errDatagramFrameTargetsStaleAddress           = errors.New("datagram frame targets stale address")
 	errBrowserSDKCannotVerifyResolvedAddresses    = errors.New("browser SDK cannot verify resolved addresses for relay-selected gateways; use a direct relay with overlay disabled")
 	errRelayReturnedOverlayReverseEndpointBut     = errors.New("relay returned an overlay reverse endpoint but overlay is disabled")
+	errOverlayRequiredButRelayServedDirect        = errors.New("overlay is required but the relay returned a direct reverse endpoint")
 	errRelayReturnedGatewayMetadataDirectReverse  = errors.New("relay returned gateway metadata for a direct reverse endpoint")
 	errRelayReturnedOverlayReverseEndpointWithout = errors.New("relay returned an overlay reverse endpoint without a signed gateway descriptor")
 	errOverlayGatewayDescriptorDoesNotCover       = errors.New("overlay gateway descriptor does not cover the reverse endpoint expiry")
@@ -75,6 +76,7 @@ type listenerConfig struct {
 	Cache              *cache.Source
 	Identity           types.Identity
 	Overlay            bool
+	OverlayRequire     bool
 	UDPEnabled         bool
 	TCPEnabled         bool
 	BanMITM            bool
@@ -169,6 +171,7 @@ type listener struct {
 	identity          types.Identity
 	replica           bool
 	overlay           bool
+	overlayRequire    bool
 	warnOverlayDirect sync.Once
 	udpEnabled        bool
 	tcpEnabled        bool
@@ -210,7 +213,8 @@ func newListener(ctx context.Context, relayURL string, cfg listenerConfig) (*lis
 		metadata:           cfg.Metadata.Copy(),
 		identity:           cfg.Identity,
 		replica:            cfg.Replica,
-		overlay:            cfg.Overlay,
+		overlay:            cfg.Overlay || cfg.OverlayRequire,
+		overlayRequire:     cfg.OverlayRequire,
 		statusUpdates:      make(chan listenerStatus),
 		udpEnabled:         cfg.UDPEnabled,
 		tcpEnabled:         cfg.TCPEnabled,
@@ -877,6 +881,9 @@ func (l *listener) validateReverseEndpointTransport(endpoint types.ReverseEndpoi
 		if endpoint.Gateway != nil {
 			return errRelayReturnedGatewayMetadataDirectReverse
 		}
+		if l.overlayRequire {
+			return errOverlayRequiredButRelayServedDirect
+		}
 		if l.overlay {
 			l.warnOverlayDirect.Do(func() {
 				log.Warn().
@@ -1105,7 +1112,7 @@ func (l *listener) renewLease(ctx context.Context) error {
 		LocalTLSNotAfter: localTLSNotAfter,
 		AccessToken:      lease.accessToken,
 		TTL:              int(defaultLeaseTTL / time.Second),
-		ReportedIP:       utils.ResolvePublicIP(requestCtx),
+		ReportedIP:       l.reportedIP(requestCtx),
 		Metadata:         l.metadataSnapshot(),
 		RepinsChain:      true,
 	})
@@ -1178,22 +1185,31 @@ func (l *listener) refreshTenantChain(ctx context.Context, tenantTLS tenantTLSCl
 	return true
 }
 
+func (l *listener) reportedIP(ctx context.Context) string {
+	// Suppress public IP self-reporting in overlay mode to prevent origin IP leaks.
+	if l.overlay || l.overlayRequire {
+		return ""
+	}
+	return utils.ResolvePublicIP(ctx)
+}
+
 func (l *listener) registerAndConfigure(ctx context.Context) error {
 	registerReq := types.RegisterChallengeRequest{
-		Replica:    l.replica,
-		Identity:   l.identity,
-		Metadata:   l.metadataSnapshot(),
-		Overlay:    l.overlay,
-		TTL:        int(defaultLeaseTTL / time.Second),
-		UDPEnabled: l.udpEnabled,
-		TCPEnabled: l.tcpEnabled,
-		StartedAt:  l.startedAt,
+		Replica:        l.replica,
+		Identity:       l.identity,
+		Metadata:       l.metadataSnapshot(),
+		Overlay:        l.overlay,
+		OverlayRequire: l.overlayRequire,
+		TTL:            int(defaultLeaseTTL / time.Second),
+		UDPEnabled:     l.udpEnabled,
+		TCPEnabled:     l.tcpEnabled,
+		StartedAt:      l.startedAt,
 	}
 	if l.tlsStateDir != "" || l.tlsCertFile != "" {
 		registerReq.Namespace = types.LocalTLSNamespaceV1
 	}
 	l.cache.ConfigureRegistration(&registerReq)
-	resp, err := l.api.register(ctx, registerReq, utils.ResolvePublicIP(ctx))
+	resp, err := l.api.register(ctx, registerReq, l.reportedIP(ctx))
 	if err != nil {
 		return err
 	}

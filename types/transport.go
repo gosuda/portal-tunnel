@@ -19,6 +19,9 @@ const (
 	KeylessRelayKeyID       = "relay-cert"
 	OverlayCapabilityPrefix = "ov1"
 	OverlayStreamPort       = "4017"
+	OverlayMuxPort          = "4018"
+	DirectConnectStreamPort = "4019"
+	DirectConnectPacketPort = "4020"
 )
 
 // Overlay reverse-offer responses. Older peers treat pending and denied as unavailable.
