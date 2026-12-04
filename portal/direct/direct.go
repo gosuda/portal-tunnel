@@ -41,6 +41,8 @@ type ListenerConfig struct {
 	Mesh              *ivnpnet.MeshConfig
 	MeshConfigPath    string
 	StreamPort        string
+	EnableUDP         bool
+	PacketPort        string
 	StatementTTL      time.Duration
 	AllowPrivatePeers bool
 	DisableReseed     bool
@@ -51,8 +53,10 @@ type ListenerConfig struct {
 type Listener struct {
 	node         *ivnpnet.Node
 	ln           net.Listener
+	packetConns  map[string]net.PacketConn
 	authority    identity.Authority
 	streamPort   string
+	packetPort   string
 	relayedOnly  bool
 	statementTTL time.Duration
 	closeOnce    sync.Once
@@ -64,6 +68,13 @@ func Listen(ctx context.Context, cfg ListenerConfig) (*Listener, error) {
 	streamPort, err := normalizePort(cfg.StreamPort, types.DirectConnectStreamPort)
 	if err != nil {
 		return nil, fmt.Errorf("direct: %w", err)
+	}
+	var packetPort string
+	if cfg.EnableUDP || strings.TrimSpace(cfg.PacketPort) != "" {
+		packetPort, err = normalizePort(cfg.PacketPort, types.DirectConnectPacketPort)
+		if err != nil {
+			return nil, fmt.Errorf("direct: packet port: %w", err)
+		}
 	}
 	statementTTL := cfg.StatementTTL
 	if statementTTL <= 0 {
@@ -100,11 +111,30 @@ func Listen(ctx context.Context, cfg ListenerConfig) (*Listener, error) {
 		_ = node.Close()
 		return nil, fmt.Errorf("direct: listen stream %s: %w", streamPort, err)
 	}
+	var packetConns map[string]net.PacketConn
+	if packetPort != "" {
+		nets := node.Networks()
+		packetConns = make(map[string]net.PacketConn, len(nets))
+		for _, netName := range nets {
+			pc, pktErr := node.ListenPacketNetwork(ctx, netName, packetPort)
+			if pktErr != nil {
+				for _, opened := range packetConns {
+					_ = opened.Close()
+				}
+				_ = ln.Close()
+				_ = node.Close()
+				return nil, fmt.Errorf("direct: listen datagram2 %s on %s: %w", packetPort, netName, pktErr)
+			}
+			packetConns[netName] = pc
+		}
+	}
 	return &Listener{
 		node:         node,
 		ln:           ln,
+		packetConns:  packetConns,
 		authority:    authority,
 		streamPort:   streamPort,
+		packetPort:   packetPort,
 		relayedOnly:  cfg.RelayedOnly,
 		statementTTL: statementTTL,
 	}, nil
@@ -142,6 +172,15 @@ func (l *Listener) StreamPort() string {
 	return l.streamPort
 }
 
+// PacketPort returns the virtual IVNP Datagram2 port bound by this listener,
+// or "" when Direct Connect UDP is disabled.
+func (l *Listener) PacketPort() string {
+	if l == nil {
+		return ""
+	}
+	return l.packetPort
+}
+
 // Statement issues a newly signed DirectStatement binding the Portal service
 // secp256k1 identity to this listener's IVNP destination.
 func (l *Listener) Statement() (Statement, error) {
@@ -158,6 +197,7 @@ func (l *Listener) Statement() (Statement, error) {
 		Name:            l.authority.Identity().Name,
 		IVNPDestination: l.node.Destination(),
 		StreamPort:      l.streamPort,
+		PacketPort:      l.packetPort,
 		RelayedOnly:     l.relayedOnly,
 		IssuedAt:        now,
 		ExpiresAt:       now.Add(l.statementTTL),
@@ -215,6 +255,11 @@ func (l *Listener) Close() error {
 		var errs []error
 		if l.ln != nil {
 			if err := l.ln.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				errs = append(errs, err)
+			}
+		}
+		for _, pc := range l.packetConns {
+			if err := pc.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 				errs = append(errs, err)
 			}
 		}

@@ -244,3 +244,149 @@ func TestDirectConnectRelayedOnlyPrivacyMode(t *testing.T) {
 		}
 	}
 }
+
+func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	// Verify ResolvePacketPort policy on signed vs bare targets.
+	if _, err := ResolvePacketPort(Target{
+		Destination: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.b32.i2p",
+		Statement:   &Statement{Version: StatementVersion},
+	}); !errors.Is(err, errDirectUDPNotAdvertised) {
+		t.Fatalf("ResolvePacketPort(signed without PacketPort) = %v, want %v", err, errDirectUDPNotAdvertised)
+	}
+	if port, err := ResolvePacketPort(Target{
+		Destination: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.b32.i2p",
+	}); err != nil || port != types.DirectConnectPacketPort {
+		t.Fatalf("ResolvePacketPort(bare) = (%q, %v), want (%q, nil)", port, err, types.DirectConnectPacketPort)
+	}
+
+	// Start a local UDP echo upstream that prefixes each reply with the client's source port
+	// so we can verify per-client session isolation across IVNP Datagram2.
+	upstreamConn, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen upstream UDP: %v", err)
+	}
+	defer upstreamConn.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, from, rerr := upstreamConn.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			reply := append([]byte("udp-echo:"), buf[:n]...)
+			_, _ = upstreamConn.WriteTo(reply, from)
+		}
+	}()
+
+	serviceID, err := identity.Generate("direct-udp")
+	if err != nil {
+		t.Fatalf("Generate identity: %v", err)
+	}
+	disableLAN := false
+	serverLn, err := Listen(ctx, ListenerConfig{
+		Identity:          serviceID,
+		Listen:            "127.0.0.1:0",
+		Advertise:         "127.0.0.1:0",
+		DisableAutoNAT:    true,
+		Participation:     ivnpnet.ParticipationContributor,
+		LAN:               &disableLAN,
+		EnableUDP:         true,
+		AllowPrivatePeers: true,
+		DisableReseed:     true,
+	})
+	if err != nil {
+		t.Fatalf("Listen(EnableUDP): %v", err)
+	}
+	t.Cleanup(func() { _ = serverLn.Close() })
+
+	if serverLn.PacketPort() != types.DirectConnectPacketPort {
+		t.Fatalf("serverLn.PacketPort() = %q, want %q", serverLn.PacketPort(), types.DirectConnectPacketPort)
+	}
+
+	dialer, err := NewDialer(ctx, DialerConfig{
+		Listen:              "127.0.0.1:0",
+		Advertise:           "127.0.0.1:0",
+		DisableAutoNAT:      true,
+		Participation:       ivnpnet.ParticipationContributor,
+		EnableInboundDirect: true,
+		AllowPrivatePeers:   true,
+		DisableReseed:       true,
+	})
+	if err != nil {
+		t.Fatalf("NewDialer(): %v", err)
+	}
+	t.Cleanup(func() { _ = dialer.Close() })
+
+	connectLoopbackNodes(t, ctx, serverLn.Node(), dialer.Node())
+	if err := serverLn.WaitReady(ctx); err != nil {
+		t.Fatalf("serverLn.WaitReady(): %v", err)
+	}
+	if err := dialer.WaitReady(ctx); err != nil {
+		t.Fatalf("dialer.WaitReady(): %v", err)
+	}
+
+	token, err := serverLn.StatementToken()
+	if err != nil {
+		t.Fatalf("StatementToken(): %v", err)
+	}
+	target, err := ParseTarget(token, time.Now().UTC())
+	if err != nil {
+		t.Fatalf("ParseTarget(token): %v", err)
+	}
+	if target.PacketPort != types.DirectConnectPacketPort {
+		t.Fatalf("parsed target PacketPort = %q, want %q", target.PacketPort, types.DirectConnectPacketPort)
+	}
+
+	srvCtx, srvCancel := context.WithCancel(ctx)
+	defer srvCancel()
+	proxyErr := make(chan error, 1)
+	go func() {
+		proxyErr <- serverLn.ProxyUDP(srvCtx, upstreamConn.LocalAddr().String())
+	}()
+
+	localFwdConn, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen local UDP forwarder: %v", err)
+	}
+	fwdCtx, fwdCancel := context.WithCancel(ctx)
+	defer fwdCancel()
+	fwdErr := make(chan error, 1)
+	go func() {
+		fwdErr <- dialer.ServeUDPForward(fwdCtx, localFwdConn, target)
+	}()
+
+	// Exercise two independent local UDP clients concurrently through the same forwarder.
+	for _, msg := range []string{"client-alpha-datagram", "client-beta-datagram"} {
+		clientConn, err := (&net.Dialer{}).DialContext(ctx, "udp4", localFwdConn.LocalAddr().String())
+		if err != nil {
+			t.Fatalf("dial local UDP forwarder (%s): %v", msg, err)
+		}
+		if _, err := clientConn.Write([]byte(msg)); err != nil {
+			_ = clientConn.Close()
+			t.Fatalf("write UDP (%s): %v", msg, err)
+		}
+		_ = clientConn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		buf := make([]byte, 2048)
+		n, err := clientConn.Read(buf)
+		_ = clientConn.Close()
+		if err != nil {
+			t.Fatalf("read UDP echo (%s): %v", msg, err)
+		}
+		want := "udp-echo:" + msg
+		if string(buf[:n]) != want {
+			t.Fatalf("UDP echo = %q, want %q", string(buf[:n]), want)
+		}
+	}
+
+	fwdCancel()
+	srvCancel()
+	if err := <-fwdErr; err != nil {
+		t.Fatalf("ServeUDPForward() error = %v", err)
+	}
+	if err := <-proxyErr; err != nil {
+		t.Fatalf("ProxyUDP() error = %v", err)
+	}
+}

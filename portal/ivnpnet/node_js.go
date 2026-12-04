@@ -28,11 +28,24 @@ func (*Node) DialStream(context.Context, string, string) (net.Conn, error) {
 func (*Node) ListenPacket(context.Context, string) (net.PacketConn, error) {
 	return nil, ErrUnsupportedPlatform
 }
+func (*Node) ListenPacketNetwork(context.Context, string, string) (net.PacketConn, error) {
+	return nil, ErrUnsupportedPlatform
+}
 func (*Node) Stats() Stats                { return Stats{} }
 func (*Node) Drain(context.Context) error { return nil }
 func (*Node) Close() error                { return nil }
 
 // PeerDestination returns ErrUnsupportedPlatform on js/wasm.
 func PeerDestination(net.Conn) (string, error) {
+	return "", ErrUnsupportedPlatform
+}
+
+// ParsePacketAddr returns ErrUnsupportedPlatform on js/wasm.
+func ParsePacketAddr(string, string) (net.Addr, error) {
+	return nil, ErrUnsupportedPlatform
+}
+
+// PacketSourceDestination returns ErrUnsupportedPlatform on js/wasm.
+func PacketSourceDestination(net.Addr) (string, error) {
 	return "", ErrUnsupportedPlatform
 }

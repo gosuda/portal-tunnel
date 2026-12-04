@@ -27,6 +27,8 @@ type ListenerConfig struct {
 	Mesh              *ivnpnet.MeshConfig
 	MeshConfigPath    string
 	StreamPort        string
+	EnableUDP         bool
+	PacketPort        string
 	StatementTTL      time.Duration
 	AllowPrivatePeers bool
 	DisableReseed     bool
@@ -40,10 +42,14 @@ func Listen(context.Context, ListenerConfig) (*Listener, error) {
 	return nil, ivnpnet.ErrUnsupportedPlatform
 }
 
-func (*Listener) Accept() (net.Conn, error)     { return nil, ivnpnet.ErrUnsupportedPlatform }
-func (*Listener) Addr() net.Addr                { return nil }
-func (*Listener) Destination() string           { return "" }
-func (*Listener) StreamPort() string            { return "" }
+func (*Listener) Accept() (net.Conn, error) { return nil, ivnpnet.ErrUnsupportedPlatform }
+func (*Listener) Addr() net.Addr            { return nil }
+func (*Listener) Destination() string       { return "" }
+func (*Listener) StreamPort() string        { return "" }
+func (*Listener) PacketPort() string        { return "" }
+func (*Listener) ProxyUDP(context.Context, string) error {
+	return ivnpnet.ErrUnsupportedPlatform
+}
 func (*Listener) Statement() (Statement, error) { return Statement{}, ivnpnet.ErrUnsupportedPlatform }
 func (*Listener) StatementToken() (string, error) {
 	return "", ivnpnet.ErrUnsupportedPlatform
@@ -94,6 +100,12 @@ func (*Dialer) DialDestination(context.Context, string, string) (net.Conn, error
 }
 func (*Dialer) ServeTCPForward(context.Context, net.Listener, Target) error {
 	return ivnpnet.ErrUnsupportedPlatform
+}
+func (*Dialer) ServeUDPForward(context.Context, net.PacketConn, Target) error {
+	return ivnpnet.ErrUnsupportedPlatform
+}
+func ResolvePacketPort(Target) (string, error) {
+	return "", ivnpnet.ErrUnsupportedPlatform
 }
 func (*Dialer) Drain(context.Context) error { return nil }
 func (*Dialer) Close() error                { return nil }

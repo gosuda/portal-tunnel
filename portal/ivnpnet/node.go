@@ -193,16 +193,89 @@ func (n *Node) DialStream(ctx context.Context, destination, port string) (net.Co
 	return conn, nil
 }
 
-// ListenPacket opens an authenticated Datagram2 listener on virtual port.
+// ListenPacket opens an authenticated Datagram2 listener on the node's primary
+// overlay network (preferring a dedicated mesh or ivnp_net over lan).
 func (n *Node) ListenPacket(ctx context.Context, port string) (net.PacketConn, error) {
 	if n == nil || n.dest == nil {
 		return nil, net.ErrClosed
+	}
+	netName := n.primaryPacketNetwork()
+	if netName == "" {
+		return nil, errors.New("ivnpnet: no IVNP network available for packet listener")
+	}
+	return n.ListenPacketNetwork(ctx, netName, port)
+}
+
+// ListenPacketNetwork opens an authenticated Datagram2 (protocol 19) listener
+// on a specific configured IVNP network handle (e.g. "ivnp_net", "lan", "mesh_200").
+func (n *Node) ListenPacketNetwork(ctx context.Context, network, port string) (net.PacketConn, error) {
+	if n == nil || n.dest == nil {
+		return nil, net.ErrClosed
+	}
+	netName := strings.TrimSpace(network)
+	if netName == "" {
+		return nil, errors.New("ivnpnet: network name is required for packet listener")
 	}
 	addr := strings.TrimSpace(port)
 	if !strings.HasPrefix(addr, ":") {
 		addr = ":" + addr
 	}
-	return n.dest.ListenPacketContext(ctx, "datagram2", addr)
+	return n.dest.ListenPacketContext(ctx, netName+"-datagram2", addr)
+}
+
+func (n *Node) primaryPacketNetwork() string {
+	if n == nil || len(n.networks) == 0 {
+		return ""
+	}
+	for _, netName := range n.networks {
+		if netName != NetworkNameLAN && netName != NetworkNamePublicI2P {
+			return netName
+		}
+	}
+	for _, netName := range n.networks {
+		if netName == NetworkNameIVNP {
+			return netName
+		}
+	}
+	return n.networks[0]
+}
+
+// ParsePacketAddr converts a canonical .b32.i2p destination and virtual port
+// into an IVNP packet net.Addr suitable for PacketConn.WriteTo.
+func ParsePacketAddr(destination, port string) (net.Addr, error) {
+	dest, err := ParseDestination(destination)
+	if err != nil {
+		return nil, err
+	}
+	portStr := strings.TrimPrefix(strings.TrimSpace(port), ":")
+	if portStr == "" {
+		return nil, errors.New("ivnpnet: packet port is required")
+	}
+	return ivnp.ParseAddr(net.JoinHostPort(dest, portStr))
+}
+
+// PacketSourceDestination extracts the cryptographically authenticated sender
+// .b32.i2p address from a Datagram2 net.Addr returned by PacketConn.ReadFrom.
+func PacketSourceDestination(addr net.Addr) (string, error) {
+	var peer ivnp.Addr
+	switch v := addr.(type) {
+	case ivnp.Addr:
+		peer = v
+	case *ivnp.Addr:
+		if v != nil {
+			peer = *v
+		}
+	default:
+		return "", ErrMissingPeerIdentity
+	}
+	if peer.Hash == (ivnp.Hash{}) || peer.Port == 0 {
+		return "", ErrMissingPeerIdentity
+	}
+	host, _, err := net.SplitHostPort(peer.String())
+	if err != nil {
+		return "", ErrMissingPeerIdentity
+	}
+	return ParseDestination(host)
 }
 
 // ListenAddrs returns the active transport endpoints bound for network.

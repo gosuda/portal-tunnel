@@ -188,3 +188,110 @@ func TestNodePersistsDestinationIdentityAndStreamsOverLoopback(t *testing.T) {
 		t.Fatal("expected nodeA to enter draining state after Drain")
 	}
 }
+
+func TestNodeDatagram2RoundTripAndAuthenticatedSource(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	cfgA := Config{
+		Role:              RoleRelay,
+		Listen:            "127.0.0.1:0",
+		Advertise:         "127.0.0.1:0",
+		Participation:     ParticipationContributor,
+		AllowPrivatePeers: true,
+		DisableReseed:     true,
+	}
+	cfgB := cfgA
+
+	nodeA, err := New(ctx, cfgA)
+	if err != nil {
+		t.Fatalf("New(A): %v", err)
+	}
+	defer nodeA.Close()
+
+	nodeB, err := New(ctx, cfgB)
+	if err != nil {
+		t.Fatalf("New(B): %v", err)
+	}
+	defer nodeB.Close()
+
+	riA, err := nodeA.ExportLocalRouterInfo(NetworkNameIVNP)
+	if err != nil {
+		t.Fatalf("ExportLocalRouterInfo(A): %v", err)
+	}
+	riB, err := nodeB.ExportLocalRouterInfo(NetworkNameIVNP)
+	if err != nil {
+		t.Fatalf("ExportLocalRouterInfo(B): %v", err)
+	}
+	if _, err := nodeA.ImportRouterInfo(ctx, NetworkNameIVNP, riB); err != nil {
+		t.Fatalf("A.ImportRouterInfo(B): %v", err)
+	}
+	if _, err := nodeB.ImportRouterInfo(ctx, NetworkNameIVNP, riA); err != nil {
+		t.Fatalf("B.ImportRouterInfo(A): %v", err)
+	}
+	if err := nodeA.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady(A): %v", err)
+	}
+	if err := nodeB.WaitReady(ctx); err != nil {
+		t.Fatalf("WaitReady(B): %v", err)
+	}
+
+	pktA, err := nodeA.ListenPacket(ctx, "4020")
+	if err != nil {
+		t.Fatalf("nodeA.ListenPacket(): %v", err)
+	}
+	defer pktA.Close()
+
+	pktB, err := nodeB.ListenPacket(ctx, ":0")
+	if err != nil {
+		t.Fatalf("nodeB.ListenPacket(): %v", err)
+	}
+	defer pktB.Close()
+
+	addrA, err := ParsePacketAddr(nodeA.Destination(), "4020")
+	if err != nil {
+		t.Fatalf("ParsePacketAddr(A): %v", err)
+	}
+
+	echoErr := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 2048)
+		n, from, err := pktA.ReadFrom(buf)
+		if err != nil {
+			echoErr <- err
+			return
+		}
+		srcDest, err := PacketSourceDestination(from)
+		if err != nil {
+			echoErr <- err
+			return
+		}
+		if srcDest != nodeB.Destination() {
+			echoErr <- errors.New("unexpected Datagram2 source: " + srcDest)
+			return
+		}
+		_, err = pktA.WriteTo(buf[:n], from)
+		echoErr <- err
+	}()
+
+	payload := []byte("ivnp-datagram2-authenticated-ping")
+	if _, err := pktB.WriteTo(payload, addrA); err != nil {
+		t.Fatalf("pktB.WriteTo(): %v", err)
+	}
+
+	reply := make([]byte, 2048)
+	_ = pktB.SetReadDeadline(time.Now().Add(10 * time.Second))
+	rn, fromA, err := pktB.ReadFrom(reply)
+	if err != nil {
+		t.Fatalf("pktB.ReadFrom(): %v", err)
+	}
+	if string(reply[:rn]) != string(payload) {
+		t.Fatalf("reply = %q, want %q", string(reply[:rn]), string(payload))
+	}
+	if srcA, err := PacketSourceDestination(fromA); err != nil || srcA != nodeA.Destination() {
+		t.Fatalf("reply source = (%q, %v), want %q", srcA, err, nodeA.Destination())
+	}
+	if err := <-echoErr; err != nil {
+		t.Fatalf("echo server error: %v", err)
+	}
+}

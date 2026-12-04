@@ -390,13 +390,16 @@ carry it over multiple internal hops, but that topology is opaque to Portal.
 Portal does not construct an ordered relay chain or persist IVNP's internal
 topology in discovery or lease state.
 
-With [`IVNP_CONFIG`](/configuration#ivnp-overlay) enabled, the ingress may return
-a gateway URL in the same `reverse_endpoint` contract. The SDK neither selects
-the gateway nor sees an IVNP destination. Direct reverse transport is the
-default and fallback. A lease with `overlay=true` prefers an available overlay
-gateway. A failed gateway is reported through `POST /sdk/reverse`; the ingress
-applies the lease's overlay preference while rotating the endpoint without
-replacing the lease.
+With the [IVNP overlay](/configuration#ivnp-overlay) active (`OVERLAY_MODE=auto`
+with `DISCOVERY=true`, or `OVERLAY_MODE=on`), the ingress may return a gateway
+URL in the same `reverse_endpoint` contract and multiplex bridged reverse
+streams over a pooled `yamux` session on IVNP virtual port `4018` (falling back
+to single-stream port `4017` for legacy peers). The SDK neither selects the
+gateway nor sees an IVNP destination. Direct reverse transport is the default
+and fallback for best-effort `overlay=true` leases, whereas `overlay_require=true`
+fails closed (`503`) if no overlay gateway is available. A failed gateway is
+reported through `POST /sdk/reverse`; the ingress applies the lease's overlay
+preference while rotating the endpoint without replacing the lease.
 
 Protocol flow:
 

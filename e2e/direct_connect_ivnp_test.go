@@ -341,3 +341,177 @@ func TestDirectConnectViaPortalAddressMetadataAndIVNPNet(t *testing.T) {
 		t.Fatalf("ProxyTCP(): %v", err)
 	}
 }
+
+func TestDirectConnectUDPDatagram2ViaPortalMetadata(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	// 1. Local UDP origin server.
+	udpOrigin, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen UDP origin: %v", err)
+	}
+	defer udpOrigin.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, from, rerr := udpOrigin.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			_, _ = udpOrigin.WriteTo(append([]byte("portal-direct-udp:"), buf[:n]...), from)
+		}
+	}()
+
+	// 2. Real Portal relay serving /api/services (without even enabling relay-side UDP!).
+	port := harnessPort(t, "127.0.0.1")
+	sniAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	relayURL := "https://" + sniAddr
+	stateDir := t.TempDir()
+
+	relay, err := portal.NewServer(portal.ServerConfig{
+		PortalURL:     relayURL,
+		StateDir:      stateDir,
+		SNIListenAddr: sniAddr,
+		SNIPort:       port,
+	})
+	if err != nil {
+		t.Fatalf("portal.NewServer(): %v", err)
+	}
+	apiMux := http.NewServeMux()
+	apiMux.HandleFunc(types.PathServices, relay.HandleServices)
+	if err := relay.Start(ctx, relayHandler(relay, apiMux)); err != nil {
+		t.Fatalf("relay.Start(): %v", err)
+	}
+	t.Cleanup(func() { stopRelay(t, relay) })
+
+	// 3. Direct Connect listener with Datagram2 enabled + published in Portal lease metadata.
+	serviceID, err := identity.Generate("udp-direct")
+	if err != nil {
+		t.Fatalf("identity.Generate(): %v", err)
+	}
+	disableLAN := false
+	directLn, err := direct.Listen(ctx, direct.ListenerConfig{
+		Identity:          serviceID,
+		Listen:            "127.0.0.1:0",
+		Advertise:         "127.0.0.1:0",
+		DisableAutoNAT:    true,
+		Participation:     ivnpnet.ParticipationContributor,
+		LAN:               &disableLAN,
+		EnableUDP:         true,
+		AllowPrivatePeers: true,
+		DisableReseed:     true,
+	})
+	if err != nil {
+		t.Fatalf("direct.Listen(EnableUDP): %v", err)
+	}
+	defer directLn.Close()
+
+	statementToken, err := directLn.StatementToken()
+	if err != nil {
+		t.Fatalf("StatementToken(): %v", err)
+	}
+	exposure, err := sdk.Expose(ctx, serviceID, []string{relayURL}, sdk.WithMetadata(types.LeaseMetadata{
+		DirectStatement: statementToken,
+	}))
+	if err != nil {
+		t.Fatalf("sdk.Expose(): %v", err)
+	}
+	defer exposure.Close()
+
+	readyRelays, err := exposure.WaitReady(ctx)
+	if err != nil || len(readyRelays) == 0 || readyRelays[0].PublicURL == "" {
+		t.Fatalf("exposure.WaitReady() = %+v, %v", readyRelays, err)
+	}
+	publicURL := readyRelays[0].PublicURL
+
+	// 4. Client resolves Portal URL -> verifies DirectStatement -> obtains PacketPort 4020 -> dials over ivnp_net Datagram2.
+	resolved, err := direct.ResolveTarget(ctx, publicURL, direct.ResolveOptions{})
+	if err != nil {
+		t.Fatalf("ResolveTarget(%q): %v", publicURL, err)
+	}
+	if resolved.Destination != directLn.Destination() || resolved.PacketPort != types.DirectConnectPacketPort {
+		t.Fatalf("resolved UDP target = %+v, want dest=%s packet_port=%s", resolved, directLn.Destination(), types.DirectConnectPacketPort)
+	}
+
+	dialer, err := direct.NewDialer(ctx, direct.DialerConfig{
+		Listen:              "127.0.0.1:0",
+		Advertise:           "127.0.0.1:0",
+		DisableAutoNAT:      true,
+		Participation:       ivnpnet.ParticipationContributor,
+		EnableInboundDirect: true,
+		AllowPrivatePeers:   true,
+		DisableReseed:       true,
+	})
+	if err != nil {
+		t.Fatalf("direct.NewDialer(): %v", err)
+	}
+	defer dialer.Close()
+
+	riServer, err := directLn.Node().ExportLocalRouterInfo(ivnpnet.NetworkNameIVNP)
+	if err != nil {
+		t.Fatalf("ExportLocalRouterInfo(server): %v", err)
+	}
+	riClient, err := dialer.Node().ExportLocalRouterInfo(ivnpnet.NetworkNameIVNP)
+	if err != nil {
+		t.Fatalf("ExportLocalRouterInfo(client): %v", err)
+	}
+	if _, err := directLn.Node().ImportRouterInfo(ctx, ivnpnet.NetworkNameIVNP, riClient); err != nil {
+		t.Fatalf("server ImportRouterInfo(client): %v", err)
+	}
+	if _, err := dialer.Node().ImportRouterInfo(ctx, ivnpnet.NetworkNameIVNP, riServer); err != nil {
+		t.Fatalf("client ImportRouterInfo(server): %v", err)
+	}
+	if err := directLn.WaitReady(ctx); err != nil {
+		t.Fatalf("directLn.WaitReady(): %v", err)
+	}
+	if err := dialer.WaitReady(ctx); err != nil {
+		t.Fatalf("dialer.WaitReady(): %v", err)
+	}
+
+	proxyCtx, proxyCancel := context.WithCancel(ctx)
+	defer proxyCancel()
+	udpProxyErr := make(chan error, 1)
+	go func() {
+		udpProxyErr <- directLn.ProxyUDP(proxyCtx, udpOrigin.LocalAddr().String())
+	}()
+
+	localUDP, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen local UDP forwarder: %v", err)
+	}
+	fwdCtx, fwdCancel := context.WithCancel(ctx)
+	defer fwdCancel()
+	fwdErr := make(chan error, 1)
+	go func() {
+		fwdErr <- dialer.ServeUDPForward(fwdCtx, localUDP, resolved)
+	}()
+
+	clientConn, err := (&net.Dialer{}).DialContext(ctx, "udp4", localUDP.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("dial local UDP forwarder: %v", err)
+	}
+	defer clientConn.Close()
+
+	if _, err := clientConn.Write([]byte("hello-datagram2")); err != nil {
+		t.Fatalf("write UDP: %v", err)
+	}
+	_ = clientConn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	buf := make([]byte, 2048)
+	n, err := clientConn.Read(buf)
+	if err != nil {
+		t.Fatalf("read UDP reply: %v", err)
+	}
+	if got := string(buf[:n]); got != "portal-direct-udp:hello-datagram2" {
+		t.Fatalf("UDP reply = %q, want %q", got, "portal-direct-udp:hello-datagram2")
+	}
+
+	fwdCancel()
+	proxyCancel()
+	if err := <-fwdErr; err != nil {
+		t.Fatalf("ServeUDPForward(): %v", err)
+	}
+	if err := <-udpProxyErr; err != nil {
+		t.Fatalf("ProxyUDP(): %v", err)
+	}
+}

@@ -211,6 +211,7 @@ func startDirectListener(ctx context.Context, config Config, listenerIdentity ty
 		LAN:            &lanEnabled,
 		RelayedOnly:    config.DirectRelayedOnly,
 		MeshConfigPath: config.DirectMeshConfig,
+		EnableUDP:      config.UDPEnabled,
 	})
 	if err != nil {
 		return nil, "", err
@@ -220,14 +221,17 @@ func startDirectListener(ctx context.Context, config Config, listenerIdentity ty
 		_ = ln.Close()
 		return nil, "", err
 	}
-	log.Info().
+	ev := log.Info().
 		Str("event", "direct_ready").
 		Str("address", listenerIdentity.Address).
 		Str("direct_destination", ln.Destination()).
 		Str("direct_stream_port", ln.StreamPort()).
 		Bool("relayed_only", config.DirectRelayedOnly).
-		Str("direct_statement", statementToken).
-		Msg("direct connect listener ready")
+		Str("direct_statement", statementToken)
+	if ln.PacketPort() != "" {
+		ev = ev.Str("direct_packet_port", ln.PacketPort())
+	}
+	ev.Msg("direct connect listener ready")
 	return ln, statementToken, nil
 }
 
@@ -255,10 +259,39 @@ func (runtime *Runtime) AuthProviderCheck() (checked bool, err error) {
 }
 
 func (runtime *Runtime) runDirect(ctx context.Context) error {
-	if runtime.handler != nil {
-		return direct.ServeHTTP(ctx, runtime.Direct, runtime.handler)
+	runStream := func(runCtx context.Context) error {
+		if runtime.handler != nil {
+			return direct.ServeHTTP(runCtx, runtime.Direct, runtime.handler)
+		}
+		return direct.ProxyTCP(runCtx, runtime.Direct, runtime.target)
 	}
-	return direct.ProxyTCP(ctx, runtime.Direct, runtime.target)
+	if runtime.udpTarget == "" || runtime.Direct.PacketPort() == "" {
+		return runStream(ctx)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		wg        sync.WaitGroup
+		streamErr error
+		udpErr    error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		streamErr = runStream(runCtx)
+		cancel()
+	}()
+	go func() {
+		defer wg.Done()
+		udpErr = runtime.Direct.ProxyUDP(runCtx, runtime.udpTarget)
+		cancel()
+	}()
+	wg.Wait()
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return errors.Join(streamErr, udpErr)
 }
 
 func (runtime *Runtime) runExposure(ctx context.Context) error {

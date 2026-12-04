@@ -9,6 +9,8 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -23,6 +25,8 @@ import (
 
 type connectFlags struct {
 	listenAddr      string
+	udp             bool
+	udpListenAddr   string
 	relayCSV        string
 	defaultRelays   bool
 	expectedAddress string
@@ -39,7 +43,9 @@ type connectFlags struct {
 }
 
 func registerConnectFlags(fs *flag.FlagSet, flags *connectFlags, env *cli.Env) {
-	fs.StringVar(&flags.listenAddr, "listen", "127.0.0.1:0", "Local TCP listen address to forward to the remote Direct Connect service")
+	fs.StringVar(&flags.listenAddr, "listen", "127.0.0.1:0", "Local listen address to forward to the remote Direct Connect service (TCP by default, or UDP with --udp)")
+	fs.BoolVar(&flags.udp, "udp", false, "Forward UDP datagrams over IVNP Datagram2 on --listen instead of TCP")
+	fs.StringVar(&flags.udpListenAddr, "udp-listen", "", "Optional local UDP listen address to forward over IVNP Datagram2 in parallel with TCP --listen (cannot be combined with --udp)")
 	fs.StringVar(&flags.relayCSV, "relays", "", "Additional Portal relay API URLs (comma-separated) for resolving Portal addresses/names")
 	fs.BoolVar(&flags.defaultRelays, "default-relays", true, "Include default Portal bootstrap relays when resolving 0x... / name:0x... targets")
 	fs.StringVar(&flags.expectedAddress, "expected-address", "", "Pin expected Portal 0x... service identity address and verify it against the DirectStatement signature")
@@ -73,6 +79,9 @@ func runConnectCommand(args []string) error {
 	if flags.logFormat == "json" {
 		log.Logger = zerolog.New(os.Stdout).With().Timestamp().Logger()
 	}
+	if flags.udp && strings.TrimSpace(flags.udpListenAddr) != "" {
+		return errors.New("--udp and --udp-listen cannot be combined")
+	}
 	if fs.NArg() != 1 {
 		printConnectUsage(os.Stderr)
 		return errors.New("connect requires exactly one target (<portal-url | name:0xaddr | 0xaddr | direct-statement | b32.i2p[:port]>)")
@@ -93,6 +102,15 @@ func runConnectCommand(args []string) error {
 	})
 	if err != nil {
 		return err
+	}
+
+	enableUDP := flags.udp || strings.TrimSpace(flags.udpListenAddr) != ""
+	var packetPort string
+	if enableUDP {
+		packetPort, err = direct.ResolvePacketPort(target)
+		if err != nil {
+			return err
+		}
 	}
 
 	relayedOnly := flags.relayedOnly || target.RelayedOnly
@@ -117,18 +135,41 @@ func runConnectCommand(args []string) error {
 		_ = dialer.Close()
 	}()
 
-	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", flags.listenAddr)
-	if err != nil {
-		return fmt.Errorf("listen %s: %w", flags.listenAddr, err)
+	var (
+		tcpLn   net.Listener
+		udpConn net.PacketConn
+	)
+	if !flags.udp {
+		tcpLn, err = (&net.ListenConfig{}).Listen(ctx, "tcp", flags.listenAddr)
+		if err != nil {
+			return fmt.Errorf("listen tcp %s: %w", flags.listenAddr, err)
+		}
+		defer tcpLn.Close()
 	}
-	defer ln.Close()
+	if enableUDP {
+		udpBind := strings.TrimSpace(flags.udpListenAddr)
+		if flags.udp {
+			udpBind = flags.listenAddr
+		}
+		udpConn, err = (&net.ListenConfig{}).ListenPacket(ctx, "udp", udpBind)
+		if err != nil {
+			return fmt.Errorf("listen udp %s: %w", udpBind, err)
+		}
+		defer udpConn.Close()
+	}
 
 	ev := log.Info().
 		Str("event", "direct_forward_ready").
-		Str("listen_addr", ln.Addr().String()).
 		Str("target_destination", target.Destination).
-		Str("target_stream_port", target.StreamPort).
 		Bool("relayed_only", relayedOnly)
+	if tcpLn != nil {
+		ev = ev.Str("listen_addr", tcpLn.Addr().String()).
+			Str("target_stream_port", target.StreamPort)
+	}
+	if udpConn != nil {
+		ev = ev.Str("listen_udp_addr", udpConn.LocalAddr().String()).
+			Str("target_packet_port", packetPort)
+	}
 	if target.ExpectedAddress != "" {
 		ev = ev.Str("verified_service_address", target.ExpectedAddress)
 	}
@@ -140,7 +181,36 @@ func runConnectCommand(args []string) error {
 	}
 	ev.Msg("direct connect forwarder listening")
 
-	return dialer.ServeTCPForward(ctx, ln, target)
+	switch {
+	case tcpLn != nil && udpConn == nil:
+		return dialer.ServeTCPForward(ctx, tcpLn, target)
+	case tcpLn == nil && udpConn != nil:
+		return dialer.ServeUDPForward(ctx, udpConn, target)
+	default:
+		runCtx, cancel := context.WithCancel(ctx)
+		defer cancel()
+		var (
+			wg     sync.WaitGroup
+			tcpErr error
+			udpErr error
+		)
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			tcpErr = dialer.ServeTCPForward(runCtx, tcpLn, target)
+			cancel()
+		}()
+		go func() {
+			defer wg.Done()
+			udpErr = dialer.ServeUDPForward(runCtx, udpConn, target)
+			cancel()
+		}()
+		wg.Wait()
+		if ctx.Err() != nil {
+			return nil
+		}
+		return errors.Join(tcpErr, udpErr)
+	}
 }
 
 func printConnectUsage(w io.Writer) {
@@ -153,6 +223,8 @@ func printConnectUsage(w io.Writer) {
 		},
 		[]string{
 			"portal connect https://my-app.gosunuts.xyz --listen 127.0.0.1:8080",
+			"portal connect https://game.gosunuts.xyz --udp --listen 127.0.0.1:19132",
+			"portal connect https://game.gosunuts.xyz --listen 127.0.0.1:25565 --udp-listen 127.0.0.1:19132",
 			"portal connect my-app:0x1234...abcd --listen 127.0.0.1:8080",
 			"portal connect portal-direct-v1.... --listen 127.0.0.1:8080",
 			"portal connect <destination>.b32.i2p --listen 127.0.0.1:25565",
