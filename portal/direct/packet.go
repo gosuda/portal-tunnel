@@ -54,7 +54,7 @@ type directServerUDPSession struct {
 	helloAckBytes [udpHelloAckSize]byte
 	localConn     net.Conn
 	clientRawAddr net.Addr
-	rawConn       *ivnpnet.RawPacketConn
+	fastConn      *ivnpnet.UnauthPacketConn
 	c2s           *udpCipher
 	s2c           *udpCipher
 	replay        replayWindow
@@ -75,10 +75,10 @@ func (s *directServerUDPSession) close() {
 
 // ProxyUDP serves Direct Connect UDP sessions for l by authenticating each peer
 // once over IVNP Datagram2 (protocol 19) with an ephemeral X25519 handshake and
-// forwarding all data packets over IVNP Raw (protocol 18) with 32-byte
+// forwarding all data packets over IVNP Datagram3 (protocol 20) with 32-byte
 // AES-128-GCM framing and a 64-packet sliding anti-replay window.
 func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
-	if l == nil || len(l.packetConns) == 0 || len(l.rawPacketConns) == 0 {
+	if l == nil || len(l.packetConns) == 0 || len(l.fastPacketConns) == 0 {
 		return errDirectUDPDisabled
 	}
 	target := normalizeTCPTarget(targetAddr)
@@ -190,7 +190,7 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 		return udpSessionID{}, errors.New("direct: failed to allocate unique UDP session ID")
 	}
 
-	handleHello := func(netName string, ctrlConn net.PacketConn, rawConn *ivnpnet.RawPacketConn, peerAddr net.Addr, payload []byte) {
+	handleHello := func(netName string, ctrlConn net.PacketConn, fastConn *ivnpnet.UnauthPacketConn, peerAddr net.Addr, payload []byte) {
 		clientDest, err := ivnpnet.PacketSourceDestination(peerAddr)
 		if err != nil {
 			return
@@ -199,7 +199,7 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 		if !ok {
 			return
 		}
-		serverRawPort := rawConn.LocalPort()
+		serverRawPort := fastConn.LocalPort()
 		if serverRawPort == 0 {
 			return
 		}
@@ -295,7 +295,7 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 			helloAckBytes: ack,
 			localConn:     localConn,
 			clientRawAddr: clientRawAddr,
-			rawConn:       rawConn,
+			fastConn:      fastConn,
 			c2s:           c2s,
 			s2c:           s2c,
 		}
@@ -316,7 +316,7 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 			defer wg.Done()
 			defer removeSession(sess)
 			replyBuf := make([]byte, directUDPBufSize)
-			frameBuf := make([]byte, ivnpnet.MaxRawDatagramSize)
+			frameBuf := make([]byte, ivnpnet.MaxDatagram3Size)
 			var nonce udpNonceBuf
 			for {
 				rn, rerr := sess.localConn.Read(replyBuf)
@@ -339,11 +339,11 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 					continue
 				}
 				sess.touch()
-				if _, werr := sess.rawConn.WriteTo(frame, sess.clientRawAddr); werr != nil {
+				if _, werr := sess.fastConn.WriteTo(frame, sess.clientRawAddr); werr != nil {
 					if errors.Is(werr, net.ErrClosed) || ctx.Err() != nil {
 						return
 					}
-					log.Debug().Err(werr).Str("network", netName).Str("peer", clientDest).Msg("direct connect udp raw reply write failed")
+					log.Debug().Err(werr).Str("network", netName).Str("peer", clientDest).Msg("direct connect udp fast reply write failed")
 				}
 			}
 		}()
@@ -360,8 +360,8 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 			for _, pc := range l.packetConns {
 				_ = pc.Close()
 			}
-			for _, rc := range l.rawPacketConns {
-				_ = rc.Close()
+			for _, fc := range l.fastPacketConns {
+				_ = fc.Close()
 			}
 			closeAllSessions()
 		case <-stopDone:
@@ -370,14 +370,14 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 
 	var readers sync.WaitGroup
 	for netName, pc := range l.packetConns {
-		rc := l.rawPacketConns[netName]
-		if rc == nil {
+		fc := l.fastPacketConns[netName]
+		if fc == nil {
 			continue
 		}
 
 		// Control path: 1-RTT authenticated Datagram2 (proto 19) HELLO/HELLO_ACK.
 		readers.Add(1)
-		go func(name string, ctrlConn net.PacketConn, rawConn *ivnpnet.RawPacketConn) {
+		go func(name string, ctrlConn net.PacketConn, fastConn *ivnpnet.UnauthPacketConn) {
 			defer readers.Done()
 			buf := make([]byte, 2048)
 			for {
@@ -389,23 +389,24 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 				if n == 0 || peerAddr == nil {
 					continue
 				}
-				handleHello(name, ctrlConn, rawConn, peerAddr, buf[:n])
+				handleHello(name, ctrlConn, fastConn, peerAddr, buf[:n])
 			}
-		}(netName, pc, rc)
+		}(netName, pc, fc)
 
-		// Data fast path: IVNP Raw (proto 18) with O(1) session lookup + AES-128-GCM + 64-slot replay window.
+		// Data fast path: IVNP Datagram3 (proto 20) reusing ECIES ExistingSession
+		// ratchet with O(1) session lookup + AES-128-GCM + 64-slot replay window.
 		readers.Add(1)
-		go func(name string, rawConn *ivnpnet.RawPacketConn) {
+		go func(name string, fastConn *ivnpnet.UnauthPacketConn) {
 			defer readers.Done()
 			buf := make([]byte, directUDPBufSize)
 			var nonce udpNonceBuf
 			for {
-				n, err := rawConn.ReadPacket(buf)
+				n, err := fastConn.ReadPacket(buf)
 				if err != nil {
 					recordErr(err)
 					return
 				}
-				if n < DirectUDPFrameOverhead || n > ivnpnet.MaxRawDatagramSize {
+				if n < DirectUDPFrameOverhead || n > ivnpnet.MaxDatagram3Size {
 					continue
 				}
 				var id udpSessionID
@@ -439,7 +440,7 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 					removeSession(sess)
 				}
 			}
-		}(netName, rc)
+		}(netName, fc)
 	}
 
 	readers.Wait()
@@ -453,7 +454,7 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 type directClientUDPSession struct {
 	key       string
 	localAddr net.Addr
-	rawConn   *ivnpnet.RawPacketConn
+	fastConn  *ivnpnet.UnauthPacketConn
 
 	ctrlMu   sync.Mutex
 	ctrlConn net.PacketConn
@@ -498,8 +499,8 @@ func (s *directClientUDPSession) close() {
 		s.pending = nil
 		s.stateMu.Unlock()
 		s.closeCtrl()
-		if s.rawConn != nil {
-			_ = s.rawConn.Close()
+		if s.fastConn != nil {
+			_ = s.fastConn.Close()
 		}
 	})
 }
@@ -514,7 +515,7 @@ func (s *directClientUDPSession) sendSealed(payload, scratch []byte, nonce *udpN
 		return err
 	}
 	s.touch()
-	_, err = s.rawConn.WriteTo(frame, s.serverRawAddr)
+	_, err = s.fastConn.WriteTo(frame, s.serverRawAddr)
 	return err
 }
 
@@ -557,8 +558,9 @@ func ResolvePacketPort(target Target) (string, error) {
 // ServeUDPForward receives UDP datagrams on localConn and forwards each local
 // client flow over IVNP Direct Connect UDP: a 1-RTT authenticated Datagram2
 // X25519 handshake establishes a directional AES-128-GCM session key, after
-// which all datagrams flow over IVNP Raw (protocol 18) with 32-byte overhead
-// and 64-packet anti-replay protection.
+// which all datagrams flow over IVNP Datagram3 (protocol 20) reusing the
+// established ECIES ExistingSession ratchet with 32-byte AEAD framing and
+// 64-packet anti-replay protection.
 func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, target Target) error {
 	if d == nil || d.node == nil {
 		return net.ErrClosed
@@ -645,7 +647,7 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 		defer wg.Done()
 		defer sess.closeCtrl()
 
-		clientRawPort := sess.rawConn.LocalPort()
+		clientRawPort := sess.fastConn.LocalPort()
 		if clientRawPort == 0 {
 			removeSession(sess)
 			return
@@ -766,7 +768,7 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 		sess.s2c = s2c
 		sess.closeCtrl()
 
-		// Start Raw fast-path reply reader before flushing queued cold-start datagrams.
+		// Start Datagram3 fast-path reply reader before flushing queued cold-start datagrams.
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -774,11 +776,11 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 			replyBuf := make([]byte, directUDPBufSize)
 			var nonce udpNonceBuf
 			for {
-				rn, rerr := sess.rawConn.ReadPacket(replyBuf)
+				rn, rerr := sess.fastConn.ReadPacket(replyBuf)
 				if rerr != nil {
 					return
 				}
-				if rn < DirectUDPFrameOverhead || rn > ivnpnet.MaxRawDatagramSize {
+				if rn < DirectUDPFrameOverhead || rn > ivnpnet.MaxDatagram3Size {
 					continue
 				}
 				var id udpSessionID
@@ -809,7 +811,7 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 			}
 		}()
 
-		flushBuf := make([]byte, ivnpnet.MaxRawDatagramSize)
+		flushBuf := make([]byte, ivnpnet.MaxDatagram3Size)
 		var flushNonce udpNonceBuf
 		for {
 			sess.stateMu.Lock()
@@ -852,19 +854,19 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 		}
 		mu.Unlock()
 
-		rawConn, err := d.node.ListenRawPacket(ctx, ":0")
+		fastConn, err := d.node.ListenDatagram3(ctx, ":0")
 		if err != nil {
 			return nil, err
 		}
 		ctrlConn, err := d.node.ListenPacket(ctx, ":0")
 		if err != nil {
-			_ = rawConn.Close()
+			_ = fastConn.Close()
 			return nil, err
 		}
 		sess := &directClientUDPSession{
 			key:       key,
 			localAddr: clientAddr,
-			rawConn:   rawConn,
+			fastConn:  fastConn,
 			ctrlConn:  ctrlConn,
 		}
 		sess.touch()
@@ -900,7 +902,7 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 	}()
 
 	buf := make([]byte, directUDPBufSize)
-	scratch := make([]byte, ivnpnet.MaxRawDatagramSize)
+	scratch := make([]byte, ivnpnet.MaxDatagram3Size)
 	var sendNonce udpNonceBuf
 	var readErr error
 	for {

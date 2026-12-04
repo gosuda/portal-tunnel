@@ -364,14 +364,14 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 		fwdErr <- dialer.ServeUDPForward(fwdCtx, localFwdConn, target)
 	}()
 
-	// Inject forged / unauthenticated IVNP Raw (protocol 18) packets directly at
+	// Inject forged / unauthenticated IVNP Datagram3 (protocol 20) packets directly at
 	// server port 4020 and verify they are silently dropped before reaching upstream.
-	forgedRaw, err := dialer.Node().ListenRawPacket(ctx, ":0")
+	forgedFast, err := dialer.Node().ListenDatagram3(ctx, ":0")
 	if err != nil {
-		t.Fatalf("dialer.Node().ListenRawPacket(): %v", err)
+		t.Fatalf("dialer.Node().ListenDatagram3(): %v", err)
 	}
-	defer forgedRaw.Close()
-	serverRawAddr, err := ivnpnet.ParsePacketAddr(serverLn.Destination(), types.DirectConnectPacketPort)
+	defer forgedFast.Close()
+	serverFastAddr, err := ivnpnet.ParsePacketAddr(serverLn.Destination(), types.DirectConnectPacketPort)
 	if err != nil {
 		t.Fatalf("ParsePacketAddr(server): %v", err)
 	}
@@ -380,13 +380,13 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 		bytes.Repeat([]byte{0xde}, DirectUDPFrameOverhead+16),
 		bytes.Repeat([]byte{0x00}, DirectUDPFrameOverhead+16),
 	} {
-		if _, err := forgedRaw.WriteTo(badFrame, serverRawAddr); err != nil {
-			t.Fatalf("send forged raw packet: %v", err)
+		if _, err := forgedFast.WriteTo(badFrame, serverFastAddr); err != nil {
+			t.Fatalf("send forged datagram3 packet: %v", err)
 		}
 	}
 
 	// Exercise two independent local UDP clients sending multiple datagrams
-	// (including a larger 8 KiB datagram) over the 1-RTT Datagram2 -> Raw AES-128-GCM path.
+	// (including a larger 8 KiB datagram) over the 1-RTT Datagram2 -> Datagram3 AES-128-GCM path.
 	expectedUpstream := int64(0)
 	largePayload := bytes.Repeat([]byte("L"), 8192)
 	for _, payloads := range [][][]byte{
@@ -420,7 +420,7 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 	}
 
 	if got := upstreamCount.Load(); got != expectedUpstream {
-		t.Fatalf("upstream received %d packets, want %d (forged Raw packets must be dropped)", got, expectedUpstream)
+		t.Fatalf("upstream received %d packets, want %d (forged Datagram3 packets must be dropped)", got, expectedUpstream)
 	}
 
 	// Verify HELLO retry idempotency: resending the exact same HELLO over Datagram2
@@ -435,7 +435,7 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 		t.Fatal(err)
 	}
 	var retryHello udpHello
-	retryHello.ClientRawPort = forgedRaw.LocalPort()
+	retryHello.ClientRawPort = forgedFast.LocalPort()
 	if _, err := rand.Read(retryHello.ClientNonce[:]); err != nil {
 		t.Fatal(err)
 	}
@@ -445,7 +445,7 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 	var firstAck udpHelloAck
 	ackBuf := make([]byte, 512)
 	for attempt := range 2 {
-		if _, err := retryCtrl.WriteTo(helloWire[:], serverRawAddr); err != nil {
+		if _, err := retryCtrl.WriteTo(helloWire[:], serverFastAddr); err != nil {
 			t.Fatalf("HELLO attempt %d write: %v", attempt, err)
 		}
 		_ = retryCtrl.SetReadDeadline(time.Now().Add(5 * time.Second))

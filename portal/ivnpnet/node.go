@@ -223,15 +223,17 @@ func (n *Node) ListenPacketNetwork(ctx context.Context, network, port string) (n
 	return n.dest.ListenPacketContext(ctx, netName+"-datagram2", addr)
 }
 
-// RawPacketConn wraps an IVNP Raw (protocol 18) datagram socket with zero
-// per-packet IVNP signature overhead (up to MaxRawDatagramSize bytes).
-// Callers must provide their own session authentication and anti-replay layer.
-type RawPacketConn struct {
+// UnauthPacketConn wraps an IVNP claimed-source datagram socket (Datagram3,
+// protocol 20) with zero per-packet Ed25519 signing/verification while reusing
+// IVNP's established ECIES-X25519 ExistingSession ratchet (unlike Raw proto 18,
+// which forces an unbound NewSession handshake on every packet).
+// Callers must provide their own end-to-end session authentication and anti-replay layer.
+type UnauthPacketConn struct {
 	conn *ivnp.UnauthPacketConn
 }
 
-// ReadPacket reads one Raw datagram payload into p.
-func (c *RawPacketConn) ReadPacket(p []byte) (int, error) {
+// ReadPacket reads one datagram payload into p.
+func (c *UnauthPacketConn) ReadPacket(p []byte) (int, error) {
 	if c == nil || c.conn == nil {
 		return 0, net.ErrClosed
 	}
@@ -239,8 +241,8 @@ func (c *RawPacketConn) ReadPacket(p []byte) (int, error) {
 	return n, err
 }
 
-// WriteTo sends one Raw datagram payload to addr (created via ParsePacketAddr).
-func (c *RawPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
+// WriteTo sends one datagram payload to addr (created via ParsePacketAddr).
+func (c *UnauthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	if c == nil || c.conn == nil {
 		return 0, net.ErrClosed
 	}
@@ -261,8 +263,8 @@ func (c *RawPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
 	return c.conn.WriteTo(p, target)
 }
 
-// LocalPort returns the local virtual IVNP port bound by this Raw socket.
-func (c *RawPacketConn) LocalPort() uint16 {
+// LocalPort returns the local virtual IVNP port bound by this socket.
+func (c *UnauthPacketConn) LocalPort() uint16 {
 	if c == nil || c.conn == nil {
 		return 0
 	}
@@ -270,77 +272,77 @@ func (c *RawPacketConn) LocalPort() uint16 {
 }
 
 // MaxPayloadSize returns the maximum payload size accepted by WriteTo.
-func (c *RawPacketConn) MaxPayloadSize() int {
+func (c *UnauthPacketConn) MaxPayloadSize() int {
 	if c == nil || c.conn == nil {
 		return 0
 	}
 	return c.conn.MaxPayloadSize()
 }
 
-// SetDeadline sets both read and write deadlines on the underlying Raw socket.
-func (c *RawPacketConn) SetDeadline(t time.Time) error {
+// SetDeadline sets both read and write deadlines on the underlying socket.
+func (c *UnauthPacketConn) SetDeadline(t time.Time) error {
 	if c == nil || c.conn == nil {
 		return net.ErrClosed
 	}
 	return c.conn.SetDeadline(t)
 }
 
-// SetReadDeadline sets the read deadline on the underlying Raw socket.
-func (c *RawPacketConn) SetReadDeadline(t time.Time) error {
+// SetReadDeadline sets the read deadline on the underlying socket.
+func (c *UnauthPacketConn) SetReadDeadline(t time.Time) error {
 	if c == nil || c.conn == nil {
 		return net.ErrClosed
 	}
 	return c.conn.SetReadDeadline(t)
 }
 
-// SetWriteDeadline sets the write deadline on the underlying Raw socket.
-func (c *RawPacketConn) SetWriteDeadline(t time.Time) error {
+// SetWriteDeadline sets the write deadline on the underlying socket.
+func (c *UnauthPacketConn) SetWriteDeadline(t time.Time) error {
 	if c == nil || c.conn == nil {
 		return net.ErrClosed
 	}
 	return c.conn.SetWriteDeadline(t)
 }
 
-// Close closes the underlying Raw packet socket.
-func (c *RawPacketConn) Close() error {
+// Close closes the underlying packet socket.
+func (c *UnauthPacketConn) Close() error {
 	if c == nil || c.conn == nil {
 		return nil
 	}
 	return c.conn.Close()
 }
 
-// ListenRawPacket opens an IVNP Raw (protocol 18) packet socket on the node's
-// primary overlay network, matching ListenPacket's network selection.
-func (n *Node) ListenRawPacket(ctx context.Context, port string) (*RawPacketConn, error) {
+// ListenDatagram3 opens an IVNP Datagram3 (protocol 20) packet socket on the
+// node's primary overlay network, matching ListenPacket's network selection.
+func (n *Node) ListenDatagram3(ctx context.Context, port string) (*UnauthPacketConn, error) {
 	if n == nil || n.dest == nil {
 		return nil, net.ErrClosed
 	}
 	netName := n.primaryPacketNetwork()
 	if netName == "" {
-		return nil, errors.New("ivnpnet: no IVNP network available for raw packet listener")
+		return nil, errors.New("ivnpnet: no IVNP network available for datagram3 listener")
 	}
-	return n.ListenRawPacketNetwork(ctx, netName, port)
+	return n.ListenDatagram3Network(ctx, netName, port)
 }
 
-// ListenRawPacketNetwork opens an IVNP Raw (protocol 18) packet socket on a
-// specific configured IVNP network handle (e.g. "ivnp_net", "lan", "mesh_200").
-func (n *Node) ListenRawPacketNetwork(ctx context.Context, network, port string) (*RawPacketConn, error) {
+// ListenDatagram3Network opens an IVNP Datagram3 (protocol 20) packet socket on
+// a specific configured IVNP network handle (e.g. "ivnp_net", "lan", "mesh_200").
+func (n *Node) ListenDatagram3Network(ctx context.Context, network, port string) (*UnauthPacketConn, error) {
 	if n == nil || n.dest == nil {
 		return nil, net.ErrClosed
 	}
 	netName := strings.TrimSpace(network)
 	if netName == "" {
-		return nil, errors.New("ivnpnet: network name is required for raw packet listener")
+		return nil, errors.New("ivnpnet: network name is required for datagram3 listener")
 	}
 	addr := strings.TrimSpace(port)
 	if !strings.HasPrefix(addr, ":") {
 		addr = ":" + addr
 	}
-	conn, err := n.dest.ListenUnauthPacketContext(ctx, netName+"-raw", addr)
+	conn, err := n.dest.ListenUnauthPacketContext(ctx, netName+"-datagram3", addr)
 	if err != nil {
 		return nil, err
 	}
-	return &RawPacketConn{conn: conn}, nil
+	return &UnauthPacketConn{conn: conn}, nil
 }
 
 func (n *Node) primaryPacketNetwork() string {

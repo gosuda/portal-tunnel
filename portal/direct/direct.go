@@ -51,17 +51,17 @@ type ListenerConfig struct {
 // Listener accepts end-to-end encrypted, peer-authenticated IVNP Direct Connect streams
 // and implements net.Listener.
 type Listener struct {
-	node           *ivnpnet.Node
-	ln             net.Listener
-	packetConns    map[string]net.PacketConn
-	rawPacketConns map[string]*ivnpnet.RawPacketConn
-	authority      identity.Authority
-	streamPort     string
-	packetPort     string
-	relayedOnly    bool
-	statementTTL   time.Duration
-	closeOnce      sync.Once
-	closeErr       error
+	node            *ivnpnet.Node
+	ln              net.Listener
+	packetConns     map[string]net.PacketConn
+	fastPacketConns map[string]*ivnpnet.UnauthPacketConn
+	authority       identity.Authority
+	streamPort      string
+	packetPort      string
+	relayedOnly     bool
+	statementTTL    time.Duration
+	closeOnce       sync.Once
+	closeErr        error
 }
 
 // Listen starts an embedded IVNP node and listens for Direct Connect streams on StreamPort.
@@ -113,18 +113,18 @@ func Listen(ctx context.Context, cfg ListenerConfig) (*Listener, error) {
 		return nil, fmt.Errorf("direct: listen stream %s: %w", streamPort, err)
 	}
 	var (
-		packetConns    map[string]net.PacketConn
-		rawPacketConns map[string]*ivnpnet.RawPacketConn
+		packetConns     map[string]net.PacketConn
+		fastPacketConns map[string]*ivnpnet.UnauthPacketConn
 	)
 	if packetPort != "" {
 		nets := node.Networks()
 		packetConns = make(map[string]net.PacketConn, len(nets))
-		rawPacketConns = make(map[string]*ivnpnet.RawPacketConn, len(nets))
+		fastPacketConns = make(map[string]*ivnpnet.UnauthPacketConn, len(nets))
 		closePacketListeners := func() {
 			for _, opened := range packetConns {
 				_ = opened.Close()
 			}
-			for _, opened := range rawPacketConns {
+			for _, opened := range fastPacketConns {
 				_ = opened.Close()
 			}
 		}
@@ -137,26 +137,26 @@ func Listen(ctx context.Context, cfg ListenerConfig) (*Listener, error) {
 				return nil, fmt.Errorf("direct: listen datagram2 %s on %s: %w", packetPort, netName, pktErr)
 			}
 			packetConns[netName] = pc
-			rc, rawErr := node.ListenRawPacketNetwork(ctx, netName, packetPort)
-			if rawErr != nil {
+			fc, fastErr := node.ListenDatagram3Network(ctx, netName, packetPort)
+			if fastErr != nil {
 				closePacketListeners()
 				_ = ln.Close()
 				_ = node.Close()
-				return nil, fmt.Errorf("direct: listen raw packet %s on %s: %w", packetPort, netName, rawErr)
+				return nil, fmt.Errorf("direct: listen datagram3 %s on %s: %w", packetPort, netName, fastErr)
 			}
-			rawPacketConns[netName] = rc
+			fastPacketConns[netName] = fc
 		}
 	}
 	return &Listener{
-		node:           node,
-		ln:             ln,
-		packetConns:    packetConns,
-		rawPacketConns: rawPacketConns,
-		authority:      authority,
-		streamPort:     streamPort,
-		packetPort:     packetPort,
-		relayedOnly:    cfg.RelayedOnly,
-		statementTTL:   statementTTL,
+		node:            node,
+		ln:              ln,
+		packetConns:     packetConns,
+		fastPacketConns: fastPacketConns,
+		authority:       authority,
+		streamPort:      streamPort,
+		packetPort:      packetPort,
+		relayedOnly:     cfg.RelayedOnly,
+		statementTTL:    statementTTL,
 	}, nil
 }
 
@@ -283,8 +283,8 @@ func (l *Listener) Close() error {
 				errs = append(errs, err)
 			}
 		}
-		for _, rc := range l.rawPacketConns {
-			if err := rc.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+		for _, fc := range l.fastPacketConns {
+			if err := fc.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
 				errs = append(errs, err)
 			}
 		}

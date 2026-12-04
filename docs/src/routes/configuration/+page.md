@@ -237,7 +237,7 @@ self-reporting and rejects relays that cannot establish an overlay gateway.
 Clients can also enable the parallel IVNP Direct Connect stack alongside the
 untouched HTTPS relay path with `portal expose --direct` (add `--udp` to also
 expose Direct Connect UDP on virtual port `4020`, using a 1-RTT authenticated
-IVNP `Datagram2` X25519 handshake followed by a 32-byte AES-128-GCM `Raw` fast
+IVNP `Datagram2` X25519 handshake followed by a `Datagram3` AES-128-GCM fast
 path with zero per-packet Ed25519 verification), which
 publishes a secp256k1-signed `direct_statement` in lease metadata so clients
 can dial via `portal connect https://<portal-url>` (or `--udp` / `--udp-listen`

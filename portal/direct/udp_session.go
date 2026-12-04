@@ -14,14 +14,15 @@ import (
 
 const (
 	// DirectUDPFrameOverhead is the per-packet framing and AEAD tag overhead on
-	// the IVNP Raw (protocol 18) fast path: 8-byte SessionID + 8-byte Counter +
-	// 16-byte AES-128-GCM authentication tag = 32 bytes (down from 457 bytes for
-	// per-packet Datagram2 signatures).
+	// the IVNP Datagram3 (protocol 20) fast path: 8-byte SessionID + 8-byte
+	// Counter + 16-byte AES-128-GCM authentication tag = 32 bytes (combined
+	// with Datagram3's 34-byte header = 66 bytes total, down from 457 bytes for
+	// per-packet Datagram2 Ed25519 signatures).
 	DirectUDPFrameOverhead = udpFrameHeaderSize + udpGCMTagSize
 
 	// DirectUDPMaxPayload is the maximum application UDP payload carried in one
-	// Direct Connect Raw frame (32,768 - 32 = 32,736 bytes).
-	DirectUDPMaxPayload = ivnpnet.MaxRawDatagramSize - DirectUDPFrameOverhead
+	// Direct Connect Datagram3 frame (32,734 - 32 = 32,702 bytes).
+	DirectUDPMaxPayload = ivnpnet.MaxDatagram3Size - DirectUDPFrameOverhead
 
 	udpSessionIDSize   = 8
 	udpCounterSize     = 8
@@ -246,7 +247,7 @@ func (c *udpCipher) seal(dst []byte, nonce *udpNonceBuf, sessionID udpSessionID,
 // openInPlace authenticates and decrypts frame in place without heap allocation.
 // The returned plaintext aliases frame[udpFrameHeaderSize:].
 func (c *udpCipher) openInPlace(frame []byte, nonce *udpNonceBuf) ([]byte, bool) {
-	if len(frame) < DirectUDPFrameOverhead || len(frame) > ivnpnet.MaxRawDatagramSize {
+	if len(frame) < DirectUDPFrameOverhead || len(frame) > ivnpnet.MaxDatagram3Size {
 		return nil, false
 	}
 	if binary.BigEndian.Uint64(frame[udpSessionIDSize:udpFrameHeaderSize]) == 0 {

@@ -56,8 +56,9 @@ const (
 	// MigrationDomainName joins direct-capable networks for live roaming.
 	MigrationDomainName = "portal-direct"
 
-	// MaxRawDatagramSize is the maximum IVNP Raw (protocol 18) send payload size in bytes.
-	MaxRawDatagramSize = 32768
+	// MaxDatagram3Size is the maximum IVNP Datagram3 (protocol 20) send payload
+	// size in bytes (32,768 - 34 byte Datagram3 header).
+	MaxDatagram3Size = 32734
 
 	maxMeshConfigBytes = 2 << 20
 	maxMeshSeedBytes   = 64 << 10

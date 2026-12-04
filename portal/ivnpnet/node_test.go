@@ -297,9 +297,9 @@ func TestNodeDatagram2RoundTripAndAuthenticatedSource(t *testing.T) {
 	}
 }
 
-func TestNodeRawPacketRoundTripAndDatagram2Coexistence(t *testing.T) {
-	if MaxRawDatagramSize != ivnp.MaxSendDatagramSize {
-		t.Fatalf("MaxRawDatagramSize = %d, want %d", MaxRawDatagramSize, ivnp.MaxSendDatagramSize)
+func TestNodeDatagram3RoundTripAndDatagram2Coexistence(t *testing.T) {
+	if MaxDatagram3Size != ivnp.MaxSendDatagramSize-34 {
+		t.Fatalf("MaxDatagram3Size = %d, want %d", MaxDatagram3Size, ivnp.MaxSendDatagramSize-34)
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -347,36 +347,36 @@ func TestNodeRawPacketRoundTripAndDatagram2Coexistence(t *testing.T) {
 		t.Fatalf("WaitReady(B): %v", err)
 	}
 
-	// Bind BOTH Datagram2 (proto 19) and Raw (proto 18) on the exact same virtual port 4020.
-	dgA, err := nodeA.ListenPacket(ctx, "4020")
+	// Bind BOTH Datagram2 (proto 19) and Datagram3 (proto 20) on the exact same virtual port 4020.
+	dg2A, err := nodeA.ListenPacket(ctx, "4020")
 	if err != nil {
 		t.Fatalf("nodeA.ListenPacket(4020): %v", err)
 	}
-	defer dgA.Close()
+	defer dg2A.Close()
 
-	rawA, err := nodeA.ListenRawPacket(ctx, "4020")
+	dg3A, err := nodeA.ListenDatagram3(ctx, "4020")
 	if err != nil {
-		t.Fatalf("nodeA.ListenRawPacket(4020): %v", err)
+		t.Fatalf("nodeA.ListenDatagram3(4020): %v", err)
 	}
-	defer rawA.Close()
-	if rawA.LocalPort() != 4020 || rawA.MaxPayloadSize() != MaxRawDatagramSize {
-		t.Fatalf("rawA = (port=%d, max=%d), want (4020, %d)", rawA.LocalPort(), rawA.MaxPayloadSize(), MaxRawDatagramSize)
+	defer dg3A.Close()
+	if dg3A.LocalPort() != 4020 || dg3A.MaxPayloadSize() != MaxDatagram3Size {
+		t.Fatalf("dg3A = (port=%d, max=%d), want (4020, %d)", dg3A.LocalPort(), dg3A.MaxPayloadSize(), MaxDatagram3Size)
 	}
 
-	rawB, err := nodeB.ListenRawPacket(ctx, ":0")
+	dg3B, err := nodeB.ListenDatagram3(ctx, ":0")
 	if err != nil {
-		t.Fatalf("nodeB.ListenRawPacket(:0): %v", err)
+		t.Fatalf("nodeB.ListenDatagram3(:0): %v", err)
 	}
-	defer rawB.Close()
-	if rawB.LocalPort() == 0 {
-		t.Fatal("expected non-zero ephemeral rawB port")
+	defer dg3B.Close()
+	if dg3B.LocalPort() == 0 {
+		t.Fatal("expected non-zero ephemeral dg3B port")
 	}
 
 	addrA, err := ParsePacketAddr(nodeA.Destination(), "4020")
 	if err != nil {
 		t.Fatalf("ParsePacketAddr(A): %v", err)
 	}
-	addrB, err := ParsePacketAddr(nodeB.Destination(), strconv.Itoa(int(rawB.LocalPort())))
+	addrB, err := ParsePacketAddr(nodeB.Destination(), strconv.Itoa(int(dg3B.LocalPort())))
 	if err != nil {
 		t.Fatalf("ParsePacketAddr(B): %v", err)
 	}
@@ -384,30 +384,30 @@ func TestNodeRawPacketRoundTripAndDatagram2Coexistence(t *testing.T) {
 	echoErr := make(chan error, 1)
 	go func() {
 		buf := make([]byte, 4096)
-		n, rerr := rawA.ReadPacket(buf)
+		n, rerr := dg3A.ReadPacket(buf)
 		if rerr != nil {
 			echoErr <- rerr
 			return
 		}
-		_, rerr = rawA.WriteTo(buf[:n], addrB)
+		_, rerr = dg3A.WriteTo(buf[:n], addrB)
 		echoErr <- rerr
 	}()
 
-	payload := []byte("ivnp-raw-proto18-zero-overhead-ping")
-	if _, err := rawB.WriteTo(payload, addrA); err != nil {
-		t.Fatalf("rawB.WriteTo(): %v", err)
+	payload := []byte("ivnp-datagram3-proto20-ratchet-ping")
+	if _, err := dg3B.WriteTo(payload, addrA); err != nil {
+		t.Fatalf("dg3B.WriteTo(): %v", err)
 	}
 
 	reply := make([]byte, 4096)
-	_ = rawB.SetReadDeadline(time.Now().Add(10 * time.Second))
-	rn, err := rawB.ReadPacket(reply)
+	_ = dg3B.SetReadDeadline(time.Now().Add(10 * time.Second))
+	rn, err := dg3B.ReadPacket(reply)
 	if err != nil {
-		t.Fatalf("rawB.ReadPacket(): %v", err)
+		t.Fatalf("dg3B.ReadPacket(): %v", err)
 	}
 	if string(reply[:rn]) != string(payload) {
-		t.Fatalf("raw reply = %q, want %q", string(reply[:rn]), string(payload))
+		t.Fatalf("datagram3 reply = %q, want %q", string(reply[:rn]), string(payload))
 	}
 	if err := <-echoErr; err != nil {
-		t.Fatalf("raw echo server error: %v", err)
+		t.Fatalf("datagram3 echo server error: %v", err)
 	}
 }
