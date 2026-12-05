@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/installer"
 	"github.com/gosuda/portal-tunnel/v2/cmd/relay-server/policy"
 	"github.com/gosuda/portal-tunnel/v2/portal"
 	"github.com/gosuda/portal-tunnel/v2/types"
@@ -239,24 +240,40 @@ func TestServeLLMs(t *testing.T) {
 		t.Fatalf("expected 200 OK, got %d", rec.Code)
 	}
 	body := rec.Body.String()
-	if !strings.Contains(body, "irm https://relay.example.com/api/install.ps1 | iex;") {
-		t.Errorf("expected llms.txt to include semicolon after iex, got:\n%s", body)
+	for _, file := range []string{"install.sh", "install.ps1"} {
+		if !strings.Contains(body, types.OfficialReleaseBaseURL+"/latest/download/"+file) ||
+			strings.Contains(body, "https://relay.example.com/api/"+file) {
+			t.Errorf("quick start must install %s from the publisher", file)
+		}
+	}
+	if !strings.Contains(body, "--relays https://relay.example.com") {
+		t.Error("quick start must expose through the selected relay")
 	}
 }
 
-func TestServeInstallScript_NoCRLF(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "/api/install.sh", nil)
-	rec := httptest.NewRecorder()
-
-	serveInstallScript(rec, req, "https://relay.example.com", false)
-
-	if rec.Code != http.StatusOK {
-		t.Fatalf("expected 200 OK, got %d", rec.Code)
-	}
-	if rec.Header().Get("Content-Type") != "text/x-shellscript" {
-		t.Errorf("unexpected Content-Type: %q", rec.Header().Get("Content-Type"))
-	}
-	if strings.Contains(rec.Body.String(), "\r") {
-		t.Errorf("install.sh output contains carriage returns (\\r)")
+func TestServeInstallScript(t *testing.T) {
+	for _, windows := range []bool{false, true} {
+		releaseScript, name, contentType := installer.Script(windows)
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			req := httptest.NewRequest(method, "/api/"+name+"?version="+types.ReleaseVersion, nil)
+			rec := httptest.NewRecorder()
+			serveInstallScript(rec, req, windows)
+			if rec.Code != http.StatusOK || rec.Header().Get("Content-Type") != contentType {
+				t.Fatalf("%s %s: status %d, headers %v", method, name, rec.Code, rec.Header())
+			}
+			expected := releaseScript
+			if method == http.MethodHead {
+				expected = ""
+			}
+			if rec.Body.String() != expected {
+				t.Fatalf("%s %s returned different bytes from the release", method, name)
+			}
+		}
+		req := httptest.NewRequest(http.MethodGet, "/api/"+name+"?version=v0.0.0", nil)
+		rec := httptest.NewRecorder()
+		serveInstallScript(rec, req, windows)
+		if rec.Code != http.StatusConflict {
+			t.Errorf("%s mismatched tag: status %d", name, rec.Code)
+		}
 	}
 }
