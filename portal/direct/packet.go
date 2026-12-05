@@ -11,7 +11,6 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"math"
 	"net"
 	"os"
 	"strconv"
@@ -21,18 +20,32 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
+	"golang.org/x/time/rate"
 
 	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
 
 const (
-	maxDirectUDPSessions      = 1024
-	maxClientPendingDatagrams = 64
-	directUDPSessionIdle      = 2 * time.Minute
-	directUDPReapPeriod       = 30 * time.Second
-	directUDPHandshakeTimeout = 10 * time.Second
-	directUDPBufSize          = 65536
+	maxDirectUDPSessions         = 1024
+	maxDirectUDPSessionsPerPeer  = 16
+	maxClientPendingDatagrams    = 64
+	directUDPSessionIdle         = 2 * time.Minute
+	directUDPUnansweredIdle      = 30 * time.Second
+	directUDPReapPeriod          = 30 * time.Second
+	directUDPHandshakeTimeout    = 10 * time.Second
+	directUDPControlWriteTimeout = 2 * time.Second
+	directUDPBufSize             = 65536
+	directUDPHelloWorkers        = 16
+	directUDPHelloRatePerSec     = 20
+	directUDPHelloBurst          = 32
+	directUDPHelloOverflowRate   = 40
+	directUDPHelloOverflowBurst  = 64
+	directUDPHelloPruneInterval  = 5 * time.Second
+	maxDirectUDPHelloLimiters    = 4096
+	directUDPMaxFlushRounds      = 8
+	// NIST SP 800-38D recommends rekeying AES-GCM well before 2^32 invocations.
+	directUDPMaxSessionPackets = uint64(1) << 32
 )
 
 var (
@@ -45,12 +58,14 @@ var (
 	}
 	errDirectUDPDisabled      = errors.New("direct: UDP listener is not enabled on this listener")
 	errDirectUDPNotAdvertised = errors.New("direct: remote service did not advertise Direct Connect UDP (enable --udp alongside --direct)")
+	errUDPCounterExhausted    = errors.New("direct: UDP session counter exhausted")
 )
 
 type directServerUDPSession struct {
 	id                udpSessionID
 	netName           string
 	peerKey           string
+	clientDest        string
 	clientNonce       [udpNonceSize]byte
 	clientPub         [udpPubKeySize]byte
 	clientMLKEMEKHash [32]byte
@@ -64,6 +79,70 @@ type directServerUDPSession struct {
 	sendCounter       atomic.Uint64
 	lastActive        atomic.Int64
 	closeOnce         sync.Once
+}
+
+func nextUDPCounter(counter *atomic.Uint64) (uint64, bool) {
+	for {
+		cur := counter.Load()
+		if cur >= directUDPMaxSessionPackets {
+			return 0, false
+		}
+		next := cur + 1
+		if counter.CompareAndSwap(cur, next) {
+			return next, true
+		}
+	}
+}
+
+type udpHelloPeerLimiter struct {
+	mu         sync.Mutex
+	limiters   map[string]*udpHelloPeerEntry
+	overflow   *rate.Limiter
+	lastPruned time.Time
+}
+
+type udpHelloPeerEntry struct {
+	limiter  *rate.Limiter
+	lastSeen time.Time
+}
+
+func newUDPHelloPeerLimiter() *udpHelloPeerLimiter {
+	return &udpHelloPeerLimiter{
+		limiters: make(map[string]*udpHelloPeerEntry),
+		overflow: rate.NewLimiter(rate.Limit(directUDPHelloOverflowRate), directUDPHelloOverflowBurst),
+	}
+}
+
+func (l *udpHelloPeerLimiter) allow(peer string) bool {
+	now := time.Now()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if entry, ok := l.limiters[peer]; ok {
+		entry.lastSeen = now
+		return entry.limiter.Allow()
+	}
+	if len(l.limiters) >= maxDirectUDPHelloLimiters {
+		if l.lastPruned.IsZero() || now.Sub(l.lastPruned) >= directUDPHelloPruneInterval {
+			l.lastPruned = now
+			cutoff := now.Add(-directUDPSessionIdle)
+			for k, e := range l.limiters {
+				if e.lastSeen.Before(cutoff) {
+					delete(l.limiters, k)
+				}
+			}
+		}
+		if len(l.limiters) >= maxDirectUDPHelloLimiters {
+			// Fall back to a shared overflow limiter instead of hard-blocking
+			// all unseen legitimate peers when ephemeral-destination churn fills the map.
+			return l.overflow.Allow()
+		}
+	}
+	entry := &udpHelloPeerEntry{
+		limiter:  rate.NewLimiter(rate.Limit(directUDPHelloRatePerSec), directUDPHelloBurst),
+		lastSeen: now,
+	}
+	l.limiters[peer] = entry
+	return entry.limiter.Allow()
 }
 
 func (s *directServerUDPSession) touch() {
@@ -94,20 +173,29 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 	}
 	serverDest := l.Destination()
 
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
 	var (
-		mu       sync.RWMutex
-		byID     = make(map[udpSessionID]*directServerUDPSession)
-		byPeer   = make(map[string]*directServerUDPSession)
-		wg       sync.WaitGroup
-		errMu    sync.Mutex
-		firstErr error
+		mu            sync.RWMutex
+		shuttingDown  bool
+		byID          = make(map[udpSessionID]*directServerUDPSession)
+		byPeer        = make(map[string]*directServerUDPSession)
+		peerCount     = make(map[string]int)
+		inFlightMu    sync.Mutex
+		inFlightHello = make(map[string]struct{})
+		helloLimiter  = newUDPHelloPeerLimiter()
+		helloWG       sync.WaitGroup
+		wg            sync.WaitGroup
+		errMu         sync.Mutex
+		firstErr      error
 	)
 	recordErr := func(err error) {
 		if err == nil || errors.Is(err, net.ErrClosed) {
 			return
 		}
 		select {
-		case <-ctx.Done():
+		case <-runCtx.Done():
 			return
 		default:
 		}
@@ -116,16 +204,29 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 			firstErr = err
 		}
 		errMu.Unlock()
+		cancelRun()
 	}
 
-	closeAllSessions := func() {
+	decrementPeerCountLocked := func(dest string) {
+		if n := peerCount[dest]; n <= 1 {
+			delete(peerCount, dest)
+		} else {
+			peerCount[dest] = n - 1
+		}
+	}
+
+	closeAllSessions := func(markShutdown bool) {
 		mu.Lock()
+		if markShutdown {
+			shuttingDown = true
+		}
 		active := make([]*directServerUDPSession, 0, len(byID))
 		for id, s := range byID {
 			active = append(active, s)
 			delete(byID, id)
 		}
 		clear(byPeer)
+		clear(peerCount)
 		mu.Unlock()
 		for _, s := range active {
 			s.close()
@@ -136,6 +237,7 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 		mu.Lock()
 		if cur, ok := byID[s.id]; ok && cur == s {
 			delete(byID, s.id)
+			decrementPeerCountLocked(s.clientDest)
 		}
 		if cur, ok := byPeer[s.peerKey]; ok && cur == s {
 			delete(byPeer, s.peerKey)
@@ -152,7 +254,7 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 		defer ticker.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-runCtx.Done():
 				return
 			case <-reapDone:
 				return
@@ -164,6 +266,7 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 					if s.lastActive.Load() < cutoff {
 						stale = append(stale, s)
 						delete(byID, id)
+						decrementPeerCountLocked(s.clientDest)
 						if cur, ok := byPeer[s.peerKey]; ok && cur == s {
 							delete(byPeer, s.peerKey)
 						}
@@ -179,30 +282,30 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 
 	dialer := &net.Dialer{Timeout: defaultTargetDialTimeout}
 
-	allocateSessionIDLocked := func() (udpSessionID, error) {
+	generateRandomSessionID := func() (udpSessionID, error) {
 		for range 8 {
 			var id udpSessionID
 			if _, err := rand.Read(id[:]); err != nil {
 				return udpSessionID{}, err
 			}
 			if !id.isZero() {
-				if _, exists := byID[id]; !exists {
-					return id, nil
-				}
+				return id, nil
 			}
 		}
-		return udpSessionID{}, errors.New("direct: failed to allocate unique UDP session ID")
+		return udpSessionID{}, errors.New("direct: failed to allocate non-zero UDP session ID")
 	}
 
-	handleHello := func(netName string, ctrlConn net.PacketConn, fastConn *ivnpnet.UnauthPacketConn, peerAddr net.Addr, payload []byte) {
-		clientDest, err := ivnpnet.PacketSourceDestination(peerAddr)
-		if err != nil {
-			return
+	sendCtrlAck := func(ctrlConn net.PacketConn, ack []byte, peerAddr net.Addr, netName, clientDest string) {
+		// IVNP PacketConn.WriteTo is concurrent-safe; never serialize across a
+		// potentially blocking LeaseSet lookup so one unpublished peer cannot
+		// stall control-plane ACKs for healthy peers.
+		_ = ctrlConn.SetWriteDeadline(time.Now().Add(directUDPControlWriteTimeout))
+		if _, werr := ctrlConn.WriteTo(ack, peerAddr); werr != nil && runCtx.Err() == nil {
+			log.Debug().Err(werr).Str("network", netName).Str("peer", clientDest).Msg("direct connect udp hello ack send failed")
 		}
-		hello, ok := decodeUDPHello(payload)
-		if !ok {
-			return
-		}
+	}
+
+	handleHello := func(netName string, ctrlConn net.PacketConn, fastConn *ivnpnet.UnauthPacketConn, peerAddr net.Addr, clientDest string, hello udpHello) {
 		serverRawPort := fastConn.LocalPort()
 		if serverRawPort == 0 {
 			return
@@ -210,15 +313,23 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 		peerKey := netName + "\x00" + clientDest + ":" + strconv.Itoa(int(hello.ClientRawPort))
 		clientEKHash := sha256.Sum256(hello.ClientMLKEMEK[:])
 
-		// Idempotent HELLO retry: resend the cached HELLO_ACK without disturbing the active session.
+		// Check idempotent retry AND enforce global / per-peer caps BEFORE expensive
+		// ML-KEM-1024, X25519, or local UDP dial work.
 		mu.RLock()
+		if shuttingDown {
+			mu.RUnlock()
+			return
+		}
 		existing := byPeer[peerKey]
+		atGlobalCap := existing == nil && len(byID) >= maxDirectUDPSessions
+		atPeerCap := existing == nil && peerCount[clientDest] >= maxDirectUDPSessionsPerPeer
 		mu.RUnlock()
 		if existing != nil && existing.clientNonce == hello.ClientNonce && existing.clientPub == hello.ClientPub && existing.clientMLKEMEKHash == clientEKHash {
 			existing.touch()
-			if _, werr := ctrlConn.WriteTo(existing.helloAckBytes[:], peerAddr); werr != nil && ctx.Err() == nil {
-				log.Debug().Err(werr).Str("network", netName).Str("peer", clientDest).Msg("direct connect udp hello ack resend failed")
-			}
+			sendCtrlAck(ctrlConn, existing.helloAckBytes[:], peerAddr, netName, clientDest)
+			return
+		}
+		if atGlobalCap || atPeerCap {
 			return
 		}
 
@@ -243,86 +354,109 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 		var serverPub [udpPubKeySize]byte
 		copy(serverPub[:], serverPriv.PublicKey().Bytes())
 
-		localConn, err := dialer.DialContext(ctx, "udp", target)
+		localConn, err := dialer.DialContext(runCtx, "udp", target)
 		if err != nil {
-			if ctx.Err() == nil {
+			if runCtx.Err() == nil {
 				log.Warn().Err(err).Str("target", target).Msg("direct connect local udp dial failed")
 			}
 			return
 		}
 
+		// Allocate sessionID and derive session ciphers outside mu.Lock() so fast-path
+		// Datagram3 packet lookups never contend with handshake crypto.
 		var (
 			replaced *directServerUDPSession
 			sess     *directServerUDPSession
+			inserted bool
 		)
-		mu.Lock()
-		if cur, exists := byPeer[peerKey]; exists {
-			if cur.clientNonce == hello.ClientNonce && cur.clientPub == hello.ClientPub && cur.clientMLKEMEKHash == clientEKHash {
-				cur.touch()
-				ack := cur.helloAckBytes
-				mu.Unlock()
+		for range 8 {
+			sessionID, idErr := generateRandomSessionID()
+			if idErr != nil {
 				_ = localConn.Close()
-				_, _ = ctrlConn.WriteTo(ack[:], peerAddr)
 				return
 			}
-			replaced = cur
-		} else if len(byID) >= maxDirectUDPSessions {
-			mu.Unlock()
-			_ = localConn.Close()
-			return
-		}
+			c2s, s2c, kdfErr := deriveUDPSessionCiphers(serverPriv, hello.ClientPub, mlkemShared, udpSessionParams{
+				SessionID:     sessionID,
+				ClientNonce:   hello.ClientNonce,
+				ClientPub:     hello.ClientPub,
+				ServerPub:     serverPub,
+				ClientMLKEMEK: hello.ClientMLKEMEK,
+				ServerMLKEMCT: serverMLKEMCT,
+				ClientRawPort: hello.ClientRawPort,
+				ServerRawPort: serverRawPort,
+				ClientDest:    clientDest,
+				ServerDest:    serverDest,
+			})
+			if kdfErr != nil {
+				_ = localConn.Close()
+				return
+			}
+			ack := encodeUDPHelloAck(udpHelloAck{
+				ServerRawPort: serverRawPort,
+				ClientNonce:   hello.ClientNonce,
+				SessionID:     sessionID,
+				ServerPub:     serverPub,
+				ServerMLKEMCT: serverMLKEMCT,
+			})
+			candidate := &directServerUDPSession{
+				id:                sessionID,
+				netName:           netName,
+				peerKey:           peerKey,
+				clientDest:        clientDest,
+				clientNonce:       hello.ClientNonce,
+				clientPub:         hello.ClientPub,
+				clientMLKEMEKHash: clientEKHash,
+				helloAckBytes:     ack,
+				localConn:         localConn,
+				clientRawAddr:     clientRawAddr,
+				fastConn:          fastConn,
+				c2s:               c2s,
+				s2c:               s2c,
+			}
+			candidate.touch()
 
-		sessionID, err := allocateSessionIDLocked()
-		if err != nil {
+			mu.Lock()
+			if shuttingDown || runCtx.Err() != nil {
+				mu.Unlock()
+				_ = localConn.Close()
+				return
+			}
+			if cur, exists := byPeer[peerKey]; exists {
+				if cur.clientNonce == hello.ClientNonce && cur.clientPub == hello.ClientPub && cur.clientMLKEMEKHash == clientEKHash {
+					cur.touch()
+					cachedAck := cur.helloAckBytes
+					mu.Unlock()
+					_ = localConn.Close()
+					sendCtrlAck(ctrlConn, cachedAck[:], peerAddr, netName, clientDest)
+					return
+				}
+				replaced = cur
+			} else if len(byID) >= maxDirectUDPSessions || peerCount[clientDest] >= maxDirectUDPSessionsPerPeer {
+				mu.Unlock()
+				_ = localConn.Close()
+				return
+			}
+			if _, collision := byID[sessionID]; collision {
+				replaced = nil
+				mu.Unlock()
+				continue
+			}
+			if replaced != nil {
+				delete(byID, replaced.id)
+				decrementPeerCountLocked(replaced.clientDest)
+			}
+			byID[sessionID] = candidate
+			byPeer[peerKey] = candidate
+			peerCount[clientDest]++
+			sess = candidate
+			inserted = true
 			mu.Unlock()
+			break
+		}
+		if !inserted {
 			_ = localConn.Close()
 			return
 		}
-		c2s, s2c, err := deriveUDPSessionCiphers(serverPriv, hello.ClientPub, mlkemShared, udpSessionParams{
-			SessionID:     sessionID,
-			ClientNonce:   hello.ClientNonce,
-			ClientPub:     hello.ClientPub,
-			ServerPub:     serverPub,
-			ClientMLKEMEK: hello.ClientMLKEMEK,
-			ServerMLKEMCT: serverMLKEMCT,
-			ClientRawPort: hello.ClientRawPort,
-			ServerRawPort: serverRawPort,
-			ClientDest:    clientDest,
-			ServerDest:    serverDest,
-		})
-		if err != nil {
-			mu.Unlock()
-			_ = localConn.Close()
-			return
-		}
-		ack := encodeUDPHelloAck(udpHelloAck{
-			ServerRawPort: serverRawPort,
-			ClientNonce:   hello.ClientNonce,
-			SessionID:     sessionID,
-			ServerPub:     serverPub,
-			ServerMLKEMCT: serverMLKEMCT,
-		})
-		sess = &directServerUDPSession{
-			id:                sessionID,
-			netName:           netName,
-			peerKey:           peerKey,
-			clientNonce:       hello.ClientNonce,
-			clientPub:         hello.ClientPub,
-			clientMLKEMEKHash: clientEKHash,
-			helloAckBytes:     ack,
-			localConn:         localConn,
-			clientRawAddr:     clientRawAddr,
-			fastConn:          fastConn,
-			c2s:               c2s,
-			s2c:               s2c,
-		}
-		sess.touch()
-		if replaced != nil {
-			delete(byID, replaced.id)
-		}
-		byID[sessionID] = sess
-		byPeer[peerKey] = sess
-		mu.Unlock()
 
 		if replaced != nil {
 			replaced.close()
@@ -347,8 +481,8 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 					log.Debug().Int("bytes", rn).Int("max", DirectUDPMaxPayload).Msg("direct connect udp upstream reply exceeds max payload, dropping")
 					continue
 				}
-				counter := sess.sendCounter.Add(1)
-				if counter == 0 || counter >= math.MaxUint64-1 {
+				counter, ok := nextUDPCounter(&sess.sendCounter)
+				if !ok {
 					return
 				}
 				frame, serr := sess.s2c.seal(frameBuf, &nonce, sess.id, counter, replyBuf[:rn])
@@ -357,7 +491,7 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 				}
 				sess.touch()
 				if _, werr := sess.fastConn.WriteTo(frame, sess.clientRawAddr); werr != nil {
-					if errors.Is(werr, net.ErrClosed) || ctx.Err() != nil {
+					if errors.Is(werr, net.ErrClosed) || runCtx.Err() != nil {
 						return
 					}
 					log.Debug().Err(werr).Str("network", netName).Str("peer", clientDest).Msg("direct connect udp fast reply write failed")
@@ -365,22 +499,22 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 			}
 		}()
 
-		if _, werr := ctrlConn.WriteTo(sess.helloAckBytes[:], peerAddr); werr != nil && ctx.Err() == nil {
-			log.Debug().Err(werr).Str("network", netName).Str("peer", clientDest).Msg("direct connect udp hello ack send failed")
-		}
+		sendCtrlAck(ctrlConn, sess.helloAckBytes[:], peerAddr, netName, clientDest)
 	}
 
 	stopDone := make(chan struct{})
+	stopExited := make(chan struct{})
 	go func() {
+		defer close(stopExited)
 		select {
-		case <-ctx.Done():
+		case <-runCtx.Done():
 			for _, pc := range l.packetConns {
 				_ = pc.Close()
 			}
 			for _, fc := range l.fastPacketConns {
 				_ = fc.Close()
 			}
-			closeAllSessions()
+			closeAllSessions(true)
 		case <-stopDone:
 		}
 	}()
@@ -391,27 +525,78 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 		if fc == nil {
 			continue
 		}
+		netHelloSem := make(chan struct{}, directUDPHelloWorkers)
 
 		// Control path: 1-RTT authenticated Datagram2 (proto 19) HELLO/HELLO_ACK.
+		// Sized to directUDPBufSize and ignoring ErrMessageTruncated so a single
+		// oversized Datagram2 from any peer never terminates the control loop.
 		readers.Add(1)
-		go func(name string, ctrlConn net.PacketConn, fastConn *ivnpnet.UnauthPacketConn) {
+		go func(name string, ctrlConn net.PacketConn, fastConn *ivnpnet.UnauthPacketConn, helloSem chan struct{}) {
 			defer readers.Done()
-			buf := make([]byte, 4096)
+			buf := make([]byte, directUDPBufSize)
 			for {
 				n, peerAddr, err := ctrlConn.ReadFrom(buf)
 				if err != nil {
+					if ivnpnet.IsMessageTruncated(err) {
+						continue
+					}
 					recordErr(err)
 					return
 				}
 				if n == 0 || peerAddr == nil {
 					continue
 				}
-				handleHello(name, ctrlConn, fastConn, peerAddr, buf[:n])
+				if n != udpHelloSize {
+					continue
+				}
+				// Validate HELLO magic/framing and peer identity before mutating
+				// rate-limiter tables or acquiring a handshake worker slot.
+				hello, ok := decodeUDPHello(buf[:n])
+				if !ok {
+					continue
+				}
+				clientDest, derr := ivnpnet.PacketSourceDestination(peerAddr)
+				if derr != nil {
+					continue
+				}
+				if !helloLimiter.allow(clientDest) {
+					continue
+				}
+				// Cap each peer to 1 concurrent in-flight handshake so a single
+				// unpublished/unreachable peer cannot occupy all worker slots.
+				inFlightKey := name + "\x00" + clientDest
+				inFlightMu.Lock()
+				if _, busy := inFlightHello[inFlightKey]; busy {
+					inFlightMu.Unlock()
+					continue
+				}
+				inFlightHello[inFlightKey] = struct{}{}
+				inFlightMu.Unlock()
+
+				select {
+				case helloSem <- struct{}{}:
+				default:
+					inFlightMu.Lock()
+					delete(inFlightHello, inFlightKey)
+					inFlightMu.Unlock()
+					continue
+				}
+				helloWG.Add(1)
+				go func(addr net.Addr, dest, flightKey string, msg udpHello) {
+					defer func() {
+						inFlightMu.Lock()
+						delete(inFlightHello, flightKey)
+						inFlightMu.Unlock()
+						<-helloSem
+						helloWG.Done()
+					}()
+					handleHello(name, ctrlConn, fastConn, addr, dest, msg)
+				}(peerAddr, clientDest, inFlightKey, hello)
 			}
-		}(netName, pc, fc)
+		}(netName, pc, fc, netHelloSem)
 
 		// Data fast path: IVNP Datagram3 (proto 20) reusing ECIES ExistingSession
-		// ratchet with O(1) session lookup + AES-128-GCM + 64-slot replay window.
+		// ratchet with O(1) session lookup + AES-256-GCM + 64-slot replay window.
 		readers.Add(1)
 		go func(name string, fastConn *ivnpnet.UnauthPacketConn) {
 			defer readers.Done()
@@ -420,6 +605,9 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 			for {
 				n, err := fastConn.ReadPacket(buf)
 				if err != nil {
+					if ivnpnet.IsMessageTruncated(err) {
+						continue
+					}
 					recordErr(err)
 					return
 				}
@@ -461,9 +649,12 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 	}
 
 	readers.Wait()
+	cancelRun()
+	helloWG.Wait()
 	close(reapDone)
 	close(stopDone)
-	closeAllSessions()
+	<-stopExited
+	closeAllSessions(true)
 	wg.Wait()
 	return firstErr
 }
@@ -482,10 +673,11 @@ type directClientUDPSession struct {
 	c2s           *udpCipher
 	s2c           *udpCipher
 
-	replay      replayWindow
-	sendCounter atomic.Uint64
-	lastActive  atomic.Int64
-	ready       atomic.Bool
+	replay          replayWindow
+	sendCounter     atomic.Uint64
+	lastActive      atomic.Int64
+	unansweredSince atomic.Int64
+	ready           atomic.Bool
 
 	stateMu     sync.Mutex
 	established bool
@@ -497,6 +689,17 @@ type directClientUDPSession struct {
 
 func (s *directClientUDPSession) touch() {
 	s.lastActive.Store(time.Now().UnixNano())
+}
+
+func (s *directClientUDPSession) noteSend() {
+	now := time.Now().UnixNano()
+	s.lastActive.Store(now)
+	s.unansweredSince.CompareAndSwap(0, now)
+}
+
+func (s *directClientUDPSession) noteRecv() {
+	s.lastActive.Store(time.Now().UnixNano())
+	s.unansweredSince.Store(0)
 }
 
 func (s *directClientUDPSession) closeCtrl() {
@@ -523,15 +726,15 @@ func (s *directClientUDPSession) close() {
 }
 
 func (s *directClientUDPSession) sendSealed(payload, scratch []byte, nonce *udpNonceBuf) error {
-	counter := s.sendCounter.Add(1)
-	if counter == 0 || counter >= math.MaxUint64-1 {
-		return errors.New("direct: UDP session counter exhausted")
+	counter, ok := nextUDPCounter(&s.sendCounter)
+	if !ok {
+		return errUDPCounterExhausted
 	}
 	frame, err := s.c2s.seal(scratch, nonce, s.id, counter, payload)
 	if err != nil {
 		return err
 	}
-	s.touch()
+	s.noteSend()
 	_, err = s.fastConn.WriteTo(frame, s.serverRawAddr)
 	return err
 }
@@ -574,10 +777,10 @@ func ResolvePacketPort(target Target) (string, error) {
 
 // ServeUDPForward receives UDP datagrams on localConn and forwards each local
 // client flow over IVNP Direct Connect UDP: a 1-RTT authenticated Datagram2
-// X25519 handshake establishes a directional AES-128-GCM session key, after
-// which all datagrams flow over IVNP Datagram3 (protocol 20) reusing the
-// established ECIES ExistingSession ratchet with 32-byte AEAD framing and
-// 64-packet anti-replay protection.
+// hybrid X25519 + ML-KEM-1024 handshake establishes directional AES-256-GCM
+// session keys, after which all datagrams flow over IVNP Datagram3 (protocol 20)
+// reusing the established ECIES ExistingSession ratchet with 32-byte AEAD
+// framing and 64-packet anti-replay protection.
 func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, target Target) error {
 	if d == nil || d.node == nil {
 		return net.ErrClosed
@@ -643,11 +846,15 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 			case <-reapDone:
 				return
 			case <-ticker.C:
-				cutoff := time.Now().Add(-directUDPSessionIdle).UnixNano()
+				now := time.Now()
+				cutoff := now.Add(-directUDPSessionIdle).UnixNano()
+				unansweredCutoff := now.Add(-directUDPUnansweredIdle).UnixNano()
 				var stale []*directClientUDPSession
 				mu.Lock()
 				for k, s := range sessions {
-					if s.lastActive.Load() < cutoff {
+					unanswered := s.unansweredSince.Load()
+					blackholed := s.ready.Load() && unanswered > 0 && unanswered < unansweredCutoff
+					if s.lastActive.Load() < cutoff || blackholed {
 						stale = append(stale, s)
 						delete(sessions, k)
 					}
@@ -707,7 +914,7 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 		_ = ctrlConn.SetWriteDeadline(deadline)
 
 		var ack udpHelloAck
-		ackBuf := make([]byte, 4096)
+		ackBuf := make([]byte, directUDPBufSize)
 		attempt := 0
 		established := false
 		for !established {
@@ -732,6 +939,9 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 			for {
 				rn, fromAddr, rerr := ctrlConn.ReadFrom(ackBuf)
 				if rerr != nil {
+					if ivnpnet.IsMessageTruncated(rerr) {
+						continue
+					}
 					if errors.Is(rerr, os.ErrDeadlineExceeded) {
 						break
 					}
@@ -814,6 +1024,9 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 			for {
 				rn, rerr := sess.fastConn.ReadPacket(replyBuf)
 				if rerr != nil {
+					if ivnpnet.IsMessageTruncated(rerr) {
+						continue
+					}
 					return
 				}
 				if rn < DirectUDPFrameOverhead || rn > ivnpnet.MaxDatagram3Size {
@@ -838,7 +1051,7 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 				if len(plain) == 0 {
 					continue
 				}
-				sess.touch()
+				sess.noteRecv()
 				if _, werr := localConn.WriteTo(plain, sess.localAddr); werr != nil {
 					if errors.Is(werr, net.ErrClosed) || ctx.Err() != nil {
 						return
@@ -849,17 +1062,30 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 
 		flushBuf := make([]byte, ivnpnet.MaxDatagram3Size)
 		var flushNonce udpNonceBuf
-		for {
+		for round := 0; ; round++ {
 			sess.stateMu.Lock()
 			if sess.closed {
 				sess.pending = nil
 				sess.stateMu.Unlock()
 				return
 			}
-			if len(sess.pending) == 0 {
+			if len(sess.pending) == 0 || round >= directUDPMaxFlushRounds {
+				batch := sess.pending
+				sess.pending = nil
 				sess.established = true
 				sess.ready.Store(true)
 				sess.stateMu.Unlock()
+				for _, payload := range batch {
+					if serr := sess.sendSealed(payload, flushBuf, &flushNonce); serr != nil {
+						if errors.Is(serr, errUDPCounterExhausted) {
+							removeSession(sess)
+							return
+						}
+						if errors.Is(serr, net.ErrClosed) || ctx.Err() != nil {
+							return
+						}
+					}
+				}
 				return
 			}
 			batch := sess.pending
@@ -867,6 +1093,10 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 			sess.stateMu.Unlock()
 			for _, payload := range batch {
 				if serr := sess.sendSealed(payload, flushBuf, &flushNonce); serr != nil {
+					if errors.Is(serr, errUDPCounterExhausted) {
+						removeSession(sess)
+						return
+					}
 					if errors.Is(serr, net.ErrClosed) || ctx.Err() != nil {
 						return
 					}
@@ -928,7 +1158,9 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 	}
 
 	stopDone := make(chan struct{})
+	stopExited := make(chan struct{})
 	go func() {
+		defer close(stopExited)
 		select {
 		case <-ctx.Done():
 			_ = localConn.Close()
@@ -966,6 +1198,10 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 			continue
 		}
 		if err := sess.enqueueOrSend(buf[:n], scratch, &sendNonce); err != nil {
+			if errors.Is(err, errUDPCounterExhausted) {
+				removeSession(sess)
+				continue
+			}
 			if ctx.Err() != nil {
 				break
 			}
@@ -978,6 +1214,7 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 
 	close(reapDone)
 	close(stopDone)
+	<-stopExited
 	closeAllSessions()
 	wg.Wait()
 	if readErr == nil || errors.Is(readErr, net.ErrClosed) {

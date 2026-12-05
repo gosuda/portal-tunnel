@@ -450,6 +450,9 @@ func validateExposeConfig(cfg options) error {
 	if cfg.Replica && hasExclusiveTransport {
 		return errReplicaRequiresDirectHTTP
 	}
+	if cfg.UDPEnabled && (cfg.Overlay || cfg.OverlayRequire) {
+		return errors.New("relay overlay cannot be combined with UDP transport")
+	}
 	requiresSocketTransport := cfg.Overlay || cfg.OverlayRequire || cfg.UDPEnabled || cfg.TCPEnabled || cfg.BanMITM
 	if runtime.GOOS == "js" && requiresSocketTransport {
 		return errPortalSDKThisRuntimeSupportsHTTPS

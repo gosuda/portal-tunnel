@@ -56,7 +56,11 @@ func (r *Runtime) HandleConnect(w http.ResponseWriter, request *http.Request, ca
 	_ = downstream.SetDeadline(time.Time{})
 	_ = upstream.SetDeadline(time.Time{})
 	client := &bufferedConn{Conn: downstream, reader: buffered.Reader, release: release}
-	client.stop = context.AfterFunc(r.ctx, func() { _ = client.Close() })
+	stopFn := context.AfterFunc(r.ctx, func() { _ = client.Close() })
+	client.stop.Store(&stopFn)
+	if r.ctx.Err() != nil {
+		_ = client.Close()
+	}
 	handoff = true
 	return client, upstream, claims.LeaseIdentity.ServiceKey()
 }
@@ -103,15 +107,36 @@ func (r *Runtime) admitHandleConnectRequest(w http.ResponseWriter, source netip.
 }
 
 func (r *Runtime) exchangeHandleConnectUpstream(w http.ResponseWriter, request *http.Request, capability string, destination string) (net.Conn, bool) {
-	ctx, cancel := context.WithTimeout(request.Context(), 10*time.Second)
-	upstream, err := r.dialUpstream(ctx, destination)
-	cancel()
-	if err != nil {
-		utils.WriteAPIError(w, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay route is unavailable")
-		return nil, false
+	var (
+		upstream net.Conn
+		response [1]byte
+	)
+	for attempt := range 2 {
+		ctx, cancel := context.WithTimeout(request.Context(), 10*time.Second)
+		conn, muxSession, err := r.dialUpstream(ctx, destination)
+		cancel()
+		if err != nil {
+			utils.WriteAPIError(w, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay route is unavailable")
+			return nil, false
+		}
+		resp, hsErr := transactHandleConnectHandshake(conn, capability)
+		if hsErr != nil {
+			closeNow(conn)
+			if muxSession != nil {
+				r.dropMuxSession(destination, muxSession)
+				if attempt == 0 && request.Context().Err() == nil {
+					continue
+				}
+			}
+			utils.WriteAPIError(w, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay route is unavailable")
+			return nil, false
+		}
+		upstream = conn
+		response = resp
+		break
 	}
-	response, ok := transactHandleConnectHandshake(upstream, capability, w)
-	if !ok {
+	if upstream == nil {
+		utils.WriteAPIError(w, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay route is unavailable")
 		return nil, false
 	}
 	switch response[0] {
@@ -136,22 +161,19 @@ func (r *Runtime) exchangeHandleConnectUpstream(w http.ResponseWriter, request *
 	return upstream, true
 }
 
-func transactHandleConnectHandshake(upstream net.Conn, capability string, w http.ResponseWriter) ([1]byte, bool) {
+func transactHandleConnectHandshake(upstream net.Conn, capability string) ([1]byte, error) {
 	var response [1]byte
 	_ = upstream.SetDeadline(time.Now().Add(10 * time.Second))
-	handshakeErr := binary.Write(upstream, binary.BigEndian, uint16(len(capability)))
-	if handshakeErr == nil {
-		_, handshakeErr = io.WriteString(upstream, capability)
+	if err := binary.Write(upstream, binary.BigEndian, uint16(len(capability))); err != nil {
+		return response, err
 	}
-	if handshakeErr == nil {
-		_, handshakeErr = io.ReadFull(upstream, response[:])
+	if _, err := io.WriteString(upstream, capability); err != nil {
+		return response, err
 	}
-	if handshakeErr != nil {
-		utils.WriteAPIError(w, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay route is unavailable")
-		closeNow(upstream)
-		return response, false
+	if _, err := io.ReadFull(upstream, response[:]); err != nil {
+		return response, err
 	}
-	return response, true
+	return response, nil
 }
 
 func upgradeHandleConnectHijack(buffered *bufio.ReadWriter, downstream net.Conn) bool {
@@ -171,7 +193,7 @@ func upgradeHandleConnectHijack(buffered *bufio.ReadWriter, downstream net.Conn)
 type bufferedConn struct {
 	net.Conn
 	reader  *bufio.Reader
-	stop    func() bool
+	stop    atomic.Pointer[func() bool]
 	release func()
 	close   sync.Once
 }
@@ -181,8 +203,8 @@ func (c *bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
 func (c *bufferedConn) Close() error {
 	err := c.Conn.Close()
 	c.close.Do(func() {
-		if c.stop != nil {
-			c.stop()
+		if fn := c.stop.Swap(nil); fn != nil {
+			(*fn)()
 		}
 		if c.release != nil {
 			c.release()
@@ -458,7 +480,7 @@ func (r *Runtime) Start(ctx context.Context) error {
 		return err
 	}
 	r.lifecycleMu.Lock()
-	r.ctx, r.cancel = context.WithCancel(ctx)
+	r.ctx, r.cancel = context.WithCancel(context.Background())
 	r.carrier = carrier
 	r.lifecycleMu.Unlock()
 	return nil
@@ -466,7 +488,8 @@ func (r *Runtime) Start(ctx context.Context) error {
 
 // Run waits for overlay convergence, exposes both raw (4017) and multiplexed
 // (4018) reverse stream listeners, and serves inbound reverse offers until ctx
-// or Close stops it.
+// or Close stops it. Canceling ctx stops the inbound listeners without closing
+// the underlying carrier so callers can Drain transit tunnels before Close.
 func (r *Runtime) Run(ctx context.Context) error {
 	if r == nil {
 		return errOverlayRuntimeIsNotStarted
@@ -478,38 +501,46 @@ func (r *Runtime) Run(ctx context.Context) error {
 	if carrier == nil || runCtx == nil {
 		return errOverlayRuntimeIsNotStarted
 	}
-	stop := context.AfterFunc(ctx, r.Close)
-	defer stop()
-	defer r.Close()
+	loopCtx, loopCancel := context.WithCancel(runCtx)
+	defer loopCancel()
+	stopRun := context.AfterFunc(ctx, loopCancel)
+	defer stopRun()
+	defer r.ready.Store(false)
 
-	if err := carrier.WaitReady(runCtx); err != nil {
-		if r.stoppedBy(err) {
+	if err := carrier.WaitReady(loopCtx); err != nil {
+		if r.stoppedBy(loopCtx, err) {
 			return nil
 		}
 		return err
 	}
-	rawListener, err := carrier.ListenStream(runCtx, types.OverlayStreamPort)
+	rawListener, err := carrier.ListenStream(loopCtx, types.OverlayStreamPort)
 	if err != nil {
-		if r.stoppedBy(err) {
+		if r.stoppedBy(loopCtx, err) {
 			return nil
 		}
 		return err
 	}
 	defer func() { _ = rawListener.Close() }()
 
-	muxListener, err := carrier.ListenStream(runCtx, types.OverlayMuxPort)
+	muxListener, err := carrier.ListenStream(loopCtx, types.OverlayMuxPort)
 	if err != nil {
-		if r.stoppedBy(err) {
+		if r.stoppedBy(loopCtx, err) {
 			return nil
 		}
 		return err
 	}
 	defer func() { _ = muxListener.Close() }()
 
-	if !r.publishReady() {
+	stopListeners := context.AfterFunc(loopCtx, func() {
+		r.ready.Store(false)
+		_ = rawListener.Close()
+		_ = muxListener.Close()
+	})
+	defer stopListeners()
+
+	if !r.publishReady(loopCtx) {
 		return nil
 	}
-	defer r.ready.Store(false)
 
 	log.Info().
 		Str("destination", carrier.Destination()).
@@ -518,8 +549,8 @@ func (r *Runtime) Run(ctx context.Context) error {
 		Msg("relay overlay ready")
 
 	errCh := make(chan error, 2)
-	go func() { errCh <- r.serveRunInbound(rawListener, false) }()
-	go func() { errCh <- r.serveRunInbound(muxListener, true) }()
+	go func() { errCh <- r.serveRunInbound(loopCtx, rawListener, false) }()
+	go func() { errCh <- r.serveRunInbound(loopCtx, muxListener, true) }()
 
 	firstErr := <-errCh
 	_ = rawListener.Close()
@@ -531,24 +562,27 @@ func (r *Runtime) Run(ctx context.Context) error {
 	return secondErr
 }
 
-func (r *Runtime) stoppedBy(err error) bool {
-	return err != nil && r.ctx != nil && r.ctx.Err() != nil
+func (r *Runtime) stoppedBy(loopCtx context.Context, err error) bool {
+	if err == nil {
+		return false
+	}
+	return (loopCtx != nil && loopCtx.Err() != nil) || (r.ctx != nil && r.ctx.Err() != nil)
 }
 
-func (r *Runtime) publishReady() bool {
+func (r *Runtime) publishReady(loopCtx context.Context) bool {
 	r.lifecycleMu.Lock()
 	defer r.lifecycleMu.Unlock()
-	if r.ctx == nil || r.ctx.Err() != nil || r.carrier == nil {
+	if r.ctx == nil || r.ctx.Err() != nil || (loopCtx != nil && loopCtx.Err() != nil) || r.carrier == nil {
 		return false
 	}
 	r.ready.Store(true)
 	return true
 }
 
-func (r *Runtime) serveRunInbound(listener net.Listener, multiplexed bool) error {
+func (r *Runtime) serveRunInbound(loopCtx context.Context, listener net.Listener, multiplexed bool) error {
 	for {
 		conn, err := listener.Accept()
-		if r.stoppedBy(err) || errors.Is(err, net.ErrClosed) {
+		if r.stoppedBy(loopCtx, err) || errors.Is(err, net.ErrClosed) {
 			return nil
 		}
 		if err != nil {
@@ -560,19 +594,58 @@ func (r *Runtime) serveRunInbound(listener net.Listener, multiplexed bool) error
 			continue
 		}
 		if multiplexed {
-			go r.serveInboundMuxSession(conn, peer)
+			if !r.acquireInboundMuxSlot(peer) {
+				closeNow(conn)
+				continue
+			}
+			go func(c net.Conn, p string) {
+				defer r.releaseInboundMuxSlot(p)
+				r.serveInboundMuxSession(c, p)
+			}(conn, peer)
 			continue
 		}
-		r.dispatchInboundStream(conn, peer)
+		r.dispatchInboundStream(conn, peer, nil)
 	}
 }
 
-func (r *Runtime) dispatchInboundStream(conn net.Conn, peer string) {
+func (r *Runtime) acquireInboundMuxSlot(peer string) bool {
+	r.inboundMuxMu.Lock()
+	defer r.inboundMuxMu.Unlock()
+	if r.inboundMuxClosed {
+		return false
+	}
+	if r.inboundMuxPeers == nil {
+		r.inboundMuxPeers = make(map[string]int)
+	}
+	if r.inboundMuxTotal >= maxInboundMuxSessions || r.inboundMuxPeers[peer] >= maxInboundMuxSessionsPerPeer {
+		return false
+	}
+	r.inboundMuxTotal++
+	r.inboundMuxPeers[peer]++
+	r.inboundMuxWG.Add(1)
+	return true
+}
+
+func (r *Runtime) releaseInboundMuxSlot(peer string) {
+	r.inboundMuxMu.Lock()
+	if r.inboundMuxTotal > 0 {
+		r.inboundMuxTotal--
+	}
+	if n := r.inboundMuxPeers[peer]; n <= 1 {
+		delete(r.inboundMuxPeers, peer)
+	} else {
+		r.inboundMuxPeers[peer] = n - 1
+	}
+	r.inboundMuxMu.Unlock()
+	r.inboundMuxWG.Done()
+}
+
+func (r *Runtime) dispatchInboundStream(conn net.Conn, peer string, onAuth func(valid bool)) {
 	select {
 	case r.inbound <- struct{}{}:
 		go func() {
 			defer func() { <-r.inbound }()
-			r.acceptReverse(conn, peer)
+			r.acceptReverse(conn, peer, onAuth)
 		}()
 	default:
 		closeNow(conn)
@@ -588,12 +661,35 @@ func (r *Runtime) serveInboundMuxSession(conn net.Conn, peer string) {
 	defer func() { _ = session.Close() }()
 	stop := context.AfterFunc(r.ctx, func() { _ = session.Close() })
 	defer stop()
+
+	var (
+		gotValidStream atomic.Bool
+		authFailures   atomic.Int32
+	)
+	authTimer := time.AfterFunc(inboundMuxAuthDeadline, func() {
+		if !gotValidStream.Load() {
+			_ = session.Close()
+		}
+	})
+	defer authTimer.Stop()
+
+	onAuth := func(valid bool) {
+		if valid {
+			gotValidStream.Store(true)
+			authFailures.Store(0)
+			return
+		}
+		if authFailures.Add(1) >= inboundMuxMaxAuthFailures {
+			_ = session.Close()
+		}
+	}
+
 	for {
 		stream, err := session.AcceptStream()
 		if err != nil {
 			return
 		}
-		r.dispatchInboundStream(stream, peer)
+		r.dispatchInboundStream(stream, peer, onAuth)
 	}
 }
 
@@ -631,7 +727,7 @@ func (o ReverseOffer) Close() { closeNow(o.conn) }
 
 func (o ReverseOffer) respond(status byte) (int, error) { return o.conn.Write([]byte{status}) }
 
-func (r *Runtime) acceptReverse(conn net.Conn, peer string) {
+func (r *Runtime) acceptReverse(conn net.Conn, peer string, onAuth func(valid bool)) {
 	handoff := false
 	defer func() {
 		if !handoff {
@@ -640,11 +736,20 @@ func (r *Runtime) acceptReverse(conn net.Conn, peer string) {
 	}()
 	raw, ok := acceptReverseRead(conn)
 	if !ok {
+		if onAuth != nil {
+			onAuth(false)
+		}
 		return
 	}
 	claims, ok := r.acceptReverseVerify(conn, peer, raw)
 	if !ok {
+		if onAuth != nil {
+			onAuth(false)
+		}
 		return
+	}
+	if onAuth != nil {
+		onAuth(true)
 	}
 	select {
 	case r.offers <- ReverseOffer{ServiceIdentity: claims.LeaseIdentity.ServiceKey(), LeaseID: claims.LeaseID, conn: conn}:
@@ -679,34 +784,39 @@ func (r *Runtime) acceptReverseVerify(conn net.Conn, peer string, raw []byte) (c
 	return claims, true
 }
 
-func (r *Runtime) dialUpstream(ctx context.Context, destination string) (net.Conn, error) {
+func (r *Runtime) dialUpstream(ctx context.Context, destination string) (net.Conn, *yamux.Session, error) {
 	destination, err := normalizeIVNPDestination(destination)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !r.disableMux {
-		if stream, ok := r.openMuxStream(ctx, destination); ok {
-			return stream, nil
+		if stream, session, ok := r.openMuxStream(ctx, destination); ok {
+			return stream, session, nil
 		}
 	}
-	return r.dial(ctx, destination)
+	conn, err := r.dial(ctx, destination)
+	return conn, nil, err
 }
 
-func (r *Runtime) openMuxStream(ctx context.Context, destination string) (net.Conn, bool) {
+func (r *Runtime) openMuxStream(ctx context.Context, destination string) (net.Conn, *yamux.Session, bool) {
 	session, err := r.getOrDialMuxSession(ctx, destination)
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	stream, err := session.OpenStream()
 	if err != nil {
 		r.dropMuxSession(destination, session)
-		return nil, false
+		return nil, nil, false
 	}
-	return stream, true
+	return stream, session, true
 }
 
 func (r *Runtime) getOrDialMuxSession(ctx context.Context, destination string) (*yamux.Session, error) {
 	r.muxMu.Lock()
+	if r.muxClosed {
+		r.muxMu.Unlock()
+		return nil, net.ErrClosed
+	}
 	if r.muxSessions == nil {
 		r.muxSessions = make(map[string]*yamux.Session)
 	}
@@ -717,33 +827,84 @@ func (r *Runtime) getOrDialMuxSession(ctx context.Context, destination string) (
 	if r.muxDialing == nil {
 		r.muxDialing = make(map[string]*muxDialAttempt)
 	}
-	if attempt := r.muxDialing[destination]; attempt != nil {
-		r.muxMu.Unlock()
-		select {
-		case <-attempt.done:
-			return attempt.session, attempt.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
+	attempt := r.muxDialing[destination]
+	if attempt == nil {
+		attempt = &muxDialAttempt{done: make(chan struct{})}
+		r.muxDialing[destination] = attempt
+		parentCtx := r.ctx
+		if parentCtx == nil {
+			parentCtx = context.Background()
 		}
+		go r.completeMuxDialAttempt(parentCtx, destination, attempt)
 	}
-	attempt := &muxDialAttempt{done: make(chan struct{})}
-	r.muxDialing[destination] = attempt
 	r.muxMu.Unlock()
 
-	session, err := r.dialMuxSession(ctx, destination)
+	select {
+	case <-attempt.done:
+		return attempt.session, attempt.err
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func (r *Runtime) completeMuxDialAttempt(parentCtx context.Context, destination string, attempt *muxDialAttempt) {
+	dialCtx, dialCancel := context.WithTimeout(parentCtx, 10*time.Second)
+	session, err := r.dialMuxSession(dialCtx, destination)
+	dialCancel()
+
+	var toClose []*yamux.Session
+	installed := false
 
 	r.muxMu.Lock()
-	if err == nil && session != nil && !session.IsClosed() {
+	if r.muxClosed {
+		if session != nil {
+			toClose = append(toClose, session)
+		}
+		session, err = nil, net.ErrClosed
+	} else if err == nil && session != nil && !session.IsClosed() {
 		if old := r.muxSessions[destination]; old != nil && old != session {
-			_ = old.Close()
+			toClose = append(toClose, old)
+		} else if old == nil && len(r.muxSessions) >= maxOutboundMuxSessions {
+			for k, s := range r.muxSessions {
+				if s == nil || s.IsClosed() {
+					delete(r.muxSessions, k)
+				}
+			}
+			for len(r.muxSessions) >= maxOutboundMuxSessions {
+				for k, s := range r.muxSessions {
+					delete(r.muxSessions, k)
+					if s != nil {
+						toClose = append(toClose, s)
+					}
+					break
+				}
+			}
 		}
 		r.muxSessions[destination] = session
+		installed = true
 	}
 	attempt.session, attempt.err = session, err
 	delete(r.muxDialing, destination)
 	close(attempt.done)
 	r.muxMu.Unlock()
-	return session, err
+
+	for _, s := range toClose {
+		_ = s.Close()
+	}
+	if installed {
+		go func(dest string, s *yamux.Session) {
+			<-s.CloseChan()
+			r.evictMuxSession(dest, s)
+		}(destination, session)
+	}
+}
+
+func (r *Runtime) evictMuxSession(destination string, session *yamux.Session) {
+	r.muxMu.Lock()
+	if r.muxSessions[destination] == session {
+		delete(r.muxSessions, destination)
+	}
+	r.muxMu.Unlock()
 }
 
 func (r *Runtime) dialMuxSession(ctx context.Context, destination string) (*yamux.Session, error) {
@@ -781,6 +942,7 @@ func (r *Runtime) dropMuxSession(destination string, session *yamux.Session) {
 
 func (r *Runtime) closeAllMuxSessions() {
 	r.muxMu.Lock()
+	r.muxClosed = true
 	sessions := make([]*yamux.Session, 0, len(r.muxSessions))
 	for _, s := range r.muxSessions {
 		sessions = append(sessions, s)
@@ -865,13 +1027,18 @@ var (
 )
 
 const (
-	capabilityLimit         = 16 << 10
-	connectionLimit         = 512
-	sourceConnectionLimit   = 64
-	sourceRequestsPerMinute = 240
-	sourceRequestBurst      = 64
-	gatewayRetryDelay       = 30 * time.Second
-	minimumGatewayTTL       = 30 * time.Second
+	capabilityLimit              = 16 << 10
+	connectionLimit              = 512
+	sourceConnectionLimit        = 64
+	sourceRequestsPerMinute      = 240
+	sourceRequestBurst           = 64
+	gatewayRetryDelay            = 30 * time.Second
+	minimumGatewayTTL            = 30 * time.Second
+	maxInboundMuxSessions        = 256
+	maxInboundMuxSessionsPerPeer = 2
+	maxOutboundMuxSessions       = 256
+	inboundMuxAuthDeadline       = 15 * time.Second
+	inboundMuxMaxAuthFailures    = 8
 )
 
 type Config struct {
@@ -910,8 +1077,15 @@ type Runtime struct {
 
 	disableMux  bool
 	muxMu       sync.Mutex
+	muxClosed   bool
 	muxSessions map[string]*yamux.Session
 	muxDialing  map[string]*muxDialAttempt
+
+	inboundMuxMu     sync.Mutex
+	inboundMuxClosed bool
+	inboundMuxTotal  int
+	inboundMuxPeers  map[string]int
+	inboundMuxWG     sync.WaitGroup
 }
 
 func New(config Config) (*Runtime, error) {
@@ -974,6 +1148,10 @@ func (r *Runtime) Close() {
 		if carrier != nil {
 			_ = carrier.Close()
 		}
+		r.inboundMuxMu.Lock()
+		r.inboundMuxClosed = true
+		r.inboundMuxMu.Unlock()
+		r.inboundMuxWG.Wait()
 	})
 }
 

@@ -2645,6 +2645,60 @@ func TestRegisterOverlayRequireFailsClosedWithoutOverlay(t *testing.T) {
 	if existing := registry.recordByKey(strictID.ServiceKey(), time.Now()); existing != nil {
 		t.Fatalf("failed strict overlay registration left a lease record behind: %+v", existing)
 	}
+
+	// Overlay + UDP must be rejected cleanly.
+	if _, _, _, err := registry.Register(types.RegisterChallengeRequest{
+		Identity:   strictID,
+		Overlay:    true,
+		UDPEnabled: true,
+	}, netip.MustParseAddr("203.0.113.11"), "", types.RelayDescriptor{}, nil, nil); !errors.Is(err, errOverlayUDPIncompatible) {
+		t.Fatalf("overlay + UDP register error = %v, want %v", err, errOverlayUDPIncompatible)
+	}
+
+	// Strict overlay failure must NOT tear down an existing live lease for the same identity.
+	liveRecord, _, _, err := registry.Register(types.RegisterChallengeRequest{
+		Identity: id,
+	}, netip.MustParseAddr("203.0.113.12"), "203.0.113.12", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatalf("live lease register: %v", err)
+	}
+	t.Cleanup(liveRecord.Close)
+	_, replaced, _, err := registry.Register(types.RegisterChallengeRequest{
+		Identity:       id,
+		Overlay:        true,
+		OverlayRequire: true,
+	}, netip.MustParseAddr("203.0.113.12"), "203.0.113.12", types.RelayDescriptor{}, nil, nil)
+	if !errors.Is(err, errOverlayUnavailable) {
+		t.Fatalf("strict overlay re-register error = %v, want %v", err, errOverlayUnavailable)
+	}
+	if replaced != nil {
+		t.Fatal("failed strict overlay re-register replaced existing live lease")
+	}
+	if cur := registry.recordByKey(id.ServiceKey(), time.Now()); cur != liveRecord {
+		t.Fatalf("failed strict overlay re-register destroyed existing live lease: got %v, want %v", cur, liveRecord)
+	}
+
+	// Overlay leases must scrub client ReportedIP server-side on Register and Renew.
+	overlayRec, _, overlayResp, err := registry.Register(types.RegisterChallengeRequest{
+		Identity: newTestLeaseIdentity(t, "overlay-ip-scrub"),
+		Overlay:  true,
+	}, netip.MustParseAddr("203.0.113.20"), "198.51.100.77", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatalf("overlay register: %v", err)
+	}
+	t.Cleanup(overlayRec.Close)
+	if overlayRec.ReportedIP != "" {
+		t.Fatalf("overlay Register ReportedIP = %q, want empty", overlayRec.ReportedIP)
+	}
+	if _, _, err := registry.Renew(types.RenewRequest{
+		AccessToken: overlayResp.AccessToken,
+		ReportedIP:  "198.51.100.88",
+	}, netip.MustParseAddr("203.0.113.20"), nil); err != nil {
+		t.Fatalf("overlay Renew: %v", err)
+	}
+	if overlayRec.ReportedIP != "" {
+		t.Fatalf("overlay Renew ReportedIP = %q, want empty", overlayRec.ReportedIP)
+	}
 }
 
 func TestRegisterAndRenewValidateDirectStatementMetadata(t *testing.T) {

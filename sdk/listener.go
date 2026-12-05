@@ -39,7 +39,7 @@ var (
 	errDatagramFrameTargetsStaleAddress           = errors.New("datagram frame targets stale address")
 	errBrowserSDKCannotVerifyResolvedAddresses    = errors.New("browser SDK cannot verify resolved addresses for relay-selected gateways; use a direct relay with overlay disabled")
 	errRelayReturnedOverlayReverseEndpointBut     = errors.New("relay returned an overlay reverse endpoint but overlay is disabled")
-	errOverlayRequiredButRelayServedDirect        = errors.New("overlay is required but the relay returned a direct reverse endpoint")
+	errOverlayRequiredButRelayServedDirect        = fmt.Errorf("%w: overlay is required but the relay returned a direct reverse endpoint", errRelayIncompatible)
 	errRelayReturnedGatewayMetadataDirectReverse  = errors.New("relay returned gateway metadata for a direct reverse endpoint")
 	errRelayReturnedOverlayReverseEndpointWithout = errors.New("relay returned an overlay reverse endpoint without a signed gateway descriptor")
 	errOverlayGatewayDescriptorDoesNotCover       = errors.New("overlay gateway descriptor does not cover the reverse endpoint expiry")

@@ -9,6 +9,7 @@ import (
 	"crypto/mlkem"
 	"crypto/rand"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -386,8 +387,20 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 		}
 	}
 
+	// Send an oversized (>4096 B) Datagram2 control packet to server port 4020 and
+	// verify it does NOT kill ProxyUDP (regression for P0 ErrMessageTruncated DoS).
+	oversizedCtrl, err := dialer.Node().ListenPacket(ctx, ":0")
+	if err != nil {
+		t.Fatalf("dialer.Node().ListenPacket(oversized): %v", err)
+	}
+	defer oversizedCtrl.Close()
+	if _, err := oversizedCtrl.WriteTo(bytes.Repeat([]byte{0xab}, 8192), serverFastAddr); err != nil {
+		t.Fatalf("send oversized datagram2 control packet: %v", err)
+	}
+
 	// Exercise two independent local UDP clients sending multiple datagrams
-	// (including a larger 8 KiB datagram) over the 1-RTT Datagram2 -> Datagram3 AES-128-GCM path.
+	// (including a larger 8 KiB datagram) over the 1-RTT Datagram2 -> Datagram3
+	// hybrid X25519+ML-KEM-1024 / AES-256-GCM path.
 	expectedUpstream := int64(0)
 	largePayload := bytes.Repeat([]byte("L"), 8192)
 	for _, payloads := range [][][]byte{
@@ -480,5 +493,23 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 	}
 	if err := <-proxyErr; err != nil {
 		t.Fatalf("ProxyUDP() error = %v", err)
+	}
+}
+
+func TestUDPHelloPeerLimiterOverflowDoesNotLockOutNewPeers(t *testing.T) {
+	t.Parallel()
+	limiter := newUDPHelloPeerLimiter()
+	for i := range maxDirectUDPHelloLimiters {
+		if !limiter.allow(fmt.Sprintf("peer-%d.b32.i2p", i)) {
+			t.Fatalf("allow(peer-%d) = false before table full", i)
+		}
+	}
+	// Once full, unseen legitimate peers must still pass via the shared overflow
+	// rate limiter rather than hitting a hard fail-closed lockout.
+	if !limiter.allow("legit-new-peer.b32.i2p") {
+		t.Fatal("new peer was hard-locked out at maxDirectUDPHelloLimiters")
+	}
+	if len(limiter.limiters) > maxDirectUDPHelloLimiters {
+		t.Fatalf("limiter map grew beyond cap: %d > %d", len(limiter.limiters), maxDirectUDPHelloLimiters)
 	}
 }

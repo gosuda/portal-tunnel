@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -51,11 +52,13 @@ type ResolveOptions struct {
 }
 
 type targetQuery struct {
-	expectedAddress string
-	expectedName    string
-	hasName         bool
-	aliasHost       string
-	relayURLs       []string
+	expectedAddress    string
+	expectedName       string
+	hasName            bool
+	isCanonical        bool
+	aliasHost          string
+	relayURLs          []string
+	localAliasFallback bool
 }
 
 type observedServiceEntry struct {
@@ -186,6 +189,9 @@ func parsePortalTargetQuery(raw string, opts ResolveOptions, pinnedAddr string) 
 		}
 		label, rest, _ := strings.Cut(hostname, ".")
 		_, rootHost, _ := strings.Cut(rest, ".")
+		if err := validatePortalRootHost(rootHost); err != nil {
+			return targetQuery{}, fmt.Errorf("%w: %w", errInvalidTarget, err)
+		}
 		serviceName := label
 		if serviceName == types.UnnamedServiceLabel {
 			serviceName = ""
@@ -195,27 +201,41 @@ func parsePortalTargetQuery(raw string, opts ResolveOptions, pinnedAddr string) 
 			return targetQuery{}, err
 		}
 		return targetQuery{
-			expectedAddress: normalizedAddr,
-			expectedName:    serviceName,
-			hasName:         true,
-			aliasHost:       hostname,
-			relayURLs:       relays,
+			expectedAddress:    normalizedAddr,
+			expectedName:       serviceName,
+			hasName:            true,
+			isCanonical:        true,
+			aliasHost:          hostname,
+			relayURLs:          relays,
+			localAliasFallback: strings.EqualFold(rootHost, "localhost") && len(opts.Relays) == 0,
 		}, nil
 	}
 
 	// Friendly alias hostname (`<alias>.<relay-root>`).
 	aliasLabel, rootHost, ok := strings.Cut(hostname, ".")
-	if !ok || aliasLabel == "" || rootHost == "" || (rootHost != "localhost" && !strings.Contains(rootHost, ".")) {
+	if !ok || aliasLabel == "" {
 		return targetQuery{}, fmt.Errorf("%w: %q", errInvalidTarget, raw)
 	}
-	relays, err := buildPortalURLRelayCandidates(rootHost, port, opts.Relays)
+	if err := validatePortalRootHost(rootHost); err != nil {
+		return targetQuery{}, fmt.Errorf("%w: %w", errInvalidTarget, err)
+	}
+	// An unpinned alias URL (`https://<alias>.<relay>`) is scoped to its own
+	// relay authority: do not let unrelated --relays entries answer on its behalf.
+	var fallbackRelays []string
+	if pinnedAddr != "" {
+		fallbackRelays = opts.Relays
+	}
+	relays, err := buildPortalURLRelayCandidates(rootHost, port, fallbackRelays)
 	if err != nil {
 		return targetQuery{}, err
 	}
 	return targetQuery{
-		expectedAddress: pinnedAddr,
-		aliasHost:       hostname,
-		relayURLs:       relays,
+		expectedAddress:    pinnedAddr,
+		expectedName:       aliasLabel,
+		hasName:            true,
+		aliasHost:          hostname,
+		relayURLs:          relays,
+		localAliasFallback: strings.EqualFold(rootHost, "localhost") && len(fallbackRelays) == 0,
 	}, nil
 }
 
@@ -238,15 +258,28 @@ func parseIdentityTarget(raw string) (address, name string, hasName, ok bool) {
 	return addr, trimmedName, true, true
 }
 
+func validatePortalRootHost(rootHost string) error {
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rootHost), "."))
+	if host == "" {
+		return errors.New("empty relay root host")
+	}
+	if host == "localhost" {
+		return nil
+	}
+	if !strings.Contains(host, ".") {
+		return fmt.Errorf("invalid relay root host %q", rootHost)
+	}
+	if utils.IsLocalOnlyRelayHost(host) {
+		return fmt.Errorf("local-only relay root host %q is not allowed", rootHost)
+	}
+	if ip, err := netip.ParseAddr(host); err == nil && !utils.IsPublicIP(ip) {
+		return fmt.Errorf("non-public IP relay root host %q is not allowed", rootHost)
+	}
+	return nil
+}
+
 func buildPortalURLRelayCandidates(rootHost, port string, explicitRelays []string) ([]string, error) {
 	var candidates []string
-	if len(explicitRelays) > 0 {
-		normalized, err := utils.NormalizeRelayURLs(explicitRelays...)
-		if err != nil {
-			return nil, fmt.Errorf("direct: normalize --relays: %w", err)
-		}
-		candidates = append(candidates, normalized...)
-	}
 	appendHost := func(h string) {
 		authority := h
 		if port != "" {
@@ -258,6 +291,7 @@ func buildPortalURLRelayCandidates(rootHost, port string, explicitRelays []strin
 			}
 		}
 	}
+	// Prefer the URL's own relay authority before any explicit --relays fallbacks.
 	if strings.EqualFold(rootHost, "localhost") {
 		// Local development and E2E relays advertise *.localhost:<port> while
 		// listening on 127.0.0.1:<port>.
@@ -266,16 +300,27 @@ func buildPortalURLRelayCandidates(rootHost, port string, explicitRelays []strin
 	} else {
 		appendHost(rootHost)
 	}
+	if len(explicitRelays) > 0 {
+		normalized, err := utils.NormalizeRelayURLs(explicitRelays...)
+		if err != nil {
+			return nil, fmt.Errorf("direct: normalize --relays: %w", err)
+		}
+		for _, r := range normalized {
+			if !slices.Contains(candidates, r) {
+				candidates = append(candidates, r)
+			}
+		}
+	}
 	return candidates, nil
 }
 
 func resolveViaRelays(ctx context.Context, query targetQuery, timeout time.Duration, now time.Time) (Target, error) {
 	var (
-		verifiedTargets []Target
-		seenKeys        = make(map[string]struct{})
-		matchedService  bool
-		lastVerifyErr   error
-		lastFetchErr    error
+		bestByService  = make(map[string][]Target)
+		serviceOrder   []string
+		matchedService bool
+		lastVerifyErr  error
+		lastFetchErr   error
 	)
 
 	for _, relayURL := range query.relayURLs {
@@ -297,18 +342,49 @@ func resolveViaRelays(ctx context.Context, query targetQuery, timeout time.Durat
 				lastVerifyErr = verifyErr
 				continue
 			}
-			dedupeKey := fmt.Sprintf("%s|%s|%s|%s", strings.ToLower(target.ExpectedAddress), strings.ToLower(target.Name), target.Destination, target.StreamPort)
-			if _, dup := seenKeys[dedupeKey]; dup {
+			serviceKey := strings.ToLower(target.ExpectedAddress) + "|" + strings.ToLower(target.Name)
+			existing, ok := bestByService[serviceKey]
+			if !ok {
+				serviceOrder = append(serviceOrder, serviceKey)
+				bestByService[serviceKey] = []Target{target}
 				continue
 			}
-			seenKeys[dedupeKey] = struct{}{}
-			verifiedTargets = append(verifiedTargets, target)
+			// Keep the cryptographically signed statement with the newest IssuedAt
+			// across queried relays so a stale relay cache cannot downgrade
+			// RelayedOnly, PacketPort, or a rotated destination.
+			newIssued := target.Statement.IssuedAt
+			curIssued := existing[0].Statement.IssuedAt
+			switch {
+			case newIssued.After(curIssued):
+				bestByService[serviceKey] = []Target{target}
+			case newIssued.Before(curIssued):
+				// Ignore older statement.
+			default:
+				duplicate := false
+				for _, prev := range existing {
+					if prev.Destination == target.Destination &&
+						prev.StreamPort == target.StreamPort &&
+						prev.PacketPort == target.PacketPort &&
+						prev.RelayedOnly == target.RelayedOnly {
+						duplicate = true
+						break
+					}
+				}
+				if !duplicate {
+					bestByService[serviceKey] = append(existing, target)
+				}
+			}
 		}
-		// If we already resolved a uniquely identified target (canonical URL,
-		// alias URL, or explicit name:address), stop querying further relays.
-		if len(verifiedTargets) > 0 && (query.aliasHost != "" || query.hasName) {
+		// For localhost URLs we synthesize [127.0.0.1, localhost] pointing at the
+		// same local dev relay; stop once the first reachable alias responds.
+		if query.localAliasFallback && len(bestByService) > 0 {
 			break
 		}
+	}
+
+	verifiedTargets := make([]Target, 0, len(serviceOrder))
+	for _, key := range serviceOrder {
+		verifiedTargets = append(verifiedTargets, bestByService[key]...)
 	}
 
 	if len(verifiedTargets) == 1 {
@@ -341,7 +417,7 @@ func matchesQuery(entry observedServiceEntry, query targetQuery) bool {
 	if query.hasName && !strings.EqualFold(entry.name, query.expectedName) {
 		return false
 	}
-	if query.aliasHost != "" && !query.hasName {
+	if query.aliasHost != "" && !query.isCanonical {
 		for _, host := range entry.hostnames {
 			if strings.EqualFold(host, query.aliasHost) {
 				return true
@@ -367,16 +443,13 @@ func verifyObservedDirectStatement(entry observedServiceEntry, query targetQuery
 	if query.expectedAddress != "" && !strings.EqualFold(verified.Address, query.expectedAddress) {
 		return Target{}, fmt.Errorf("%w: statement signed by %s, want %s", errExpectedAddressMismatch, verified.Address, query.expectedAddress)
 	}
-	if entry.name != "" && verified.Name != "" && !strings.EqualFold(verified.Name, entry.name) {
+	if !strings.EqualFold(verified.Name, entry.name) {
 		return Target{}, fmt.Errorf("direct: statement name %q does not match service name %q", verified.Name, entry.name)
 	}
-	if query.hasName && query.expectedName != "" && verified.Name != "" && !strings.EqualFold(verified.Name, query.expectedName) {
+	if query.hasName && !strings.EqualFold(verified.Name, query.expectedName) {
 		return Target{}, fmt.Errorf("direct: statement name %q does not match requested service %q", verified.Name, query.expectedName)
 	}
 	name := verified.Name
-	if name == "" {
-		name = entry.name
-	}
 	return Target{
 		Destination:       verified.IVNPDestination,
 		StreamPort:        verified.StreamPort,
@@ -394,20 +467,44 @@ func fetchRelayServiceEntries(ctx context.Context, relayURL string, query target
 	if err != nil {
 		return nil, err
 	}
-	_, client, tr, err := utils.NewHTTPTLSClient(ctx, parsedRelay, timeout)
+	relayHost := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(parsedRelay.Hostname()), "."))
+	isLocalRelay := utils.IsLocalRelayHost(relayHost)
+	if !isLocalRelay {
+		if utils.IsLocalOnlyRelayHost(relayHost) {
+			return nil, fmt.Errorf("direct: refusing local-only relay host %q", relayHost)
+		}
+		if ip, err := netip.ParseAddr(relayHost); err == nil && !utils.IsPublicIP(ip) {
+			return nil, fmt.Errorf("direct: refusing non-public relay IP %q", relayHost)
+		}
+	}
+
+	reqCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	_, client, tr, err := utils.NewHTTPTLSClient(reqCtx, parsedRelay, timeout)
 	if err != nil {
 		return nil, err
 	}
 	defer tr.CloseIdleConnections()
+	// Never follow HTTP redirects on relay lookups (prevents SSRF to internal/metadata endpoints).
+	client.CheckRedirect = func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	if !isLocalRelay {
+		tr.Proxy = nil
+		tr.DialContext = func(dialCtx context.Context, network, address string) (net.Conn, error) {
+			return dialPublicDirectRelay(dialCtx, network, address, timeout)
+		}
+	}
 
 	// 1. Prefer Portal's federated /api/services directory when available.
-	servicesEntries, servicesErr := fetchFromServicesEndpoint(ctx, client, parsedRelay, query)
+	servicesEntries, servicesErr := fetchFromServicesEndpoint(reqCtx, client, parsedRelay, query)
 	if servicesErr == nil && len(servicesEntries) > 0 {
 		return servicesEntries, nil
 	}
 
 	// 2. Fallback to relay-local /api/state (covers relays serving /api/state without /api/services).
-	stateEntries, stateErr := fetchFromStateEndpoint(ctx, client, parsedRelay)
+	stateEntries, stateErr := fetchFromStateEndpoint(reqCtx, client, parsedRelay)
 	if stateErr == nil {
 		return stateEntries, nil
 	}
@@ -415,6 +512,68 @@ func fetchRelayServiceEntries(ctx context.Context, relayURL string, query target
 		return nil, nil
 	}
 	return nil, stateErr
+}
+
+func dialPublicDirectRelay(ctx context.Context, network, address string, timeout time.Duration) (net.Conn, error) {
+	if network != "tcp" && network != "tcp4" && network != "tcp6" {
+		return nil, fmt.Errorf("direct: unsupported relay dial network %q", network)
+	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, fmt.Errorf("direct: invalid relay dial address: %w", err)
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, fmt.Errorf("direct: resolve relay %q: %w", host, err)
+	}
+	ips = slices.DeleteFunc(ips, func(ip netip.Addr) bool { return !utils.IsPublicIP(ip) })
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("direct: relay %q has no public IP addresses", host)
+	}
+	deadline, hasDeadline := ctx.Deadline()
+	var dialErr error
+	for idx, ip := range ips {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		perAttempt := timeout
+		if hasDeadline {
+			if rem := time.Until(deadline); rem > 0 {
+				perAttempt = rem / time.Duration(len(ips)-idx)
+			}
+		}
+		dialer := net.Dialer{Timeout: perAttempt}
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		dialErr = err
+	}
+	return nil, fmt.Errorf("direct: dial relay %q: %w", host, dialErr)
+}
+
+func hostnameMatchesRelayAuthority(host, relayHost string) bool {
+	host = utils.NormalizeHostWithoutPort(host)
+	relayHost = utils.NormalizeHostWithoutPort(relayHost)
+	if host == "" || relayHost == "" {
+		return false
+	}
+	if utils.IsLocalRelayHost(relayHost) {
+		return strings.HasSuffix(host, ".localhost")
+	}
+	return strings.HasSuffix(host, "."+relayHost)
+}
+
+func sameRelayAuthority(a, b string) bool {
+	a = utils.NormalizeHostWithoutPort(a)
+	b = utils.NormalizeHostWithoutPort(b)
+	if a == "" || b == "" {
+		return false
+	}
+	if utils.IsLocalRelayHost(a) && utils.IsLocalRelayHost(b) {
+		return true
+	}
+	return strings.EqualFold(a, b)
 }
 
 func fetchFromServicesEndpoint(ctx context.Context, client *http.Client, base *url.URL, query targetQuery) ([]observedServiceEntry, error) {
@@ -441,11 +600,20 @@ func fetchFromServicesEndpoint(ctx context.Context, client *http.Client, base *u
 	}
 
 	entries := make([]observedServiceEntry, 0, len(env.Data.Services))
+	unpinnedAliasLookup := query.aliasHost != "" && query.expectedAddress == ""
+	baseHost := base.Hostname()
 	for _, svc := range env.Data.Services {
 		var hosts []string
 		for _, loc := range svc.Locations {
+			locRelayHost := hostFromURLString(loc.RelayURL)
+			if locRelayHost == "" {
+				continue
+			}
+			if unpinnedAliasLookup && !sameRelayAuthority(locRelayHost, baseHost) {
+				continue
+			}
 			for _, candidateURL := range []string{loc.URL, loc.AliasURL, loc.CanonicalURL} {
-				if h := hostFromURLString(candidateURL); h != "" && !slices.Contains(hosts, h) {
+				if h := hostFromURLString(candidateURL); h != "" && hostnameMatchesRelayAuthority(h, locRelayHost) && !slices.Contains(hosts, h) {
 					hosts = append(hosts, h)
 				}
 			}
@@ -476,11 +644,12 @@ func fetchFromStateEndpoint(ctx context.Context, client *http.Client, base *url.
 	}
 
 	entries := make([]observedServiceEntry, 0, len(env.Data.Leases))
+	baseHost := base.Hostname()
 	for _, lease := range env.Data.Leases {
 		var hosts []string
 		for _, h := range []string{lease.Hostname, lease.CanonicalHostname} {
 			normalized := utils.NormalizeHostWithoutPort(h)
-			if normalized != "" && !slices.Contains(hosts, normalized) {
+			if normalized != "" && hostnameMatchesRelayAuthority(normalized, baseHost) && !slices.Contains(hosts, normalized) {
 				hosts = append(hosts, normalized)
 			}
 		}

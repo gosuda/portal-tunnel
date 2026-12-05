@@ -144,6 +144,14 @@ func Start(ctx context.Context, config Config) (*Runtime, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve identity: %w", err)
 	}
+	usesRelayExposure := config.DiscoveryEnabled() || len(config.RelayURLs) > 0 || !config.Direct
+	// An unnamed Keyless HTTP exposure draws a random service name in sdk.Expose.
+	// Draw it up front when Direct Connect is also enabled so the signed
+	// DirectStatement binds the exact service name registered on the relay.
+	if config.Direct && usesRelayExposure && strings.TrimSpace(listenerIdentity.Name) == "" &&
+		!config.TLSAuto && config.TLSCert == "" && !config.UDPEnabled && !config.TCPEnabled && !config.Replica {
+		listenerIdentity.Name = utils.RandomServiceName()
+	}
 	var (
 		directLn       *direct.Listener
 		statementToken string
@@ -156,7 +164,7 @@ func Start(ctx context.Context, config Config) (*Runtime, error) {
 		config.DirectStatement = statementToken
 	}
 	var exposure *sdk.Exposure
-	if config.DiscoveryEnabled() || len(config.RelayURLs) > 0 || !config.Direct {
+	if usesRelayExposure {
 		exposure, err = sdk.Expose(ctx, listenerIdentity, config.RelayURLs, buildExposureOptions(config)...)
 		if err != nil {
 			if directLn != nil {
@@ -324,20 +332,38 @@ func (runtime *Runtime) UpdateMetadata(meta types.LeaseMetadata) error {
 		return nil
 	}
 	runtime.metadataMu.Lock()
+	defer runtime.metadataMu.Unlock()
 	next := meta.Copy()
 	if runtime.Direct != nil && strings.TrimSpace(next.DirectStatement) == "" {
 		next.DirectStatement = runtime.metadata.DirectStatement
 	}
 	runtime.metadata = next
-	runtime.metadataMu.Unlock()
 	if runtime.Exposure == nil {
 		return nil
 	}
 	return runtime.Exposure.UpdateMetadata(next)
 }
 
+func (runtime *Runtime) clearPublishedDirectStatement() {
+	if runtime == nil {
+		return
+	}
+	runtime.metadataMu.Lock()
+	defer runtime.metadataMu.Unlock()
+	if runtime.metadata.DirectStatement == "" && runtime.DirectStatement == "" {
+		return
+	}
+	runtime.metadata.DirectStatement = ""
+	runtime.DirectStatement = ""
+	if runtime.Exposure != nil {
+		if err := runtime.Exposure.UpdateMetadata(runtime.metadata.Copy()); err != nil {
+			log.Warn().Err(err).Msg("failed to withdraw stopped direct connect statement")
+		}
+	}
+}
+
 func (runtime *Runtime) runDirectStatementRefresh(ctx context.Context) {
-	if runtime == nil || runtime.Direct == nil || runtime.Exposure == nil {
+	if runtime == nil || runtime.Direct == nil {
 		return
 	}
 	interval := direct.DefaultStatementTTL / 2
@@ -357,11 +383,20 @@ func (runtime *Runtime) runDirectStatementRefresh(ctx context.Context) {
 				continue
 			}
 			runtime.metadataMu.Lock()
+			if ctx.Err() != nil {
+				runtime.metadataMu.Unlock()
+				return
+			}
 			runtime.metadata.DirectStatement = token
+			runtime.DirectStatement = token
 			next := runtime.metadata.Copy()
+			var pubErr error
+			if runtime.Exposure != nil {
+				pubErr = runtime.Exposure.UpdateMetadata(next)
+			}
 			runtime.metadataMu.Unlock()
-			if err := runtime.Exposure.UpdateMetadata(next); err != nil {
-				log.Warn().Err(err).Msg("failed to publish refreshed direct connect statement")
+			if pubErr != nil {
+				log.Warn().Err(pubErr).Msg("failed to publish refreshed direct connect statement")
 			}
 		}
 	}
@@ -372,22 +407,37 @@ func (runtime *Runtime) Run(ctx context.Context) error {
 	case runtime.Direct == nil && runtime.Exposure != nil:
 		return runtime.runExposure(ctx)
 	case runtime.Direct != nil && runtime.Exposure == nil:
-		return runtime.runDirect(ctx)
+		directCtx, cancelDirect := context.WithCancel(ctx)
+		defer cancelDirect()
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runtime.runDirectStatementRefresh(directCtx)
+		}()
+		err := runtime.runDirect(directCtx)
+		cancelDirect()
+		wg.Wait()
+		return err
 	case runtime.Direct == nil && runtime.Exposure == nil:
 		return nil
 	}
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	directCtx, cancelDirect := context.WithCancel(runCtx)
+	defer cancelDirect()
 	var (
 		wg          sync.WaitGroup
+		refreshWG   sync.WaitGroup
 		exposureErr error
 		directErr   error
 	)
-	wg.Add(3)
+	refreshWG.Add(1)
 	go func() {
-		defer wg.Done()
-		runtime.runDirectStatementRefresh(runCtx)
+		defer refreshWG.Done()
+		runtime.runDirectStatementRefresh(directCtx)
 	}()
+	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		exposureErr = runtime.runExposure(runCtx)
@@ -395,12 +445,19 @@ func (runtime *Runtime) Run(ctx context.Context) error {
 	}()
 	go func() {
 		defer wg.Done()
-		directErr = runtime.runDirect(runCtx)
-		if directErr != nil && ctx.Err() == nil {
-			log.Warn().Err(directErr).Msg("direct connect listener stopped")
+		directErr = runtime.runDirect(directCtx)
+		cancelDirect()
+		refreshWG.Wait()
+		if ctx.Err() == nil {
+			runtime.clearPublishedDirectStatement()
+			if directErr != nil {
+				log.Warn().Err(directErr).Msg("direct connect listener stopped")
+			}
 		}
 	}()
 	wg.Wait()
+	cancelDirect()
+	refreshWG.Wait()
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}

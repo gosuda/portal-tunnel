@@ -808,9 +808,6 @@ func (s *Server) handleQUICBackhaulConn(ctx context.Context, conn *quic.Conn) {
 }
 
 func (s *Server) haltRelayTransports(ctx context.Context) []*leaseRecord {
-	if s.cancel != nil {
-		s.cancel()
-	}
 	s.closeIngress()
 	if s.overlay != nil {
 		drainTimeout := s.config().Overlay.DrainTimeout
@@ -823,6 +820,9 @@ func (s *Server) haltRelayTransports(ctx context.Context) []*leaseRecord {
 		}
 		drainCancel()
 		s.overlay.Close()
+	}
+	if s.cancel != nil {
+		s.cancel()
 	}
 	if s.quicBackhaul != nil {
 		_ = s.quicBackhaul.Close()

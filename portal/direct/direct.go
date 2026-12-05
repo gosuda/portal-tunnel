@@ -432,10 +432,10 @@ func (d *Dialer) ServeTCPForward(ctx context.Context, ln net.Listener, target Ta
 	}
 
 	var wg sync.WaitGroup
-	go func() {
-		<-ctx.Done()
+	stopClose := context.AfterFunc(ctx, func() {
 		_ = ln.Close()
-	}()
+	})
+	defer stopClose()
 
 	for {
 		localConn, err := ln.Accept()
@@ -503,7 +503,9 @@ func ServeHTTP(ctx context.Context, ln net.Listener, handler http.Handler) error
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 	done := make(chan struct{})
+	shutdownDone := make(chan struct{})
 	go func() {
+		defer close(shutdownDone)
 		select {
 		case <-ctx.Done():
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -514,6 +516,7 @@ func ServeHTTP(ctx context.Context, ln net.Listener, handler http.Handler) error
 	}()
 	err := srv.Serve(ln)
 	close(done)
+	<-shutdownDone
 	if err == nil || errors.Is(err, http.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
 		return nil
 	}
@@ -536,11 +539,13 @@ func ProxyTCP(ctx context.Context, ln net.Listener, targetAddr string) error {
 	}
 
 	var wg sync.WaitGroup
-	go func() {
-		<-ctx.Done()
+	stopClose := context.AfterFunc(ctx, func() {
 		_ = ln.Close()
-	}()
+	})
+	defer stopClose()
 
+	const maxDirectTCPStreams = 512
+	sem := make(chan struct{}, maxDirectTCPStreams)
 	dialer := &net.Dialer{Timeout: defaultTargetDialTimeout}
 	for {
 		stream, err := ln.Accept()
@@ -556,9 +561,18 @@ func ProxyTCP(ctx context.Context, ln net.Listener, targetAddr string) error {
 				return err
 			}
 		}
+		select {
+		case sem <- struct{}{}:
+		default:
+			_ = stream.Close()
+			continue
+		}
 		wg.Add(1)
 		go func(remote net.Conn) {
-			defer wg.Done()
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
 			defer remote.Close()
 			dialCtx, cancel := context.WithTimeout(ctx, defaultTargetDialTimeout)
 			upstream, err := dialer.DialContext(dialCtx, "tcp", target)
@@ -589,20 +603,20 @@ type closeWriter interface {
 }
 
 func proxyBidirectional(ctx context.Context, a, b net.Conn) {
-	done := make(chan struct{})
-	go func() {
-		select {
-		case <-ctx.Done():
-			_ = a.Close()
-			_ = b.Close()
-		case <-done:
-		}
-	}()
+	stopClose := context.AfterFunc(ctx, func() {
+		_ = a.Close()
+		_ = b.Close()
+	})
+	defer stopClose()
 
 	var wg sync.WaitGroup
 	copyHalf := func(dst, src net.Conn) {
 		defer wg.Done()
-		_, _ = io.Copy(dst, src)
+		if _, err := io.Copy(dst, src); err != nil {
+			_ = dst.Close()
+			_ = src.Close()
+			return
+		}
 		if cw, ok := dst.(closeWriter); ok {
 			_ = cw.CloseWrite()
 		} else {
@@ -613,5 +627,4 @@ func proxyBidirectional(ctx context.Context, a, b net.Conn) {
 	go copyHalf(a, b)
 	go copyHalf(b, a)
 	wg.Wait()
-	close(done)
 }

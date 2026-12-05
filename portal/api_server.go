@@ -71,6 +71,7 @@ var (
 	errLeaseDenied              = &apiError{types.APIErrorCodeLeaseDenied, "lease is denied by the relay", http.StatusForbidden}
 	errTransportMismatch        = &apiError{types.APIErrorCodeTransportMismatch, "transport mismatch", http.StatusConflict}
 	errReplicaMode              = &apiError{types.APIErrorCodeInvalidRequest, "replicas require direct HTTP leases without dedicated TCP/UDP ports, cache, or overlay", http.StatusBadRequest}
+	errOverlayUDPIncompatible   = &apiError{types.APIErrorCodeInvalidRequest, "relay overlay cannot be combined with UDP transport", http.StatusBadRequest}
 	errReplicaLimit             = &apiError{types.APIErrorCodeRateLimited, "replica limit reached for this identity", http.StatusServiceUnavailable}
 	errReplicaConflict          = &apiError{types.APIErrorCodeReplicaConflict, "replicas cannot join an exclusive lease or retained cache entry", http.StatusConflict}
 	errUnauthorized             = &apiError{types.APIErrorCodeUnauthorized, "unauthorized", http.StatusForbidden}
@@ -368,6 +369,12 @@ func (s *Server) HandleRegister(w http.ResponseWriter, r *http.Request, begin fu
 		writeAPIErrorResponse(w, errLeaseDenied)
 		return identityKey, types.RegisterResponse{}, false
 	}
+	self, descriptors, descErr := s.issueHandleRegisterDescriptors(challenge)
+	if descErr != nil {
+		writeAPIErrorResponse(w, descErr)
+		return identityKey, types.RegisterResponse{}, false
+	}
+
 	// Exclusive registration starts fail-closed. Replicas keep the existing
 	// identity decision so joining a service cannot interrupt its siblings.
 	// Mux publishes the current decision before returning either kind of token.
@@ -375,7 +382,6 @@ func (s *Server) HandleRegister(w http.ResponseWriter, r *http.Request, begin fu
 		s.registry.suspendIdentity(identityKey)
 	}
 
-	self, descriptors := s.issueHandleRegisterDescriptors(challenge)
 	record, replaced, resp, err := s.registry.Register(challenge.Request, sourceAddr, req.ReportedIP, self, descriptors, s.acmeManager.TLSMaterial())
 	if replaced != nil {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(r.Context()), defaultClaimTimeout)
@@ -396,16 +402,25 @@ func (s *Server) HandleRegister(w http.ResponseWriter, r *http.Request, begin fu
 	return record.ServiceKey(), resp, true
 }
 
-func (s *Server) issueHandleRegisterDescriptors(challenge *identity.RegisterChallenge) (types.RelayDescriptor, []types.RelayDescriptor) {
+func (s *Server) issueHandleRegisterDescriptors(challenge *identity.RegisterChallenge) (types.RelayDescriptor, []types.RelayDescriptor, error) {
 	if !challenge.Request.Overlay && !challenge.Request.OverlayRequire {
-		return types.RelayDescriptor{}, nil
+		return types.RelayDescriptor{}, nil, nil
+	}
+	if challenge.Request.OverlayRequire && (s.overlay == nil || s.overlay.Capabilities() == nil) {
+		return types.RelayDescriptor{}, nil, errOverlayUnavailable
 	}
 	self, descriptors, err := s.overlayIssueDescriptors(time.Now().UTC())
 	if err != nil {
+		if challenge.Request.OverlayRequire {
+			return types.RelayDescriptor{}, nil, errOverlayUnavailable
+		}
 		log.Warn().Err(err).Str("lease", challenge.Request.Identity.Key()).Msg("relay overlay descriptors unavailable; using direct reverse transport")
-		return types.RelayDescriptor{}, nil
+		return types.RelayDescriptor{}, nil, nil
 	}
-	return self, descriptors
+	if challenge.Request.OverlayRequire && len(descriptors) == 0 {
+		return types.RelayDescriptor{}, nil, errOverlayUnavailable
+	}
+	return self, descriptors, nil
 }
 
 func (s *Server) syncHandleRegisterLeaseDNS(w http.ResponseWriter, r *http.Request, record *leaseRecord, resp types.RegisterResponse) bool {
@@ -450,6 +465,14 @@ func (s *Server) HandleRegisterChallenge(w http.ResponseWriter, r *http.Request,
 	if req.UDPEnabled && !s.supportsUDP() {
 		utils.WriteAPIError(w, http.StatusForbidden, types.APIErrorCodeUDPDisabled,
 			"UDP transport is disabled on this relay")
+		return types.ServiceIdentityKey{}, types.RegisterChallengeResponse{}, false
+	}
+	if req.UDPEnabled && (req.Overlay || req.OverlayRequire) {
+		writeAPIErrorResponse(w, errOverlayUDPIncompatible)
+		return types.ServiceIdentityKey{}, types.RegisterChallengeResponse{}, false
+	}
+	if req.OverlayRequire && (s.overlay == nil || s.overlay.Capabilities() == nil) {
+		writeAPIErrorResponse(w, errOverlayUnavailable)
 		return types.ServiceIdentityKey{}, types.RegisterChallengeResponse{}, false
 	}
 	if req.TCPEnabled && !s.supportsTCP() {

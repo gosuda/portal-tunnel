@@ -151,7 +151,7 @@ func registerPaymentTransportFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *
 	fs.BoolVar(&flags.exitOnStdinEOF, "exit-on-stdin-eof", false, "Stop when the caller-owned stdin pipe closes; requires a pipe or socket, ignores bytes, and uses normal tunnel shutdown")
 }
 
-func registerExposeFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *exposeFlags) {
+func registerExposeFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *exposeFlags) *cli.Env {
 	fs.BoolVar(&cfg.Replica, "replica", false, "Join HTTP replicas sharing this service identity key; requires a supporting relay; excludes dedicated TCP/UDP ports, relay cache, overlay, email/SAML authentication, and Nano payments")
 	fs.BoolVar(&cfg.TLSAuto, "tls-auto", false, "Obtain and renew exact service.address certificates; canonical TLS never falls back to Keyless")
 	fs.StringVar(&cfg.TLSStateDir, "tls-state-dir", "", "Persistent certificate/key directory for --tls-auto (default identity path plus .tls; required with --identity-json)")
@@ -164,6 +164,18 @@ func registerExposeFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *exposeFlag
 	env := cli.NewEnv(os.Environ())
 	registerIdentityAuthFlags(fs, cfg, flags, env)
 	registerPaymentTransportFlags(fs, cfg, flags, env)
+	return env
+}
+
+func checkEnvIssues(env *cli.Env) error {
+	if env == nil || len(env.Issues) == 0 {
+		return nil
+	}
+	parts := make([]string, 0, len(env.Issues))
+	for _, issue := range env.Issues {
+		parts = append(parts, fmt.Sprintf("%s=%q (%s)", issue.Name, issue.Value, issue.Problem))
+	}
+	return fmt.Errorf("invalid environment configuration: %s", strings.Join(parts, "; "))
 }
 
 func runExposeCommand(args []string) error {
@@ -172,11 +184,14 @@ func runExposeCommand(args []string) error {
 	var cfg tunnel.Config
 	var flags exposeFlags
 	fs := cli.NewFlagSet("expose", printExposeUsage)
-	registerExposeFlags(fs, &cfg, &flags)
+	env := registerExposeFlags(fs, &cfg, &flags)
 	if err := cli.ParseFlagSet(fs, args, printExposeUsage); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
+		return err
+	}
+	if err := checkEnvIssues(env); err != nil {
 		return err
 	}
 	switch flags.logFormat {

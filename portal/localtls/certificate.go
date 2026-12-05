@@ -239,15 +239,16 @@ func (c *automaticSource) acquire(ctx context.Context) (*pinnedChain, error) {
 		}
 	}
 	block, _ := pem.Decode([]byte(bundle.KeyPEM))
-	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	origKey, err := x509.ParsePKCS8PrivateKey(block.Bytes)
 	if err != nil {
 		return nil, err
 	}
-	// Rotate legacy P-256 tenant keys to P-384 upon renewal. The new key is only
-	// persisted alongside the verified certificate so a failed issuance never
-	// corrupts or downgrades the live pin on disk.
+	// Prefer ECDSA P-384 for new issuances and renewals of legacy P-256 bundles.
+	// The rotated key is persisted only alongside the verified certificate so a
+	// failed issuance never corrupts or downgrades a live pin on disk.
+	activeKey := origKey
 	activeKeyPEM := bundle.KeyPEM
-	if existingEC, ok := key.(*ecdsa.PrivateKey); ok && existingEC.Curve == elliptic.P256() && bundle.CertificatePEM != "" {
+	if existingEC, ok := origKey.(*ecdsa.PrivateKey); ok && existingEC.Curve == elliptic.P256() {
 		upgradedKey, genErr := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 		if genErr != nil {
 			return nil, genErr
@@ -256,17 +257,10 @@ func (c *automaticSource) acquire(ctx context.Context) (*pinnedChain, error) {
 		if marshalErr != nil {
 			return nil, marshalErr
 		}
-		key = upgradedKey
+		activeKey = upgradedKey
 		activeKeyPEM = string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
 	}
-	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{DNSNames: []string{c.hostname}}, key)
-	if err != nil {
-		return nil, err
-	}
-	body, err := json.Marshal(types.TenantCertificateRequest{CSRPEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csr}))})
-	if err != nil {
-		return nil, err
-	}
+
 	endpoint, err := url.Parse(c.relayURL)
 	if err != nil {
 		return nil, err
@@ -279,38 +273,22 @@ func (c *automaticSource) acquire(ctx context.Context) (*pinnedChain, error) {
 	// Never forward the lease credential across a redirect.
 	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	endpoint.Path, endpoint.RawPath, endpoint.RawQuery = types.PathV1TenantCertificate, "", ""
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header = c.headers()
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		err := utils.DecodeAPIRequestError(resp)
-		// The relay is untrusted: bound seconds before conversion, and never
-		// let its response defer renewal checks indefinitely.
-		value := strings.TrimSpace(resp.Header.Get("Retry-After"))
-		var delay time.Duration
-		if seconds, parseErr := strconv.ParseUint(value, 10, 64); parseErr == nil {
-			delay = time.Duration(min(seconds, uint64(time.Hour/time.Second))) * time.Second
-		} else if when, parseErr := http.ParseTime(value); parseErr == nil {
-			delay = min(time.Hour, max(0, time.Until(when)))
+
+	chain, err := c.requestTenantCertificate(ctx, httpClient, endpoint.String(), activeKey)
+	if err != nil && isRelayLegacyP256OnlyError(err) {
+		if activeEC, ok := activeKey.(*ecdsa.PrivateKey); ok && activeEC.Curve == elliptic.P384() {
+			fallbackKey, fallbackKeyPEM, fbErr := legacyP256FallbackKey(origKey, bundle.KeyPEM)
+			if fbErr != nil {
+				return nil, fbErr
+			}
+			activeKey = fallbackKey
+			activeKeyPEM = fallbackKeyPEM
+			chain, err = c.requestTenantCertificate(ctx, httpClient, endpoint.String(), activeKey)
 		}
-		return nil, &certificateRetryError{error: err, delay: delay}
 	}
-	var envelope types.APIEnvelope[types.TenantCertificateResponse]
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(&envelope); err != nil {
+	if err != nil {
 		return nil, err
 	}
-	if !envelope.OK || envelope.Data.CertificatePEM == "" {
-		return nil, errAutomaticCertificateMissing
-	}
-	chain := []byte(envelope.Data.CertificatePEM)
 	pair, err := tls.X509KeyPair(chain, []byte(activeKeyPEM))
 	if err != nil {
 		return nil, err
@@ -342,6 +320,73 @@ func (c *automaticSource) acquire(ctx context.Context) (*pinnedChain, error) {
 		return nil, err
 	}
 	return pin, nil
+}
+
+func (c *automaticSource) requestTenantCertificate(ctx context.Context, httpClient *http.Client, endpoint string, key any) ([]byte, error) {
+	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{DNSNames: []string{c.hostname}}, key)
+	if err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(types.TenantCertificateRequest{CSRPEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csr}))})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	req.Header = c.headers()
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		err := utils.DecodeAPIRequestError(resp)
+		// The relay is untrusted: bound seconds before conversion, and never
+		// let its response defer renewal checks indefinitely.
+		value := strings.TrimSpace(resp.Header.Get("Retry-After"))
+		var delay time.Duration
+		if seconds, parseErr := strconv.ParseUint(value, 10, 64); parseErr == nil {
+			delay = time.Duration(min(seconds, uint64(time.Hour/time.Second))) * time.Second
+		} else if when, parseErr := http.ParseTime(value); parseErr == nil {
+			delay = min(time.Hour, max(0, time.Until(when)))
+		}
+		return nil, &certificateRetryError{error: err, delay: delay}
+	}
+	var envelope types.APIEnvelope[types.TenantCertificateResponse]
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(&envelope); err != nil {
+		return nil, err
+	}
+	if !envelope.OK || envelope.Data.CertificatePEM == "" {
+		return nil, errAutomaticCertificateMissing
+	}
+	return []byte(envelope.Data.CertificatePEM), nil
+}
+
+func isRelayLegacyP256OnlyError(err error) bool {
+	var apiErr *types.APIRequestError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	return apiErr.StatusCode == http.StatusBadRequest &&
+		strings.Contains(strings.ToLower(apiErr.Message), "unsupported tenant certificate public key")
+}
+
+func legacyP256FallbackKey(origKey any, origKeyPEM string) (any, string, error) {
+	if existingEC, ok := origKey.(*ecdsa.PrivateKey); ok && existingEC.Curve == elliptic.P256() {
+		return existingEC, origKeyPEM, nil
+	}
+	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return nil, "", err
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(p256Key)
+	if err != nil {
+		return nil, "", err
+	}
+	return p256Key, string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})), nil
 }
 
 // WaitReady gates traffic until local TLS initialization has a usable

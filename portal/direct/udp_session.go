@@ -188,6 +188,12 @@ func deriveUDPSessionCiphers(localPriv *ecdh.PrivateKey, remotePubBytes [udpPubK
 	if len(mlkemShared) != udpMLKEMSharedSize {
 		return nil, nil, errors.New("direct: ML-KEM-1024 shared secret is required")
 	}
+	if params.SessionID.isZero() {
+		return nil, nil, errors.New("direct: session ID must be non-zero")
+	}
+	if params.ClientDest == "" || params.ServerDest == "" {
+		return nil, nil, errors.New("direct: peer destinations are required")
+	}
 	remotePub, err := ecdh.X25519().NewPublicKey(remotePubBytes[:])
 	if err != nil {
 		return nil, nil, err
@@ -236,9 +242,9 @@ func deriveUDPSessionCiphers(localPriv *ecdh.PrivateKey, remotePubBytes [udpPubK
 // loop so passing it to cipher.AEAD avoids per-packet heap escapes.
 type udpNonceBuf [udpGCMNonceSize]byte
 
-// seal writes one authenticated Raw frame into dst (reusing dst's backing array
-// when its capacity is at least len(plaintext)+DirectUDPFrameOverhead):
-// [SessionID: 8 B][Counter: 8 B BE][AES-128-GCM ciphertext + 16 B tag].
+// seal writes one authenticated Datagram3 frame into dst (reusing dst's backing
+// array when its capacity is at least len(plaintext)+DirectUDPFrameOverhead):
+// [SessionID: 8 B][Counter: 8 B BE][AES-256-GCM ciphertext + 16 B tag].
 func (c *udpCipher) seal(dst []byte, nonce *udpNonceBuf, sessionID udpSessionID, counter uint64, plaintext []byte) ([]byte, error) {
 	if counter == 0 {
 		return nil, errUDPCounterZero

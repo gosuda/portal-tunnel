@@ -626,12 +626,19 @@ func TestOverlayReportedIPSuppressionAndStrictValidation(t *testing.T) {
 		t.Fatalf("best-effort overlay rejected direct fallback: %v", err)
 	}
 
-	// Strict overlay rejects direct fallback and accepts signed overlay gateway transport.
-	if err := strictListener.validateReverseEndpointTransport(types.ReverseEndpoint{
+	// Strict overlay rejects direct fallback with a terminal relay error and accepts signed overlay gateway transport.
+	directFallbackErr := strictListener.validateReverseEndpointTransport(types.ReverseEndpoint{
 		Overlay: false,
 		URL:     "https://relay.example/sdk/connect",
-	}); !errors.Is(err, errOverlayRequiredButRelayServedDirect) {
-		t.Fatalf("strict overlay direct error = %v, want %v", err, errOverlayRequiredButRelayServedDirect)
+	})
+	if !errors.Is(directFallbackErr, errOverlayRequiredButRelayServedDirect) {
+		t.Fatalf("strict overlay direct error = %v, want %v", directFallbackErr, errOverlayRequiredButRelayServedDirect)
+	}
+	if !isTerminalRelayError(directFallbackErr) {
+		t.Fatalf("errOverlayRequiredButRelayServedDirect must be terminal so discovery rotates away")
+	}
+	if err := validateExposeConfig(options{OverlayRequire: true, UDPEnabled: true}); err == nil {
+		t.Fatal("validateExposeConfig accepted OverlayRequire + UDPEnabled")
 	}
 	if err := strictListener.validateReverseEndpointTransport(types.ReverseEndpoint{
 		Overlay: true,

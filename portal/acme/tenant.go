@@ -52,6 +52,9 @@ func ParseTenantCSR(encoded string, allowed []string) (*x509.CertificateRequest,
 	if err != nil {
 		return nil, fmt.Errorf("%w: %w", errTenantCSRInvalid, err)
 	}
+	if !supportedTenantCSRPublicKey(csr.PublicKey) {
+		return nil, errTenantCSRKey
+	}
 	if err := csr.CheckSignature(); err != nil {
 		return nil, fmt.Errorf("%w: %w", errTenantCSRInvalid, err)
 	}
@@ -91,9 +94,6 @@ func ParseTenantCSR(encoded string, allowed []string) (*x509.CertificateRequest,
 			}
 		}
 	}
-	if !supportedTenantCSRPublicKey(csr.PublicKey) {
-		return nil, errTenantCSRKey
-	}
 	return csr, nil
 }
 
@@ -102,7 +102,11 @@ func supportedTenantCSRPublicKey(pub any) bool {
 	case *ecdsa.PublicKey:
 		return key != nil && (key.Curve == elliptic.P384() || key.Curve == elliptic.P256())
 	case *rsa.PublicKey:
-		return key != nil && key.N != nil && key.N.BitLen() >= 3072
+		if key == nil || key.N == nil {
+			return false
+		}
+		bits := key.N.BitLen()
+		return bits >= 3072 && bits <= 4096
 	default:
 		return false
 	}

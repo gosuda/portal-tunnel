@@ -390,8 +390,8 @@ carry it over multiple internal hops, but that topology is opaque to Portal.
 Portal does not construct an ordered relay chain or persist IVNP's internal
 topology in discovery or lease state.
 
-With the [IVNP overlay](/configuration#ivnp-overlay) active (`OVERLAY_MODE=auto`
-with `DISCOVERY=true`, or `OVERLAY_MODE=on`), the ingress may return a gateway
+With the [IVNP overlay](/configuration#ivnp-overlay) active (`DISCOVERY=true`
+with `OVERLAY_MODE=auto` or `OVERLAY_MODE=on`), the ingress may return a gateway
 URL in the same `reverse_endpoint` contract and multiplex bridged reverse
 streams over a pooled `yamux` session on IVNP virtual port `4018` (falling back
 to single-stream port `4017` for legacy peers). The SDK neither selects the

@@ -162,12 +162,12 @@ TCP 80 in the firewall; binding privileged ports may require OS permissions.
 |----------|---------|------|-------------|
 | `DISCOVERY` | `false` | bool | Serve relay discovery endpoints and poll discovery peers |
 | `BOOTSTRAPS` | `""` | string | Additional bootstrap relay API URLs used for discovery expansion (comma-separated) |
-| `OVERLAY_MODE` | `auto` | string | IVNP overlay mode (`auto` \| `on` \| `off`); `auto` enables `ivnp_net` when `DISCOVERY=true` and disables it when `DISCOVERY=false` |
+| `OVERLAY_MODE` | `auto` | string | IVNP overlay mode (`auto` \| `on` \| `off`); `auto` enables `ivnp_net` when `DISCOVERY=true` and disables it when `DISCOVERY=false`; `on` also requires `DISCOVERY=true` |
 | `OVERLAY_LISTEN` | `""` | host:port | Shared TCP+UDP listen address for IVNP transports (`VQUIC`, `VTLS`, `NTCP2`, `SSU2`); empty binds an ephemeral shared port |
 | `OVERLAY_ADVERTISE` | `""` | host:port | Explicit public IVNP advertise address; empty derives from `PUBLIC_IPS` or falls back to AutoNAT (NAT-PMP/UPnP) |
 | `OVERLAY_PARTICIPATION` | `contributor` | string | `ivnp_net` (`netId=105`) contribution policy (`off` \| `light` \| `warm` \| `contributor`); public I2P (`netId=2`) fallback always remains `on-demand` |
-| `OVERLAY_MAX_TRANSIT_TUNNELS` | `512` | int | Maximum concurrent participating transit tunnels on `ivnp_net` (`0` = uncapped for `warm`/`contributor`) |
-| `OVERLAY_MAX_TRANSIT_BPS` | `1048576` | int | Maximum `ivnp_net` transit bandwidth in bytes/second (default `1 MiB/s`; `0` = uncapped for `warm`/`contributor`) |
+| `OVERLAY_MAX_TRANSIT_TUNNELS` | `512` | int | Maximum concurrent participating transit tunnels on `ivnp_net` (`0` uses role default: `512` on `contributor`/`light`, uncapped on `warm`) |
+| `OVERLAY_MAX_TRANSIT_BPS` | `1048576` | int | Maximum `ivnp_net` transit bandwidth in bytes/second (default `1 MiB/s`; `0` uses role default: `1 MiB/s` on `contributor`/`light`, uncapped on `warm`) |
 | `OVERLAY_HOPS` | `1` | int | Per-direction tunnel hops on `ivnp_net` (`1..3`, always `PathRelayed` on relays) |
 | `OVERLAY_I2P_FALLBACK` | `false` | bool | Enable public I2P (`netId=2`) as a staggered non-contributing (`on-demand`) fallback alongside `ivnp_net` |
 | `OVERLAY_MESH_CONFIG` | `""` | path | Optional fail-closed dedicated IVNP mesh JSON config path for self-hosted private relay clusters |
@@ -201,8 +201,9 @@ of `OVERLAY_MAX_TRANSIT_TUNNELS=512` and `OVERLAY_MAX_TRANSIT_BPS=1048576`
 `PeerAddressPolicyPublicOnly`. Public I2P (`netId=2`) fallback is opt-in via
 `OVERLAY_I2P_FALLBACK=true` and always runs non-contributing (`on-demand`).
 
-Router NetDB state and the relay's persistent `.b32.i2p` destination key are
-stored automatically under `<STATE_DIR>/ivnp` using crash-safe persistence
+Router NetDB state and the relay's persistent `.b32.i2p` destination key (ECDSA
+P-384 for newly generated identities; legacy Ed25519 files remain readable) are
+stored automatically under `<IDENTITY_PATH>/ivnp` using crash-safe persistence
 (`PersistenceTaintedCopy`). Advertised transport addresses derive from
 `PUBLIC_IPS` when `OVERLAY_ADVERTISE` is empty, falling back to AutoNAT
 (NAT-PMP/UPnP).
@@ -237,12 +238,12 @@ self-reporting and rejects relays that cannot establish an overlay gateway.
 Clients can also enable the parallel IVNP Direct Connect stack alongside the
 untouched HTTPS relay path with `portal expose --direct` (add `--udp` to also
 expose Direct Connect UDP on virtual port `4020`, using a 1-RTT authenticated
-IVNP `Datagram2` X25519 handshake followed by a `Datagram3` AES-128-GCM fast
-path with zero per-packet Ed25519 verification), which
-publishes a secp256k1-signed `direct_statement` in lease metadata so clients
-can dial via `portal connect https://<portal-url>` (or `--udp` / `--udp-listen`
-for UDP), `portal connect <name>:<0xaddress>`, or an offline
-`<direct-statement | b32.i2p[:port]>` directly over `ivnp_net`.
+IVNP `Datagram2` hybrid `X25519 + ML-KEM-1024` handshake followed by a
+`Datagram3` `AES-256-GCM` fast path with zero per-packet asymmetric
+verification), which publishes a secp256k1-signed `direct_statement` in lease
+metadata so clients can dial via `portal connect https://<portal-url>` (or
+`--udp` / `--udp-listen` for UDP), `portal connect <name>:<0xaddress>`, or an
+offline `<direct-statement | b32.i2p[:port]>` directly over `ivnp_net`.
 
 ### Payments
 

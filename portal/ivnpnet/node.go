@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"gosuda.org/ivnp"
+
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 const (
@@ -42,6 +44,7 @@ type Node struct {
 	networks []string
 	destB32  string
 	ready    atomic.Bool
+	closed   atomic.Bool
 
 	ctx       context.Context
 	cancel    context.CancelFunc
@@ -107,7 +110,7 @@ func (n *Node) startReadinessTrackers() {
 		n.wg.Add(1)
 		go func(name string) {
 			defer n.wg.Done()
-			if err := n.router.WaitReadyNetwork(n.ctx, name); err == nil {
+			if err := n.router.WaitReadyNetwork(n.ctx, name); err == nil && !n.closed.Load() {
 				n.ready.Store(true)
 			}
 		}(netName)
@@ -132,30 +135,34 @@ func (n *Node) Networks() []string {
 
 // Ready reports whether at least one configured IVNP network has converged.
 func (n *Node) Ready() bool {
-	return n != nil && n.ready.Load()
+	return n != nil && !n.closed.Load() && n.ready.Load()
 }
 
 // WaitReady blocks until the default IVNP network converges or ctx expires.
 func (n *Node) WaitReady(ctx context.Context) error {
-	if n == nil || n.router == nil {
+	if n == nil || n.router == nil || n.closed.Load() {
 		return net.ErrClosed
 	}
 	if err := n.router.WaitReady(ctx); err != nil {
 		return err
 	}
-	n.ready.Store(true)
+	if !n.closed.Load() {
+		n.ready.Store(true)
+	}
 	return nil
 }
 
 // WaitReadyNetwork blocks until the named IVNP network converges or ctx expires.
 func (n *Node) WaitReadyNetwork(ctx context.Context, network string) error {
-	if n == nil || n.router == nil {
+	if n == nil || n.router == nil || n.closed.Load() {
 		return net.ErrClosed
 	}
 	if err := n.router.WaitReadyNetwork(ctx, network); err != nil {
 		return err
 	}
-	n.ready.Store(true)
+	if !n.closed.Load() {
+		n.ready.Store(true)
+	}
 	return nil
 }
 
@@ -224,7 +231,7 @@ func (n *Node) ListenPacketNetwork(ctx context.Context, network, port string) (n
 }
 
 // UnauthPacketConn wraps an IVNP claimed-source datagram socket (Datagram3,
-// protocol 20) with zero per-packet Ed25519 signing/verification while reusing
+// protocol 20) with zero per-packet identity signing/verification while reusing
 // IVNP's established ECIES-X25519 ExistingSession ratchet (unlike Raw proto 18,
 // which forces an unbound NewSession handshake on every packet).
 // Callers must provide their own end-to-end session authentication and anti-replay layer.
@@ -506,6 +513,7 @@ func (n *Node) Close() error {
 		return nil
 	}
 	n.closeOnce.Do(func() {
+		n.closed.Store(true)
 		n.ready.Store(false)
 		if n.cancel != nil {
 			n.cancel()
@@ -522,9 +530,16 @@ func (n *Node) Close() error {
 			}
 		}
 		n.wg.Wait()
+		n.ready.Store(false)
 		n.closeErr = errors.Join(errs...)
 	})
 	return n.closeErr
+}
+
+// IsMessageTruncated reports whether err indicates an incoming IVNP datagram
+// exceeded the caller's read buffer and was truncated.
+func IsMessageTruncated(err error) bool {
+	return errors.Is(err, ivnp.ErrMessageTruncated)
 }
 
 // PeerDestination extracts the cryptographically authenticated peer .b32.i2p address
@@ -572,8 +587,11 @@ func buildRouterAndDestination(cfg Config, ident *ivnp.Identity) (ivnp.RouterCon
 	var roamNets []string
 
 	// 1. Optional local direct LAN network (RoleAgent only).
+	// Bind to an ephemeral port by default so multiple local nodes (e.g.
+	// portal expose --direct + portal connect --lan, or multi-tunnel agents)
+	// never collide on a hardcoded port.
 	if cfg.Role == RoleAgent && cfg.LAN {
-		lanBind := netip.AddrPortFrom(netip.IPv4Unspecified(), DefaultLANPort)
+		lanBind := netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
 		if cfg.Listen != "" {
 			lanBind = bindAddr
 		}
@@ -736,7 +754,7 @@ func buildIVNPNetwork(cfg Config, bindAddr, advAddr netip.AddrPort) ivnp.Network
 		)
 	} else {
 		// Explicit SSRF defense on public internet overlays (defense-in-depth alongside
-		// IVNP v0.12.0's default PeerAddressPolicyPublicOnly on IVNPNetwork()).
+		// IVNP v0.14.0's default PeerAddressPolicyPublicOnly on IVNPNetwork()).
 		opts = append(opts, ivnp.WithPeerAddressPolicy(ivnp.PeerAddressPolicyPublicOnly))
 	}
 	if cfg.DisableReseed {
@@ -805,8 +823,13 @@ func buildMeshNetwork(cfg Config, mesh *MeshConfig, bindAddr, advAddr netip.Addr
 		ivnp.WithVTLS(ivnp.VeilTransportConfig{Enabled: true, DisableAutoPin: true}),
 		ivnp.WithVQUIC(ivnp.VeilTransportConfig{Enabled: true, DisableAutoPin: true}),
 	}
+	isAllowlistMesh := strings.EqualFold(strings.TrimSpace(mesh.Admission), MeshAdmissionAllowlist) || len(mesh.AllowRouters) > 0
 	if cfg.AllowPrivatePeers {
 		opts = append(opts, ivnp.WithPeerAddressPolicy(ivnp.PeerAddressPolicyAny), ivnp.WithBucketSubnetQuota(0), ivnp.WithIPRestriction(0))
+	} else if !isAllowlistMesh {
+		// Open-admission dedicated meshes must not dial private/loopback/metadata
+		// IPs advertised by arbitrary peers (SSRF defense).
+		opts = append(opts, ivnp.WithPeerAddressPolicy(ivnp.PeerAddressPolicyPublicOnly))
 	}
 	if isOutboundOnly(cfg) {
 		opts = append(opts,
@@ -931,19 +954,14 @@ func loadOrCreateIdentity(stateDir string) (*ivnp.Identity, error) {
 		return ivnp.GenerateP384Identity()
 	}
 	ivnpDir := filepath.Join(stateDir, ivnpStateSubdir)
-	if err := os.MkdirAll(ivnpDir, 0o700); err != nil {
+	if err := utils.EnsurePrivateDir(ivnpDir); err != nil {
 		return nil, fmt.Errorf("ivnpnet: prepare identity dir: %w", err)
 	}
 	keyPath := filepath.Join(ivnpDir, destinationKeyFile)
-	if raw, err := os.ReadFile(keyPath); err == nil {
-		ident, importErr := ivnp.ImportIdentity(raw)
-		clear(raw)
-		if importErr != nil {
-			return nil, fmt.Errorf("ivnpnet: load %s: %w", keyPath, importErr)
-		}
+	if ident, ok, err := readPersistedIdentity(keyPath); err != nil {
+		return nil, err
+	} else if ok {
 		return ident, nil
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("ivnpnet: read %s: %w", keyPath, err)
 	}
 
 	ident, err := ivnp.GenerateP384Identity()
@@ -957,17 +975,80 @@ func loadOrCreateIdentity(stateDir string) (*ivnp.Identity, error) {
 	}
 	defer clear(raw)
 
-	tmpPath := keyPath + ".tmp"
-	if err := os.WriteFile(tmpPath, raw, 0o600); err != nil {
+	created, err := persistIdentityExclusive(ivnpDir, keyPath, raw)
+	if err != nil {
 		ident.ReleaseSensitive()
-		return nil, fmt.Errorf("ivnpnet: write %s: %w", tmpPath, err)
+		return nil, err
 	}
-	if err := os.Rename(tmpPath, keyPath); err != nil {
-		_ = os.Remove(tmpPath)
+	if !created {
+		// Another process persisted destination.key concurrently; adopt it.
 		ident.ReleaseSensitive()
-		return nil, fmt.Errorf("ivnpnet: persist %s: %w", keyPath, err)
+		loaded, ok, loadErr := readPersistedIdentity(keyPath)
+		if loadErr != nil {
+			return nil, loadErr
+		}
+		if !ok {
+			return nil, fmt.Errorf("ivnpnet: %s disappeared after concurrent creation", keyPath)
+		}
+		return loaded, nil
 	}
 	return ident, nil
+}
+
+func readPersistedIdentity(keyPath string) (*ivnp.Identity, bool, error) {
+	raw, err := os.ReadFile(keyPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("ivnpnet: read %s: %w", keyPath, err)
+	}
+	ident, importErr := ivnp.ImportIdentity(raw)
+	clear(raw)
+	if importErr != nil {
+		return nil, false, fmt.Errorf("ivnpnet: load %s: %w", keyPath, importErr)
+	}
+	return ident, true, nil
+}
+
+func persistIdentityExclusive(ivnpDir, keyPath string, raw []byte) (bool, error) {
+	tmpFile, err := os.CreateTemp(ivnpDir, destinationKeyFile+".tmp.*")
+	if err != nil {
+		return false, fmt.Errorf("ivnpnet: create temp identity file: %w", err)
+	}
+	tmpPath := tmpFile.Name()
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := utils.EnsurePrivateFile(tmpPath); err != nil {
+		_ = tmpFile.Close()
+		return false, fmt.Errorf("ivnpnet: secure %s: %w", tmpPath, err)
+	}
+	if _, err := tmpFile.Write(raw); err != nil {
+		_ = tmpFile.Close()
+		return false, fmt.Errorf("ivnpnet: write %s: %w", tmpPath, err)
+	}
+	if err := tmpFile.Sync(); err != nil {
+		_ = tmpFile.Close()
+		return false, fmt.Errorf("ivnpnet: sync %s: %w", tmpPath, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		return false, fmt.Errorf("ivnpnet: close %s: %w", tmpPath, err)
+	}
+	if err := os.Link(tmpPath, keyPath); err == nil {
+		return true, nil
+	} else if errors.Is(err, os.ErrExist) {
+		return false, nil
+	}
+	// Filesystems without hard-link support fall back to atomic rename.
+	if err := os.Rename(tmpPath, keyPath); err != nil {
+		return false, fmt.Errorf("ivnpnet: persist %s: %w", keyPath, err)
+	}
+	cleanupTmp = false
+	return true, nil
 }
 
 func loadMeshCerts(entries []string) ([][]byte, error) {

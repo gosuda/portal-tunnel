@@ -488,7 +488,7 @@ func (c Config) Normalize() (Config, error) {
 
 // EffectiveTransit reports whether this config accepts transit tunnels on any network.
 func (c Config) EffectiveTransit() bool {
-	if c.Mesh != nil && c.Role != RoleEphemeralCLI {
+	if c.Mesh != nil && (c.Role != RoleEphemeralCLI || c.EnableInboundDirect) {
 		return true
 	}
 	switch c.Participation {

@@ -40,6 +40,7 @@ not create a config file.
 | Command | Purpose |
 |---------|---------|
 | `portal expose` | Expose one local service or one routed HTTP bundle |
+| `portal connect` | Forward a local TCP and/or UDP port to an IVNP Direct Connect service |
 | `portal auth issue` | Issue a Portal-native application access credential |
 | `portal list` | Print relay URLs resolved for this invocation |
 | `portal agent` | Run a durable local multi-tunnel agent |
@@ -105,7 +106,9 @@ accepted in the same command; advanced flags do not require a configuration file
 | `--name` | string | | Select this service under the signing identity and request its friendly alias; one normalized DNS label, at most 63 ASCII characters. Overrides a legacy saved name without rewriting the identity file |
 | `--relays` | string | registry | Additional relay API URLs, comma-separated |
 | `--discovery` | bool | `true` | Include registry relays and relay discovery expansion |
-| `--overlay` | bool | `false` | Prefer an [IVNP overlay path](/concepts#ivnp-backed-overlay-networking) when available; retains direct fallback |
+| `--overlay` | bool | `false` | Prefer an [IVNP overlay path](/concepts#ivnp-backed-overlay-networking) when available; retains direct fallback; cannot be combined with `--udp` |
+| `--overlay-require` | bool | `false` | Require an IVNP overlay gateway and fail closed if unavailable; suppresses `ReportedIP` self-reporting (env: `OVERLAY_REQUIRE`); cannot be combined with `--udp` |
+| `--direct` | bool | `false` | Enable the parallel IVNP Direct Connect listener alongside the untouched HTTPS relay path and publish a signed `direct_statement` in lease metadata (env: `DIRECT_ENABLED`) |
 | `--http-route` | string | | HTTP route mapping in `PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT]` form; repeatable; route amounts require `--x402-pay-to` |
 | `--serve` | string | | Serve a local directory or HTML file; unknown paths fall back to the entry HTML |
 | `--tcp` | bool | `false` | Request a dedicated raw TCP port on the relay |
@@ -165,6 +168,12 @@ accepted in the same command; advanced flags do not require a configuration file
 | `--metrics-addr` | string | | Optional `host:port` for Prometheus `/metrics` |
 | `--inspect` | bool | `false` | Enable the local HTTP traffic inspector on an ephemeral `127.0.0.1` port; no body capture by default; excludes TCP, UDP, and relay cache |
 | `--inspect-bodies` | bool | `false` | Capture request/response body previews up to 8 KiB each; may expose secrets; requires `--inspect` |
+| `--direct-relayed-only` | bool | `false` | Disable 0-hop direct and LAN shortcuts on Direct Connect; forces relayed IVNP hops (implies `--direct`, env: `DIRECT_RELAYED_ONLY`) |
+| `--direct-lan` | bool | `true` | Enable 0-hop local LAN direct discovery for Direct Connect (ignored with `--direct-relayed-only`, env: `DIRECT_LAN`) |
+| `--direct-listen` | string | | Optional IVNP transport bind address (`host:port`) for Direct Connect (env: `DIRECT_LISTEN`) |
+| `--direct-state-dir` | path | | Persistent state directory for Direct Connect IVNP identity and NetDB (env: `DIRECT_STATE_DIR`) |
+| `--direct-participation` | string | `off` | Direct Connect IVNP transit participation: `off`, `light`, `warm`, or `contributor` (env: `DIRECT_PARTICIPATION`) |
+| `--direct-mesh-config` | path | | Optional fail-closed dedicated IVNP mesh JSON file for Direct Connect (env: `DIRECT_MESH_CONFIG`) |
 
 ### Local HTTP traffic inspector
 
@@ -223,14 +232,50 @@ reverse-proxy it, or publish captures containing private data.
 
 ```bash
 portal expose 3000 --overlay
+# Fail closed if no overlay gateway is available:
+portal expose 3000 --overlay-require
 ```
 
 This asks the relay to prefer an available overlay gateway for reverse streams.
 Portal selects and authorizes the endpoints; IVNP owns the gateway-to-ingress
-path. Direct reverse transport remains the default and fallback. See
-[the overlay networking concepts](/concepts#ivnp-backed-overlay-networking) for
-why endpoint policy and network routing are separate, and
+path. Direct reverse transport remains the default and fallback for `--overlay`,
+while `--overlay-require` fails closed and suppresses `ReportedIP` reporting.
+See [the overlay networking concepts](/concepts#ivnp-backed-overlay-networking)
+for why endpoint policy and network routing are separate, and
 [the architecture](/architecture#ivnp-backed-overlay-networking) for the protocol.
+
+## `portal connect`
+
+Forward a local TCP and/or UDP port directly to a service exposed with
+`portal expose --direct`:
+
+```bash
+portal connect https://my-app.gosunuts.xyz --listen 127.0.0.1:8080
+portal connect https://game.gosunuts.xyz --udp --listen 127.0.0.1:19132
+portal connect https://game.gosunuts.xyz --listen 127.0.0.1:25565 --udp-listen 127.0.0.1:19132
+portal connect my-app:0x1234...abcd --listen 127.0.0.1:8080
+portal connect portal-direct-v1.... --listen 127.0.0.1:8080
+portal connect <destination>.b32.i2p --listen 127.0.0.1:25565
+```
+
+| Flag | Type | Default | Description |
+|------|------|---------|-------------|
+| `--listen` | string | `127.0.0.1:0` | Local listen address (TCP by default, or UDP with `--udp`) |
+| `--udp` | bool | `false` | Forward UDP datagrams over Direct Connect UDP on `--listen` instead of TCP |
+| `--udp-listen` | string | | Optional local UDP listen address in parallel with TCP `--listen` (cannot be combined with `--udp`) |
+| `--relays` | string | | Additional Portal relay API URLs (comma-separated) for resolving Portal identities |
+| `--default-relays` | bool | `true` | Include default Portal bootstrap relays when resolving `0x...` / `name:0x...` targets |
+| `--expected-address` | string | | Pin expected Portal `0x...` service identity address and verify against the signed `direct_statement` |
+| `--relayed-only` | bool | `false` | Disable 0-hop direct and LAN shortcuts; use relayed IVNP hops only (env: `DIRECT_RELAYED_ONLY`) |
+| `--lan` | bool | `false` | Enable 0-hop local LAN direct discovery (ignored with `--relayed-only`, env: `DIRECT_LAN`) |
+| `--enable-inbound-direct` | bool | `false` | Open an inbound IVNP listener/AutoNAT instead of outbound-only client mode |
+| `--ivnp-listen` | string | | Optional IVNP transport bind address (`host:port`, env: `DIRECT_LISTEN`) |
+| `--state-dir` | path | | Optional persistent IVNP state directory (env: `DIRECT_STATE_DIR`) |
+| `--participation` | string | `client` | IVNP participation mode: `client` (default outbound-only), `off`, `light`, `warm`, or `contributor` (env: `DIRECT_PARTICIPATION`) |
+| `--hops` | int | `1` | IVNP hops per direction (`1..3`) |
+| `--i2p-fallback` | bool | `false` | Enable public I2P (`netId=2`) as a non-contributing staggered fallback network |
+| `--mesh-config` | path | | Optional dedicated IVNP mesh JSON configuration file (env: `DIRECT_MESH_CONFIG`) |
+| `--log-format` | string | `text` | Log output format: `text` or `json` |
 
 ### Identity Names
 

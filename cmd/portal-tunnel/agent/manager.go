@@ -485,6 +485,9 @@ func (t *managedTunnel) ConnectRelay(relayURL string) error {
 	if runtime == nil {
 		return errTunnelIsNotRunning
 	}
+	if runtime.Exposure == nil {
+		return errors.New("tunnel is running in direct-only mode without a relay exposure")
+	}
 	return runtime.Exposure.AddRelay(relayURL)
 }
 
@@ -494,6 +497,9 @@ func (t *managedTunnel) DisconnectRelay(relayURL string) error {
 	t.mu.RUnlock()
 	if runtime == nil {
 		return errTunnelIsNotRunning
+	}
+	if runtime.Exposure == nil {
+		return errors.New("tunnel is running in direct-only mode without a relay exposure")
 	}
 	return runtime.Exposure.RemoveRelay(relayURL)
 }

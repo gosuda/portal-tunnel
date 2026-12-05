@@ -596,9 +596,16 @@ func TestRealTwoRelayOverlayMultiplexedStreams(t *testing.T) {
 	}
 
 	runCtx, runCancel := context.WithCancel(ctx)
-	defer runCancel()
-	go func() { _ = ingressRuntime.Run(runCtx) }()
-	go func() { _ = gatewayRuntime.Run(runCtx) }()
+	var runWG sync.WaitGroup
+	runWG.Add(2)
+	go func() { defer runWG.Done(); _ = ingressRuntime.Run(runCtx) }()
+	go func() { defer runWG.Done(); _ = gatewayRuntime.Run(runCtx) }()
+	t.Cleanup(func() {
+		runCancel()
+		ingressRuntime.Close()
+		gatewayRuntime.Close()
+		runWG.Wait()
+	})
 
 	deadline := time.Now().Add(20 * time.Second)
 	for ingressRuntime.Destination() == "" || gatewayRuntime.Destination() == "" {
@@ -644,7 +651,7 @@ func TestRealTwoRelayOverlayMultiplexedStreams(t *testing.T) {
 	// internal yamux session between gateway and ingress.
 	const streamCount = 24
 	var wg sync.WaitGroup
-	errCh := make(chan error, streamCount)
+	errCh := make(chan error, streamCount*4)
 	for i := range streamCount {
 		wg.Add(1)
 		go func(idx int) {
@@ -868,6 +875,40 @@ func checkReplacementEndpoint(t *testing.T, runtime *Runtime, input IssueInput, 
 		t.Fatalf("replacement endpoint gateway = %#v, want signed second descriptor", replacement.Gateway)
 	}
 	return replacement
+}
+
+func TestInboundMuxPerPeerCapAndClosedMuxDialRejection(t *testing.T) {
+	t.Parallel()
+
+	rt, err := New(Config{Authority: testAuthority(t, "ingress")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const peer = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.b32.i2p"
+	for i := range maxInboundMuxSessionsPerPeer {
+		if !rt.acquireInboundMuxSlot(peer) {
+			t.Fatalf("acquireInboundMuxSlot(%d) = false, want true", i)
+		}
+	}
+	if rt.acquireInboundMuxSlot(peer) {
+		t.Fatal("acquireInboundMuxSlot exceeded maxInboundMuxSessionsPerPeer")
+	}
+	rt.releaseInboundMuxSlot(peer)
+	if !rt.acquireInboundMuxSlot(peer) {
+		t.Fatal("acquireInboundMuxSlot failed after releasing slot")
+	}
+	for range maxInboundMuxSessionsPerPeer {
+		rt.releaseInboundMuxSlot(peer)
+	}
+
+	// Post-Close mux session lookups and inbound mux slot acquisitions must fail closed.
+	rt.Close()
+	if rt.acquireInboundMuxSlot(peer) {
+		t.Fatal("acquireInboundMuxSlot succeeded after Close")
+	}
+	if _, err := rt.getOrDialMuxSession(t.Context(), peer); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("getOrDialMuxSession after Close = %v, want %v", err, net.ErrClosed)
+	}
 }
 
 func checkExhaustedEndpoints(t *testing.T, runtime *Runtime, input IssueInput) {

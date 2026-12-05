@@ -250,3 +250,201 @@ func TestResolveTargetFallsBackToPublicStateEndpoint(t *testing.T) {
 		t.Fatalf("state fallback target mismatch: %+v", got)
 	}
 }
+
+func TestResolveTargetSecurityHardening(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	const (
+		destOld  = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.b32.i2p"
+		destNew  = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba.b32.i2p"
+		destEvil = "ccccccccccccccccccccccccccccccccccccccccccccccccccca.b32.i2p"
+	)
+
+	// 1. Non-public IP literal root hosts must be rejected before any dial.
+	for _, raw := range []string{
+		"https://app.127.0.0.1:8443",
+		"https://app.169.254.169.254",
+		"https://app.10.0.0.1",
+	} {
+		if _, err := ResolveTarget(t.Context(), raw, ResolveOptions{Now: now}); err == nil {
+			t.Fatalf("ResolveTarget(%q) unexpectedly succeeded for non-public IP rootHost", raw)
+		}
+	}
+
+	// 2. HTTP redirects on relay lookups must never be followed.
+	redirectHits := 0
+	redirectTarget := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		redirectHits++
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer redirectTarget.Close()
+	redirectRelay := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, redirectTarget.URL, http.StatusFound)
+	}))
+	defer redirectRelay.Close()
+	redirectRelayURL, _ := url.Parse(redirectRelay.URL)
+	if _, err := ResolveTarget(t.Context(), "https://app.localhost:"+redirectRelayURL.Port(), ResolveOptions{Now: now}); err == nil {
+		t.Fatal("ResolveTarget unexpectedly succeeded on HTTP 302 redirect")
+	}
+	if redirectHits != 0 {
+		t.Fatalf("ResolveTarget followed HTTP redirect (%d hits)", redirectHits)
+	}
+
+	// 3. Empty-name DirectStatement cannot substitute for a named service.
+	victimID, err := identity.Generate("victim")
+	if err != nil {
+		t.Fatal(err)
+	}
+	unnamedVictimID := victimID
+	unnamedVictimID.Name = ""
+	unnamedToken := mustSignDirectToken(t, unnamedVictimID, destEvil, false, now)
+	nameSubRelay := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != types.PathState {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(types.APIEnvelope[types.PublicStateResponse]{
+			OK: true,
+			Data: types.PublicStateResponse{
+				Leases: []types.Lease{{
+					Name:      "victim",
+					Address:   victimID.Address,
+					Hostname:  "victim.localhost",
+					ExpiresAt: now.Add(time.Hour),
+					Metadata:  types.LeaseMetadata{DirectStatement: unnamedToken},
+				}},
+			},
+		})
+	}))
+	defer nameSubRelay.Close()
+	nameSubURL, _ := url.Parse(nameSubRelay.URL)
+	if _, err := ResolveTarget(t.Context(), "https://victim.localhost:"+nameSubURL.Port(), ResolveOptions{Now: now}); err == nil {
+		t.Fatal("ResolveTarget accepted empty-name DirectStatement for named service")
+	}
+
+	// 4. Across multiple relays, strictly newer signed IssuedAt wins over stale cache.
+	appID, err := identity.Generate("fresh-app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldStmt, err := SignStatement(Statement{
+		Version:         StatementVersion,
+		Address:         appID.Address,
+		Name:            appID.Name,
+		IVNPDestination: destOld,
+		StreamPort:      types.DirectConnectStreamPort,
+		RelayedOnly:     false,
+		IssuedAt:        now.Add(-10 * time.Minute),
+		ExpiresAt:       now.Add(time.Hour),
+	}, identity.NewLocalAuthority(appID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	oldToken, err := EncodeStatement(oldStmt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	newStmt, err := SignStatement(Statement{
+		Version:         StatementVersion,
+		Address:         appID.Address,
+		Name:            appID.Name,
+		IVNPDestination: destNew,
+		StreamPort:      types.DirectConnectStreamPort,
+		RelayedOnly:     true,
+		IssuedAt:        now.Add(-time.Minute),
+		ExpiresAt:       now.Add(time.Hour),
+	}, identity.NewLocalAuthority(appID))
+	if err != nil {
+		t.Fatal(err)
+	}
+	newToken, err := EncodeStatement(newStmt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serveState := func(tok string) *httptest.Server {
+		return httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != types.PathState {
+				http.NotFound(w, r)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(types.APIEnvelope[types.PublicStateResponse]{
+				OK: true,
+				Data: types.PublicStateResponse{
+					Leases: []types.Lease{{
+						Name:      appID.Name,
+						Address:   appID.Address,
+						Hostname:  "fresh-app.localhost",
+						ExpiresAt: now.Add(time.Hour),
+						Metadata:  types.LeaseMetadata{DirectStatement: tok},
+					}},
+				},
+			})
+		}))
+	}
+	staleRelay := serveState(oldToken)
+	defer staleRelay.Close()
+	freshRelay := serveState(newToken)
+	defer freshRelay.Close()
+
+	got, err := ResolveTarget(t.Context(), appID.Name+":"+appID.Address, ResolveOptions{
+		Relays: []string{staleRelay.URL, freshRelay.URL},
+		Now:    now,
+	})
+	if err != nil {
+		t.Fatalf("ResolveTarget(stale + fresh relays) error = %v", err)
+	}
+	if got.Destination != destNew || !got.RelayedOnly {
+		t.Fatalf("ResolveTarget kept stale statement: %+v, want dest=%s RelayedOnly=true", got, destNew)
+	}
+
+	// 5. Unpinned alias URL must ignore untrusted --relays entries.
+	evilHits := 0
+	evilRelay := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		evilHits++
+		http.NotFound(w, r)
+	}))
+	defer evilRelay.Close()
+	freshURL, _ := url.Parse(freshRelay.URL)
+	if _, err := ResolveTarget(t.Context(), "https://fresh-app.localhost:"+freshURL.Port(), ResolveOptions{
+		Relays: []string{evilRelay.URL},
+		Now:    now,
+	}); err != nil {
+		t.Fatalf("ResolveTarget(unpinned alias with unrelated --relays) error = %v", err)
+	}
+	if evilHits != 0 {
+		t.Fatalf("unpinned alias lookup queried unrelated --relays (%d hits)", evilHits)
+	}
+
+	// 6. Pinned alias URL must bind aliasLabel to verified.Name so a fallback relay
+	// cannot substitute a different service signed by the same identity key.
+	stagingID := appID
+	stagingID.Name = "staging"
+	stagingToken := mustSignDirectToken(t, stagingID, destEvil, false, now)
+	crossSvcRelay := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != types.PathServices {
+			http.NotFound(w, r)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(types.APIEnvelope[types.ServiceDiscoveryResponse]{
+			OK: true,
+			Data: types.ServiceDiscoveryResponse{
+				Services: []types.DiscoveredService{{
+					Name:     stagingID.Name,
+					Address:  stagingID.Address,
+					Metadata: types.LeaseMetadata{DirectStatement: stagingToken},
+					Locations: []types.ServiceLocation{{
+						RelayURL: "https://relay-a.example",
+						AliasURL: "https://fresh-app.relay-a.example",
+					}},
+				}},
+			},
+		})
+	}))
+	defer crossSvcRelay.Close()
+	if _, err := ResolveTarget(t.Context(), "https://fresh-app.relay-a.example", ResolveOptions{
+		ExpectedAddress: appID.Address,
+		Relays:          []string{crossSvcRelay.URL},
+		Now:             now,
+	}); err == nil {
+		t.Fatal("pinned alias URL accepted DirectStatement for different service name (staging != fresh-app)")
+	}
+}

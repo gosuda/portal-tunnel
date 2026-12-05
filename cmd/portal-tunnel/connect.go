@@ -50,7 +50,7 @@ func registerConnectFlags(fs *flag.FlagSet, flags *connectFlags, env *cli.Env) {
 	fs.BoolVar(&flags.defaultRelays, "default-relays", true, "Include default Portal bootstrap relays when resolving 0x... / name:0x... targets")
 	fs.StringVar(&flags.expectedAddress, "expected-address", "", "Pin expected Portal 0x... service identity address and verify it against the DirectStatement signature")
 	env.Bool(fs, &flags.relayedOnly, "relayed-only", false, "Disable 0-hop direct and LAN shortcuts; use relayed IVNP hops only", "DIRECT_RELAYED_ONLY")
-	env.Bool(fs, &flags.lan, "lan", true, "Enable 0-hop local LAN direct discovery (ignored with --relayed-only)", "DIRECT_LAN")
+	env.Bool(fs, &flags.lan, "lan", false, "Enable 0-hop local LAN direct discovery (ignored with --relayed-only)", "DIRECT_LAN")
 	fs.BoolVar(&flags.inboundDirect, "enable-inbound-direct", false, "Open an inbound IVNP listener/AutoNAT for hole-punching instead of outbound-only client mode")
 	env.String(fs, &flags.ivnpListen, "ivnp-listen", "", "Optional IVNP transport bind address (host:port)", "DIRECT_LISTEN")
 	env.String(fs, &flags.stateDir, "state-dir", "", "Optional persistent IVNP state directory (NetDB cache and key)", "DIRECT_STATE_DIR")
@@ -64,11 +64,15 @@ func registerConnectFlags(fs *flag.FlagSet, flags *connectFlags, env *cli.Env) {
 func runConnectCommand(args []string) error {
 	var flags connectFlags
 	fs := cli.NewFlagSet("connect", printConnectUsage)
-	registerConnectFlags(fs, &flags, cli.NewEnv(os.Environ()))
+	env := cli.NewEnv(os.Environ())
+	registerConnectFlags(fs, &flags, env)
 	if err := cli.ParseFlagSet(fs, args, printConnectUsage); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
+		return err
+	}
+	if err := checkEnvIssues(env); err != nil {
 		return err
 	}
 	switch flags.logFormat {

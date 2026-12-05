@@ -86,7 +86,10 @@ func evaluateRenewal(cert *x509.Certificate, domains []string, ari *certificate.
 		return true, "", recheck
 	}
 	if certificateNeedsKeyUpgrade(cert) {
-		certID, _ := certificate.MakeARICertID(cert)
+		var certID string
+		if ari != nil && !ari.SuggestedWindow.Start.IsZero() && ari.SuggestedWindow.End.After(ari.SuggestedWindow.Start) {
+			certID, _ = certificate.MakeARICertID(cert)
+		}
 		return true, certID, recheck
 	}
 	remaining := cert.NotAfter.Sub(now)

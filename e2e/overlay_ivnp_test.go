@@ -5,6 +5,7 @@ package e2e_test
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net"
 	"net/http"
 	"slices"
@@ -166,7 +167,7 @@ func TestRelayOverlayCapabilitiesAndDirectPathPreservation(t *testing.T) {
 		stateDir: stateDir,
 	}, ready[0].PublicURL, 15*time.Second)
 
-	// 4. Verify strict overlay fails closed when no peer overlay gateway exists.
+	// 4. Verify strict overlay fails closed with terminal RelayFailed when no peer overlay gateway exists.
 	strictID, err := identity.Generate("strict-failclosed")
 	if err != nil {
 		t.Fatalf("identity.Generate(strict): %v", err)
@@ -177,9 +178,24 @@ func TestRelayOverlayCapabilitiesAndDirectPathPreservation(t *testing.T) {
 	}
 	defer strictExp.Close()
 
-	strictCtx, strictCancel := context.WithTimeout(ctx, 2*time.Second)
+	strictCtx, strictCancel := context.WithTimeout(ctx, 10*time.Second)
 	defer strictCancel()
-	if relays, err := strictExp.WaitReady(strictCtx); err == nil {
-		t.Fatalf("strict overlay unexpectedly became ready without a peer gateway: %+v", relays)
+	for {
+		relays := strictExp.Relays()
+		if len(relays) == 1 && relays[0].State == sdk.RelayFailed {
+			if relays[0].Failure != sdk.RelayFailureTerminal {
+				t.Fatalf("strict overlay failure = %q, want %q (err=%v)", relays[0].Failure, sdk.RelayFailureTerminal, relays[0].Err)
+			}
+			var apiErr *types.APIRequestError
+			if !errors.As(relays[0].Err, &apiErr) || apiErr.Code != types.APIErrorCodeFeatureUnavailable {
+				t.Fatalf("strict overlay err = %v, want APIErrorCodeFeatureUnavailable", relays[0].Err)
+			}
+			break
+		}
+		select {
+		case <-strictExp.Updates():
+		case <-strictCtx.Done():
+			t.Fatalf("strict overlay did not fail closed with RelayFailed: relays=%+v", strictExp.Relays())
+		}
 	}
 }

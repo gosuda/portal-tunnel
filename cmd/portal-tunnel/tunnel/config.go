@@ -195,7 +195,7 @@ var (
 )
 
 func (c Config) validate() error {
-	if c.DirectParticipation != "" {
+	if c.Direct && c.DirectParticipation != "" {
 		part, err := ivnpnet.NormalizeParticipation(c.DirectParticipation)
 		if err != nil {
 			return err
@@ -206,6 +206,9 @@ func (c Config) validate() error {
 	}
 	if c.Direct && c.Cache != nil {
 		return fmt.Errorf("direct connect cannot be combined with relay cache")
+	}
+	if c.UDPEnabled && (c.Overlay || c.OverlayRequire) {
+		return fmt.Errorf("relay overlay cannot be combined with UDP transport")
 	}
 	if c.InspectBodies && !c.Inspect {
 		return fmt.Errorf("inspect_bodies requires inspect")

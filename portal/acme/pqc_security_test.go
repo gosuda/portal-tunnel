@@ -7,6 +7,7 @@ import (
 	"crypto/rsa"
 	"crypto/x509"
 	"encoding/pem"
+	"math/big"
 	"os"
 	"path/filepath"
 	"testing"
@@ -103,10 +104,35 @@ func TestEvaluateRenewalTriggersUpgradeForLegacyKeyStrength(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cert := newEvaluateRenewalCert(now, domains, 60*24*time.Hour, 90*24*time.Hour)
 			cert.PublicKey = tc.pub
-			renew, _, _ := evaluateRenewal(cert, domains, nil, now)
+			renew, replacesID, _ := evaluateRenewal(cert, domains, nil, now)
 			if renew != tc.wantRenew {
 				t.Fatalf("evaluateRenewal(%s) renew = %v, want %v", tc.name, renew, tc.wantRenew)
 			}
+			if replacesID != "" {
+				t.Fatalf("evaluateRenewal(%s, ari=nil) replacesCertID = %q, want empty", tc.name, replacesID)
+			}
 		})
+	}
+}
+
+func TestSupportedTenantCSRPublicKeyBounds(t *testing.T) {
+	t.Parallel()
+
+	rsa3072Mod := new(big.Int).Lsh(big.NewInt(1), 3071)
+	rsa4096Mod := new(big.Int).Lsh(big.NewInt(1), 4095)
+	rsa5120Mod := new(big.Int).Lsh(big.NewInt(1), 5119)
+	rsa2048Mod := new(big.Int).Lsh(big.NewInt(1), 2047)
+
+	if !supportedTenantCSRPublicKey(&rsa.PublicKey{N: rsa3072Mod, E: 65537}) {
+		t.Fatal("RSA-3072 rejected")
+	}
+	if !supportedTenantCSRPublicKey(&rsa.PublicKey{N: rsa4096Mod, E: 65537}) {
+		t.Fatal("RSA-4096 rejected")
+	}
+	if supportedTenantCSRPublicKey(&rsa.PublicKey{N: rsa2048Mod, E: 65537}) {
+		t.Fatal("RSA-2048 unexpectedly accepted")
+	}
+	if supportedTenantCSRPublicKey(&rsa.PublicKey{N: rsa5120Mod, E: 65537}) {
+		t.Fatal("RSA-5120 unexpectedly accepted (exceeds 4096-bit upper bound)")
 	}
 }

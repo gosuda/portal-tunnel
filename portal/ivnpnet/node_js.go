@@ -28,10 +28,12 @@ func New(context.Context, Config) (*Node, error) {
 	return nil, ErrUnsupportedPlatform
 }
 
-func (*Node) Destination() string             { return "" }
-func (*Node) Networks() []string              { return nil }
-func (*Node) Ready() bool                     { return false }
-func (*Node) WaitReady(context.Context) error { return ErrUnsupportedPlatform }
+func (*Node) Destination() string                            { return "" }
+func (*Node) Networks() []string                             { return nil }
+func (*Node) Ready() bool                                    { return false }
+func (*Node) WaitReady(context.Context) error                { return ErrUnsupportedPlatform }
+func (*Node) WaitReadyNetwork(context.Context, string) error { return ErrUnsupportedPlatform }
+func (*Node) ExportLocalRouterInfo(string) ([]byte, error)   { return nil, ErrUnsupportedPlatform }
 func (*Node) ListenStream(context.Context, string) (net.Listener, error) {
 	return nil, ErrUnsupportedPlatform
 }
@@ -68,3 +70,9 @@ func ParsePacketAddr(string, string) (net.Addr, error) {
 func PacketSourceDestination(net.Addr) (string, error) {
 	return "", ErrUnsupportedPlatform
 }
+
+// StreamNetwork returns an empty network name on js/wasm.
+func StreamNetwork(net.Conn) string { return "" }
+
+// IsMessageTruncated reports false on js/wasm.
+func IsMessageTruncated(error) bool { return false }

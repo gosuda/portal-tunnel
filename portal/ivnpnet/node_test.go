@@ -9,6 +9,7 @@ import (
 	"crypto/elliptic"
 	"errors"
 	"io"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -502,5 +503,61 @@ func TestIdentityGeneratesP384AndPreservesLegacyEd25519(t *testing.T) {
 	}
 	if _, ok := legacyPub.(ed25519.PublicKey); !ok {
 		t.Fatalf("legacy signing key = %T, want ed25519.PublicKey", legacyPub)
+	}
+}
+
+func TestTwoLANNodesWithEmptyListenDoNotCollide(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	cfg := Config{
+		Role:           RoleAgent,
+		LAN:            true,
+		DisableAutoNAT: true,
+		DisableReseed:  true,
+	}
+	nodeA, err := New(ctx, cfg)
+	if err != nil {
+		t.Fatalf("New(LAN node A): %v", err)
+	}
+	defer nodeA.Close()
+
+	nodeB, err := New(ctx, cfg)
+	if err != nil {
+		t.Fatalf("New(LAN node B): %v (regression for hardcoded port 4243 collision)", err)
+	}
+	defer nodeB.Close()
+}
+
+func TestEffectiveTransitDedicatedMeshAndOpenMeshPeerPolicy(t *testing.T) {
+	t.Parallel()
+
+	meshCfg := &MeshConfig{
+		NetID: 205,
+		Name:  "open_mesh",
+	}
+	relayCfg := Config{
+		Role:          RoleRelay,
+		Participation: ParticipationContributor,
+		Mesh:          meshCfg,
+	}
+	if !relayCfg.EffectiveTransit() {
+		t.Fatal("EffectiveTransit() = false for dedicated mesh relay, want true")
+	}
+	ephemeralCfg := Config{
+		Role:          RoleEphemeralCLI,
+		Participation: ParticipationClient,
+		Mesh:          meshCfg,
+	}
+	if ephemeralCfg.EffectiveTransit() {
+		t.Fatal("EffectiveTransit() = true for outbound-only ephemeral CLI, want false")
+	}
+
+	netCfg, err := buildMeshNetwork(relayCfg, meshCfg, netip.AddrPort{}, netip.AddrPort{})
+	if err != nil {
+		t.Fatalf("buildMeshNetwork(): %v", err)
+	}
+	if netCfg.PeerAddressPolicy != ivnp.PeerAddressPolicyPublicOnly {
+		t.Fatalf("open mesh PeerAddressPolicy = %v, want PeerAddressPolicyPublicOnly", netCfg.PeerAddressPolicy)
 	}
 }
