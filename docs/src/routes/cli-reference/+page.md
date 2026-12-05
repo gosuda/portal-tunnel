@@ -24,16 +24,60 @@ $ProgressPreference = 'SilentlyContinue';
 irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 | iex;
 ```
 
-### From A Relay
+### Verified relay mirrors
 
-If your relay publishes its own installer:
+The release installer adds `portal` to your `PATH`. Its embedded release tag
+selects the matching binary and SHA-256 sidecar from the publisher. Select the
+relay for a tunnel afterwards with `portal expose 3000 --relays <relay-url>`.
 
-```bash
-curl -sSL https://portal.example.com/api/install.sh | bash
+To install both files from a mirror, obtain `install_from_relay.py` from the
+official Portal release or a trusted checkout and choose the release tag mirrored by the
+relay. Run this with Python 3.8 or later (on Windows use `py -3`).
+
+```sh
+python3 install_from_relay.py --version <release-tag> https://relay.example.com
 ```
 
-The installer downloads the `portal` binary and adds it to your `PATH`. It does
-not create a config file.
+The launcher reads the exact tag from the `gosuda/portal-tunnel` GitHub Releases
+API. It checks the filename, byte count and SHA-256 digest of the platform
+installer and the native executable before running either. It passes the verified
+local binary to the installer. A relay serving different bytes, including a
+locally rebuilt binary or a customized script, fails verification.
+
+For a private publisher or a disconnected machine, provision the launcher and
+release metadata through a trusted channel. The release JSON contains
+`tag_name` and an `assets` array with a `name`, byte `size` and
+`sha256:<hex>` `digest` for each file. Use the same option with a relay URL or
+a local directory containing the release assets under their published names.
+
+```sh
+python3 install_from_relay.py --version <release-tag> --metadata /trusted/release.json /media/portal
+```
+
+**Older relays.** To mirror just the binary, get the platform installer directly
+from the trusted publisher's exact tag. For example, on Linux amd64, run the
+publisher's `install.sh` from a private directory with these settings. This
+also works with the original v2.8.0 installer. A binary from a different build
+is rejected.
+
+```sh
+tag=v2.8.0
+release="https://github.com/gosuda/portal-tunnel/releases/download/$tag"
+curl -fsSL "$release/install.sh" -o install.sh &&
+  PORTAL_INSTALL_VERSION="$tag" \
+  BIN_URL="https://relay.example.com/api/install/bin/linux-amd64?version=$tag" \
+  CHECKSUM_URL="$release/portal-linux-amd64.sha256" sh ./install.sh
+```
+
+On Windows amd64 use the publisher's `install.ps1`, set `$env:PORTAL_INSTALL_VERSION`
+to the tag, `$env:BIN_URL` to the relay's `/api/install/bin/windows-amd64?version=<tag>`,
+and `$env:CHECKSUM_URL` to the publisher's tagged `portal-windows-amd64.exe.sha256`.
+
+For current native installers, `PORTAL_RELEASE_BASE_URL` selects an explicitly
+trusted HTTPS publisher with the same `/download/<tag>/<asset>` layout.
+`BASE_URL` and `BIN_URL` select the file source. `CHECKSUM_URL` accepts the
+publisher's tagged sidecar or an independently provisioned local file URL ending
+in `/<tag>/<asset>.sha256`.
 
 ## Command Overview
 

@@ -165,7 +165,7 @@ build-wasm:
 	@CGO_ENABLED=0 GOOS=js GOARCH=wasm go build $(GO_BUILD_FLAGS) -o cmd/relay-server/dist/tunnel/portal-js-wasm.wasm ./cmd/portal-tunnel/wasm
 	@cp "$$(go env GOROOT)/lib/wasm/wasm_exec.js" cmd/relay-server/dist/tunnel/wasm_exec.js
 
-# Build portal-tunnel binaries for installer distribution
+# The release checkout and the Docker build (without .git) must produce identical native assets.
 build-tunnel: build-wasm
 	@echo "[tunnel] building portal-tunnel binaries..."
 	@mkdir -p cmd/relay-server/dist/tunnel
@@ -175,7 +175,7 @@ build-tunnel: build-wasm
 			if [ "$${GOOS}" = "windows" ]; then EXT=".exe"; fi; \
 			OUT="cmd/relay-server/dist/tunnel/portal-$${GOOS}-$${GOARCH}$${EXT}"; \
 			echo " - $${OUT}"; \
-			CGO_ENABLED=0 GOOS=$${GOOS} GOARCH=$${GOARCH} go build $(GO_BUILD_FLAGS) -o "$${OUT}" ./cmd/portal-tunnel; \
+			CGO_ENABLED=0 GOOS=$${GOOS} GOARCH=$${GOARCH} go build -buildvcs=false $(GO_BUILD_FLAGS) -o "$${OUT}" ./cmd/portal-tunnel; \
 		done; \
 	done
 

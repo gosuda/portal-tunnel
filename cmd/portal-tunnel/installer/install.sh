@@ -21,15 +21,41 @@ case "$ARCH" in
     ;;
 esac
 
-BASE_URL="${BASE_URL:-https://github.com/gosuda/portal-tunnel/releases/latest/download}"
-BIN_PATH_PREFIX="${BIN_PATH_PREFIX:-}"
-BIN_SUFFIX="portal-$PORTAL_OS-$PORTAL_ARCH"
-if [ -n "$BIN_PATH_PREFIX" ]; then
-  BIN_URL="${BIN_URL:-$BASE_URL/$BIN_PATH_PREFIX/$PORTAL_OS-$PORTAL_ARCH}"
-else
-  BIN_URL="${BIN_URL:-$BASE_URL/$BIN_SUFFIX}"
+VERSION="${PORTAL_INSTALL_VERSION:-@PORTAL_VERSION@}"
+case "$VERSION" in
+  *[!a-zA-Z0-9.+-]*) valid_tag=false ;;
+  v[0-9]*) valid_tag=true ;;
+  *) valid_tag=false ;;
+esac
+if [ "$valid_tag" != true ]; then
+  echo "Set PORTAL_INSTALL_VERSION to an exact release tag such as v2.8.0." >&2
+  exit 1
 fi
-CHECKSUM_URL="${CHECKSUM_URL:-${BIN_URL}.sha256}"
+PUBLISHER="${PORTAL_RELEASE_BASE_URL:-https://github.com/gosuda/portal-tunnel/releases}"
+case "$PUBLISHER" in
+  https://*) ;;
+  *) echo "PORTAL_RELEASE_BASE_URL must be an HTTPS release publisher." >&2; exit 1 ;;
+esac
+RELEASE_URL="${PUBLISHER%/}/download/$VERSION"
+BASE_URL="${BASE_URL:-$RELEASE_URL}"
+BIN_SUFFIX="portal-$PORTAL_OS-$PORTAL_ARCH"
+if [ -n "${BIN_PATH_PREFIX:-}" ]; then
+  QUERY_VERSION="$(printf '%s' "$VERSION" | sed 's/+/%2B/g')"
+  BIN_URL="${BIN_URL:-${BASE_URL%/}/$BIN_PATH_PREFIX/$PORTAL_OS-$PORTAL_ARCH?version=$QUERY_VERSION}"
+else
+  BIN_URL="${BIN_URL:-${BASE_URL%/}/$BIN_SUFFIX}"
+fi
+PUBLISHED_CHECKSUM="$RELEASE_URL/$BIN_SUFFIX.sha256"
+CHECKSUM_URL="${CHECKSUM_URL:-$PUBLISHED_CHECKSUM}"
+case "$CHECKSUM_URL" in
+  "$PUBLISHED_CHECKSUM") ;;
+  file:///*)
+    case "${CHECKSUM_URL#file://}" in
+      */"$VERSION/$BIN_SUFFIX.sha256") ;;
+      *) echo "Expected a local checksum ending in /$VERSION/$BIN_SUFFIX.sha256." >&2; exit 1 ;;
+    esac ;;
+  *) echo "Use the tagged publisher checksum or a trusted local checksum file." >&2; exit 1 ;;
+esac
 RELAY_URL="${RELAY_URL:-https://your-relay.example.com}"
 
 is_local_https_url() {
@@ -76,18 +102,10 @@ is_local_https_url() {
 
 download_url() {
   if is_local_https_url "$1"; then
-    curl -k -fsSL "$1" -o "$2"
+    curl --proto '=https' --proto-redir '=https' -k -fsSL -o "$2" -- "$1"
     return
   fi
-  curl -fsSL "$1" -o "$2"
-}
-
-fetch_url() {
-  if is_local_https_url "$1"; then
-    curl -k -fsSL "$1"
-    return
-  fi
-  curl -fsSL "$1"
+  curl --proto '=https,http,file' --proto-redir '=https,http' -fsSL -o "$2" -- "$1"
 }
 
 TMPDIR="${TMPDIR:-/tmp}"
@@ -105,17 +123,15 @@ echo "Downloading portal ($PORTAL_OS/$PORTAL_ARCH)..." >&2
 download_url "$BIN_URL" "$BIN_PATH"
 
 echo "Verifying SHA256 checksum..." >&2
-CHECKSUM_PAYLOAD="$(fetch_url "$CHECKSUM_URL")" || {
-  echo "Failed to download checksum from $CHECKSUM_URL. Aborting (fail-closed)." >&2
+curl --proto '=https,file' --proto-redir '=https' -fsSL -o "$WORKDIR/checksum" -- "$CHECKSUM_URL"
+EXPECTED_SHA="$(LC_ALL=C awk -v name="$BIN_SUFFIX" '
+  { sub(/\r$/, "") }
+  NR == 1 && NF == 2 && $2 == name && length($1) == 64 && $1 !~ /[^0-9a-fA-F]/ { hash = tolower($1) }
+  END { if (NR != 1 || hash == "") exit 1; print hash }
+' "$WORKDIR/checksum")" || {
+  echo "Expected a SHA-256 checksum for $BIN_SUFFIX from $CHECKSUM_URL." >&2
   exit 1
 }
-
-EXPECTED_SHA="$(printf '%s\n' "$CHECKSUM_PAYLOAD" | awk '{print $1}' | tr 'A-Z' 'a-z')"
-if ! printf '%s\n' "$EXPECTED_SHA" | grep -Eq '^[0-9a-f]{64}$'; then
-  echo "Invalid checksum payload from $CHECKSUM_URL. Aborting (fail-closed)." >&2
-  echo "Hint: expected SHA256 sidecar format '<sha256>  <filename>'." >&2
-  exit 1
-fi
 
 if command -v sha256sum >/dev/null 2>&1; then
   ACTUAL_SHA="$(sha256sum "$BIN_PATH" | awk '{print $1}')"

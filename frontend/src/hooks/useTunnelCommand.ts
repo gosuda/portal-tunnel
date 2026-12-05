@@ -37,7 +37,6 @@ export function useTunnelCommand(extras: TunnelCommandExtras = {}): { target: st
   const authIssues = useMemo(() => validateTunnelAuth(auth), [auth]);
   const commandOptions = useMemo(
     () => ({
-      currentOrigin,
       target: share.target,
       name: effectiveName,
       relayUrls: extras.relayUrls ?? [currentOrigin],

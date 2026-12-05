@@ -109,21 +109,3 @@ function getRelayOriginHost(origin: string): string {
     return "";
   }
 }
-
-export function isLocalRelayOrigin(origin: string): boolean {
-  try {
-    const parsed = new URL(origin);
-    return isLocalRelayHostname(parsed.hostname.trim().toLowerCase());
-  } catch {
-    return false;
-  }
-}
-
-function isLocalRelayHostname(hostname: string): boolean {
-  return (
-    hostname === "localhost" ||
-    hostname === "127.0.0.1" ||
-    hostname === "::1" ||
-    hostname.endsWith(".localhost")
-  );
-}

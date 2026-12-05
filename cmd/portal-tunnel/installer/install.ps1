@@ -1,5 +1,12 @@
 $ErrorActionPreference = "Stop"
-$BaseUrl = if ($env:BASE_URL) { $env:BASE_URL } else { "https://github.com/gosuda/portal-tunnel/releases/latest/download" }
+$Version = if ($env:PORTAL_INSTALL_VERSION) { $env:PORTAL_INSTALL_VERSION } else { "@PORTAL_VERSION@" }
+if ($Version -cnotmatch '\Av[0-9][a-zA-Z0-9.+-]*\z') {
+    throw "Set PORTAL_INSTALL_VERSION to an exact release tag such as v2.8.0."
+}
+$Publisher = if ($env:PORTAL_RELEASE_BASE_URL) { $env:PORTAL_RELEASE_BASE_URL.TrimEnd('/') } else { "https://github.com/gosuda/portal-tunnel/releases" }
+if (([uri]$Publisher).Scheme -ne 'https') { throw "PORTAL_RELEASE_BASE_URL must be an HTTPS release publisher." }
+$ReleaseUrl = "$Publisher/download/$Version"
+$BaseUrl = if ($env:BASE_URL) { $env:BASE_URL.TrimEnd('/') } else { $ReleaseUrl }
 $RelayUrl = if ($env:RELAY_URL) { $env:RELAY_URL } else { "https://your-relay.example.com" }
 $OriginalSecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol
 [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
@@ -14,34 +21,51 @@ try {
         throw "Unsupported architecture: $Arch"
     }
 
+    $Filename = "portal-windows-$PortalArch.exe"
     $BinPathPrefix = if ($env:BIN_PATH_PREFIX) { $env:BIN_PATH_PREFIX.Trim() } else { "" }
     if ($env:BIN_URL) {
         $BinUrl = $env:BIN_URL
     } elseif ([string]::IsNullOrWhiteSpace($BinPathPrefix)) {
-        $BinUrl = "$BaseUrl/portal-windows-$PortalArch.exe"
+        $BinUrl = "$BaseUrl/$Filename"
     } else {
-        $BinUrl = "$BaseUrl/$BinPathPrefix/windows-$PortalArch"
+        $QueryVersion = [uri]::EscapeDataString($Version)
+        $BinUrl = "$BaseUrl/$BinPathPrefix/windows-${PortalArch}?version=$QueryVersion"
     }
-    $ChecksumUrl = if ($env:CHECKSUM_URL) { $env:CHECKSUM_URL } else { "$BinUrl.sha256" }
+    $PublishedChecksum = "$ReleaseUrl/$Filename.sha256"
+    $ChecksumUrl = if ($env:CHECKSUM_URL) { $env:CHECKSUM_URL } else { $PublishedChecksum }
+    $ChecksumUri = [uri]$ChecksumUrl
+    if ($ChecksumUrl -cne $PublishedChecksum) {
+        $suffix = "/$Version/$Filename.sha256"
+        if (!$ChecksumUrl.StartsWith('file:///') -or $ChecksumUri.IsUnc -or
+            !$ChecksumUri.AbsolutePath.EndsWith($suffix, [StringComparison]::Ordinal)) {
+            throw "Use the tagged publisher checksum or a trusted local checksum ending in $suffix."
+        }
+    }
     $WorkDir = Join-Path $env:TEMP ("portal-install-" + [Guid]::NewGuid().ToString())
     New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
     $BinPath = Join-Path $WorkDir "portal.exe"
 
     Write-Host "Downloading portal (windows/$PortalArch)..."
-    Invoke-WebRequest -UseBasicParsing -Uri $BinUrl -OutFile $BinPath
+    $BinaryUri = [uri]$BinUrl
+    if ($BinaryUri.IsFile) {
+        Copy-Item -LiteralPath $BinaryUri.LocalPath -Destination $BinPath
+    } else {
+        Invoke-WebRequest -UseBasicParsing -Uri $BinaryUri -OutFile $BinPath
+    }
 
     Write-Host "Verifying SHA256 checksum..."
-    $ChecksumResponse = Invoke-WebRequest -UseBasicParsing -Uri $ChecksumUrl
-    if ($ChecksumResponse.Content -is [byte[]]) {
-        $ChecksumPayload = [System.Text.Encoding]::UTF8.GetString($ChecksumResponse.Content)
+    if ($ChecksumUri.IsFile) {
+        $ChecksumPayload = [IO.File]::ReadAllText($ChecksumUri.LocalPath)
     } else {
-        $ChecksumPayload = [string]$ChecksumResponse.Content
+        $ChecksumPath = Join-Path $WorkDir "checksum"
+        Invoke-WebRequest -UseBasicParsing -Uri $ChecksumUri -OutFile $ChecksumPath
+        $ChecksumPayload = [IO.File]::ReadAllText($ChecksumPath)
     }
-    $ChecksumMatch = [regex]::Match($ChecksumPayload, '([A-Fa-f0-9]{64})')
+    $ChecksumPattern = '\A([a-fA-F0-9]{64})[ \t]+' + [regex]::Escape($Filename) + '(?:\r?\n)?\z'
+    $ChecksumMatch = [regex]::Match($ChecksumPayload, $ChecksumPattern)
     if (-not $ChecksumMatch.Success) {
-        throw "Invalid checksum payload from $ChecksumUrl. Expected '<sha256>  <filename>'."
+        throw "Expected a SHA-256 checksum for $Filename from $ChecksumUrl."
     }
-
     $ExpectedHash = $ChecksumMatch.Groups[1].Value.ToLowerInvariant()
     $ActualHash = (Get-FileHash -Algorithm SHA256 -Path $BinPath).Hash.ToLowerInvariant()
     if ($ActualHash -ne $ExpectedHash) {

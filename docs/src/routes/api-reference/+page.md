@@ -82,6 +82,11 @@ configured admin token.
 | `GET`/`HEAD` | `/api/install.sh`, `/api/install.ps1` | None | install script |
 | `GET`/`HEAD` | `/api/install/bin/{slug}` | None | install binary or redirect |
 
+The installer and binary endpoints accept `?version=<release-tag>` and return
+HTTP 409 if the relay has a different version. The scripts contain the same
+bytes as the build's release installers. Native clients can authenticate both
+downloads using the [verified mirror procedure](/cli-reference#verified-relay-mirrors).
+
 The reputation vote body is `{ "hostname": "...", "vote": "up" | "down" | "clear" }`.
 `clear` removes the caller's vote; repeating the same action is idempotent.
 The response includes vote counts and the caller's `viewer_vote`.
