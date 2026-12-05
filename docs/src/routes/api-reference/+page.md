@@ -267,6 +267,7 @@ Timestamps are JSON-encoded Go `time.Time` values.
 | `thumbnail` | `string` | optional URL or data value |
 | `tags` | `string[]` | optional |
 | `hide` | `boolean` | hidden leases are omitted from the public state |
+| `direct_statement` | `string` | optional secp256k1-signed Direct Connect token binding this lease identity to an IVNP `.b32.i2p` destination |
 
 `Lease`:
 

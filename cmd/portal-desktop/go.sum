@@ -1,3 +1,5 @@
+filippo.io/bigmod v0.1.1-0.20260103110540-f8a47775ebe5 h1:JA0fFr+kxpqTdxR9LOBiTWpGNchqmkcsgmdeJZRclZ0=
+filippo.io/bigmod v0.1.1-0.20260103110540-f8a47775ebe5/go.mod h1:OjOXDNlClLblvXdwgFFOQFJEocLhhtai8vGLy0JCZlI=
 filippo.io/edwards25519 v1.2.0 h1:crnVqOiS4jqYleHd9vaKZ+HKtHfllngJIiOpNpoJsjo=
 filippo.io/edwards25519 v1.2.0/go.mod h1:xzAOLCNug/yB62zG1bQ8uziwrIqIuxhctzJT18Q77mc=
 github.com/aead/siphash v1.0.1/go.mod h1:Nywa3cDsYNNK3gaciGTWPwHt0wlpNV15vwmswBAUSII=
@@ -35,8 +37,8 @@ github.com/golang/protobuf v1.5.4 h1:i7eJL8qZTpSEXOPTxNKhASYpMn+8e5Q6AdndVa1dWek
 github.com/golang/protobuf v1.5.4/go.mod h1:lnTiLA8Wa4RWRcIUkrtSVa5nRhsEGBg48fD6rSs7xps=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
 github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
-github.com/gosuda/keyless_tls v0.0.6 h1:niPt5ddl2vkgKG9brKY27JdqVrWz5D+JbBVzNdh6PAA=
-github.com/gosuda/keyless_tls v0.0.6/go.mod h1:KPiEp3LW8odCdj+0Bq0waS56ch5+wegCSwaRwFk1wJs=
+github.com/gosuda/keyless_tls v0.0.7 h1:79y1XHYKLrRiGwu+Cntuio7IIdj47Q+bgJN43X05eHQ=
+github.com/gosuda/keyless_tls v0.0.7/go.mod h1:KPiEp3LW8odCdj+0Bq0waS56ch5+wegCSwaRwFk1wJs=
 github.com/gosuda/x402-facilitator v0.0.6-0.20261114131219-7c523e6478da h1:kqV9soHH3YxpnZEWJLW6dQIdZVZGJuVpGNsguuVlng0=
 github.com/gosuda/x402-facilitator v0.0.6-0.20261114131219-7c523e6478da/go.mod h1:UBs1GIj/Jx1o0GKx9EWSJzo3Yxi2AKA7B5X6e/GEQzE=
 github.com/hashicorp/yamux v0.1.2 h1:XtB8kyFOyHXYVFnwT5C3+Bdo8gArse7j2AQ0DA0Uey8=
@@ -137,3 +139,5 @@ gopkg.in/fsnotify.v1 v1.4.7/go.mod h1:Tz8NjZHkW78fSQdbUxIjBTcgA1z1m8ZHf0WmKUhAMy
 gopkg.in/tomb.v1 v1.0.0-20141024135613-dd632973f1e7/go.mod h1:dt/ZhP58zS4L8KSrWDmTeBkI65Dw0HsyUHuEVlX15mw=
 gopkg.in/yaml.v2 v2.2.1/go.mod h1:hI93XBmqTisBFMUTm0b8Fm+jr3Dg1NNxqwp+5A1VGuI=
 gopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
+gosuda.org/ivnp v0.14.0 h1:/DOXQIiDB7rdo+HWuYQQYmZo0ARexIhJiBDYzOhICAE=
+gosuda.org/ivnp v0.14.0/go.mod h1:GOmLmnbId++bBZYZ2hZPZZHqN42YPj6JidEup9kH6UA=

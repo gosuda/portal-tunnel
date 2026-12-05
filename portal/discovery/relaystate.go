@@ -2,6 +2,7 @@ package discovery
 
 import (
 	"slices"
+	"strings"
 	"time"
 
 	"github.com/gosuda/portal-tunnel/v2/types"
@@ -147,6 +148,7 @@ type routeState struct {
 	MaxActiveRelays   int
 	RequireUDP        bool
 	RequireTCP        bool
+	RequireOverlay    bool
 	LocalAddress      string
 	SelectionKey      []byte
 }
@@ -156,5 +158,6 @@ func (state relayState) supportsRequiredTransports(routeState routeState, now ti
 		return true
 	}
 	return (!routeState.RequireUDP || state.Descriptor.SupportsUDP) &&
-		(!routeState.RequireTCP || state.Descriptor.SupportsTCP)
+		(!routeState.RequireTCP || state.Descriptor.SupportsTCP) &&
+		(!routeState.RequireOverlay || strings.TrimSpace(state.Descriptor.IVNPDestination) != "")
 }

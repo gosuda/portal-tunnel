@@ -1,6 +1,6 @@
 module github.com/gosuda/portal-tunnel/v2/cmd/portal-desktop
 
-go 1.27.3
+go 1.27.4
 
 // The desktop client builds against the Agent of the same checkout, and its
 // GUI dependencies stay out of the module the CLI, SDK and relay build from.
@@ -13,6 +13,7 @@ require (
 )
 
 require (
+	filippo.io/bigmod v0.1.1-0.20260103110540-f8a47775ebe5 // indirect
 	filippo.io/edwards25519 v1.2.0 // indirect
 	github.com/beevik/etree v1.8.1 // indirect
 	github.com/btcsuite/btcutil v1.0.2 // indirect
@@ -23,7 +24,7 @@ require (
 	github.com/go-jose/go-jose/v4 v4.1.9 // indirect
 	github.com/gogpu/naga v0.21.10 // indirect
 	github.com/golang/protobuf v1.5.4 // indirect
-	github.com/gosuda/keyless_tls v0.0.6 // indirect
+	github.com/gosuda/keyless_tls v0.0.7 // indirect
 	github.com/gosuda/x402-facilitator v0.0.6-0.20261114131219-7c523e6478da // indirect
 	github.com/hashicorp/yamux v0.1.2 // indirect
 	github.com/iotaledger/bcs-go v0.0.0-20250716100925-71f848cac593 // indirect
@@ -55,4 +56,5 @@ require (
 	google.golang.org/genproto/googleapis/rpc v0.0.0-20261104224025-d1e00e9f33ab // indirect
 	google.golang.org/grpc v1.85.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
+	gosuda.org/ivnp v0.14.0 // indirect
 )

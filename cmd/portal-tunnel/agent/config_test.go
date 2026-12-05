@@ -55,6 +55,14 @@ strip_request_headers = ["X-Strip"]
 relays = ["https://relay.example.com"]
 discovery = false
 overlay = true
+overlay_require = true
+direct = true
+direct_relayed_only = true
+direct_lan = false
+direct_listen = "127.0.0.1:4244"
+direct_state_dir = "direct-state"
+direct_participation = "light"
+direct_mesh_config = "mesh.json"
 identity_path = "/absolute/identity.json"
 tls_cert = "cert.pem"
 tls_key = "key.pem"
@@ -250,7 +258,7 @@ func TestExistingConfigKeysFillComponents(t *testing.T) {
 	if got := specs["paid"].X402Config; !reflect.DeepEqual(got, payment) {
 		t.Errorf("paid payment = %+v, want %+v", got, payment)
 	}
-	if got := specs["web"]; *got.Discovery || !*got.BanMITM || got.MaxActiveRelays != 5 || !got.Overlay {
+	if got := specs["web"]; *got.Discovery || !*got.BanMITM || got.MaxActiveRelays != 5 || !got.Overlay || !got.OverlayRequire || !got.Direct || !got.DirectRelayedOnly || got.DirectLANEnabled() || got.DirectListen != "127.0.0.1:4244" || got.DirectParticipation != "light" {
 		t.Errorf("web relays = %+v", got)
 	}
 }
