@@ -1,4 +1,3 @@
-import { RELAY_API_PATHS } from "@/lib/apiPaths";
 import { normalizeExposeName } from "@/lib/exposeName";
 import type { ShareKind } from "@/lib/shareLink";
 import {
@@ -7,12 +6,11 @@ import {
   DEFAULT_TUNNEL_AUTH,
   type TunnelAuthOptions,
 } from "./tunnelAuth";
-import { isLocalRelayOrigin, normalizeAbsoluteHTTPURL } from "./tunnelUrls";
+import { normalizeAbsoluteHTTPURL } from "./tunnelUrls";
 import type { TunnelCommandOS } from "./tunnelShell";
 import { formatToken } from "./tunnelShell";
 
 export interface TunnelCommandOptions {
-  currentOrigin: string;
   target: string;
   name: string;
   relayUrls: string[];
@@ -51,7 +49,6 @@ function udpExposeArgs(
 }
 
 function buildTunnelCommandParts({
-  currentOrigin,
   discovery,
   enableUDP = false,
   name,
@@ -71,19 +68,10 @@ function buildTunnelCommandParts({
   const isFile = shareKind === "file";
   const targetValue = target.trim() === "" ? "3000" : target.trim();
   const normalizedName = normalizeExposeName(name);
-  const relayURLValue =
-    relayUrls.length > 0 ? relayUrls.join(",") : currentOrigin;
   const leadingArgs = isFile
     ? ["--serve", formatToken(servePath, os)]
     : [formatToken(targetValue, os)];
-  const installScriptURL = new URL(
-    RELAY_API_PATHS.install.shell,
-    currentOrigin
-  ).toString();
-  const installPowerShellURL = new URL(
-    RELAY_API_PATHS.install.powershell,
-    currentOrigin
-  ).toString();
+  const release = "https://github.com/gosuda/portal-tunnel/releases/latest/download";
 
   const exposeArgs: string[] = [];
 
@@ -91,7 +79,7 @@ function buildTunnelCommandParts({
     exposeArgs.push(`--name ${formatToken(normalizedName, os)}`);
   }
   if (relayUrls.length > 0) {
-    exposeArgs.push(`--relays ${formatToken(relayURLValue, os)}`);
+    exposeArgs.push(`--relays ${formatToken(relayUrls.join(","), os)}`);
   }
   if (!discovery) {
     exposeArgs.push("--discovery=false");
@@ -112,16 +100,15 @@ function buildTunnelCommandParts({
     return {
       installLine: [
         `$ProgressPreference = 'SilentlyContinue';`,
-        `irm ${formatToken(installPowerShellURL, os)} | iex;`,
+        `irm ${release}/install.ps1 -ErrorAction Stop | iex -ErrorAction Stop;`,
       ].join("\n"),
       exposeHead: "portal expose",
       exposeOptions,
     };
   }
 
-  const curlFlags = isLocalRelayOrigin(currentOrigin) ? "-ksSL" : "-sSL";
   return {
-    installLine: `curl ${curlFlags} ${formatToken(installScriptURL, os)} | bash && export PATH="$HOME/.local/bin:$HOME/bin:$PATH"`,
+    installLine: `bash -o pipefail -c 'curl -fsSL ${release}/install.sh | bash' && export PATH="$HOME/.local/bin:$HOME/bin:$PATH" &&`,
     exposeHead: "portal expose",
     exposeOptions,
   };

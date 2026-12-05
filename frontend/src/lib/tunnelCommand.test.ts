@@ -8,7 +8,6 @@ import {
 describe("tunnelCommand", () => {
   it("keeps copied unix commands flat and directly pasteable", () => {
     const options = {
-      currentOrigin: "https://localhost",
       target: "3000",
       name: "My App",
       relayUrls: ["https://localhost"],
@@ -21,7 +20,7 @@ describe("tunnelCommand", () => {
 
     expect(command).toBe(
       [
-        `curl -ksSL https://localhost/api/install.sh | bash && export PATH="$HOME/.local/bin:$HOME/bin:$PATH"`,
+        `bash -o pipefail -c 'curl -fsSL https://github.com/gosuda/portal-tunnel/releases/latest/download/install.sh | bash' && export PATH="$HOME/.local/bin:$HOME/bin:$PATH" &&`,
         "portal expose 3000 --name my-app --relays https://localhost",
       ].join("\n")
     );
@@ -31,7 +30,6 @@ describe("tunnelCommand", () => {
 
   it("keeps Windows commands flat with their install prelude", () => {
     const options = {
-      currentOrigin: "https://relay.example.com",
       target: "localhost:3000",
       name: "my-app",
       relayUrls: ["https://relay.example.com"],
@@ -43,7 +41,7 @@ describe("tunnelCommand", () => {
     expect(buildTunnelCommand(options)).toBe(
       [
         `$ProgressPreference = 'SilentlyContinue';`,
-        `irm https://relay.example.com/api/install.ps1 | iex;`,
+        `irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 -ErrorAction Stop | iex -ErrorAction Stop;`,
         `portal expose localhost:3000 --name my-app --relays https://relay.example.com --discovery=false --thumbnail https://example.com/thumb.png`,
       ].join("\n")
     );
@@ -51,7 +49,6 @@ describe("tunnelCommand", () => {
 
   it("serves a static path with --serve for file share links", () => {
     const options = {
-      currentOrigin: "https://localhost",
       target: "",
       name: "my-app",
       relayUrls: ["https://localhost"],
@@ -64,7 +61,7 @@ describe("tunnelCommand", () => {
 
     expect(buildTunnelCommand(options)).toBe(
       [
-        `curl -ksSL https://localhost/api/install.sh | bash && export PATH="$HOME/.local/bin:$HOME/bin:$PATH"`,
+        `bash -o pipefail -c 'curl -fsSL https://github.com/gosuda/portal-tunnel/releases/latest/download/install.sh | bash' && export PATH="$HOME/.local/bin:$HOME/bin:$PATH" &&`,
         "portal expose --serve /Users/me/site/main.html --name my-app --relays https://localhost",
       ].join("\n")
     );
@@ -72,7 +69,6 @@ describe("tunnelCommand", () => {
 
   it("quotes serve paths that contain spaces per OS", () => {
     const base = {
-      currentOrigin: "https://relay.example.com",
       target: "",
       name: "my-app",
       relayUrls: ["https://relay.example.com"],
@@ -100,7 +96,6 @@ describe("tunnelCommand", () => {
 
   it("omits --name and returns empty preview URL when name is blank", () => {
     const options = {
-      currentOrigin: "https://localhost",
       target: "3000",
       name: "",
       relayUrls: ["https://localhost"],
@@ -112,7 +107,7 @@ describe("tunnelCommand", () => {
     const command = buildTunnelCommand(options);
     expect(command).toBe(
       [
-        `curl -ksSL https://localhost/api/install.sh | bash && export PATH="$HOME/.local/bin:$HOME/bin:$PATH"`,
+        `bash -o pipefail -c 'curl -fsSL https://github.com/gosuda/portal-tunnel/releases/latest/download/install.sh | bash' && export PATH="$HOME/.local/bin:$HOME/bin:$PATH" &&`,
         "portal expose 3000 --relays https://localhost",
       ].join("\n")
     );

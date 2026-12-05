@@ -158,10 +158,10 @@ func (api *RelayAPI) Handler() *http.ServeMux {
 	mux := http.NewServeMux()
 	registerRelayHandlerPolicyRoutes(mux, api)
 	mux.HandleFunc(types.PathInstallShell, func(w http.ResponseWriter, r *http.Request) {
-		serveInstallScript(w, r, api.server.PortalURL(), false)
+		serveInstallScript(w, r, false)
 	})
 	mux.HandleFunc(types.PathInstallPowerShell, func(w http.ResponseWriter, r *http.Request) {
-		serveInstallScript(w, r, api.server.PortalURL(), true)
+		serveInstallScript(w, r, true)
 	})
 	mux.HandleFunc(types.PathInstallBinPrefix, serveInstallBinary)
 	mux.HandleFunc("/", api.serveFrontend)
@@ -1007,19 +1007,19 @@ func serveInstallBinary(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func serveInstallScript(w http.ResponseWriter, r *http.Request, portalURL string, isWindows bool) {
+func serveInstallScript(w http.ResponseWriter, r *http.Request, isWindows bool) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", http.MethodGet+", "+http.MethodHead)
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 
-	script, filename, contentType, err := installer.RelayScript(portalURL, isWindows)
-	if err != nil {
-		http.Error(w, "failed to render install script", http.StatusInternalServerError)
+	if version := r.URL.Query().Get("version"); version != "" && version != types.ReleaseVersion {
+		http.Error(w, "artifact version does not match this relay", http.StatusConflict)
 		return
 	}
 
+	script, filename, contentType := installer.Script(isWindows)
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Disposition", fmt.Sprintf("inline; filename=%q", filename))
 	if r.Method == http.MethodGet {
