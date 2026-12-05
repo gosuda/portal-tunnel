@@ -91,8 +91,8 @@ export function buildCommand(
   if (target === "windows") {
     return [
       `$ProgressPreference = 'SilentlyContinue'`,
-      `irm ${formatToken(tunnelInstallerURL, target)} | iex`,
-      `$PortalBin = Join-Path $env:LOCALAPPDATA 'portal\\bin\\portal.exe'`,
+      `$PortalBin = Join-Path $env:ProgramFiles 'Portal\\bin\\portal.exe'`,
+      `if (-not (Test-Path $PortalBin)) { irm ${formatToken(tunnelInstallerURL, target)} | iex }`,
       `if (-not (Test-Path $PortalBin)) { throw 'Portal install failed: portal.exe not found.' }`,
       `& $PortalBin ${exposeCommand}`,
     ].join(";\n");

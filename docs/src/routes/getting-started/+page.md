@@ -29,6 +29,10 @@ $ProgressPreference = 'SilentlyContinue';
 irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 | iex;
 ```
 
+On Windows, run the command in PowerShell run as administrator. The installer
+puts `portal.exe` in `%ProgramFiles%\Portal\bin`, where only administrators can
+change it. See [Windows install](/cli-reference#windows-powershell).
+
 The installer downloads the `portal` binary and adds it to your `PATH`. It does
 not create a config file. Portal works out of the box because relay discovery is
 enabled by default.

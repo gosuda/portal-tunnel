@@ -26,7 +26,7 @@ On macOS and Linux:
 curl -fsSL https://github.com/gosuda/portal-tunnel/releases/latest/download/install.sh | sh -s -- --with-gui
 ```
 
-On Windows, in PowerShell:
+On Windows, in PowerShell run as administrator:
 
 ```powershell
 $env:PORTAL_WITH_GUI = '1'; irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 | iex
@@ -46,7 +46,16 @@ Portal Desktop back.
 |----|---------------------------|
 | macOS | `~/Applications/Portal Desktop.app` |
 | Linux | `portal-desktop` in the directory of `portal`, a menu entry in `~/.local/share/applications`, and icons in `~/.local/share/icons` |
-| Windows | `portal-desktop.exe` in `%LOCALAPPDATA%\portal\bin`, and a Start menu shortcut |
+| Windows | `portal-desktop.exe` beside `portal.exe` in `%ProgramFiles%\Portal\bin`, and a Start menu shortcut for all users |
+
+On Windows, only administrators can change the files in
+`%ProgramFiles%\Portal\bin`, so the installer needs administrator rights. See
+[Windows install](/cli-reference#windows-powershell). If an older installer put
+Portal Desktop in `%LOCALAPPDATA%\portal\bin`, the official installer installs
+Portal Desktop in `%ProgramFiles%\Portal\bin`, also when `PORTAL_WITH_GUI` is
+not set. Then it removes the old Portal Desktop and the Start menu shortcut of
+the user for it. The install script of a relay removes them too and shows the
+official command.
 
 If the release does not have Portal Desktop yet, the installer stops and
 changes nothing. A release publishes Portal Desktop shortly after the CLI.
@@ -116,9 +125,13 @@ The service runs the agent, not Portal Desktop. The agent and its tunnels keep
 running after you quit Portal Desktop. To stop the agent and keep it from
 starting again, run `portal agent stop`.
 
-Portal Desktop looks for the `portal` CLI in its own directory, on `PATH`, and
-in `~/.local/bin` and `~/bin`. If it does not find the CLI, it shows the command
-to run in a terminal.
+On macOS and Linux, Portal Desktop looks for the `portal` CLI in its own
+directory, on `PATH`, and in `~/.local/bin` and `~/bin`. On Windows, Portal
+Desktop runs the CLI with administrator rights, so it uses only
+`%ProgramFiles%\Portal\bin\portal.exe`. It does not use a CLI in another
+directory, because another program of the user could replace that file. If
+Portal Desktop does not find the CLI, it shows the command to run in a
+terminal.
 
 Portal Desktop sets up only the agent of its config. If `--state-dir` names a
 state directory that the config does not name, Portal Desktop does not offer
@@ -186,6 +199,10 @@ replaces Portal Desktop first, and it puts the old Portal Desktop back if it
 cannot replace the CLI. An installation without Portal Desktop stays CLI-only.
 A Portal Desktop that is open keeps the old version until you open it again.
 The agent and its tunnels keep running.
+
+On Windows, run `portal update` in a terminal that runs as administrator. It
+updates only the CLI in `%ProgramFiles%\Portal\bin`, and Portal Desktop beside
+it.
 
 If `portal update` cannot update Portal Desktop, it changes nothing and says
 why. For example, a new release publishes Portal Desktop shortly after the CLI,

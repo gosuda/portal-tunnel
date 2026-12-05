@@ -119,7 +119,7 @@ describe("Portal commands", () => {
     assert.match(command, /"\$PORTAL_BIN" expose -- localhost:3000/);
   });
 
-  it("buildCommand runs the PowerShell release installer on windows", () => {
+  it("buildCommand runs the PowerShell release installer on windows when portal is not in Program Files", () => {
     const command = buildCommand({
       host: "localhost:3000",
       name: "my-app",
@@ -130,8 +130,8 @@ describe("Portal commands", () => {
       arch: "x64",
     });
 
-    assert.match(command, /irm https:\/\/github\.com\/gosuda\/portal-tunnel\/releases\/latest\/download\/install\.ps1 \| iex/);
-    assert.match(command, /\$PortalBin = Join-Path \$env:LOCALAPPDATA 'portal\\bin\\portal\.exe'/);
+    assert.match(command, /\$PortalBin = Join-Path \$env:ProgramFiles 'Portal\\bin\\portal\.exe'/);
+    assert.match(command, /if \(-not \(Test-Path \$PortalBin\)\) \{ irm https:\/\/github\.com\/gosuda\/portal-tunnel\/releases\/latest\/download\/install\.ps1 \| iex \}/);
     assert.match(command, /& \$PortalBin expose --name my-app --relays https:\/\/relay\.example\.com --thumbnail https:\/\/example\.com\/thumb\.png -- localhost:3000/);
   });
 });
