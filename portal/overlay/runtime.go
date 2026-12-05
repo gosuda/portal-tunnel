@@ -113,20 +113,24 @@ func (r *Runtime) exchangeHandleConnectUpstream(w http.ResponseWriter, request *
 	)
 	for attempt := range 2 {
 		ctx, cancel := context.WithTimeout(request.Context(), 10*time.Second)
-		conn, muxSession, err := r.dialUpstream(ctx, destination)
+		session, err := r.getOrDialMuxSession(ctx, destination)
 		cancel()
 		if err != nil {
 			utils.WriteAPIError(w, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay route is unavailable")
 			return nil, false
 		}
-		resp, hsErr := transactHandleConnectHandshake(conn, capability)
-		if hsErr != nil {
-			closeNow(conn)
-			if muxSession != nil {
-				r.dropMuxSession(destination, muxSession)
-				if attempt == 0 && request.Context().Err() == nil {
-					continue
-				}
+		conn, err := session.OpenStream()
+		var resp [1]byte
+		if err == nil {
+			resp, err = transactHandleConnectHandshake(conn, capability)
+		}
+		if err != nil {
+			if conn != nil {
+				closeNow(conn)
+			}
+			r.dropMuxSession(destination, session)
+			if attempt == 0 && request.Context().Err() == nil {
+				continue
 			}
 			utils.WriteAPIError(w, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay route is unavailable")
 			return nil, false
@@ -486,9 +490,8 @@ func (r *Runtime) Start(ctx context.Context) error {
 	return nil
 }
 
-// Run waits for overlay convergence, exposes both raw (4017) and multiplexed
-// (4018) reverse stream listeners, and serves inbound reverse offers until ctx
-// or Close stops it. Canceling ctx stops the inbound listeners without closing
+// Run waits for overlay convergence and serves multiplexed reverse streams
+// until ctx or Close stops it. Canceling ctx stops the listener without closing
 // the underlying carrier so callers can Drain transit tunnels before Close.
 func (r *Runtime) Run(ctx context.Context) error {
 	if r == nil {
@@ -513,15 +516,6 @@ func (r *Runtime) Run(ctx context.Context) error {
 		}
 		return err
 	}
-	rawListener, err := carrier.ListenStream(loopCtx, types.OverlayStreamPort)
-	if err != nil {
-		if r.stoppedBy(loopCtx, err) {
-			return nil
-		}
-		return err
-	}
-	defer func() { _ = rawListener.Close() }()
-
 	muxListener, err := carrier.ListenStream(loopCtx, types.OverlayMuxPort)
 	if err != nil {
 		if r.stoppedBy(loopCtx, err) {
@@ -531,12 +525,11 @@ func (r *Runtime) Run(ctx context.Context) error {
 	}
 	defer func() { _ = muxListener.Close() }()
 
-	stopListeners := context.AfterFunc(loopCtx, func() {
+	stopListener := context.AfterFunc(loopCtx, func() {
 		r.ready.Store(false)
-		_ = rawListener.Close()
 		_ = muxListener.Close()
 	})
-	defer stopListeners()
+	defer stopListener()
 
 	if !r.publishReady(loopCtx) {
 		return nil
@@ -548,18 +541,7 @@ func (r *Runtime) Run(ctx context.Context) error {
 		Str("participation", string(r.config.IVNP.Participation)).
 		Msg("relay overlay ready")
 
-	errCh := make(chan error, 2)
-	go func() { errCh <- r.serveRunInbound(loopCtx, rawListener, false) }()
-	go func() { errCh <- r.serveRunInbound(loopCtx, muxListener, true) }()
-
-	firstErr := <-errCh
-	_ = rawListener.Close()
-	_ = muxListener.Close()
-	secondErr := <-errCh
-	if firstErr != nil {
-		return firstErr
-	}
-	return secondErr
+	return r.serveRunInbound(loopCtx, muxListener)
 }
 
 func (r *Runtime) stoppedBy(loopCtx context.Context, err error) bool {
@@ -579,7 +561,7 @@ func (r *Runtime) publishReady(loopCtx context.Context) bool {
 	return true
 }
 
-func (r *Runtime) serveRunInbound(loopCtx context.Context, listener net.Listener, multiplexed bool) error {
+func (r *Runtime) serveRunInbound(loopCtx context.Context, listener net.Listener) error {
 	for {
 		conn, err := listener.Accept()
 		if r.stoppedBy(loopCtx, err) || errors.Is(err, net.ErrClosed) {
@@ -593,18 +575,14 @@ func (r *Runtime) serveRunInbound(loopCtx context.Context, listener net.Listener
 			closeNow(conn)
 			continue
 		}
-		if multiplexed {
-			if !r.acquireInboundMuxSlot(peer) {
-				closeNow(conn)
-				continue
-			}
-			go func(c net.Conn, p string) {
-				defer r.releaseInboundMuxSlot(p)
-				r.serveInboundMuxSession(c, p)
-			}(conn, peer)
+		if !r.acquireInboundMuxSlot(peer) {
+			closeNow(conn)
 			continue
 		}
-		r.dispatchInboundStream(conn, peer, nil)
+		go func() {
+			defer r.releaseInboundMuxSlot(peer)
+			r.serveInboundMuxSession(conn, peer)
+		}()
 	}
 }
 
@@ -736,21 +714,15 @@ func (r *Runtime) acceptReverse(conn net.Conn, peer string, onAuth func(valid bo
 	}()
 	raw, ok := acceptReverseRead(conn)
 	if !ok {
-		if onAuth != nil {
-			onAuth(false)
-		}
+		onAuth(false)
 		return
 	}
 	claims, ok := r.acceptReverseVerify(conn, peer, raw)
 	if !ok {
-		if onAuth != nil {
-			onAuth(false)
-		}
+		onAuth(false)
 		return
 	}
-	if onAuth != nil {
-		onAuth(true)
-	}
+	onAuth(true)
 	select {
 	case r.offers <- ReverseOffer{ServiceIdentity: claims.LeaseIdentity.ServiceKey(), LeaseID: claims.LeaseID, conn: conn}:
 		handoff = true
@@ -782,33 +754,6 @@ func (r *Runtime) acceptReverseVerify(conn net.Conn, peer string, raw []byte) (c
 		return capabilityClaims{}, false
 	}
 	return claims, true
-}
-
-func (r *Runtime) dialUpstream(ctx context.Context, destination string) (net.Conn, *yamux.Session, error) {
-	destination, err := normalizeIVNPDestination(destination)
-	if err != nil {
-		return nil, nil, err
-	}
-	if !r.disableMux {
-		if stream, session, ok := r.openMuxStream(ctx, destination); ok {
-			return stream, session, nil
-		}
-	}
-	conn, err := r.dial(ctx, destination)
-	return conn, nil, err
-}
-
-func (r *Runtime) openMuxStream(ctx context.Context, destination string) (net.Conn, *yamux.Session, bool) {
-	session, err := r.getOrDialMuxSession(ctx, destination)
-	if err != nil {
-		return nil, nil, false
-	}
-	stream, err := session.OpenStream()
-	if err != nil {
-		r.dropMuxSession(destination, session)
-		return nil, nil, false
-	}
-	return stream, session, true
 }
 
 func (r *Runtime) getOrDialMuxSession(ctx context.Context, destination string) (*yamux.Session, error) {
@@ -954,27 +899,6 @@ func (r *Runtime) closeAllMuxSessions() {
 	}
 }
 
-func (r *Runtime) dial(ctx context.Context, destination string) (net.Conn, error) {
-	carrier := r.activeCarrier()
-	if carrier == nil {
-		return nil, errOverlayEndpointIsUnavailable
-	}
-	destination, err := normalizeIVNPDestination(destination)
-	if err != nil {
-		return nil, err
-	}
-	conn, err := carrier.DialStream(ctx, destination, types.OverlayStreamPort)
-	if err != nil {
-		return nil, err
-	}
-	peer, err := peerDestination(conn)
-	if err != nil || peer != destination {
-		closeNow(conn)
-		return nil, errOverlayPeerDoesNotMatchDestination
-	}
-	return conn, nil
-}
-
 func (r *Runtime) activeCarrier() Carrier {
 	r.lifecycleMu.Lock()
 	carrier := r.carrier
@@ -1075,7 +999,6 @@ type Runtime struct {
 	assignments  map[string]string
 	failures     map[string]map[string]time.Time
 
-	disableMux  bool
 	muxMu       sync.Mutex
 	muxClosed   bool
 	muxSessions map[string]*yamux.Session

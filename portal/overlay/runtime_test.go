@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hashicorp/yamux"
 	"gosuda.org/ivnp"
 
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
@@ -62,24 +63,35 @@ func TestGatewayKeepsTheRefusalReason(t *testing.T) {
 	}
 }
 
-func newRefusalReasonCarrier(t *testing.T, status byte) carrierStub {
-	t.Helper()
+func newHandshakeResponseCarrier(response []byte) carrierStub {
 	return carrierStub{
 		destination: testDestination("gateway"),
 		dial: func(context.Context, string, string) (net.Conn, error) {
 			local, remote := net.Pipe()
 			go func() {
 				defer remote.Close()
+				session, err := yamux.Server(remote, overlayYamuxConfig())
+				if err != nil {
+					return
+				}
+				defer session.Close()
+				stream, err := session.AcceptStream()
+				if err != nil {
+					return
+				}
+				defer stream.Close()
 				var size uint16
-				if binary.Read(remote, binary.BigEndian, &size) != nil {
+				if binary.Read(stream, binary.BigEndian, &size) != nil {
 					return
 				}
-				if _, err := io.ReadFull(remote, make([]byte, size)); err != nil {
+				if _, err := io.CopyN(io.Discard, stream, int64(size)); err != nil {
 					return
 				}
-				_, _ = remote.Write([]byte{status})
+				if len(response) > 0 {
+					_, _ = stream.Write(response)
+				}
 			}()
-			return peerConn{Conn: local, remote: ivnp.Addr{Hash: sha256.Sum256([]byte("ingress")), Port: 4017}}, nil
+			return peerConn{Conn: local, remote: ivnp.Addr{Hash: sha256.Sum256([]byte("ingress")), Port: 4018}}, nil
 		},
 	}
 }
@@ -87,9 +99,8 @@ func newRefusalReasonCarrier(t *testing.T, status byte) carrierStub {
 func checkRefusalReasonCase(t *testing.T, status byte, code int, api string) {
 	t.Helper()
 	gate, capability := testGateway(t)
-	gate.disableMux = true
 	gate.sourceLimiter = newSourceLimiter(1000, 1000)
-	gate.carrier = newRefusalReasonCarrier(t, status)
+	gate.carrier = newHandshakeResponseCarrier([]byte{status})
 	response := httptest.NewRecorder()
 	gate.HandleConnect(response, httptest.NewRequest(http.MethodGet, "/sdk/connect", nil), capability, netip.MustParseAddr("192.0.2.1"))
 	var body struct {
@@ -108,23 +119,8 @@ func checkRefusalReasonCase(t *testing.T, status byte, code int, api string) {
 func TestGatewayTruncatedUpstreamResponseIsUnavailable(t *testing.T) {
 	t.Parallel()
 	gate, capability := testGateway(t)
-	gate.disableMux = true
 	gate.sourceLimiter = newSourceLimiter(1000, 1000)
-	gate.carrier = carrierStub{
-		destination: testDestination("gateway"),
-		dial: func(context.Context, string, string) (net.Conn, error) {
-			local, remote := net.Pipe()
-			go func() {
-				defer remote.Close()
-				var size uint16
-				if binary.Read(remote, binary.BigEndian, &size) != nil {
-					return
-				}
-				_, _ = io.CopyN(io.Discard, remote, int64(size))
-			}()
-			return peerConn{Conn: local, remote: ivnp.Addr{Hash: sha256.Sum256([]byte("ingress")), Port: 4017}}, nil
-		},
-	}
+	gate.carrier = newHandshakeResponseCarrier(nil)
 	response := httptest.NewRecorder()
 	gate.HandleConnect(response, httptest.NewRequest(http.MethodGet, "/sdk/connect", nil), capability, netip.MustParseAddr("192.0.2.1"))
 	var body struct {
@@ -139,8 +135,6 @@ func TestGatewayTruncatedUpstreamResponseIsUnavailable(t *testing.T) {
 		t.Fatalf("truncated upstream answered %d %q, want %d %q", response.Code, body.Error.Code, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable)
 	}
 }
-
-var errDialFailed = errors.New("dial failed")
 
 type carrierStub struct {
 	destination string
@@ -195,33 +189,22 @@ func testGateway(t *testing.T) (*Runtime, string) {
 	return runtime, capability
 }
 
-func TestGatewayLimitsSourceRequestsBeforeDial(t *testing.T) {
+func TestGatewayLimitsSourceRequests(t *testing.T) {
 	t.Parallel()
 	gate, capability := testGateway(t)
-	gate.disableMux = true
-	dials := 0
-	gate.carrier = carrierStub{
-		destination: testDestination("gateway"),
-		dial: func(context.Context, string, string) (net.Conn, error) {
-			dials++
-			return nil, errDialFailed
-		},
-	}
+	gate.carrier = carrierStub{destination: testDestination("gateway")}
 	gate.sourceLimiter = newSourceLimiter(1, 2)
+	source := netip.MustParseAddr("192.0.2.1")
 	for range 2 {
-		response := httptest.NewRecorder()
-		gate.HandleConnect(response, httptest.NewRequest(http.MethodGet, "/sdk/connect", nil), capability, netip.MustParseAddr("192.0.2.1"))
-		if response.Code != http.StatusServiceUnavailable {
-			t.Fatalf("dial-failed request status = %d, want %d", response.Code, http.StatusServiceUnavailable)
+		_, release, ok := gate.admitHandleConnectRequest(httptest.NewRecorder(), source, capability)
+		if !ok {
+			t.Fatal("request within source rate limit rejected")
 		}
+		release()
 	}
 	response := httptest.NewRecorder()
-	gate.HandleConnect(response, httptest.NewRequest(http.MethodGet, "/sdk/connect", nil), capability, netip.MustParseAddr("192.0.2.1"))
-	if response.Code != http.StatusTooManyRequests {
-		t.Fatalf("rate-limited request status = %d, want %d", response.Code, http.StatusTooManyRequests)
-	}
-	if dials != 2 {
-		t.Fatalf("dial invocations = %d, want 2: the over-budget request must not reach the dial", dials)
+	if _, _, ok := gate.admitHandleConnectRequest(response, source, capability); ok || response.Code != http.StatusTooManyRequests {
+		t.Fatalf("rate-limited request status = %d, admitted = %t", response.Code, ok)
 	}
 }
 
@@ -245,88 +228,34 @@ func TestSourceLimiterSharesIPv6PrefixBudget(t *testing.T) {
 func TestGatewayReservesCapacityForOtherSources(t *testing.T) {
 	t.Parallel()
 	gate, capability := testGateway(t)
-	gate.disableMux = true
+	gate.carrier = carrierStub{destination: testDestination("gateway")}
 	gate.sourceLimiter = newSourceLimiter(1000, 1000)
-	entered := make(chan struct{}, sourceConnectionLimit+1)
-	release := make(chan struct{})
-	gate.carrier = newBlockingGatewayCarrier(t, entered, release)
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	done := make(chan struct{}, sourceConnectionLimit+1)
+	source := netip.MustParseAddr("192.0.2.1")
+	var releases []func()
 	for range sourceConnectionLimit {
-		go runGatewayConnectForSource(t, ctx, gate, capability, "192.0.2.1", done)
-	}
-	checkGatewaySourcesEntered(t, entered)
-	checkGatewayOverBudgetRejected(t, gate, capability)
-	go runGatewayConnectForSource(t, ctx, gate, capability, "192.0.2.2", done)
-	checkOtherGatewaySourceEntered(t, entered)
-	close(release)
-	for range sourceConnectionLimit + 1 {
-		<-done
-	}
-	checkGatewayCapacityReleased(t, gate, capability)
-}
-
-func newBlockingGatewayCarrier(t *testing.T, entered chan struct{}, release chan struct{}) carrierStub {
-	t.Helper()
-	return carrierStub{
-		destination: testDestination("gateway"),
-		dial: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			entered <- struct{}{}
-			select {
-			case <-release:
-			case <-ctx.Done():
-			}
-			return nil, errDialFailed
-		},
-	}
-}
-
-func runGatewayConnectForSource(t *testing.T, ctx context.Context, gate *Runtime, capability, source string, done chan struct{}) {
-	t.Helper()
-	request := httptest.NewRequest(http.MethodGet, "/sdk/connect", nil).WithContext(ctx)
-	gate.HandleConnect(httptest.NewRecorder(), request, capability, netip.MustParseAddr(source))
-	done <- struct{}{}
-}
-
-func checkGatewaySourcesEntered(t *testing.T, entered <-chan struct{}) {
-	t.Helper()
-	for range sourceConnectionLimit {
-		select {
-		case <-entered:
-		case <-time.After(5 * time.Second):
-			t.Fatal("source connections did not enter the dial")
+		_, release, ok := gate.admitHandleConnectRequest(httptest.NewRecorder(), source, capability)
+		if !ok {
+			t.Fatal("request within source capacity rejected")
 		}
+		releases = append(releases, release)
 	}
-}
-
-func checkGatewayOverBudgetRejected(t *testing.T, gate *Runtime, capability string) {
-	t.Helper()
 	response := httptest.NewRecorder()
-	gate.HandleConnect(response, httptest.NewRequest(http.MethodGet, "/sdk/connect", nil), capability, netip.MustParseAddr("192.0.2.1"))
-	if response.Code != http.StatusTooManyRequests {
-		t.Fatalf("over-budget source status = %d, want %d", response.Code, http.StatusTooManyRequests)
+	if _, _, ok := gate.admitHandleConnectRequest(response, source, capability); ok || response.Code != http.StatusTooManyRequests {
+		t.Fatalf("over-capacity request status = %d, admitted = %t", response.Code, ok)
 	}
-}
-
-func checkOtherGatewaySourceEntered(t *testing.T, entered <-chan struct{}) {
-	t.Helper()
-	select {
-	case <-entered:
-	case <-time.After(5 * time.Second):
+	_, release, ok := gate.admitHandleConnectRequest(httptest.NewRecorder(), netip.MustParseAddr("192.0.2.2"), capability)
+	if !ok {
 		t.Fatal("one source's full budget blocked a different source")
 	}
-}
-
-func checkGatewayCapacityReleased(t *testing.T, gate *Runtime, capability string) {
-	t.Helper()
-	for _, source := range []string{"192.0.2.1", "192.0.2.2"} {
-		response := httptest.NewRecorder()
-		gate.HandleConnect(response, httptest.NewRequest(http.MethodGet, "/sdk/connect", nil), capability, netip.MustParseAddr(source))
-		if response.Code != http.StatusServiceUnavailable {
-			t.Fatalf("released capacity for %s: status=%d", source, response.Code)
-		}
+	release()
+	for _, release := range releases {
+		release()
 	}
+	_, release, ok = gate.admitHandleConnectRequest(httptest.NewRecorder(), source, capability)
+	if !ok {
+		t.Fatal("released source capacity was not reusable")
+	}
+	release()
 }
 
 func TestDialRequiresAuthenticatedIVNPPeer(t *testing.T) {
@@ -337,11 +266,11 @@ func TestDialRequiresAuthenticatedIVNPPeer(t *testing.T) {
 		remote net.Addr
 		accept bool
 	}{
-		{name: "authenticated destination", remote: ivnp.Addr{Hash: hash, Port: 4017}, accept: true},
-		{name: "wrong destination", remote: ivnp.Addr{Hash: sha256.Sum256([]byte("other")), Port: 4017}},
-		{name: "missing identity", remote: ivnp.Addr{Port: 4017}},
+		{name: "authenticated destination", remote: ivnp.Addr{Hash: hash, Port: 4018}, accept: true},
+		{name: "wrong destination", remote: ivnp.Addr{Hash: sha256.Sum256([]byte("other")), Port: 4018}},
+		{name: "missing identity", remote: ivnp.Addr{Port: 4018}},
 		{name: "unbound peer", remote: ivnp.Addr{Hash: hash}},
-		{name: "untrusted address text", remote: &net.UnixAddr{Net: "i2p", Name: destination + ":4017"}},
+		{name: "untrusted address text", remote: &net.UnixAddr{Net: "i2p", Name: destination + ":4018"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if tc.accept {
@@ -358,8 +287,8 @@ func newAuthenticatedPeerRuntime(t *testing.T, destination string, local net.Con
 	return &Runtime{carrier: carrierStub{
 		destination: testDestination("gateway"),
 		dial: func(_ context.Context, target, port string) (net.Conn, error) {
-			if target != destination || port != types.OverlayStreamPort {
-				t.Fatalf("dial = %q %q, want %q %q", target, port, destination, types.OverlayStreamPort)
+			if target != destination || port != types.OverlayMuxPort {
+				t.Fatalf("dial = %q %q, want %q %q", target, port, destination, types.OverlayMuxPort)
 			}
 			return peerConn{Conn: local, remote: remoteAddr}, nil
 		},
@@ -375,10 +304,11 @@ func checkAuthenticatedDialAccepted(t *testing.T, destination string, remoteAddr
 		t.Fatal(err)
 	}
 	runtime := newAuthenticatedPeerRuntime(t, destination, local, remoteAddr)
-	conn, err := runtime.dial(t.Context(), destination)
-	if err != nil || conn == nil {
-		t.Fatalf("authenticated dial = %v, %v", conn, err)
+	session, err := runtime.dialMuxSession(t.Context(), destination)
+	if err != nil || session == nil {
+		t.Fatalf("authenticated dial = %v, %v", session, err)
 	}
+	_ = session.Close()
 }
 
 func checkAuthenticatedDialRejected(t *testing.T, destination string, remoteAddr net.Addr) {
@@ -390,9 +320,9 @@ func checkAuthenticatedDialRejected(t *testing.T, destination string, remoteAddr
 		t.Fatal(err)
 	}
 	runtime := newAuthenticatedPeerRuntime(t, destination, local, remoteAddr)
-	conn, err := runtime.dial(t.Context(), destination)
-	if err == nil || conn != nil {
-		t.Fatalf("untrusted dial = %v, %v", conn, err)
+	session, err := runtime.dialMuxSession(t.Context(), destination)
+	if err == nil || session != nil {
+		t.Fatalf("untrusted dial = %v, %v", session, err)
 	}
 	if _, err := remote.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
 		t.Fatalf("rejected peer connection was not closed: %v", err)

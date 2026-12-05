@@ -263,11 +263,17 @@ subdomains must continue to reach their tunnel targets through the same public
 
 ## Upgrading
 
-The current source retains tunnel protocol 10 and discovery version 9. New SDKs
+The current relay uses tunnel protocol 10 and discovery protocol 10. New SDKs
 select their implemented protocol from `supported_protocol_versions`, falling
 back to exact equality with `protocol_version` when the list is absent or null.
 The current relay advertises default `10` and supported `["10"]`. Feature
 capabilities are negotiated separately.
+
+Before moving overlay traffic, bring up at least two relays on discovery
+protocol 10 and upgrade clients that use automatic discovery or overlay
+gateways. Discovery 9 and 10 peers form separate sets. Older clients with an
+explicit relay URL can continue using direct reverse transport if their tunnel
+protocol and registration contract are compatible.
 
 Keeping protocol 10 preserves main's version negotiation behavior. SDK v2.7.3
 and v2.7.4 pass that check but require the removed canonical response field,
