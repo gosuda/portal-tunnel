@@ -1938,6 +1938,14 @@ func signLeaseRequest(t *testing.T, token string) *http.Request {
 	return req
 }
 
+func (r *leaseRegistry) Register(req types.RegisterChallengeRequest, sourceAddr netip.Addr, reportedIP string, self types.RelayDescriptor, descriptors []types.RelayDescriptor, served *acme.TLSMaterial) (*leaseRecord, *leaseRecord, types.RegisterResponse, error) {
+	registration, err := r.prepareRegister(req, sourceAddr, reportedIP, self, descriptors, served)
+	if err != nil {
+		return nil, nil, types.RegisterResponse{}, err
+	}
+	return r.commitRegister(req, registration)
+}
+
 func newTestRegistry(t *testing.T, udpEnabled, tcpPortEnabled bool) *leaseRegistry {
 	t.Helper()
 	minPort, maxPort := 0, 0
@@ -2646,13 +2654,26 @@ func TestRegisterOverlayRequireFailsClosedWithoutOverlay(t *testing.T) {
 		t.Fatalf("failed strict overlay registration left a lease record behind: %+v", existing)
 	}
 
-	// Overlay + UDP must be rejected cleanly.
-	if _, _, _, err := registry.Register(types.RegisterChallengeRequest{
+	// Public UDP still uses the direct relay backhaul in best-effort mode.
+	udpRegistry := newTestRegistry(t, true, false)
+	udpRecord, _, udpResp, err := udpRegistry.Register(types.RegisterChallengeRequest{
 		Identity:   strictID,
 		Overlay:    true,
 		UDPEnabled: true,
+	}, netip.MustParseAddr("203.0.113.11"), "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatalf("best-effort overlay + UDP register: %v", err)
+	}
+	t.Cleanup(udpRecord.Close)
+	if !udpResp.UDPEnabled || udpResp.UDPAddr == "" {
+		t.Fatalf("registration did not provide a public UDP address: %+v", udpResp)
+	}
+	if _, _, _, err := udpRegistry.Register(types.RegisterChallengeRequest{
+		Identity:       strictID,
+		OverlayRequire: true,
+		UDPEnabled:     true,
 	}, netip.MustParseAddr("203.0.113.11"), "", types.RelayDescriptor{}, nil, nil); !errors.Is(err, errOverlayUDPIncompatible) {
-		t.Fatalf("overlay + UDP register error = %v, want %v", err, errOverlayUDPIncompatible)
+		t.Fatalf("strict overlay + UDP register error = %v, want %v", err, errOverlayUDPIncompatible)
 	}
 
 	// Strict overlay failure must NOT tear down an existing live lease for the same identity.

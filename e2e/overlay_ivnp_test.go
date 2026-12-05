@@ -6,8 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"slices"
 	"strconv"
 	"sync"
@@ -26,8 +28,34 @@ func TestRelayOverlayCapabilitiesAndDirectPathPreservation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
-	service, target := listenOriginService(t, "127.0.0.1")
+	finishResponse := make(chan struct{})
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, marker)
+		if r.URL.Path == "/held" {
+			w.(http.Flusher).Flush()
+			select {
+			case <-finishResponse:
+				_, _ = io.WriteString(w, marker)
+			case <-r.Context().Done():
+			}
+		}
+	}))
 	defer service.Close()
+
+	// A verified peer without overlay support exercises gateway selection after
+	// the strict registration passes the initial discovery availability check.
+	peerPort := harnessPort(t, "127.0.0.1")
+	peerAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(peerPort))
+	peerURL := "https://" + peerAddr
+	peerRelay := startControlRelay(t, ctx, portal.ServerConfig{
+		PortalURL:        peerURL,
+		StateDir:         t.TempDir(),
+		SNIListenAddr:    peerAddr,
+		SNIPort:          peerPort,
+		DiscoveryEnabled: true,
+		Overlay:          portal.OverlayConfig{Mode: ivnpnet.ModeOff},
+	})
+	t.Cleanup(func() { stopRelay(t, peerRelay) })
 
 	port := harnessPort(t, "127.0.0.1")
 	sniAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
@@ -44,6 +72,7 @@ func TestRelayOverlayCapabilitiesAndDirectPathPreservation(t *testing.T) {
 		SNIListenAddr:    sniAddr,
 		SNIPort:          port,
 		DiscoveryEnabled: true,
+		Bootstraps:       []string{peerURL},
 		Overlay: portal.OverlayConfig{
 			Mode:              ivnpnet.ModeAuto,
 			Listen:            "127.0.0.1:0",
@@ -152,7 +181,7 @@ func TestRelayOverlayCapabilitiesAndDirectPathPreservation(t *testing.T) {
 	proxyCtx, proxyCancel := context.WithCancel(ctx)
 	defer proxyCancel()
 	go func() {
-		_ = sdk.Proxy(proxyCtx, exposure, target.Host)
+		_ = sdk.Proxy(proxyCtx, exposure, service.Listener.Addr().String())
 	}()
 
 	ready, err := exposure.WaitReady(ctx)
@@ -167,12 +196,23 @@ func TestRelayOverlayCapabilitiesAndDirectPathPreservation(t *testing.T) {
 		stateDir: stateDir,
 	}, ready[0].PublicURL, 15*time.Second)
 
-	// 4. Verify strict overlay fails closed with terminal RelayFailed when no peer overlay gateway exists.
-	strictID, err := identity.Generate("strict-failclosed")
+	waitForNonOverlayPeer(t, ctx, client, relayURL, peerURL)
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ready[0].PublicURL+"/held", nil)
 	if err != nil {
-		t.Fatalf("identity.Generate(strict): %v", err)
+		t.Fatal(err)
 	}
-	strictExp, err := sdk.Expose(ctx, strictID, []string{relayURL}, sdk.WithOverlayRequire())
+	held, err := newHeldSessionClient(sniAddr).Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer held.Body.Close()
+	prefix := make([]byte, len(marker))
+	if _, err := io.ReadFull(held.Body, prefix); err != nil || string(prefix) != marker {
+		t.Fatalf("held stream before registration: got %q, err=%v", prefix, err)
+	}
+
+	strictExp, err := sdk.Expose(ctx, directID, []string{relayURL}, sdk.WithOverlayRequire())
 	if err != nil {
 		t.Fatalf("sdk.Expose(WithOverlayRequire): %v", err)
 	}
@@ -187,7 +227,7 @@ func TestRelayOverlayCapabilitiesAndDirectPathPreservation(t *testing.T) {
 				t.Fatalf("strict overlay failure = %q, want %q (err=%v)", relays[0].Failure, sdk.RelayFailureTerminal, relays[0].Err)
 			}
 			var apiErr *types.APIRequestError
-			if !errors.As(relays[0].Err, &apiErr) || apiErr.Code != types.APIErrorCodeFeatureUnavailable {
+			if !errors.As(relays[0].Err, &apiErr) || apiErr.Code != types.APIErrorCodeFeatureUnavailable || apiErr.StatusCode != http.StatusServiceUnavailable {
 				t.Fatalf("strict overlay err = %v, want APIErrorCodeFeatureUnavailable", relays[0].Err)
 			}
 			break
@@ -196,6 +236,43 @@ func TestRelayOverlayCapabilitiesAndDirectPathPreservation(t *testing.T) {
 		case <-strictExp.Updates():
 		case <-strictCtx.Done():
 			t.Fatalf("strict overlay did not fail closed with RelayFailed: relays=%+v", strictExp.Relays())
+		}
+	}
+
+	close(finishResponse)
+	if tail, err := io.ReadAll(held.Body); err != nil || string(tail) != marker {
+		t.Fatalf("failed strict replacement interrupted the live stream: got %q, err=%v", tail, err)
+	}
+}
+
+func waitForNonOverlayPeer(t *testing.T, ctx context.Context, client *http.Client, relayURL, peerURL string) {
+	t.Helper()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, relayURL+types.PathDiscovery, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ticker := time.NewTicker(100 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var result types.APIEnvelope[types.DiscoveryResponse]
+		err = json.NewDecoder(resp.Body).Decode(&result)
+		_ = resp.Body.Close()
+		if err != nil || !result.OK {
+			t.Fatalf("read discovery response: status=%d, err=%v", resp.StatusCode, err)
+		}
+		for _, descriptor := range result.Data.Relays {
+			if descriptor.APIHTTPSAddr == peerURL && descriptor.IVNPDestination == "" {
+				return
+			}
+		}
+		select {
+		case <-ctx.Done():
+			t.Fatalf("relay discovery did not publish peer %s: %v", peerURL, ctx.Err())
+		case <-ticker.C:
 		}
 	}
 }

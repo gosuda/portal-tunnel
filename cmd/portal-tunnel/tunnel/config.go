@@ -207,8 +207,8 @@ func (c Config) validate() error {
 	if c.Direct && c.Cache != nil {
 		return fmt.Errorf("direct connect cannot be combined with relay cache")
 	}
-	if c.UDPEnabled && (c.Overlay || c.OverlayRequire) {
-		return fmt.Errorf("relay overlay cannot be combined with UDP transport")
+	if c.UDPEnabled && c.OverlayRequire {
+		return fmt.Errorf("strict relay overlay cannot be combined with UDP transport")
 	}
 	if c.InspectBodies && !c.Inspect {
 		return fmt.Errorf("inspect_bodies requires inspect")

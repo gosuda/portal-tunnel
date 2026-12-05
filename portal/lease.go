@@ -1038,7 +1038,7 @@ func (r *leaseRegistry) buildRegisterRecord(req types.RegisterChallengeRequest, 
 	if req.Replica && hasExclusiveTransport {
 		return nil, "", errReplicaMode
 	}
-	if useOverlay && req.UDPEnabled {
+	if req.OverlayRequire && req.UDPEnabled {
 		return nil, "", errOverlayUDPIncompatible
 	}
 	if err := req.Metadata.Validate(); err != nil {
@@ -1228,17 +1228,22 @@ func (r *leaseRegistry) validateRegisterLocked(record *leaseRecord, identityKey 
 	return r.checkRegisterCapacityLocked(record, now)
 }
 
-func (r *leaseRegistry) Register(req types.RegisterChallengeRequest, sourceAddr netip.Addr, reportedIP string, self types.RelayDescriptor, descriptors []types.RelayDescriptor, served *acme.TLSMaterial) (*leaseRecord, *leaseRecord, types.RegisterResponse, error) {
+type preparedRegistration struct {
+	record      *leaseRecord
+	accessToken string
+	endpoint    types.ReverseEndpoint
+}
+
+func (r *leaseRegistry) prepareRegister(req types.RegisterChallengeRequest, sourceAddr netip.Addr, reportedIP string, self types.RelayDescriptor, descriptors []types.RelayDescriptor, served *acme.TLSMaterial) (preparedRegistration, error) {
 	if r == nil {
-		return nil, nil, types.RegisterResponse{}, errFeatureUnavailable
+		return preparedRegistration{}, errFeatureUnavailable
 	}
 	record, accessToken, err := r.buildRegisterRecord(req, sourceAddr, reportedIP, served)
 	if err != nil {
-		return nil, nil, types.RegisterResponse{}, err
+		return preparedRegistration{}, err
 	}
-	// Resolve overlay gateway assignment BEFORE allocating ports or retiring any
-	// existing live lease so strict overlay fail-closed never tears down a healthy
-	// active lease or deletes its DNS records.
+	// A required gateway must be available before the HTTP handler suspends
+	// the existing lease or registration allocates any transport resources.
 	endpointInput := reverseEndpointInput{
 		leaseIdentity:  record.Identity,
 		leaseID:        record.id,
@@ -1246,15 +1251,20 @@ func (r *leaseRegistry) Register(req types.RegisterChallengeRequest, sourceAddr 
 		useOverlay:     record.Overlay,
 		overlayRequire: record.OverlayRequire,
 	}
-	var preissuedOverlay types.ReverseEndpoint
-	if record.Overlay {
-		preissuedOverlay = r.tryRenewOverlayEndpoint(endpointInput, self, descriptors)
-		if preissuedOverlay.URL == "" && record.OverlayRequire {
-			return nil, nil, types.RegisterResponse{}, errOverlayUnavailable
+	endpoint, err := r.buildReverseEndpoint(endpointInput, self, descriptors)
+	if err != nil {
+		if record.Overlay && r.overlay != nil {
+			r.overlay.ForgetLease(record.id)
 		}
+		return preparedRegistration{}, err
 	}
+	return preparedRegistration{record: record, accessToken: accessToken, endpoint: endpoint}, nil
+}
+
+func (r *leaseRegistry) commitRegister(req types.RegisterChallengeRequest, registration preparedRegistration) (*leaseRecord, *leaseRecord, types.RegisterResponse, error) {
+	record := registration.record
 	forgetOverlay := func() {
-		if preissuedOverlay.URL != "" && r.overlay != nil {
+		if registration.endpoint.Overlay && r.overlay != nil {
 			r.overlay.ForgetLease(record.id)
 		}
 	}
@@ -1322,14 +1332,9 @@ func (r *leaseRegistry) Register(req types.RegisterChallengeRequest, sourceAddr 
 		r.closeRecord(replaced)
 	}
 
-	reverseEndpoint := preissuedOverlay
-	if reverseEndpoint.URL == "" {
-		reverseEndpoint, err = r.issueReverseEndpoint(endpointInput, types.RelayDescriptor{}, nil)
-	} else {
-		r.mu.RLock()
-		_, err = r.recordForVerifiedLeaseLocked(endpointInput.leaseIdentity.ServiceKey(), endpointInput.leaseID, time.Now().UTC())
-		r.mu.RUnlock()
-	}
+	r.mu.RLock()
+	_, err := r.recordForVerifiedLeaseLocked(identityKey, record.id, time.Now().UTC())
+	r.mu.RUnlock()
 	if err != nil {
 		r.mu.Lock()
 		for i, current := range r.records {
@@ -1353,8 +1358,8 @@ func (r *leaseRegistry) Register(req types.RegisterChallengeRequest, sourceAddr 
 		AliasEpoch:        record.AliasEpoch,
 		CanonicalHostname: record.CanonicalHostname,
 		ExpiresAt:         record.ExpiresAt,
-		AccessToken:       accessToken,
-		ReverseEndpoint:   reverseEndpoint,
+		AccessToken:       registration.accessToken,
+		ReverseEndpoint:   registration.endpoint,
 		UDPEnabled:        record.datagram != nil,
 		TCPEnabled:        record.tcpPort > 0,
 	}
@@ -1526,7 +1531,7 @@ func (r *leaseRegistry) tryRenewOverlayEndpoint(input reverseEndpointInput, self
 	return endpoint
 }
 
-func (r *leaseRegistry) issueReverseEndpoint(input reverseEndpointInput, self types.RelayDescriptor, descriptors []types.RelayDescriptor) (types.ReverseEndpoint, error) {
+func (r *leaseRegistry) buildReverseEndpoint(input reverseEndpointInput, self types.RelayDescriptor, descriptors []types.RelayDescriptor) (types.ReverseEndpoint, error) {
 	endpoint := r.tryRenewOverlayEndpoint(input, self, descriptors)
 	if endpoint.URL == "" {
 		if input.overlayRequire {
@@ -1541,6 +1546,14 @@ func (r *leaseRegistry) issueReverseEndpoint(input reverseEndpointInput, self ty
 			Capability: capability,
 			ExpiresAt:  claims.Expiry.Time().UTC(),
 		}
+	}
+	return endpoint, nil
+}
+
+func (r *leaseRegistry) issueReverseEndpoint(input reverseEndpointInput, self types.RelayDescriptor, descriptors []types.RelayDescriptor) (types.ReverseEndpoint, error) {
+	endpoint, err := r.buildReverseEndpoint(input, self, descriptors)
+	if err != nil {
+		return types.ReverseEndpoint{}, err
 	}
 	r.mu.RLock()
 	_, activeErr := r.recordForVerifiedLeaseLocked(input.leaseIdentity.ServiceKey(), input.leaseID, time.Now().UTC())

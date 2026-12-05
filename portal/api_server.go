@@ -71,7 +71,7 @@ var (
 	errLeaseDenied              = &apiError{types.APIErrorCodeLeaseDenied, "lease is denied by the relay", http.StatusForbidden}
 	errTransportMismatch        = &apiError{types.APIErrorCodeTransportMismatch, "transport mismatch", http.StatusConflict}
 	errReplicaMode              = &apiError{types.APIErrorCodeInvalidRequest, "replicas require direct HTTP leases without dedicated TCP/UDP ports, cache, or overlay", http.StatusBadRequest}
-	errOverlayUDPIncompatible   = &apiError{types.APIErrorCodeInvalidRequest, "relay overlay cannot be combined with UDP transport", http.StatusBadRequest}
+	errOverlayUDPIncompatible   = &apiError{types.APIErrorCodeInvalidRequest, "strict relay overlay cannot be combined with UDP transport", http.StatusBadRequest}
 	errReplicaLimit             = &apiError{types.APIErrorCodeRateLimited, "replica limit reached for this identity", http.StatusServiceUnavailable}
 	errReplicaConflict          = &apiError{types.APIErrorCodeReplicaConflict, "replicas cannot join an exclusive lease or retained cache entry", http.StatusConflict}
 	errUnauthorized             = &apiError{types.APIErrorCodeUnauthorized, "unauthorized", http.StatusForbidden}
@@ -375,6 +375,12 @@ func (s *Server) HandleRegister(w http.ResponseWriter, r *http.Request, begin fu
 		return identityKey, types.RegisterResponse{}, false
 	}
 
+	registration, err := s.registry.prepareRegister(challenge.Request, sourceAddr, req.ReportedIP, self, descriptors, s.acmeManager.TLSMaterial())
+	if err != nil {
+		writeAPIErrorResponse(w, err)
+		return identityKey, types.RegisterResponse{}, false
+	}
+
 	// Exclusive registration starts fail-closed. Replicas keep the existing
 	// identity decision so joining a service cannot interrupt its siblings.
 	// Mux publishes the current decision before returning either kind of token.
@@ -382,7 +388,7 @@ func (s *Server) HandleRegister(w http.ResponseWriter, r *http.Request, begin fu
 		s.registry.suspendIdentity(identityKey)
 	}
 
-	record, replaced, resp, err := s.registry.Register(challenge.Request, sourceAddr, req.ReportedIP, self, descriptors, s.acmeManager.TLSMaterial())
+	record, replaced, resp, err := s.registry.commitRegister(challenge.Request, registration)
 	if replaced != nil {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(r.Context()), defaultClaimTimeout)
 		s.deleteLeaseDNS(cleanupCtx, replaced)
@@ -467,7 +473,7 @@ func (s *Server) HandleRegisterChallenge(w http.ResponseWriter, r *http.Request,
 			"UDP transport is disabled on this relay")
 		return types.ServiceIdentityKey{}, types.RegisterChallengeResponse{}, false
 	}
-	if req.UDPEnabled && (req.Overlay || req.OverlayRequire) {
+	if req.UDPEnabled && req.OverlayRequire {
 		writeAPIErrorResponse(w, errOverlayUDPIncompatible)
 		return types.ServiceIdentityKey{}, types.RegisterChallengeResponse{}, false
 	}

@@ -275,6 +275,9 @@ func TestExposeAndConnectCLIGuards(t *testing.T) {
 		t.Fatal("portal expose --direct accepted DIRECT_PARTICIPATION=client")
 	}
 
+	if _, err := exposeConfig(t, "--overlay", "--udp", "3000"); err != nil {
+		t.Fatalf("portal expose rejected --overlay with --udp: %v", err)
+	}
 	// 2. --overlay-require + --udp must be rejected cleanly.
 	if _, err := exposeConfig(t, "--overlay-require", "--udp", "3000"); err == nil {
 		t.Fatal("portal expose accepted --overlay-require with --udp")

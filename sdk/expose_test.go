@@ -637,6 +637,9 @@ func TestOverlayReportedIPSuppressionAndStrictValidation(t *testing.T) {
 	if !isTerminalRelayError(directFallbackErr) {
 		t.Fatalf("errOverlayRequiredButRelayServedDirect must be terminal so discovery rotates away")
 	}
+	if err := validateExposeConfig(options{Overlay: true, UDPEnabled: true}); err != nil {
+		t.Fatalf("validateExposeConfig rejected best-effort overlay + UDPEnabled: %v", err)
+	}
 	if err := validateExposeConfig(options{OverlayRequire: true, UDPEnabled: true}); err == nil {
 		t.Fatal("validateExposeConfig accepted OverlayRequire + UDPEnabled")
 	}
