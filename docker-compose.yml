@@ -14,14 +14,17 @@ services:
       # Embedded authoritative DNS (the default DNS provider).
       - "${EMBEDDED_DNS_PORT:-53}:${EMBEDDED_DNS_PORT:-53}/tcp"
       - "${EMBEDDED_DNS_PORT:-53}:${EMBEDDED_DNS_PORT:-53}/udp"
-      # Uncomment for UDP backhaul, public UDP lease ports, raw TCP lease ports, or a fixed IVNP overlay port.
-      # - "443:443/udp"
-      # - "${MIN_PORT:-40000}-${MAX_PORT:-40009}:${MIN_PORT:-40000}-${MAX_PORT:-40009}/udp"
-      # - "${MIN_PORT:-40000}-${MAX_PORT:-40009}:${MIN_PORT:-40000}-${MAX_PORT:-40009}"
+      # Uncomment for a fixed IVNP overlay port.
       # - "4242:4242/tcp"
       # - "4242:4242/udp"
+      # Do not publish the TCP/UDP lease range here. For leases, remove this
+      # ports section and uncomment network_mode and user below.
       # Uncomment with PPROF_ENABLED=true and PPROF_ADDR=:6060 to inspect pprof from the host.
       # - "${PPROF_PORT:-6060}:${PPROF_PORT:-6060}"
+    # TCP/UDP leases: the relay binds 443, 53 and each lease port on the host.
+    # Root is needed to bind 443 and 53 there. See the TCP/UDP tunneling guide.
+    # network_mode: host
+    # user: "0:0"
     environment:
       # Public routing, discovery, and relay identity persistence
       PORTAL_URL: ${PORTAL_URL:-https://localhost}
@@ -55,7 +58,7 @@ services:
 
       # Shared lease port range.
       MIN_PORT: ${MIN_PORT:-40000}
-      MAX_PORT: ${MAX_PORT:-40009}
+      MAX_PORT: ${MAX_PORT:-49000}
       UDP_ENABLED: ${UDP_ENABLED:-false}
       TCP_ENABLED: ${TCP_ENABLED:-false}
 

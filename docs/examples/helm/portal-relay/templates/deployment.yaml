@@ -1,4 +1,8 @@
 {{- include "portal-relay.validate" . }}
+{{- $hostNetwork := .Values.hostNetwork }}
+{{- $httpsPort := ternary (include "portal-relay.httpsPort" . | int) 8443 $hostNetwork }}
+{{- $dnsPort := ternary 53 5353 $hostNetwork }}
+{{- $httpPort := ternary 80 8080 $hostNetwork }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -32,10 +36,22 @@ spec:
       imagePullSecrets:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+      {{- if $hostNetwork }}
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- end }}
       securityContext:
+        {{- if $hostNetwork }}
+        # On the node network only root can bind ports below 1024: Kubernetes
+        # rejects the unprivileged-port sysctl there, and capabilities do not
+        # reach a non-root process.
+        runAsUser: 0
+        runAsGroup: 0
+        {{- else }}
         runAsNonRoot: true
         runAsUser: 65532
         runAsGroup: 65532
+        {{- end }}
         fsGroup: 65532
         fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
@@ -44,14 +60,16 @@ spec:
         - name: relay
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          # Unprivileged listeners; the Service publishes them on 443, 53 and 80.
+          # Without hostNetwork, unprivileged listeners that the Service
+          # publishes on 443, 53 and 80. With hostNetwork, the public ports on
+          # the node.
           env:
             - name: SNI_PORT
-              value: "8443"
+              value: {{ $httpsPort | quote }}
             - name: EMBEDDED_DNS_PORT
-              value: "5353"
+              value: {{ $dnsPort | quote }}
             - name: HTTP_REDIRECT_ADDR
-              value: ":8080"
+              value: {{ printf ":%d" $httpPort | quote }}
             - name: IDENTITY_PATH
               value: /portal-certs
             {{- range $name, $value := .Values.env }}
@@ -65,24 +83,24 @@ spec:
           {{- end }}
           ports:
             - name: https
-              containerPort: 8443
+              containerPort: {{ $httpsPort }}
               protocol: TCP
             {{- if eq (include "portal-relay.udp" .) "true" }}
             - name: quic
-              containerPort: 8443
+              containerPort: {{ $httpsPort }}
               protocol: UDP
             {{- end }}
             {{- if eq (include "portal-relay.embeddedDNS" .) "true" }}
             - name: dns-tcp
-              containerPort: 5353
+              containerPort: {{ $dnsPort }}
               protocol: TCP
             - name: dns-udp
-              containerPort: 5353
+              containerPort: {{ $dnsPort }}
               protocol: UDP
             {{- end }}
             {{- if eq (include "portal-relay.httpRedirect" .) "true" }}
             - name: http
-              containerPort: 8080
+              containerPort: {{ $httpPort }}
               protocol: TCP
             {{- end }}
           # The HTTPS listener opens once the first certificate is ready, which
@@ -101,6 +119,9 @@ spec:
             readOnlyRootFilesystem: true
             capabilities:
               drop: [ALL]
+              {{- if $hostNetwork }}
+              add: [NET_BIND_SERVICE]
+              {{- end }}
           volumeMounts:
             - name: state
               mountPath: /portal-certs
