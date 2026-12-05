@@ -14,6 +14,9 @@ services:
       # Embedded authoritative DNS (the default DNS provider).
       - "${EMBEDDED_DNS_PORT:-53}:${EMBEDDED_DNS_PORT:-53}/tcp"
       - "${EMBEDDED_DNS_PORT:-53}:${EMBEDDED_DNS_PORT:-53}/udp"
+      # Uncomment for a fixed IVNP overlay port.
+      # - "4242:4242/tcp"
+      # - "4242:4242/udp"
       # Do not publish the TCP/UDP lease range here. For leases, remove this
       # ports section and uncomment network_mode and user below.
       # Uncomment with PPROF_ENABLED=true and PPROF_ADDR=:6060 to inspect pprof from the host.
@@ -28,7 +31,18 @@ services:
       PORTAL_FRONTEND_DIR: ${PORTAL_FRONTEND_DIR:-}
       BOOTSTRAPS: ${BOOTSTRAPS:-}
       DISCOVERY: ${DISCOVERY:-false}
+      # Forward the removed setting so the relay can report its migration error.
       IVNP_CONFIG: ${IVNP_CONFIG:-}
+      OVERLAY_MODE: ${OVERLAY_MODE:-auto}
+      OVERLAY_LISTEN: ${OVERLAY_LISTEN:-}
+      OVERLAY_ADVERTISE: ${OVERLAY_ADVERTISE:-}
+      OVERLAY_PARTICIPATION: ${OVERLAY_PARTICIPATION:-contributor}
+      OVERLAY_MAX_TRANSIT_TUNNELS: ${OVERLAY_MAX_TRANSIT_TUNNELS:-512}
+      OVERLAY_MAX_TRANSIT_BPS: ${OVERLAY_MAX_TRANSIT_BPS:-1048576}
+      OVERLAY_HOPS: ${OVERLAY_HOPS:-1}
+      OVERLAY_I2P_FALLBACK: ${OVERLAY_I2P_FALLBACK:-false}
+      OVERLAY_MESH_CONFIG: ${OVERLAY_MESH_CONFIG:-}
+      OVERLAY_DRAIN_TIMEOUT: ${OVERLAY_DRAIN_TIMEOUT:-15s}
       IDENTITY_PATH: ${IDENTITY_PATH:-/portal-certs}
 
       # Optional static offload; each exposure must explicitly opt in.

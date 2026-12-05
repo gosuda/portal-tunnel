@@ -159,10 +159,17 @@ func closeWrite(conn net.Conn) {
 	}
 }
 
+const (
+	maxIdentityLimiters    = 8192
+	identityLimiterIdleTTL = 5 * time.Minute
+	identityLimiterPruneAt = 128
+)
+
 type BPSManager struct {
 	defaultBPS       int64
 	identityBPS      *utils.Snapshot[map[types.ServiceIdentityKey]int64]
 	identityLimiters map[types.ServiceIdentityKey]*bpsLimiter
+	lastPruned       time.Time
 	mu               sync.RWMutex
 }
 
@@ -296,10 +303,51 @@ func (m *BPSManager) identityLimiter(key types.ServiceIdentityKey) (int64, *bpsL
 	}
 	limiter = m.identityLimiters[key]
 	if limiter == nil {
+		now := time.Now()
+		m.pruneIdentityLimitersLocked(now)
 		limiter = &bpsLimiter{}
+		limiter.lastUsedUnix.Store(now.UnixNano())
 		m.identityLimiters[key] = limiter
 	}
 	return bps, limiter
+}
+
+func (m *BPSManager) pruneIdentityLimitersLocked(now time.Time) {
+	if len(m.identityLimiters) < identityLimiterPruneAt && len(m.identityLimiters) < maxIdentityLimiters {
+		return
+	}
+	if len(m.identityLimiters) < maxIdentityLimiters && !m.lastPruned.IsZero() && now.Sub(m.lastPruned) < time.Minute {
+		return
+	}
+	m.lastPruned = now
+	cutoff := now.Add(-identityLimiterIdleTTL).UnixNano()
+	for key, limiter := range m.identityLimiters {
+		if limiter == nil || limiter.lastUsedUnix.Load() < cutoff {
+			delete(m.identityLimiters, key)
+		}
+	}
+	for len(m.identityLimiters) >= maxIdentityLimiters {
+		var (
+			oldestKey  types.ServiceIdentityKey
+			oldestTime int64
+			hasOldest  bool
+		)
+		for key, limiter := range m.identityLimiters {
+			used := int64(0)
+			if limiter != nil {
+				used = limiter.lastUsedUnix.Load()
+			}
+			if !hasOldest || used < oldestTime {
+				oldestKey = key
+				oldestTime = used
+				hasOldest = true
+			}
+		}
+		if !hasOldest {
+			break
+		}
+		delete(m.identityLimiters, oldestKey)
+	}
 }
 
 func bpsChunkSize(length int, bps int64) int {
@@ -314,9 +362,10 @@ func bpsChunkSize(length int, bps int64) int {
 }
 
 type bpsLimiter struct {
-	mu        sync.Mutex
-	tokens    float64
-	updatedAt time.Time
+	mu           sync.Mutex
+	tokens       float64
+	updatedAt    time.Time
+	lastUsedUnix atomic.Int64
 }
 
 func (l *bpsLimiter) reserve(bytes, bps float64) time.Duration {
@@ -324,6 +373,7 @@ func (l *bpsLimiter) reserve(bytes, bps float64) time.Duration {
 	defer l.mu.Unlock()
 
 	now := time.Now()
+	l.lastUsedUnix.Store(now.UnixNano())
 	if l.updatedAt.IsZero() {
 		l.updatedAt = now
 	} else if elapsed := now.Sub(l.updatedAt).Seconds(); elapsed > 0 {

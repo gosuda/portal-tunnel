@@ -27,6 +27,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/portal/cache"
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
+	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
 	"github.com/gosuda/portal-tunnel/v2/portal/keyless"
 	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
 	"github.com/gosuda/portal-tunnel/v2/portal/overlay"
@@ -35,7 +36,43 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
-const DefaultHTTPRedirectAddr = ":80"
+const (
+	DefaultHTTPRedirectAddr    = ":80"
+	DefaultOverlayDrainTimeout = 15 * time.Second
+)
+
+// OverlayConfig controls the relay's IVNP-backed overlay runtime.
+// The zero value leaves the overlay disabled for hermetic Go callers; the
+// relay-server CLI sets Mode to ivnpnet.ModeAuto by default (enabled when
+// DiscoveryEnabled is true).
+type OverlayConfig struct {
+	Mode              ivnpnet.Mode
+	Listen            string
+	Advertise         string
+	Participation     ivnpnet.Participation
+	MaxTransitTunnels int
+	MaxTransitBPS     int64
+	Hops              int
+	I2PFallback       bool
+	MeshConfigPath    string
+	DrainTimeout      time.Duration
+	// AllowPrivatePeers and DisableReseed are Go-only test knobs; they are never
+	// exposed as relay CLI flags or environment variables.
+	AllowPrivatePeers bool
+	DisableReseed     bool
+	CarrierFactory    overlay.CarrierFactory
+}
+
+func (c OverlayConfig) enabled(discoveryEnabled bool) bool {
+	switch c.Mode {
+	case ivnpnet.ModeOn:
+		return true
+	case ivnpnet.ModeAuto:
+		return discoveryEnabled
+	default:
+		return false
+	}
+}
 
 // HTTPRedirectConfig controls the optional canonical-portal HTTP listener.
 // The zero value disables redirects and HSTS; an empty Addr defaults to :80.
@@ -49,7 +86,7 @@ type ServerConfig struct {
 	// TenantCertificates opts into ACME quota use for explicitly approved tenants.
 	TenantCertificates bool
 	Cache              cache.Config
-	IVNPConfigPath     string
+	Overlay            OverlayConfig
 	PortalURL          string
 	StateDir           string
 	Bootstraps         []string
@@ -182,10 +219,6 @@ func ValidateServerConfig(cfg ServerConfig) (ServerConfig, error) {
 	if cfg.InspectionsPerSource < 0 {
 		return ServerConfig{}, errInspectionsPerSourceNegative
 	}
-	cfg.IVNPConfigPath = strings.TrimSpace(cfg.IVNPConfigPath)
-	if cfg.IVNPConfigPath != "" && !cfg.DiscoveryEnabled {
-		return ServerConfig{}, errRelayOverlayRequiresDiscovery
-	}
 	cfg.PortalURL = strings.TrimSuffix(strings.TrimSpace(cfg.PortalURL), "/")
 	cfg.StateDir = strings.TrimSpace(cfg.StateDir)
 	if cfg.StateDir == "" {
@@ -199,6 +232,9 @@ func ValidateServerConfig(cfg ServerConfig) (ServerConfig, error) {
 		return ServerConfig{}, err
 	}
 	cfg = next
+	if err := validateOverlayConfig(&cfg); err != nil {
+		return ServerConfig{}, err
+	}
 	if cfg.HTTPRedirect, err = NormalizeHTTPRedirectConfig(cfg.HTTPRedirect, cfg.PortalURL); err != nil {
 		return ServerConfig{}, err
 	}
@@ -465,13 +501,90 @@ func resolveRelaySet(cfg ServerConfig) (ServerConfig, *discovery.RelaySet, error
 	return cfg, discovery.NewRelaySet(cfg.Bootstraps), nil
 }
 
+func validateOverlayConfig(cfg *ServerConfig) error {
+	if cfg.Overlay.Mode == "" {
+		return nil
+	}
+	mode, err := ivnpnet.NormalizeMode(string(cfg.Overlay.Mode))
+	if err != nil {
+		return err
+	}
+	cfg.Overlay.Mode = mode
+	if cfg.Overlay.DrainTimeout < 0 {
+		return errors.New("overlay drain timeout must be non-negative")
+	}
+	if !cfg.Overlay.enabled(cfg.DiscoveryEnabled) {
+		return nil
+	}
+	if !cfg.DiscoveryEnabled {
+		return errRelayOverlayRequiresDiscovery
+	}
+	if cfg.Overlay.DrainTimeout == 0 {
+		cfg.Overlay.DrainTimeout = DefaultOverlayDrainTimeout
+	}
+	ivnpCfg := buildRelayIVNPConfig(*cfg)
+	if _, err := ivnpCfg.Normalize(); err != nil {
+		return err
+	}
+	return nil
+}
+
+func buildRelayIVNPConfig(cfg ServerConfig) ivnpnet.Config {
+	advertise := strings.TrimSpace(cfg.Overlay.Advertise)
+	if advertise == "" && len(cfg.ACME.PublicIPs) > 0 {
+		advertise = deriveOverlayAdvertiseFromPublicIPs(cfg.ACME.PublicIPs, cfg.Overlay.Listen)
+	}
+	return ivnpnet.Config{
+		Role:              ivnpnet.RoleRelay,
+		StateDir:          cfg.StateDir,
+		Listen:            cfg.Overlay.Listen,
+		Advertise:         advertise,
+		Participation:     cfg.Overlay.Participation,
+		MaxTransitTunnels: cfg.Overlay.MaxTransitTunnels,
+		MaxTransitBPS:     cfg.Overlay.MaxTransitBPS,
+		Hops:              cfg.Overlay.Hops,
+		I2PFallback:       cfg.Overlay.I2PFallback,
+		RelayedOnly:       true,
+		MeshConfigPath:    cfg.Overlay.MeshConfigPath,
+		AllowPrivatePeers: cfg.Overlay.AllowPrivatePeers,
+		DisableReseed:     cfg.Overlay.DisableReseed,
+	}
+}
+
+func deriveOverlayAdvertiseFromPublicIPs(publicIPs []string, listen string) string {
+	port := "0"
+	wantV6 := false
+	if strings.TrimSpace(listen) != "" {
+		if h, p, err := net.SplitHostPort(strings.TrimSpace(listen)); err == nil {
+			if p != "" {
+				port = p
+			}
+			if ip, err := netip.ParseAddr(h); err == nil && ip.Is6() && !ip.Is4In6() {
+				wantV6 = true
+			}
+		}
+	}
+	for _, raw := range publicIPs {
+		ip, err := netip.ParseAddr(strings.TrimSpace(raw))
+		if err != nil {
+			continue
+		}
+		ip = ip.Unmap()
+		if ip.Is6() == wantV6 {
+			return net.JoinHostPort(ip.String(), port)
+		}
+	}
+	return ""
+}
+
 func attachOverlay(server *Server, cfg ServerConfig, relayAuthority identity.Authority) error {
-	if cfg.IVNPConfigPath == "" {
+	if !cfg.Overlay.enabled(cfg.DiscoveryEnabled) {
 		return nil
 	}
 	overlayRuntime, err := overlay.New(overlay.Config{
-		ConfigPath: cfg.IVNPConfigPath,
-		Authority:  relayAuthority,
+		IVNP:           buildRelayIVNPConfig(cfg),
+		Authority:      relayAuthority,
+		CarrierFactory: cfg.Overlay.CarrierFactory,
 	})
 	if err != nil {
 		return err
@@ -537,12 +650,18 @@ func (s *Server) issueReverseEndpoint(input reverseEndpointInput) (types.Reverse
 		var err error
 		self, descriptors, err = s.overlayIssueDescriptors(time.Now().UTC())
 		if err != nil {
+			if input.overlayRequire {
+				return types.ReverseEndpoint{}, errOverlayUnavailable
+			}
 			log.Warn().Err(err).Str("lease", input.leaseIdentity.Key()).Msg("relay overlay descriptors unavailable; using direct reverse transport")
 			input.useOverlay = false
 		}
 	}
 	endpoint, err := s.registry.issueReverseEndpoint(input, self, descriptors)
 	if err != nil {
+		if _, ok := errors.AsType[*apiError](err); ok {
+			return types.ReverseEndpoint{}, err
+		}
 		if errors.Is(err, errUnauthorized) || errors.Is(err, errLeaseNotFound) {
 			return types.ReverseEndpoint{}, err
 		}
@@ -688,13 +807,27 @@ func (s *Server) handleQUICBackhaulConn(ctx context.Context, conn *quic.Conn) {
 		Msg("quic backhaul connected")
 }
 
+func (s *Server) drainAndCloseOverlay(ctx context.Context) {
+	if s.overlay == nil {
+		return
+	}
+	drainTimeout := s.config().Overlay.DrainTimeout
+	if drainTimeout <= 0 {
+		drainTimeout = DefaultOverlayDrainTimeout
+	}
+	drainCtx, drainCancel := context.WithTimeout(ctx, drainTimeout)
+	if err := s.overlay.Drain(drainCtx); err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+		log.Warn().Err(err).Msg("relay overlay drain failed")
+	}
+	drainCancel()
+	s.overlay.Close()
+}
+
 func (s *Server) haltRelayTransports(ctx context.Context) []*leaseRecord {
+	s.closeIngress()
+	s.drainAndCloseOverlay(ctx)
 	if s.cancel != nil {
 		s.cancel()
-	}
-	s.closeIngress()
-	if s.overlay != nil {
-		s.overlay.Close()
 	}
 	if s.quicBackhaul != nil {
 		_ = s.quicBackhaul.Close()
@@ -840,9 +973,7 @@ func (s *Server) collectStartBundle(serverCtx context.Context, cfg ServerConfig,
 }
 
 func (s *Server) abortStartBundle(ctx context.Context, bundle serverStartBundle) {
-	if s.overlay != nil {
-		s.overlay.Close()
-	}
+	s.drainAndCloseOverlay(ctx)
 	_ = s.acmeManager.Stop(ctx)
 	if bundle.apiServer != nil {
 		_ = bundle.apiServer.Close()
@@ -905,7 +1036,15 @@ func (s *Server) serveStartBackground(serverCtx context.Context, bundle serverSt
 	s.acmeManager.Start(serverCtx)
 	bundle.group.Go(func() error {
 		<-bundle.groupCtx.Done()
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		shutdownTimeout := 5 * time.Second
+		if s.overlay != nil {
+			drainTimeout := cfg.Overlay.DrainTimeout
+			if drainTimeout <= 0 {
+				drainTimeout = DefaultOverlayDrainTimeout
+			}
+			shutdownTimeout = max(shutdownTimeout, drainTimeout+5*time.Second)
+		}
+		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), shutdownTimeout)
 		defer shutdownCancel()
 		return s.Shutdown(shutdownCtx)
 	})
@@ -949,7 +1088,28 @@ func (s *Server) emitStartLog(cfg ServerConfig) {
 	if s.quicBackhaul != nil {
 		logEvent = logEvent.Str("internal_quic_backhaul_addr", s.quicBackhaul.Addr().String())
 	}
+	if s.overlay != nil {
+		ivnpCfg, err := buildRelayIVNPConfig(cfg).Normalize()
+		if err == nil {
+			logEvent = logEvent.
+				Str("overlay_mode", string(cfg.Overlay.Mode)).
+				Str("overlay_participation", string(ivnpCfg.Participation)).
+				Int("overlay_max_transit_tunnels", ivnpCfg.MaxTransitTunnels).
+				Int64("overlay_max_transit_bps", ivnpCfg.MaxTransitBPS).
+				Int("overlay_hops", ivnpCfg.Hops).
+				Bool("overlay_i2p_fallback", ivnpCfg.I2PFallback)
+		}
+	}
 	logEvent.Msg("relay server started")
+}
+
+// OverlayStats returns a point-in-time observability snapshot from the relay's
+// IVNP overlay runtime, or a zero Stats when the overlay is disabled.
+func (s *Server) OverlayStats() ivnpnet.Stats {
+	if s == nil || s.overlay == nil {
+		return ivnpnet.Stats{}
+	}
+	return s.overlay.Stats()
 }
 
 // ApplyServicePolicy updates routing and reconciles lease-owned resources as

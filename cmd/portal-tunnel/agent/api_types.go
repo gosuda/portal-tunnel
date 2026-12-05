@@ -27,21 +27,26 @@ type AgentStatusResponse struct {
 // AgentTunnelStatus reports a tunnel: its settings as the agent resolved them,
 // without secrets, and its runtime state.
 type AgentTunnelStatus struct {
-	ID              string              `json:"id"`
-	Name            string              `json:"name,omitempty"`
-	Address         string              `json:"address,omitempty"`
-	State           string              `json:"state"`
-	TargetAddr      string              `json:"target_addr,omitempty"`
-	Serve           string              `json:"serve,omitempty"`
-	Inspect         bool                `json:"inspect,omitempty"`
-	InspectBodies   bool                `json:"inspect_bodies,omitempty"`
-	InspectorURL    string              `json:"inspector_url,omitempty"`
-	LastError       string              `json:"last_error,omitempty"`
-	Discovery       bool                `json:"discovery"`
-	Overlay         bool                `json:"overlay"`
-	Replica         bool                `json:"replica"`
-	MaxActiveRelays int                 `json:"max_active_relays,omitempty"`
-	Metadata        types.LeaseMetadata `json:"metadata"`
+	ID                string              `json:"id"`
+	Name              string              `json:"name,omitempty"`
+	Address           string              `json:"address,omitempty"`
+	State             string              `json:"state"`
+	TargetAddr        string              `json:"target_addr,omitempty"`
+	Serve             string              `json:"serve,omitempty"`
+	Inspect           bool                `json:"inspect,omitempty"`
+	InspectBodies     bool                `json:"inspect_bodies,omitempty"`
+	InspectorURL      string              `json:"inspector_url,omitempty"`
+	LastError         string              `json:"last_error,omitempty"`
+	Discovery         bool                `json:"discovery"`
+	Overlay           bool                `json:"overlay"`
+	OverlayRequire    bool                `json:"overlay_require,omitempty"`
+	Direct            bool                `json:"direct,omitempty"`
+	DirectRelayedOnly bool                `json:"direct_relayed_only,omitempty"`
+	DirectDestination string              `json:"direct_destination,omitempty"`
+	DirectStatement   string              `json:"direct_statement,omitempty"`
+	Replica           bool                `json:"replica"`
+	MaxActiveRelays   int                 `json:"max_active_relays,omitempty"`
+	Metadata          types.LeaseMetadata `json:"metadata"`
 	// The auth settings come without their secrets (see
 	// appauth.Config.Public). The OIDC client secret and the
 	// SMTP password are write-only: AuthOIDCClientSecretSet and
@@ -88,6 +93,9 @@ type AgentTunnelRequest struct {
 	RelayURLs           []string           `json:"relays,omitempty"`
 	Discovery           *bool              `json:"discovery,omitempty"`
 	Overlay             bool               `json:"overlay,omitempty"`
+	OverlayRequire      bool               `json:"overlay_require,omitempty"`
+	Direct              bool               `json:"direct,omitempty"`
+	DirectRelayedOnly   bool               `json:"direct_relayed_only,omitempty"`
 	Replica             bool               `json:"replica,omitempty"`
 	MaxActiveRelays     int                `json:"max_active_relays,omitempty"`
 	tunnel.AuthConfig

@@ -62,6 +62,7 @@ func (e *apiError) Error() string { return e.msg }
 
 var (
 	errFeatureUnavailable       = &apiError{types.APIErrorCodeFeatureUnavailable, "feature unavailable", http.StatusServiceUnavailable}
+	errOverlayUnavailable       = &apiError{types.APIErrorCodeFeatureUnavailable, "relay overlay is unavailable", http.StatusServiceUnavailable}
 	errHostnameConflict         = &apiError{types.APIErrorCodeHostnameConflict, "hostname conflict", http.StatusConflict}
 	errUnnamedHTTPNeedsLocalTLS = &apiError{types.APIErrorCodeInvalidRequest, "unnamed HTTP services require Local TLS", http.StatusBadRequest}
 	errLeaseNotFound            = &apiError{types.APIErrorCodeLeaseNotFound, "lease not found", http.StatusNotFound}
@@ -70,6 +71,7 @@ var (
 	errLeaseDenied              = &apiError{types.APIErrorCodeLeaseDenied, "lease is denied by the relay", http.StatusForbidden}
 	errTransportMismatch        = &apiError{types.APIErrorCodeTransportMismatch, "transport mismatch", http.StatusConflict}
 	errReplicaMode              = &apiError{types.APIErrorCodeInvalidRequest, "replicas require direct HTTP leases without dedicated TCP/UDP ports, cache, or overlay", http.StatusBadRequest}
+	errOverlayUDPIncompatible   = &apiError{types.APIErrorCodeInvalidRequest, "strict relay overlay cannot be combined with UDP transport", http.StatusBadRequest}
 	errReplicaLimit             = &apiError{types.APIErrorCodeRateLimited, "replica limit reached for this identity", http.StatusServiceUnavailable}
 	errReplicaConflict          = &apiError{types.APIErrorCodeReplicaConflict, "replicas cannot join an exclusive lease or retained cache entry", http.StatusConflict}
 	errUnauthorized             = &apiError{types.APIErrorCodeUnauthorized, "unauthorized", http.StatusForbidden}
@@ -300,6 +302,7 @@ func (s *Server) DomainReport() types.DomainResponse {
 		TenantCertificateIssuance: &issuance,
 		Namespaces:                []string{types.LocalTLSNamespaceV1},
 		Cache:                     s.registry.cache.Limits(),
+		Overlay:                   s.overlay.Capabilities(),
 		ProtocolVersion:           types.SDKVersion,
 		ReleaseVersion:            types.ReleaseVersion,
 		ENS:                       s.acmeManager.ENSStatus(),
@@ -366,15 +369,25 @@ func (s *Server) HandleRegister(w http.ResponseWriter, r *http.Request, begin fu
 		writeAPIErrorResponse(w, errLeaseDenied)
 		return identityKey, types.RegisterResponse{}, false
 	}
-	// Exclusive registration starts fail-closed. Replicas keep the existing
-	// identity decision so joining a service cannot interrupt its siblings.
-	// Mux publishes the current decision before returning either kind of token.
-	if !challenge.Request.Replica {
-		s.registry.suspendIdentity(identityKey)
+	self, descriptors, descErr := s.issueHandleRegisterDescriptors(challenge)
+	if descErr != nil {
+		writeAPIErrorResponse(w, descErr)
+		return identityKey, types.RegisterResponse{}, false
 	}
 
-	self, descriptors := s.issueHandleRegisterDescriptors(challenge)
-	record, replaced, resp, err := s.registry.Register(challenge.Request, sourceAddr, req.ReportedIP, self, descriptors, s.acmeManager.TLSMaterial())
+	registration, err := s.registry.prepareRegister(challenge.Request, sourceAddr, req.ReportedIP, self, descriptors, s.acmeManager.TLSMaterial())
+	if err != nil {
+		writeAPIErrorResponse(w, err)
+		return identityKey, types.RegisterResponse{}, false
+	}
+
+	// Exclusive registration starts fail-closed once committed inside the
+	// registry, after transport allocation and validation succeed so a failed
+	// replacement cannot suspend or revoke an existing live lease. Replicas
+	// keep the existing identity decision so joining a service cannot interrupt
+	// its siblings. Mux publishes the current decision before returning either
+	// kind of token.
+	record, replaced, resp, err := s.registry.commitRegister(challenge.Request, registration, !challenge.Request.Replica)
 	if replaced != nil {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(r.Context()), defaultClaimTimeout)
 		s.deleteLeaseDNS(cleanupCtx, replaced)
@@ -394,16 +407,25 @@ func (s *Server) HandleRegister(w http.ResponseWriter, r *http.Request, begin fu
 	return record.ServiceKey(), resp, true
 }
 
-func (s *Server) issueHandleRegisterDescriptors(challenge *identity.RegisterChallenge) (types.RelayDescriptor, []types.RelayDescriptor) {
-	if !challenge.Request.Overlay {
-		return types.RelayDescriptor{}, nil
+func (s *Server) issueHandleRegisterDescriptors(challenge *identity.RegisterChallenge) (types.RelayDescriptor, []types.RelayDescriptor, error) {
+	if !challenge.Request.Overlay && !challenge.Request.OverlayRequire {
+		return types.RelayDescriptor{}, nil, nil
+	}
+	if challenge.Request.OverlayRequire && (s.overlay == nil || s.overlay.Capabilities() == nil) {
+		return types.RelayDescriptor{}, nil, errOverlayUnavailable
 	}
 	self, descriptors, err := s.overlayIssueDescriptors(time.Now().UTC())
 	if err != nil {
+		if challenge.Request.OverlayRequire {
+			return types.RelayDescriptor{}, nil, errOverlayUnavailable
+		}
 		log.Warn().Err(err).Str("lease", challenge.Request.Identity.Key()).Msg("relay overlay descriptors unavailable; using direct reverse transport")
-		return types.RelayDescriptor{}, nil
+		return types.RelayDescriptor{}, nil, nil
 	}
-	return self, descriptors
+	if challenge.Request.OverlayRequire && len(descriptors) == 0 {
+		return types.RelayDescriptor{}, nil, errOverlayUnavailable
+	}
+	return self, descriptors, nil
 }
 
 func (s *Server) syncHandleRegisterLeaseDNS(w http.ResponseWriter, r *http.Request, record *leaseRecord, resp types.RegisterResponse) bool {
@@ -448,6 +470,14 @@ func (s *Server) HandleRegisterChallenge(w http.ResponseWriter, r *http.Request,
 	if req.UDPEnabled && !s.supportsUDP() {
 		utils.WriteAPIError(w, http.StatusForbidden, types.APIErrorCodeUDPDisabled,
 			"UDP transport is disabled on this relay")
+		return types.ServiceIdentityKey{}, types.RegisterChallengeResponse{}, false
+	}
+	if req.UDPEnabled && req.OverlayRequire {
+		writeAPIErrorResponse(w, errOverlayUDPIncompatible)
+		return types.ServiceIdentityKey{}, types.RegisterChallengeResponse{}, false
+	}
+	if req.OverlayRequire && (s.overlay == nil || s.overlay.Capabilities() == nil) {
+		writeAPIErrorResponse(w, errOverlayUnavailable)
 		return types.ServiceIdentityKey{}, types.RegisterChallengeResponse{}, false
 	}
 	if req.TCPEnabled && !s.supportsTCP() {
@@ -495,12 +525,7 @@ func (s *Server) HandleRenew(w http.ResponseWriter, r *http.Request, sourceAddr 
 		return
 	}
 
-	resp, endpointInput, err := s.registry.Renew(req, sourceAddr, s.acmeManager.TLSMaterial())
-	if err != nil {
-		writeAPIErrorResponse(w, err)
-		return
-	}
-	resp.ReverseEndpoint, err = s.issueReverseEndpoint(endpointInput)
+	resp, err := s.registry.renewWithEndpoint(req, sourceAddr, s.acmeManager.TLSMaterial(), s.issueReverseEndpoint)
 	if err != nil {
 		writeAPIErrorResponse(w, err)
 		return
@@ -647,9 +672,9 @@ func (s *Server) HandleConnect(w http.ResponseWriter, r *http.Request, sourceAdd
 
 	capability := strings.TrimSpace(r.Header.Get(types.HeaderReverseCapability))
 	if s.overlay != nil && s.overlay.Handles(capability) {
-		client, gateway := s.overlay.HandleConnect(w, r, capability, sourceAddr)
+		client, gateway, serviceKey := s.overlay.HandleConnect(w, r, capability, sourceAddr)
 		if client != nil {
-			s.proxy.bridge(s.ingressCtx, client, gateway, types.ServiceIdentityKey{}, s.registry.bps)
+			s.proxy.bridge(s.ingressCtx, client, gateway, serviceKey, s.registry.bps)
 		}
 		return
 	}
