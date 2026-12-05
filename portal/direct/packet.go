@@ -32,6 +32,7 @@ const (
 	maxClientPendingDatagrams    = 64
 	directUDPSessionIdle         = 2 * time.Minute
 	directUDPUnansweredIdle      = 30 * time.Second
+	directUDPUnconfirmedIdle     = 15 * time.Second
 	directUDPReapPeriod          = 30 * time.Second
 	directUDPHandshakeTimeout    = 10 * time.Second
 	directUDPControlWriteTimeout = 2 * time.Second
@@ -77,6 +78,7 @@ type directServerUDPSession struct {
 	s2c               *udpCipher
 	replay            replayWindow
 	sendCounter       atomic.Uint64
+	confirmed         atomic.Bool
 	lastActive        atomic.Int64
 	closeOnce         sync.Once
 }
@@ -259,10 +261,16 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 			case <-reapDone:
 				return
 			case <-ticker.C:
-				cutoff := time.Now().Add(-directUDPSessionIdle).UnixNano()
+				now := time.Now()
+				confirmedCutoff := now.Add(-directUDPSessionIdle).UnixNano()
+				unconfirmedCutoff := now.Add(-directUDPUnconfirmedIdle).UnixNano()
 				var stale []*directServerUDPSession
 				mu.Lock()
 				for id, s := range byID {
+					cutoff := unconfirmedCutoff
+					if s.confirmed.Load() {
+						cutoff = confirmedCutoff
+					}
 					if s.lastActive.Load() < cutoff {
 						stale = append(stale, s)
 						delete(byID, id)
@@ -321,11 +329,23 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 			return
 		}
 		existing := byPeer[peerKey]
-		atGlobalCap := existing == nil && len(byID) >= maxDirectUDPSessions
 		atPeerCap := existing == nil && peerCount[clientDest] >= maxDirectUDPSessionsPerPeer
+		atGlobalCap := false
+		if existing == nil && len(byID) >= maxDirectUDPSessions {
+			hasEvictable := false
+			for _, s := range byID {
+				if !s.confirmed.Load() {
+					hasEvictable = true
+					break
+				}
+			}
+			atGlobalCap = !hasEvictable
+		}
 		mu.RUnlock()
 		if existing != nil && existing.clientNonce == hello.ClientNonce && existing.clientPub == hello.ClientPub && existing.clientMLKEMEKHash == clientEKHash {
-			existing.touch()
+			if existing.confirmed.Load() {
+				existing.touch()
+			}
 			sendCtrlAck(ctrlConn, existing.helloAckBytes[:], peerAddr, netName, clientDest)
 			return
 		}
@@ -423,7 +443,9 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 			}
 			if cur, exists := byPeer[peerKey]; exists {
 				if cur.clientNonce == hello.ClientNonce && cur.clientPub == hello.ClientPub && cur.clientMLKEMEKHash == clientEKHash {
-					cur.touch()
+					if cur.confirmed.Load() {
+						cur.touch()
+					}
 					cachedAck := cur.helloAckBytes
 					mu.Unlock()
 					_ = localConn.Close()
@@ -431,10 +453,26 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 					return
 				}
 				replaced = cur
-			} else if len(byID) >= maxDirectUDPSessions || peerCount[clientDest] >= maxDirectUDPSessionsPerPeer {
+			} else if peerCount[clientDest] >= maxDirectUDPSessionsPerPeer {
 				mu.Unlock()
 				_ = localConn.Close()
 				return
+			} else if len(byID) >= maxDirectUDPSessions {
+				var oldestUnconfirmed *directServerUDPSession
+				for _, s := range byID {
+					if s.confirmed.Load() {
+						continue
+					}
+					if oldestUnconfirmed == nil || s.lastActive.Load() < oldestUnconfirmed.lastActive.Load() {
+						oldestUnconfirmed = s
+					}
+				}
+				if oldestUnconfirmed == nil {
+					mu.Unlock()
+					_ = localConn.Close()
+					return
+				}
+				replaced = oldestUnconfirmed
 			}
 			if _, collision := byID[sessionID]; collision {
 				replaced = nil
@@ -444,6 +482,9 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 			if replaced != nil {
 				delete(byID, replaced.id)
 				decrementPeerCountLocked(replaced.clientDest)
+				if cur, ok := byPeer[replaced.peerKey]; ok && cur == replaced {
+					delete(byPeer, replaced.peerKey)
+				}
 			}
 			byID[sessionID] = candidate
 			byPeer[peerKey] = candidate
@@ -640,6 +681,7 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 				if len(plain) == 0 {
 					continue
 				}
+				sess.confirmed.Store(true)
 				sess.touch()
 				if _, err := sess.localConn.Write(plain); err != nil {
 					removeSession(sess)

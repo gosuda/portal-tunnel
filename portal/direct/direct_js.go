@@ -42,11 +42,12 @@ func Listen(context.Context, ListenerConfig) (*Listener, error) {
 	return nil, ivnpnet.ErrUnsupportedPlatform
 }
 
-func (*Listener) Accept() (net.Conn, error) { return nil, ivnpnet.ErrUnsupportedPlatform }
-func (*Listener) Addr() net.Addr            { return nil }
-func (*Listener) Destination() string       { return "" }
-func (*Listener) StreamPort() string        { return "" }
-func (*Listener) PacketPort() string        { return "" }
+func (*Listener) Accept() (net.Conn, error)    { return nil, ivnpnet.ErrUnsupportedPlatform }
+func (*Listener) Addr() net.Addr               { return nil }
+func (*Listener) StreamListener() net.Listener { return nil }
+func (*Listener) Destination() string          { return "" }
+func (*Listener) StreamPort() string           { return "" }
+func (*Listener) PacketPort() string           { return "" }
 func (*Listener) ProxyUDP(context.Context, string) error {
 	return ivnpnet.ErrUnsupportedPlatform
 }

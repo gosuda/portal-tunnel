@@ -66,7 +66,8 @@ func (r *Runtime) HandleConnect(w http.ResponseWriter, request *http.Request, ca
 }
 
 func (r *Runtime) admitHandleConnectRequest(w http.ResponseWriter, source netip.Addr, capability string) (capabilityClaims, func(), bool) {
-	if r == nil || !r.ready.Load() {
+	dest := r.Destination()
+	if dest == "" {
 		utils.WriteAPIError(w, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay is unavailable")
 		return capabilityClaims{}, nil, false
 	}
@@ -75,7 +76,7 @@ func (r *Runtime) admitHandleConnectRequest(w http.ResponseWriter, source netip.
 		return capabilityClaims{}, nil, false
 	}
 	claims, err := verifyCapability(capability, time.Now().UTC())
-	if err != nil || !strings.EqualFold(claims.GatewayAddress, r.config.Authority.Identity().Address) || claims.GatewayDestination != r.Destination() {
+	if err != nil || !strings.EqualFold(claims.GatewayAddress, r.config.Authority.Identity().Address) || claims.GatewayDestination != dest {
 		utils.WriteAPIError(w, http.StatusForbidden, types.APIErrorCodeUnauthorized, "reverse capability is invalid")
 		return capabilityClaims{}, nil, false
 	}
@@ -119,17 +120,24 @@ func (r *Runtime) exchangeHandleConnectUpstream(w http.ResponseWriter, request *
 			utils.WriteAPIError(w, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay route is unavailable")
 			return nil, false
 		}
-		conn, err := session.OpenStream()
+		conn, openErr := session.OpenStream()
 		var resp [1]byte
-		if err == nil {
+		if openErr != nil {
+			err = openErr
+		} else {
 			resp, err = transactHandleConnectHandshake(conn, capability)
 		}
 		if err != nil {
 			if conn != nil {
 				closeNow(conn)
 			}
-			r.dropMuxSession(destination, session)
-			if attempt == 0 && request.Context().Err() == nil {
+			// Only drop and close the shared yamux session when opening a stream
+			// failed or the session itself is already closed; a single-stream
+			// handshake failure must never tear down other live co-tenant streams.
+			if openErr != nil || session.IsClosed() {
+				r.dropMuxSession(destination, session)
+			}
+			if attempt == 0 && request.Context().Err() == nil && (openErr != nil || session.IsClosed()) {
 				continue
 			}
 			utils.WriteAPIError(w, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay route is unavailable")
@@ -314,18 +322,26 @@ func (r *Runtime) selectGateway(leaseID, failedURL string, candidates []types.Re
 	r.assignmentMu.Lock()
 	defer r.assignmentMu.Unlock()
 	failed := r.failures[leaseID]
-	if failed == nil {
-		failed = make(map[string]time.Time)
-		r.failures[leaseID] = failed
+	if failed != nil {
+		selectGatewayPrune(failed, now)
+		if len(failed) == 0 {
+			delete(r.failures, leaseID)
+			failed = nil
+		}
 	}
-	selectGatewayPrune(failed, now)
 	if origin := endpointOrigin(failedURL); origin != "" {
+		if failed == nil {
+			failed = make(map[string]time.Time)
+			r.failures[leaseID] = failed
+		}
 		failed[origin] = now.Add(gatewayRetryDelay)
 	}
-	candidates = slices.DeleteFunc(candidates, func(candidate types.RelayDescriptor) bool {
-		_, rejected := failed[endpointOrigin(candidate.APIHTTPSAddr)]
-		return rejected
-	})
+	if len(failed) > 0 {
+		candidates = slices.DeleteFunc(candidates, func(candidate types.RelayDescriptor) bool {
+			_, rejected := failed[endpointOrigin(candidate.APIHTTPSAddr)]
+			return rejected
+		})
+	}
 	if len(candidates) == 0 {
 		delete(r.assignments, leaseID)
 		return types.RelayDescriptor{}, false
@@ -338,7 +354,19 @@ func endpointOrigin(rawURL string) string {
 	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
 		return ""
 	}
-	return strings.ToLower(parsed.Scheme + "://" + parsed.Host)
+	scheme := strings.ToLower(parsed.Scheme)
+	host := strings.ToLower(parsed.Hostname())
+	port := parsed.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	if port != "" {
+		return scheme + "://" + net.JoinHostPort(host, port)
+	}
+	if strings.Contains(host, ":") {
+		return scheme + "://[" + host + "]"
+	}
+	return scheme + "://" + host
 }
 
 func (r *Runtime) checkIssueEndpointIngress(self types.RelayDescriptor) (types.RelayDescriptor, string, error) {
@@ -523,7 +551,22 @@ func (r *Runtime) Run(ctx context.Context) error {
 		}
 		return err
 	}
-	defer func() { _ = muxListener.Close() }()
+	r.lifecycleMu.Lock()
+	if r.draining || r.ctx == nil || r.ctx.Err() != nil {
+		r.lifecycleMu.Unlock()
+		_ = muxListener.Close()
+		return nil
+	}
+	r.muxListener = muxListener
+	r.lifecycleMu.Unlock()
+	defer func() {
+		r.lifecycleMu.Lock()
+		if r.muxListener == muxListener {
+			r.muxListener = nil
+		}
+		r.lifecycleMu.Unlock()
+		_ = muxListener.Close()
+	}()
 
 	stopListener := context.AfterFunc(loopCtx, func() {
 		r.ready.Store(false)
@@ -554,7 +597,7 @@ func (r *Runtime) stoppedBy(loopCtx context.Context, err error) bool {
 func (r *Runtime) publishReady(loopCtx context.Context) bool {
 	r.lifecycleMu.Lock()
 	defer r.lifecycleMu.Unlock()
-	if r.ctx == nil || r.ctx.Err() != nil || (loopCtx != nil && loopCtx.Err() != nil) || r.carrier == nil {
+	if r.draining || r.ctx == nil || r.ctx.Err() != nil || (loopCtx != nil && loopCtx.Err() != nil) || r.carrier == nil {
 		return false
 	}
 	r.ready.Store(true)
@@ -815,18 +858,27 @@ func (r *Runtime) completeMuxDialAttempt(parentCtx context.Context, destination 
 					delete(r.muxSessions, k)
 				}
 			}
-			for len(r.muxSessions) >= maxOutboundMuxSessions {
+			if len(r.muxSessions) >= maxOutboundMuxSessions {
 				for k, s := range r.muxSessions {
-					delete(r.muxSessions, k)
-					if s != nil {
+					if s != nil && s.NumStreams() == 0 {
+						delete(r.muxSessions, k)
 						toClose = append(toClose, s)
+						if len(r.muxSessions) < maxOutboundMuxSessions {
+							break
+						}
 					}
-					break
 				}
 			}
+			if len(r.muxSessions) >= maxOutboundMuxSessions {
+				toClose = append(toClose, session)
+				session = nil
+				err = errOverlayEndpointIsUnavailable
+			}
 		}
-		r.muxSessions[destination] = session
-		installed = true
+		if session != nil && err == nil {
+			r.muxSessions[destination] = session
+			installed = true
+		}
 	}
 	attempt.session, attempt.err = session, err
 	delete(r.muxDialing, destination)
@@ -986,6 +1038,8 @@ type Runtime struct {
 	cancel        context.CancelFunc
 	carrier       Carrier
 	lifecycleMu   sync.Mutex
+	draining      bool
+	muxListener   net.Listener
 	ready         atomic.Bool
 	close         sync.Once
 	inbound       chan struct{}
@@ -1042,9 +1096,17 @@ func (r *Runtime) Drain(ctx context.Context) error {
 	if r == nil {
 		return nil
 	}
+	r.lifecycleMu.Lock()
+	r.draining = true
 	r.ready.Store(false)
+	muxLn := r.muxListener
+	r.muxListener = nil
+	carrier := r.carrier
+	r.lifecycleMu.Unlock()
+	if muxLn != nil {
+		_ = muxLn.Close()
+	}
 	r.closeAllMuxSessions()
-	carrier := r.activeCarrier()
 	if carrier == nil {
 		return nil
 	}
@@ -1057,12 +1119,18 @@ func (r *Runtime) Close() {
 	}
 	r.close.Do(func() {
 		r.lifecycleMu.Lock()
+		r.draining = true
 		r.ready.Store(false)
+		muxLn := r.muxListener
+		r.muxListener = nil
 		if r.cancel != nil {
 			r.cancel()
 		}
 		carrier := r.carrier
 		r.lifecycleMu.Unlock()
+		if muxLn != nil {
+			_ = muxLn.Close()
+		}
 		r.closeAllMuxSessions()
 		r.assignmentMu.Lock()
 		clear(r.assignments)

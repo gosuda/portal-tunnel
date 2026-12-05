@@ -459,7 +459,15 @@ The `portal expose` subcommand accepts the following flags. Flags that read from
 | `--relays` | | string | _(registry)_ | Additional Portal relay server API URLs (comma-separated; scheme omitted defaults to https) |
 | `--discovery` | | bool | `true` | Include public registry relays and discover additional relay bootstraps |
 | `--max-active-relays` | `MAX_ACTIVE_RELAYS` | int | `3` | Maximum auto-selected relays to keep connected; explicit relays are always included |
-| `--overlay` | `OVERLAY_ENABLED` | bool | `false` | Prefer an [IVNP overlay path](/concepts#ivnp-backed-overlay-networking) when available; retains direct fallback |
+| `--overlay` | `OVERLAY_ENABLED` | bool | `false` | Prefer an [IVNP overlay path](/concepts#ivnp-backed-overlay-networking) for reverse streams when available; retains direct fallback and suppresses `ReportedIP` self-reporting |
+| `--overlay-require` | `OVERLAY_REQUIRE` | bool | `false` | Require an IVNP overlay gateway and fail closed if unavailable; suppresses `ReportedIP` self-reporting; cannot be combined with `--udp` |
+| `--direct` | `DIRECT_ENABLED` | bool | `false` | Enable the parallel IVNP Direct Connect listener alongside the HTTPS relay path and publish a signed `direct_statement` |
+| `--direct-relayed-only` | `DIRECT_RELAYED_ONLY` | bool | `false` | Disable direct WAN dialing and require relayed IVNP paths for Direct Connect |
+| `--direct-lan` | `DIRECT_LAN` | bool | `false` | Allow local LAN peer discovery/dialing for Direct Connect |
+| `--direct-listen` | `DIRECT_LISTEN` | string | | Optional listen address (`host:port`) for the Direct Connect IVNP node |
+| `--direct-state-dir` | `DIRECT_STATE_DIR` | string | | Optional state directory for persisting Direct Connect IVNP identity and router state |
+| `--direct-participation` | `DIRECT_PARTICIPATION` | string | `light` | IVNP transit participation mode for Direct Connect (`light`, `warm`, or `contributor`) |
+| `--direct-mesh-config` | `DIRECT_MESH_CONFIG` | string | | Optional path to a dedicated IVNP mesh configuration JSON file for Direct Connect |
 | `--ban-mitm` | `BAN_MITM` | bool | `false` | Ban relay when the MITM self-probe detects TLS termination |
 
 ### Identity
@@ -650,7 +658,15 @@ The agent supports `serve` for static sites. It does not support `cache` or `cac
 | `serve` | string | Static site directory or HTML file, relative to the config file's directory; cannot be combined with `target`, `http_routes`, `tcp`, or `udp`. Directories use `index.html`; unknown paths fall back to the entry file, which must exist when the tunnel starts |
 | `relays` | string array | Explicit relay API URLs |
 | `discovery` | bool | Include registry and relay discovery expansion; defaults to `true` |
-| `overlay` | bool | Prefer an [IVNP overlay path](/concepts#ivnp-backed-overlay-networking) when available; defaults to direct and retains direct fallback |
+| `overlay` | bool | Prefer an [IVNP overlay path](/concepts#ivnp-backed-overlay-networking) for reverse streams when available; defaults to direct, retains direct fallback, and suppresses `ReportedIP` self-reporting |
+| `overlay_require` | bool | Require an IVNP overlay gateway and fail closed if unavailable; suppresses `ReportedIP` self-reporting; cannot be combined with `udp` |
+| `direct` | bool | Enable the parallel IVNP Direct Connect listener alongside the HTTPS relay path |
+| `direct_relayed_only` | bool | Disable direct WAN dialing and require relayed IVNP paths for Direct Connect |
+| `direct_lan` | bool | Allow local LAN peer discovery/dialing for Direct Connect |
+| `direct_listen` | string | Optional listen address (`host:port`) for the Direct Connect IVNP node |
+| `direct_state_dir` | string | Optional state directory for persisting Direct Connect IVNP identity and router state |
+| `direct_participation` | string | IVNP transit participation mode for Direct Connect (`light`, `warm`, or `contributor`) |
+| `direct_mesh_config` | string | Optional path to a dedicated IVNP mesh configuration JSON file for Direct Connect |
 | `identity_path` | string | Tunnel identity JSON file path. When omitted, one tunnel uses the platform default `identity.json`; multiple tunnels use `<state-dir>/<tunnel-id>/identity.json` |
 | `identity_json` | string | In-memory identity JSON; takes precedence over `identity_path` without reading or writing that file |
 | `tls_auto` | bool | Obtain and renew exact canonical certificates through the relay; defaults to `false` |

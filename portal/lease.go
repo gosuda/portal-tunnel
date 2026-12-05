@@ -1261,10 +1261,10 @@ func (r *leaseRegistry) prepareRegister(req types.RegisterChallengeRequest, sour
 	return preparedRegistration{record: record, accessToken: accessToken, endpoint: endpoint}, nil
 }
 
-func (r *leaseRegistry) commitRegister(req types.RegisterChallengeRequest, registration preparedRegistration) (*leaseRecord, *leaseRecord, types.RegisterResponse, error) {
+func (r *leaseRegistry) commitRegister(req types.RegisterChallengeRequest, registration preparedRegistration, suspendExclusive bool) (*leaseRecord, *leaseRecord, types.RegisterResponse, error) {
 	record := registration.record
 	forgetOverlay := func() {
-		if registration.endpoint.Overlay && r.overlay != nil {
+		if record.Overlay && r.overlay != nil {
 			r.overlay.ForgetLease(record.id)
 		}
 	}
@@ -1292,6 +1292,12 @@ func (r *leaseRegistry) commitRegister(req types.RegisterChallengeRequest, regis
 		forgetOverlay()
 		r.rollbackRecord(record)
 		return nil, nil, types.RegisterResponse{}, err
+	}
+	if suspendExclusive && !req.Replica {
+		r.applyIdentityAccessLocked(identityKey, types.LeasePending)
+		if record.datagram != nil {
+			record.datagram.SetEnabled(false)
+		}
 	}
 	r.assignAliasEpochLocked(record, identityKey, now)
 	// An exclusive lease replaces every live lease of its identity, including
@@ -1496,6 +1502,67 @@ func (r *leaseRegistry) Renew(req types.RenewRequest, sourceAddr netip.Addr, cur
 		expiresAt:      expiresAt,
 		useOverlay:     useOverlay,
 		overlayRequire: overlayRequire,
+	}, nil
+}
+
+func (r *leaseRegistry) renewWithEndpoint(req types.RenewRequest, sourceAddr netip.Addr, current *acme.TLSMaterial, issueEndpoint func(reverseEndpointInput) (types.ReverseEndpoint, error)) (types.RenewResponse, error) {
+	if r == nil {
+		return types.RenewResponse{}, errFeatureUnavailable
+	}
+	claims, ttl, leaseKey, err := r.verifyRenewClaim(req)
+	if err != nil {
+		return types.RenewResponse{}, err
+	}
+	r.mu.RLock()
+	record, err := r.recordForVerifiedLeaseLocked(leaseKey, claims.LeaseID, time.Time{})
+	if err != nil {
+		r.mu.RUnlock()
+		return types.RenewResponse{}, err
+	}
+	if !req.RepinsChain && r.stalePinLocked(record, current) {
+		r.mu.RUnlock()
+		return types.RenewResponse{}, errLeaseNotFound
+	}
+	plannedInput := reverseEndpointInput{
+		leaseIdentity:  record.Identity,
+		leaseID:        record.id,
+		expiresAt:      time.Now().UTC().Add(ttl),
+		useOverlay:     record.Overlay,
+		overlayRequire: record.OverlayRequire,
+	}
+	r.mu.RUnlock()
+
+	// Issue the reverse endpoint BEFORE mutating the lease record so a strict
+	// overlay failure (503) never extends expiry or overwrites lease metadata.
+	var preissued types.ReverseEndpoint
+	if issueEndpoint != nil {
+		preissued, err = issueEndpoint(plannedInput)
+		if err != nil {
+			return types.RenewResponse{}, err
+		}
+	}
+
+	r.mu.Lock()
+	record, err = r.recordForVerifiedLeaseLocked(leaseKey, claims.LeaseID, time.Time{})
+	if err != nil {
+		r.mu.Unlock()
+		return types.RenewResponse{}, err
+	}
+	if !req.RepinsChain && r.stalePinLocked(record, current) {
+		r.mu.Unlock()
+		return types.RenewResponse{}, errLeaseNotFound
+	}
+	recordIdentity, leaseID, _, _, expiresAt := r.refreshRenewRecordLocked(record, req, ttl, sourceAddr)
+	r.mu.Unlock()
+
+	nextAccessToken, _, err := identity.IssueLeaseAccessToken(r.tokenAuthority, r.tokenIssuer, recordIdentity, leaseID, ttl)
+	if err != nil {
+		return types.RenewResponse{}, &apiError{types.APIErrorCodeInternal, err.Error(), http.StatusInternalServerError}
+	}
+	return types.RenewResponse{
+		ExpiresAt:       expiresAt,
+		AccessToken:     nextAccessToken,
+		ReverseEndpoint: preissued,
 	}, nil
 }
 

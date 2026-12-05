@@ -257,6 +257,17 @@ func (l *Listener) WaitReady(ctx context.Context) error {
 	return l.node.WaitReady(ctx)
 }
 
+// StreamListener returns a net.Listener view over the stream accept socket
+// whose Close stops accepting new streams without closing the underlying IVNP
+// node or UDP packet listeners. Use this with ServeHTTP or ProxyTCP so
+// Listener.Drain can run before Listener.Close during graceful shutdown.
+func (l *Listener) StreamListener() net.Listener {
+	if l == nil || l.ln == nil {
+		return nil
+	}
+	return l.ln
+}
+
 // Drain gracefully drains active transit tunnels before closing.
 func (l *Listener) Drain(ctx context.Context) error {
 	if l == nil || l.node == nil {
@@ -437,6 +448,8 @@ func (d *Dialer) ServeTCPForward(ctx context.Context, ln net.Listener, target Ta
 	})
 	defer stopClose()
 
+	const maxDirectTCPStreams = 512
+	sem := make(chan struct{}, maxDirectTCPStreams)
 	for {
 		localConn, err := ln.Accept()
 		if err != nil {
@@ -451,9 +464,18 @@ func (d *Dialer) ServeTCPForward(ctx context.Context, ln net.Listener, target Ta
 				return err
 			}
 		}
+		select {
+		case sem <- struct{}{}:
+		default:
+			_ = localConn.Close()
+			continue
+		}
 		wg.Add(1)
 		go func(client net.Conn) {
-			defer wg.Done()
+			defer func() {
+				<-sem
+				wg.Done()
+			}()
 			defer client.Close()
 			dialCtx, cancel := context.WithTimeout(ctx, defaultDirectDialTimeout)
 			remote, err := d.node.DialStream(dialCtx, target.Destination, port)
@@ -509,7 +531,9 @@ func ServeHTTP(ctx context.Context, ln net.Listener, handler http.Handler) error
 		select {
 		case <-ctx.Done():
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			_ = srv.Shutdown(shutdownCtx)
+			if err := srv.Shutdown(shutdownCtx); err != nil {
+				_ = srv.Close()
+			}
 			cancel()
 		case <-done:
 		}

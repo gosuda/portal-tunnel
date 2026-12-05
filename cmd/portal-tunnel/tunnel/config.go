@@ -195,13 +195,24 @@ var (
 )
 
 func (c Config) validate() error {
-	if c.Direct && c.DirectParticipation != "" {
-		part, err := ivnpnet.NormalizeParticipation(c.DirectParticipation)
-		if err != nil {
-			return err
+	if c.Direct {
+		part := ivnpnet.ParticipationLight
+		if c.DirectParticipation != "" {
+			normalizedPart, err := ivnpnet.NormalizeParticipation(c.DirectParticipation)
+			if err != nil {
+				return err
+			}
+			if normalizedPart == ivnpnet.ParticipationClient {
+				return fmt.Errorf("direct_participation cannot be client for an inbound direct connect listener")
+			}
+			part = normalizedPart
 		}
-		if part == ivnpnet.ParticipationClient {
-			return fmt.Errorf("direct_participation cannot be client for an inbound direct connect listener")
+		if _, err := (ivnpnet.Config{
+			Role:          ivnpnet.RoleAgent,
+			Listen:        c.DirectListen,
+			Participation: part,
+		}).Normalize(); err != nil {
+			return err
 		}
 	}
 	if c.Direct && c.Cache != nil {

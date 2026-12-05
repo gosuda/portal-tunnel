@@ -89,8 +89,8 @@ which are configured locally by the tunnel process.
 | `namespace` | `string` | no | `local-tls-v1` requests the Local TLS canonical; omission grants only a friendly alias. Unknown values are rejected |
 | `replica` | `boolean` | no | join concurrent HTTP leases for this identity; requires `replicas: true` from `/sdk/domain`; defaults to exclusive replacement |
 | `metadata` | `LeaseMetadata` | no | public lease metadata |
-| `overlay` | `boolean` | no | prefer an [IVNP overlay path](/concepts#ivnp-backed-overlay-networking) when available; defaults to `false`. With `udp_enabled`, UDP uses the relay's QUIC backhaul |
-| `overlay_require` | `boolean` | no | require an IVNP overlay gateway and fail closed (`503`) if unavailable; suppresses `reported_ip` and cannot be combined with `udp_enabled` |
+| `overlay` | `boolean` | no | prefer an [IVNP overlay path](/concepts#ivnp-backed-overlay-networking) for reverse streams when available; defaults to `false`; suppresses `reported_ip`; with `udp_enabled`, UDP uses the relay's QUIC backhaul |
+| `overlay_require` | `boolean` | no | require an IVNP overlay gateway and fail closed (`503`) if unavailable; suppresses `reported_ip`; cannot be combined with `udp_enabled` because the UDP backhaul connects directly to the relay |
 | `ttl` | `number` | no | Requested seconds; non-positive values use 120, maximum 600. Larger values return HTTP 400. |
 | `udp_enabled` | `boolean` | no | request UDP transport |
 | `tcp_enabled` | `boolean` | no | request dedicated TCP port |

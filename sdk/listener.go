@@ -1499,9 +1499,15 @@ func (l *listener) refreshReverseEndpointAfterFailure(ctx context.Context, faile
 		if staleLeaseError(err) {
 			return errLeaseRefreshRequired
 		}
+		if isTerminalRelayError(err) {
+			return err
+		}
 		return nil
 	}
 	if err := l.validateReverseEndpointTransport(next); err != nil {
+		if isTerminalRelayError(err) {
+			return err
+		}
 		log.Debug().
 			Err(err).
 			Str("relay_url", l.api.relayURL.String()).

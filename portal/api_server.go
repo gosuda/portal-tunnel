@@ -381,14 +381,13 @@ func (s *Server) HandleRegister(w http.ResponseWriter, r *http.Request, begin fu
 		return identityKey, types.RegisterResponse{}, false
 	}
 
-	// Exclusive registration starts fail-closed. Replicas keep the existing
-	// identity decision so joining a service cannot interrupt its siblings.
-	// Mux publishes the current decision before returning either kind of token.
-	if !challenge.Request.Replica {
-		s.registry.suspendIdentity(identityKey)
-	}
-
-	record, replaced, resp, err := s.registry.commitRegister(challenge.Request, registration)
+	// Exclusive registration starts fail-closed once committed inside the
+	// registry, after transport allocation and validation succeed so a failed
+	// replacement cannot suspend or revoke an existing live lease. Replicas
+	// keep the existing identity decision so joining a service cannot interrupt
+	// its siblings. Mux publishes the current decision before returning either
+	// kind of token.
+	record, replaced, resp, err := s.registry.commitRegister(challenge.Request, registration, !challenge.Request.Replica)
 	if replaced != nil {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(r.Context()), defaultClaimTimeout)
 		s.deleteLeaseDNS(cleanupCtx, replaced)
@@ -526,12 +525,7 @@ func (s *Server) HandleRenew(w http.ResponseWriter, r *http.Request, sourceAddr 
 		return
 	}
 
-	resp, endpointInput, err := s.registry.Renew(req, sourceAddr, s.acmeManager.TLSMaterial())
-	if err != nil {
-		writeAPIErrorResponse(w, err)
-		return
-	}
-	resp.ReverseEndpoint, err = s.issueReverseEndpoint(endpointInput)
+	resp, err := s.registry.renewWithEndpoint(req, sourceAddr, s.acmeManager.TLSMaterial(), s.issueReverseEndpoint)
 	if err != nil {
 		writeAPIErrorResponse(w, err)
 		return

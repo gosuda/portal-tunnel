@@ -1943,7 +1943,7 @@ func (r *leaseRegistry) Register(req types.RegisterChallengeRequest, sourceAddr 
 	if err != nil {
 		return nil, nil, types.RegisterResponse{}, err
 	}
-	return r.commitRegister(req, registration)
+	return r.commitRegister(req, registration, false)
 }
 
 func newTestRegistry(t *testing.T, udpEnabled, tcpPortEnabled bool) *leaseRegistry {

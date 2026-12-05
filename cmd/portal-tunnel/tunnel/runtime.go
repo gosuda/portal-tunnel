@@ -267,11 +267,12 @@ func (runtime *Runtime) AuthProviderCheck() (checked bool, err error) {
 }
 
 func (runtime *Runtime) runDirect(ctx context.Context) error {
+	streamLn := runtime.Direct.StreamListener()
 	runStream := func(runCtx context.Context) error {
 		if runtime.handler != nil {
-			return direct.ServeHTTP(runCtx, runtime.Direct, runtime.handler)
+			return direct.ServeHTTP(runCtx, streamLn, runtime.handler)
 		}
-		return direct.ProxyTCP(runCtx, runtime.Direct, runtime.target)
+		return direct.ProxyTCP(runCtx, streamLn, runtime.target)
 	}
 	if runtime.udpTarget == "" || runtime.Direct.PacketPort() == "" {
 		return runStream(ctx)

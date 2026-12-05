@@ -99,8 +99,14 @@ func Normalize(stmt Statement) (Statement, error) {
 	}
 	stmt.IssuedAt = stmt.IssuedAt.UTC().Truncate(time.Microsecond)
 	stmt.ExpiresAt = stmt.ExpiresAt.UTC().Truncate(time.Microsecond)
+	if stmt.IssuedAt.Year() < 2020 || stmt.ExpiresAt.Year() > 2200 {
+		return Statement{}, fmt.Errorf("%w: timestamp out of valid range", ErrInvalidStatement)
+	}
 	if !stmt.IssuedAt.Before(stmt.ExpiresAt) {
 		return Statement{}, fmt.Errorf("%w: issued_at must be before expires_at", ErrInvalidStatement)
+	}
+	if stmt.ExpiresAt.Sub(stmt.IssuedAt) > 365*24*time.Hour {
+		return Statement{}, fmt.Errorf("%w: statement lifetime exceeds maximum", ErrInvalidStatement)
 	}
 	stmt.Signature = strings.TrimSpace(stmt.Signature)
 	return stmt, nil
@@ -143,7 +149,15 @@ func Sign(stmt Statement, authority identity.Authority) (Statement, error) {
 }
 
 // Verify checks stmt's signature, recovered secp256k1 address, and validity window.
+// A zero now defaults to time.Now().UTC() so expiry checks fail closed.
 func Verify(stmt Statement, now time.Time) (Statement, error) {
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	return verify(stmt, now, true)
+}
+
+func verify(stmt Statement, now time.Time, checkTime bool) (Statement, error) {
 	rawSig := strings.TrimSpace(stmt.Signature)
 	if rawSig == "" {
 		return Statement{}, ErrStatementUnsigned
@@ -152,7 +166,7 @@ func Verify(stmt Statement, now time.Time) (Statement, error) {
 	if err != nil {
 		return Statement{}, err
 	}
-	if !now.IsZero() {
+	if checkTime {
 		nowUTC := now.UTC()
 		if nowUTC.After(normalized.ExpiresAt) {
 			return Statement{}, ErrStatementExpired
@@ -186,7 +200,7 @@ func Verify(stmt Statement, now time.Time) (Statement, error) {
 
 // Encode serializes a signed statement into a compact single-line token.
 func Encode(stmt Statement) (string, error) {
-	verified, err := Verify(stmt, time.Time{})
+	verified, err := verify(stmt, time.Time{}, false)
 	if err != nil {
 		return "", err
 	}
