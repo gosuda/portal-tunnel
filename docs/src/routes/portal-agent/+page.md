@@ -220,6 +220,63 @@ the default state directory or an explicit `--state-dir`.
 `portal agent run --service` is the internal service entrypoint installed by
 `portal agent run`. Operators normally do not run it directly.
 
+### Service Binary
+
+A system service runs as root on Linux and macOS, and as LocalSystem on
+Windows. The installer puts `portal` in a directory that the user owns, such as
+`~/.local/bin` or `%LOCALAPPDATA%\portal\bin`. Programs of that user can
+replace a file there. For this reason, `portal agent run` and
+`portal agent restart` copy the binary that started them to a protected
+directory, and the service runs the copy:
+
+| Service | Copy of the binary |
+|---------|--------------------|
+| Linux root (systemd) | `/usr/local/lib/portal-tunnel/portal` |
+| macOS root (launchd) | `/Library/Application Support/Portal Tunnel/portal` |
+| Windows (LocalSystem) | `%ProgramFiles%\Portal Tunnel\portal.exe` |
+
+Only root, or administrators and SYSTEM on Windows, can write to these
+directories. A Linux or macOS user service runs as that user, so it runs the
+binary that started it.
+
+To install a root service on Linux or macOS, run `portal agent run` with
+`sudo`. On Linux, `sudo` often does not search `~/.local/bin`, so give the
+full path:
+
+```bash
+sudo "$(command -v portal)" agent run
+```
+
+On Windows, run `portal agent run` and `portal agent restart` from an elevated
+terminal.
+
+`portal update` does not change the copy. After an update, run
+`portal agent restart` again as root or from an elevated terminal, so that the
+service uses the new version.
+
+An elevated `portal` command from `PATH` still runs the per-user file, which
+programs of the same user can replace. To run elevated commands from the
+protected copy instead, call it by its path. On Linux:
+
+```bash
+sudo /usr/local/lib/portal-tunnel/portal update
+sudo /usr/local/lib/portal-tunnel/portal agent restart
+```
+
+On macOS:
+
+```bash
+sudo "/Library/Application Support/Portal Tunnel/portal" update
+sudo "/Library/Application Support/Portal Tunnel/portal" agent restart
+```
+
+On Windows:
+
+```powershell
+& "$env:ProgramFiles\Portal Tunnel\portal.exe" update
+& "$env:ProgramFiles\Portal Tunnel\portal.exe" agent restart
+```
+
 ### Docker Compose TUI
 
 See the [Portal CLI Docker Compose instructions](https://github.com/gosuda/portal-tunnel/blob/main/cmd/portal-tunnel/README.md#agent-dashboard-tui)

@@ -99,3 +99,33 @@ func TestStaticSiteRequestPathStripsPrefixAndRejectsTraversal(t *testing.T) {
 		})
 	}
 }
+
+func TestReplaceExecutableReplacesExistingAndAbsentDestination(t *testing.T) {
+	t.Parallel()
+
+	for _, existing := range []bool{true, false} {
+		dir := t.TempDir()
+		dst := filepath.Join(dir, "portal.exe")
+		if existing {
+			if err := os.WriteFile(dst, []byte("old"), 0o755); err != nil {
+				t.Fatalf("WriteFile(dst) error = %v", err)
+			}
+		}
+		src := filepath.Join(dir, "portal.tmp")
+		if err := os.WriteFile(src, []byte("new"), 0o600); err != nil {
+			t.Fatalf("WriteFile(src) error = %v", err)
+		}
+
+		if err := ReplaceExecutable(src, dst); err != nil {
+			t.Fatalf("ReplaceExecutable(existing=%v) error = %v", existing, err)
+		}
+		got, err := os.ReadFile(dst)
+		if err != nil || string(got) != "new" {
+			t.Fatalf("dst after replace (existing=%v) = %q, %v; want new", existing, got, err)
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil || len(entries) != 1 {
+			t.Fatalf("dir after replace (existing=%v) = %v, %v; want only dst", existing, entries, err)
+		}
+	}
+}
