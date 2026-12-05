@@ -97,23 +97,28 @@ func (i Identity) Key() string {
 	return i.ServiceKey().String()
 }
 
+// MaxDirectStatementBytes bounds an optional signed Direct Connect statement
+// carried in LeaseMetadata.
+const MaxDirectStatementBytes = 2048
+
 // LeaseMetadata is public service metadata. Its TOML keys are those of the
 // agent config. TOML decoding ignores the case of keys, so a config that an
 // older agent wrote with the Go field names, such as Description, still loads.
 type LeaseMetadata struct {
-	Description string   `json:"description,omitempty" toml:"description,omitempty"`
-	Owner       string   `json:"owner,omitempty" toml:"owner,omitempty"`
-	Thumbnail   string   `json:"thumbnail,omitempty" toml:"thumbnail,omitempty"`
-	Tags        []string `json:"tags,omitempty" toml:"tags,omitempty"`
-	Hide        bool     `json:"hide,omitempty" toml:"hide,omitempty"`
+	Description     string   `json:"description,omitempty" toml:"description,omitempty"`
+	Owner           string   `json:"owner,omitempty" toml:"owner,omitempty"`
+	Thumbnail       string   `json:"thumbnail,omitempty" toml:"thumbnail,omitempty"`
+	Tags            []string `json:"tags,omitempty" toml:"tags,omitempty"`
+	Hide            bool     `json:"hide,omitempty" toml:"hide,omitempty"`
+	DirectStatement string   `json:"direct_statement,omitempty" toml:"-"`
 }
 
 // Validate bounds metadata retained by the relay, including unauthenticated challenges.
 func (m LeaseMetadata) Validate() error {
-	if len(m.Description) > 4096 || len(m.Owner) > 256 || len(m.Thumbnail) > 2048 || len(m.Tags) > 32 {
+	if len(m.Description) > 4096 || len(m.Owner) > 256 || len(m.Thumbnail) > 2048 || len(m.Tags) > 32 || len(m.DirectStatement) > MaxDirectStatementBytes {
 		return fmt.Errorf("lease metadata exceeds limits")
 	}
-	total := len(m.Description) + len(m.Owner) + len(m.Thumbnail)
+	total := len(m.Description) + len(m.Owner) + len(m.Thumbnail) + len(m.DirectStatement)
 	for _, tag := range m.Tags {
 		if len(tag) > 128 {
 			return fmt.Errorf("lease metadata tag exceeds limit")
@@ -128,11 +133,12 @@ func (m LeaseMetadata) Validate() error {
 
 func (m LeaseMetadata) Copy() LeaseMetadata {
 	return LeaseMetadata{
-		Description: m.Description,
-		Owner:       m.Owner,
-		Thumbnail:   m.Thumbnail,
-		Tags:        append([]string(nil), m.Tags...),
-		Hide:        m.Hide,
+		Description:     m.Description,
+		Owner:           m.Owner,
+		Thumbnail:       m.Thumbnail,
+		Tags:            append([]string(nil), m.Tags...),
+		Hide:            m.Hide,
+		DirectStatement: m.DirectStatement,
 	}
 }
 

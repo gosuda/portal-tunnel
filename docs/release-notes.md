@@ -3,7 +3,7 @@
 Only friendly aliases and negotiated Local TLS canonical URLs remain. Old
 `<address>.<root>`, `<name>-<address>.<root>`, and `<hash>--<address>.<root>`
 canonical URLs, `legacy_canonical_hostname`, and `LegacyURL` are removed with
-no redirects. The tunnel protocol remains `10`; discovery remains `9`.
+no redirects. The tunnel protocol remains `10`.
 SDK v2.7.3 and v2.7.4 require the removed canonical field even when callers use
 only an alias. They pass protocol negotiation but cannot complete registration
 with the current response contract. Keeping protocol 10 preserves main's
@@ -60,6 +60,12 @@ The agent now writes the metadata keys as `description`, `owner`,
 even when they were empty. A file with the capitalized keys still loads, and
 the next save writes them in lower case. The JSON fields and the relay wire
 format do not change.
+
+### Relay overlay uses discovery protocol 10
+
+Relay peers use yamux on IVNP port 4018. Upgrade relay peers and clients that use
+automatic discovery or overlay gateways before moving overlay traffic. See the
+[deployment compatibility notes](maintainer/sdk-compatibility.md#deployment-compatibility).
 
 ### Default HTTP exposures get a random service name
 

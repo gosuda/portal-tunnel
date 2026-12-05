@@ -13,6 +13,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/gosuda/portal-tunnel/v2/portal/identity"
+	"github.com/gosuda/portal-tunnel/v2/portal/internal/directstatement"
 	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
@@ -534,5 +536,82 @@ func TestServiceLocationDropsTransportAddrsOffReportingRelay(t *testing.T) {
 				t.Fatalf("location=%+v valid=%v, want tcp/udp %q", location, valid, test.want)
 			}
 		})
+	}
+}
+
+func TestServiceLookupVerifiesDirectStatementAndPrefersNewest(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	appID, err := identity.Generate("blog")
+	if err != nil {
+		t.Fatal(err)
+	}
+	attackerID, err := identity.Generate("blog")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const (
+		destEvil = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.b32.i2p"
+		destOld  = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba.b32.i2p"
+		destNew  = "ccccccccccccccccccccccccccccccccccccccccccccccccccca.b32.i2p"
+	)
+	sign := func(id types.Identity, dest string, issuedAt time.Time) string {
+		t.Helper()
+		stmt, err := directstatement.Sign(directstatement.Statement{
+			Version:         directstatement.Version,
+			Address:         id.Address,
+			Name:            id.Name,
+			IVNPDestination: dest,
+			StreamPort:      types.DirectConnectStreamPort,
+			IssuedAt:        issuedAt,
+			ExpiresAt:       now.Add(time.Hour),
+		}, identity.NewLocalAuthority(id))
+		if err != nil {
+			t.Fatal(err)
+		}
+		tok, err := directstatement.Encode(stmt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return tok
+	}
+
+	forgedToken := sign(attackerID, destEvil, now.Add(-time.Second))
+	olderToken := sign(appID, destOld, now.Add(-10*time.Minute))
+	newerToken := sign(appID, destNew, now.Add(-time.Minute))
+
+	set := NewRelaySet(nil)
+	lookup := NewServiceLookup(set)
+	relays := []string{"https://a-evil.example", "https://b-old.example", "https://c-new.example"}
+	tokens := []string{forgedToken, olderToken, newerToken}
+	for i, relay := range relays {
+		set.relays[relay] = relayState{
+			Descriptor: types.RelayDescriptor{APIHTTPSAddr: relay, ExpiresAt: now.Add(time.Minute)},
+			Trust:      relayVerified,
+			LastSeenAt: now,
+		}
+		host := strings.TrimPrefix(relay, "https://")
+		lookup.cache[relay] = serviceObservation{
+			leases: []types.Lease{{
+				Name:      appID.Name,
+				Address:   appID.Address,
+				Hostname:  "blog." + host,
+				Ready:     1,
+				ExpiresAt: now.Add(time.Minute),
+				Metadata:  types.LeaseMetadata{DirectStatement: tokens[i]},
+			}},
+			at:    now,
+			until: now.Add(serviceCacheTTL),
+		}
+	}
+
+	result, err := lookup.Lookup(t.Context(), "https://local.example", nil, appID.Address, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Services) != 1 {
+		t.Fatalf("expected 1 merged service, got %+v", result.Services)
+	}
+	if got := result.Services[0].Metadata.DirectStatement; got != newerToken {
+		t.Fatalf("DirectStatement = %q, want newest verified token (forged token must not poison or shadow)", got)
 	}
 }

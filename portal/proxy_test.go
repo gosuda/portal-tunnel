@@ -3,6 +3,7 @@ package portal
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"testing"
@@ -217,5 +218,22 @@ func TestCopyProxyZeroWriteReturnsShortWrite(t *testing.T) {
 		}
 	case <-ctx.Done():
 		t.Fatal("copyProxyDrain() did not return on zero-byte write")
+	}
+}
+
+func TestBPSManagerBoundsIdentityLimitersUnderChurn(t *testing.T) {
+	manager := NewBPSManager(1024)
+	for i := range maxIdentityLimiters + 256 {
+		key := types.NewServiceIdentityKey(fmt.Sprintf("svc-%d", i), "0x1111111111111111111111111111111111111111")
+		_, limiter := manager.identityLimiter(key)
+		if limiter == nil {
+			t.Fatalf("identityLimiter(%d) returned nil", i)
+		}
+	}
+	manager.mu.RLock()
+	count := len(manager.identityLimiters)
+	manager.mu.RUnlock()
+	if count > maxIdentityLimiters {
+		t.Fatalf("identityLimiters count = %d, want <= %d", count, maxIdentityLimiters)
 	}
 }

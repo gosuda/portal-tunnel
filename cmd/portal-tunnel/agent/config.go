@@ -184,6 +184,8 @@ func (cfg *Config) normalize(configPath string) error {
 		t.TLSStateDir = resolveAgentPath(configDir, t.TLSStateDir)
 		t.TLSMonitorStateDir = resolveAgentPath(configDir, t.TLSMonitorStateDir)
 		t.TLSMonitorBaseline = resolveAgentPath(configDir, t.TLSMonitorBaseline)
+		t.DirectStateDir = resolveAgentPath(configDir, t.DirectStateDir)
+		t.DirectMeshConfig = resolveAgentPath(configDir, t.DirectMeshConfig)
 		if t.IdentityPath != "" {
 			t.IdentityPath = resolveAgentPath(configDir, t.IdentityPath)
 		}

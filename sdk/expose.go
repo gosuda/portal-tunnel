@@ -200,6 +200,7 @@ type options struct {
 	TCPEnabled         bool
 	BanMITM            bool
 	Overlay            bool
+	OverlayRequire     bool
 	Metadata           types.LeaseMetadata
 
 	discoveryEnabled bool
@@ -288,9 +289,20 @@ func WithMITMProtection(enabled bool) Option {
 	return func(opts *options) { opts.BanMITM = enabled }
 }
 
-// WithOverlay enables relay overlay routing.
+// WithOverlay enables relay overlay routing (preferring an overlay gateway with
+// direct fallback when unavailable).
 func WithOverlay() Option {
 	return func(opts *options) { opts.Overlay = true }
+}
+
+// WithOverlayRequire enables fail-closed relay overlay routing. Relays without
+// an available overlay path are rejected rather than falling back to direct
+// reverse transport.
+func WithOverlayRequire() Option {
+	return func(opts *options) {
+		opts.Overlay = true
+		opts.OverlayRequire = true
+	}
 }
 
 // WithMetadata sets the initial lease metadata.
@@ -437,11 +449,14 @@ func validateExposeConfig(cfg options) error {
 	if err := cfg.Metadata.Validate(); err != nil {
 		return err
 	}
-	hasExclusiveTransport := cfg.UDPEnabled || cfg.TCPEnabled || cfg.Overlay || cfg.Cache != nil
+	hasExclusiveTransport := cfg.UDPEnabled || cfg.TCPEnabled || cfg.Overlay || cfg.OverlayRequire || cfg.Cache != nil
 	if cfg.Replica && hasExclusiveTransport {
 		return errReplicaRequiresDirectHTTP
 	}
-	requiresSocketTransport := cfg.Overlay || cfg.UDPEnabled || cfg.TCPEnabled || cfg.BanMITM
+	if cfg.UDPEnabled && cfg.OverlayRequire {
+		return errors.New("strict relay overlay cannot be combined with UDP transport")
+	}
+	requiresSocketTransport := cfg.Overlay || cfg.OverlayRequire || cfg.UDPEnabled || cfg.TCPEnabled || cfg.BanMITM
 	if runtime.GOOS == "js" && requiresSocketTransport {
 		return errPortalSDKThisRuntimeSupportsHTTPS
 	}
@@ -676,6 +691,7 @@ func resolveExposeMembership(relayURLs []string, cfg options, identity types.Ide
 	controller.SetExplicitRelays(relayURLs)
 	controller.SetMaxActiveRelays(cfg.maxActiveRelays)
 	controller.SetTransportRequirements(cfg.UDPEnabled, cfg.TCPEnabled)
+	controller.SetOverlayRequirement(cfg.OverlayRequire)
 	controller.SetLocalAddress(identity.Address)
 	controller.SetSelectionKey(deriveSelectionKey(identity))
 	return relayURLs, controller, nil
@@ -941,7 +957,8 @@ func (e *Exposure) publishRelayListenerLocked(relayURL string) (bool, error) {
 		CertificateMonitor: e.options.CertificateMonitor,
 		Cache:              e.cache,
 		Identity:           identity,
-		Overlay:            e.options.Overlay,
+		Overlay:            e.options.Overlay || e.options.OverlayRequire,
+		OverlayRequire:     e.options.OverlayRequire,
 		UDPEnabled:         e.options.UDPEnabled,
 		TCPEnabled:         e.options.TCPEnabled,
 		BanMITM:            e.options.BanMITM,

@@ -58,6 +58,7 @@ as terminal for that relay.
 | `cache` | `StaticCacheLimits` | optional; advertised when static caching is enabled |
 | `ens` | `ENSStatus` | gasless ENS status |
 | `x402` | `X402FacilitatorInfo` | relay-owned Sui x402 control-plane facilitator status |
+| `overlay` | `OverlayCapabilities` | optional; advertised when the relay's IVNP overlay is ready (`networks`, `mux`, `fail_closed`) |
 
 `ENSStatus`:
 
@@ -88,7 +89,8 @@ which are configured locally by the tunnel process.
 | `namespace` | `string` | no | `local-tls-v1` requests the Local TLS canonical; omission grants only a friendly alias. Unknown values are rejected |
 | `replica` | `boolean` | no | join concurrent HTTP leases for this identity; requires `replicas: true` from `/sdk/domain`; defaults to exclusive replacement |
 | `metadata` | `LeaseMetadata` | no | public lease metadata |
-| `overlay` | `boolean` | no | prefer an [IVNP overlay path](/concepts#ivnp-backed-overlay-networking) when available; defaults to `false` |
+| `overlay` | `boolean` | no | prefer an [IVNP overlay path](/concepts#ivnp-backed-overlay-networking) for reverse streams when available; defaults to `false`; suppresses `reported_ip`; with `udp_enabled`, UDP uses the relay's QUIC backhaul |
+| `overlay_require` | `boolean` | no | require an IVNP overlay gateway and fail closed (`503`) if unavailable; suppresses `reported_ip`; cannot be combined with `udp_enabled` because the UDP backhaul connects directly to the relay |
 | `ttl` | `number` | no | Requested seconds; non-positive values use 120, maximum 600. Larger values return HTTP 400. |
 | `udp_enabled` | `boolean` | no | request UDP transport |
 | `tcp_enabled` | `boolean` | no | request dedicated TCP port |
@@ -174,6 +176,7 @@ It can coexist with canonical Local TLS, which never serves relay snapshots.
 | `capability` | `string` | opaque, reverse-only, and bound to this lease instance |
 | `expires_at` | `string` | never later than the owning lease expiry |
 | `overlay` | `boolean` | `true` when the selected endpoint uses the overlay |
+| `overlay_network` | `string` | optional; primary IVNP network name (for example `ivnp_net`) when `overlay` is `true` |
 | `gateway` | `RelayDescriptor` | signed descriptor binding the overlay gateway's HTTPS address to its relay identity; required when `overlay` is `true` |
 
 The reverse capability is not accepted by renew, unregister, signer, or
@@ -263,7 +266,8 @@ when another gateway or the direct path is available.
 The reverse capability and admin bearer token cannot replace the lease token.
 
 Request: `TenantCertificateRequest` contains `csr_pem`, a signed PEM certificate
-request with an ECDSA P-256 public key. The request body is limited to 16 KiB.
+request with an ECDSA P-384 (default), transitional ECDSA P-256, or RSA
+(3072 to 4096-bit) public key. The request body is limited to 16 KiB.
 The CSR must contain exactly the active lease's canonical DNS SAN. Wildcards,
 friendly aliases, sibling services, IP/email/URI identities, and extra
 extensions are rejected. A common name, if present, must match that same SAN.

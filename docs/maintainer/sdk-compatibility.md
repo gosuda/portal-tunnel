@@ -82,10 +82,15 @@ a tunnel protocol bump. Incompatible semantics do.
 
 ## Deployment compatibility
 
-Protocol 10 and discovery 9 remain unchanged from main. A relay upgrade keeps
-working protocol-10 deployments eligible at version negotiation. Feature
-capabilities and registration-response requirements still determine which
-SDK and relay combinations can complete their lifecycle.
+The relay continues to negotiate tunnel protocol 10. Feature capabilities and
+registration-response requirements still determine which SDK and relay
+combinations can complete their lifecycle.
+
+Discovery protocol 10 requires relay overlay streams over yamux on IVNP port
+4018. Discovery protocol 9 and 10 peers cannot discover each other, and SDKs
+verify overlay gateway descriptors against their own discovery version.
+Upgrade SDKs that use discovery or overlay gateways alongside the relays.
+Explicit direct connections do not require relay discovery.
 
 For SDK v2.7.3/v2.7.4 deployments, retain a relay that provides their required
 canonical response and routing behavior until the clients can be upgraded.
