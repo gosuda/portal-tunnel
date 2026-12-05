@@ -807,20 +807,25 @@ func (s *Server) handleQUICBackhaulConn(ctx context.Context, conn *quic.Conn) {
 		Msg("quic backhaul connected")
 }
 
+func (s *Server) drainAndCloseOverlay(ctx context.Context) {
+	if s.overlay == nil {
+		return
+	}
+	drainTimeout := s.config().Overlay.DrainTimeout
+	if drainTimeout <= 0 {
+		drainTimeout = DefaultOverlayDrainTimeout
+	}
+	drainCtx, drainCancel := context.WithTimeout(ctx, drainTimeout)
+	if err := s.overlay.Drain(drainCtx); err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
+		log.Warn().Err(err).Msg("relay overlay drain failed")
+	}
+	drainCancel()
+	s.overlay.Close()
+}
+
 func (s *Server) haltRelayTransports(ctx context.Context) []*leaseRecord {
 	s.closeIngress()
-	if s.overlay != nil {
-		drainTimeout := s.config().Overlay.DrainTimeout
-		if drainTimeout <= 0 {
-			drainTimeout = DefaultOverlayDrainTimeout
-		}
-		drainCtx, drainCancel := context.WithTimeout(ctx, drainTimeout)
-		if err := s.overlay.Drain(drainCtx); err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
-			log.Warn().Err(err).Msg("relay overlay drain failed")
-		}
-		drainCancel()
-		s.overlay.Close()
-	}
+	s.drainAndCloseOverlay(ctx)
 	if s.cancel != nil {
 		s.cancel()
 	}
@@ -968,18 +973,7 @@ func (s *Server) collectStartBundle(serverCtx context.Context, cfg ServerConfig,
 }
 
 func (s *Server) abortStartBundle(ctx context.Context, bundle serverStartBundle) {
-	if s.overlay != nil {
-		drainTimeout := s.config().Overlay.DrainTimeout
-		if drainTimeout <= 0 {
-			drainTimeout = DefaultOverlayDrainTimeout
-		}
-		drainCtx, drainCancel := context.WithTimeout(ctx, drainTimeout)
-		if err := s.overlay.Drain(drainCtx); err != nil && !errors.Is(err, context.DeadlineExceeded) && !errors.Is(err, context.Canceled) {
-			log.Warn().Err(err).Msg("relay overlay drain failed")
-		}
-		drainCancel()
-		s.overlay.Close()
-	}
+	s.drainAndCloseOverlay(ctx)
 	_ = s.acmeManager.Stop(ctx)
 	if bundle.apiServer != nil {
 		_ = bundle.apiServer.Close()

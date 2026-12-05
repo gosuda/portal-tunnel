@@ -297,7 +297,7 @@ func (runtime *Runtime) runDirect(ctx context.Context) error {
 	}()
 	wg.Wait()
 	if ctx.Err() != nil {
-		return ctx.Err()
+		return nil
 	}
 	return errors.Join(streamErr, udpErr)
 }
@@ -459,7 +459,7 @@ func (runtime *Runtime) Run(ctx context.Context) error {
 	cancelDirect()
 	refreshWG.Wait()
 	if ctx.Err() != nil {
-		return ctx.Err()
+		return nil
 	}
 	return errors.Join(exposureErr, directErr)
 }
