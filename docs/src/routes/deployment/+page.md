@@ -59,7 +59,7 @@ APPROVAL_MODE=auto
 
 DISCOVERY=false
 BOOTSTRAPS=
-IVNP_CONFIG=
+OVERLAY_MODE=auto
 
 # Embedded authoritative DNS is the default provider and needs no API
 # credentials once the NS delegation above is in place. External providers
@@ -76,16 +76,20 @@ from the admin dashboard are stored in IDENTITY_PATH/policy.json and survive
 restarts. For a relay that serves only tunnels you approve, see
 [Private relay](/self-hosting#private-relay).
 
-To enable optional IVNP-backed overlay networking, set `DISCOVERY=true`, mount an IVNP
-`RouterConfig` JSON file, and set `IVNP_CONFIG` to its container path. A file
-containing `{}` uses in-memory router state and needs no writable state mount.
-Replace legacy `ivnp.conf` files with the new JSON format. For persistent router
-state, explicitly configure and mount a dedicated private directory as described
-in [IVNP overlay configuration](/configuration#ivnp-overlay).
-Invalid overlay configuration fails startup. Destination warmup runs in the
-background; a runtime overlay failure leaves public ingress and direct reverse
-transport running. See [the overlay networking concepts](/concepts#ivnp-backed-overlay-networking)
-and [the architecture](/architecture#ivnp-backed-overlay-networking).
+To enable IVNP-backed overlay networking, set `DISCOVERY=true`. With the
+default `OVERLAY_MODE=auto`, public relays automatically join the dedicated
+`ivnp_net` overlay (`netId=105`) as a bounded contributor (`512` transit
+tunnels, `1 MiB/s` max bandwidth) and persist router state plus the relay's
+`.b32.i2p` destination key under `IDENTITY_PATH/ivnp` with no extra router
+configuration file. Set `OVERLAY_MODE=off` to keep the overlay disabled on a
+discovery-enabled relay, or point `OVERLAY_MESH_CONFIG` at a fail-closed mesh
+JSON file for a private relay cluster (see
+[IVNP overlay configuration](/configuration#ivnp-overlay)).
+Invalid overlay configuration (including the removed legacy `IVNP_CONFIG`
+variable) fails startup. Destination warmup runs in the background; a runtime
+overlay failure leaves public ingress and direct reverse transport running. See
+[the overlay networking concepts](/concepts#ivnp-backed-overlay-networking) and
+[the architecture](/architecture#ivnp-backed-overlay-networking).
 
 ## Google Trust Services with External Account Binding
 
@@ -259,11 +263,17 @@ subdomains must continue to reach their tunnel targets through the same public
 
 ## Upgrading
 
-The current source retains tunnel protocol 10 and discovery version 9. New SDKs
+The current relay uses tunnel protocol 10 and discovery protocol 10. New SDKs
 select their implemented protocol from `supported_protocol_versions`, falling
 back to exact equality with `protocol_version` when the list is absent or null.
 The current relay advertises default `10` and supported `["10"]`. Feature
 capabilities are negotiated separately.
+
+Before moving overlay traffic, bring up at least two relays on discovery
+protocol 10 and upgrade clients that use automatic discovery or overlay
+gateways. Discovery 9 and 10 peers form separate sets. Older clients with an
+explicit relay URL can continue using direct reverse transport if their tunnel
+protocol and registration contract are compatible.
 
 Keeping protocol 10 preserves main's version negotiation behavior. SDK v2.7.3
 and v2.7.4 pass that check but require the removed canonical response field,

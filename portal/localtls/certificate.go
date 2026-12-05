@@ -100,7 +100,7 @@ func (c *automaticSource) readBundle() (certificateBundle, error) {
 	if err != nil {
 		return bundle, fmt.Errorf("%w: %w", errAutomaticBundleInvalid, err)
 	}
-	if signer, ok := key.(*ecdsa.PrivateKey); !ok || signer.Curve != elliptic.P256() {
+	if signer, ok := key.(*ecdsa.PrivateKey); !ok || (signer.Curve != elliptic.P384() && signer.Curve != elliptic.P256()) {
 		return bundle, errAutomaticBundleInvalid
 	}
 	return bundle, nil
@@ -214,7 +214,7 @@ func (c *automaticSource) acquire(ctx context.Context) (*pinnedChain, error) {
 	defer lock.Close()
 	bundle, err := c.readBundle()
 	if errors.Is(err, os.ErrNotExist) {
-		key, genErr := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		key, genErr := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 		if genErr != nil {
 			return nil, genErr
 		}
@@ -239,18 +239,28 @@ func (c *automaticSource) acquire(ctx context.Context) (*pinnedChain, error) {
 		}
 	}
 	block, _ := pem.Decode([]byte(bundle.KeyPEM))
-	key, err := x509.ParsePKCS8PrivateKey(block.Bytes)
+	origKey, err := x509.ParsePKCS8PrivateKey(block.Bytes)
 	if err != nil {
 		return nil, err
 	}
-	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{DNSNames: []string{c.hostname}}, key)
-	if err != nil {
-		return nil, err
+	// Prefer ECDSA P-384 for new issuances and renewals of legacy P-256 bundles.
+	// The rotated key is persisted only alongside the verified certificate so a
+	// failed issuance never corrupts or downgrades a live pin on disk.
+	activeKey := origKey
+	activeKeyPEM := bundle.KeyPEM
+	if existingEC, ok := origKey.(*ecdsa.PrivateKey); ok && existingEC.Curve == elliptic.P256() {
+		upgradedKey, genErr := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+		if genErr != nil {
+			return nil, genErr
+		}
+		der, marshalErr := x509.MarshalPKCS8PrivateKey(upgradedKey)
+		if marshalErr != nil {
+			return nil, marshalErr
+		}
+		activeKey = upgradedKey
+		activeKeyPEM = string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}))
 	}
-	body, err := json.Marshal(types.TenantCertificateRequest{CSRPEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csr}))})
-	if err != nil {
-		return nil, err
-	}
+
 	endpoint, err := url.Parse(c.relayURL)
 	if err != nil {
 		return nil, err
@@ -263,7 +273,65 @@ func (c *automaticSource) acquire(ctx context.Context) (*pinnedChain, error) {
 	// Never forward the lease credential across a redirect.
 	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	endpoint.Path, endpoint.RawPath, endpoint.RawQuery = types.PathV1TenantCertificate, "", ""
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint.String(), bytes.NewReader(body))
+
+	chain, err := c.requestTenantCertificate(ctx, httpClient, endpoint.String(), activeKey)
+	if err != nil && isRelayLegacyP256OnlyError(err) {
+		if activeEC, ok := activeKey.(*ecdsa.PrivateKey); ok && activeEC.Curve == elliptic.P384() {
+			fallbackKey, fallbackKeyPEM, fbErr := legacyP256FallbackKey(origKey, bundle.KeyPEM)
+			if fbErr != nil {
+				return nil, fbErr
+			}
+			activeKey = fallbackKey
+			activeKeyPEM = fallbackKeyPEM
+			chain, err = c.requestTenantCertificate(ctx, httpClient, endpoint.String(), activeKey)
+		}
+	}
+	if err != nil {
+		return nil, err
+	}
+	pair, err := tls.X509KeyPair(chain, []byte(activeKeyPEM))
+	if err != nil {
+		return nil, err
+	}
+	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	if err != nil {
+		return nil, err
+	}
+	intermediates := x509.NewCertPool()
+	for _, der := range pair.Certificate[1:] {
+		cert, err := x509.ParseCertificate(der)
+		if err != nil {
+			return nil, err
+		}
+		intermediates.AddCert(cert)
+	}
+	// Production uses system trust. Local development uses only the existing
+	// local relay CA; the returned bundle cannot introduce another trust root.
+	if _, err := leaf.Verify(x509.VerifyOptions{DNSName: c.hostname, Roots: tlsConfig.RootCAs, Intermediates: intermediates}); err != nil {
+		return nil, fmt.Errorf("verify issued tenant certificate: %w", err)
+	}
+	pin, err := newLocalPin(chain, []byte(activeKeyPEM), c.hostname)
+	if err != nil {
+		return nil, err
+	}
+	bundle.KeyPEM = activeKeyPEM
+	bundle.CertificatePEM = string(chain)
+	if err := c.saveBundle(bundle); err != nil {
+		return nil, err
+	}
+	return pin, nil
+}
+
+func (c *automaticSource) requestTenantCertificate(ctx context.Context, httpClient *http.Client, endpoint string, key any) ([]byte, error) {
+	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{DNSNames: []string{c.hostname}}, key)
+	if err != nil {
+		return nil, err
+	}
+	body, err := json.Marshal(types.TenantCertificateRequest{CSRPEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csr}))})
+	if err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -294,37 +362,31 @@ func (c *automaticSource) acquire(ctx context.Context) (*pinnedChain, error) {
 	if !envelope.OK || envelope.Data.CertificatePEM == "" {
 		return nil, errAutomaticCertificateMissing
 	}
-	chain := []byte(envelope.Data.CertificatePEM)
-	pair, err := tls.X509KeyPair(chain, []byte(bundle.KeyPEM))
+	return []byte(envelope.Data.CertificatePEM), nil
+}
+
+func isRelayLegacyP256OnlyError(err error) bool {
+	var apiErr *types.APIRequestError
+	if !errors.As(err, &apiErr) {
+		return false
+	}
+	return apiErr.StatusCode == http.StatusBadRequest &&
+		strings.Contains(strings.ToLower(apiErr.Message), "unsupported tenant certificate public key")
+}
+
+func legacyP256FallbackKey(origKey any, origKeyPEM string) (any, string, error) {
+	if existingEC, ok := origKey.(*ecdsa.PrivateKey); ok && existingEC.Curve == elliptic.P256() {
+		return existingEC, origKeyPEM, nil
+	}
+	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	leaf, err := x509.ParseCertificate(pair.Certificate[0])
+	der, err := x509.MarshalPKCS8PrivateKey(p256Key)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	intermediates := x509.NewCertPool()
-	for _, der := range pair.Certificate[1:] {
-		cert, err := x509.ParseCertificate(der)
-		if err != nil {
-			return nil, err
-		}
-		intermediates.AddCert(cert)
-	}
-	// Production uses system trust. Local development uses only the existing
-	// local relay CA; the returned bundle cannot introduce another trust root.
-	if _, err := leaf.Verify(x509.VerifyOptions{DNSName: c.hostname, Roots: tlsConfig.RootCAs, Intermediates: intermediates}); err != nil {
-		return nil, fmt.Errorf("verify issued tenant certificate: %w", err)
-	}
-	pin, err := newLocalPin(chain, []byte(bundle.KeyPEM), c.hostname)
-	if err != nil {
-		return nil, err
-	}
-	bundle.CertificatePEM = string(chain)
-	if err := c.saveBundle(bundle); err != nil {
-		return nil, err
-	}
-	return pin, nil
+	return p256Key, string(pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})), nil
 }
 
 // WaitReady gates traffic until local TLS initialization has a usable

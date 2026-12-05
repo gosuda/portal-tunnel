@@ -8,6 +8,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
 
@@ -245,4 +246,45 @@ func expireSuppression(controller *Controller, relayURL string) {
 	state := controller.relaySet.relays[relayURL]
 	state.suppressActiveUntil = time.Now().UTC().Add(-time.Minute)
 	controller.relaySet.relays[relayURL] = state
+}
+
+func TestControllerOverlayRequirementFiltersNonOverlayRelays(t *testing.T) {
+	const (
+		directOnly  = "https://direct-only.example"
+		overlayCap  = "https://overlay-ready.example"
+		destOverlay = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.b32.i2p"
+	)
+	controller := NewController(nil)
+	directDesc := mustRelayDescriptor(t, directOnly)
+	overlayAuthority := identity.NewLocalAuthority(mustSigningIdentity(t))
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	overlayDesc, err := SignRelayDescriptor(types.RelayDescriptor{
+		APIHTTPSAddr:    overlayCap,
+		IVNPDestination: destOverlay,
+		IssuedAt:        now,
+		ExpiresAt:       now.Add(DiscoveryDescriptorTTL),
+	}, overlayAuthority)
+	if err != nil {
+		t.Fatalf("SignRelayDescriptor() error = %v", err)
+	}
+	mustApplyAuthoritative(t, controller.relaySet, directDesc)
+	mustApplyAuthoritative(t, controller.relaySet, overlayDesc)
+
+	// Without overlay requirement, both relays are selectable.
+	all := controller.relaySet.selectRelays(controller.buildRouteState())
+	if len(all) != 2 {
+		t.Fatalf("selectRelays without overlay requirement = %v, want 2 relays", all)
+	}
+
+	controller.SetOverlayRequirement(true)
+	filtered := controller.relaySet.selectRelays(controller.buildRouteState())
+	if !slices.Equal(filtered, []string{overlayCap}) {
+		t.Fatalf("selectRelays with overlay requirement = %v, want only %q", filtered, overlayCap)
+	}
+
+	controller.SetOverlayRequirement(false)
+	restored := controller.relaySet.selectRelays(controller.buildRouteState())
+	if len(restored) != 2 {
+		t.Fatalf("selectRelays after clearing overlay requirement = %v, want 2 relays", restored)
+	}
 }

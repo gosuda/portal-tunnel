@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/portal/localtls"
 	"github.com/gosuda/portal-tunnel/v2/types"
@@ -583,5 +584,70 @@ func TestCanonicalWithdrawalUpdatesSnapshotsAndWaiters(t *testing.T) {
 			t.Fatalf("late ready report advertised the canonical: %+v", update)
 		}
 	default:
+	}
+}
+
+func TestOverlayReportedIPSuppressionAndStrictValidation(t *testing.T) {
+	relayURL, err := url.Parse("https://relay.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gatewayURL := "https://gateway.example"
+	gatewayID, err := identity.ResolveSecp256k1Identity("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	gatewayDesc, err := discovery.SignRelayDescriptor(types.RelayDescriptor{
+		APIHTTPSAddr:    gatewayURL,
+		IVNPDestination: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.b32.i2p",
+		IssuedAt:        now,
+		ExpiresAt:       now.Add(time.Hour),
+	}, identity.NewLocalAuthority(gatewayID))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Overlay mode suppresses public IP self-reporting without any external lookup.
+	overlayListener := &listener{overlay: true, api: &apiClient{relayURL: relayURL}}
+	if ip := overlayListener.reportedIP(t.Context()); ip != "" {
+		t.Fatalf("overlay listener reportedIP = %q, want empty", ip)
+	}
+	strictListener := &listener{overlay: true, overlayRequire: true, api: &apiClient{relayURL: relayURL}}
+	if ip := strictListener.reportedIP(t.Context()); ip != "" {
+		t.Fatalf("strict overlay listener reportedIP = %q, want empty", ip)
+	}
+
+	// Best-effort overlay accepts direct fallback.
+	if err := overlayListener.validateReverseEndpointTransport(types.ReverseEndpoint{
+		Overlay: false,
+		URL:     "https://relay.example/sdk/connect",
+	}); err != nil {
+		t.Fatalf("best-effort overlay rejected direct fallback: %v", err)
+	}
+
+	// Strict overlay rejects direct fallback with a terminal relay error and accepts signed overlay gateway transport.
+	directFallbackErr := strictListener.validateReverseEndpointTransport(types.ReverseEndpoint{
+		Overlay: false,
+		URL:     "https://relay.example/sdk/connect",
+	})
+	if !errors.Is(directFallbackErr, errOverlayRequiredButRelayServedDirect) {
+		t.Fatalf("strict overlay direct error = %v, want %v", directFallbackErr, errOverlayRequiredButRelayServedDirect)
+	}
+	if !isTerminalRelayError(directFallbackErr) {
+		t.Fatalf("errOverlayRequiredButRelayServedDirect must be terminal so discovery rotates away")
+	}
+	if err := validateExposeConfig(options{Overlay: true, UDPEnabled: true}); err != nil {
+		t.Fatalf("validateExposeConfig rejected best-effort overlay + UDPEnabled: %v", err)
+	}
+	if err := validateExposeConfig(options{OverlayRequire: true, UDPEnabled: true}); err == nil {
+		t.Fatal("validateExposeConfig accepted OverlayRequire + UDPEnabled")
+	}
+	if err := strictListener.validateReverseEndpointTransport(types.ReverseEndpoint{
+		Overlay: true,
+		URL:     gatewayURL + "/sdk/connect",
+		Gateway: &gatewayDesc,
+	}); err != nil {
+		t.Fatalf("strict overlay rejected overlay transport: %v", err)
 	}
 }

@@ -2,7 +2,6 @@ package overlay
 
 import (
 	"bytes"
-	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -13,21 +12,12 @@ import (
 
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
+	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
 
 func normalizeIVNPDestination(destination string) (string, error) {
-	destination = strings.ToLower(strings.TrimSpace(destination))
-	label, ok := strings.CutSuffix(destination, ".b32.i2p")
-	if !ok || len(label) != 52 {
-		return "", errIvnpDestinationMust32ByteB32
-	}
-	encoding := base32.StdEncoding.WithPadding(base32.NoPadding)
-	raw, err := encoding.DecodeString(strings.ToUpper(label))
-	if err != nil || len(raw) != 32 || strings.ToLower(encoding.EncodeToString(raw)) != label {
-		return "", errInvalidIvnpDestinationHash
-	}
-	return destination, nil
+	return ivnpnet.ParseDestination(destination)
 }
 
 func (r *Runtime) Handles(capability string) bool {

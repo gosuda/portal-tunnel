@@ -263,3 +263,40 @@ func TestExposeCertificateMonitoring(t *testing.T) {
 		}
 	}
 }
+
+func TestExposeAndConnectCLIGuards(t *testing.T) {
+	// 1. DIRECT_PARTICIPATION=client in env must not break plain `portal expose`.
+	t.Setenv("DIRECT_PARTICIPATION", "client")
+	if _, err := exposeConfig(t, "3000"); err != nil {
+		t.Fatalf("plain portal expose failed with DIRECT_PARTICIPATION=client: %v", err)
+	}
+	// With --direct, DIRECT_PARTICIPATION=client must still be rejected.
+	if _, err := exposeConfig(t, "--direct", "3000"); err == nil {
+		t.Fatal("portal expose --direct accepted DIRECT_PARTICIPATION=client")
+	}
+
+	if _, err := exposeConfig(t, "--overlay", "--udp", "3000"); err != nil {
+		t.Fatalf("portal expose rejected --overlay with --udp: %v", err)
+	}
+	// 2. --overlay-require + --udp must be rejected cleanly.
+	if _, err := exposeConfig(t, "--overlay-require", "--udp", "3000"); err == nil {
+		t.Fatal("portal expose accepted --overlay-require with --udp")
+	}
+
+	// 3. `portal connect` must default --lan to false.
+	var cf connectFlags
+	cfs := cli.NewFlagSet("connect", printConnectUsage)
+	registerConnectFlags(cfs, &cf, cli.NewEnv(nil))
+	if cf.lan {
+		t.Fatal("portal connect --lan defaulted to true, want false")
+	}
+
+	// 4. Malformed boolean env vars must fail closed via checkEnvIssues.
+	badEnv := cli.NewEnv([]string{"DIRECT_LAN=notabool"})
+	badFS := cli.NewFlagSet("connect", printConnectUsage)
+	var badCF connectFlags
+	registerConnectFlags(badFS, &badCF, badEnv)
+	if err := checkEnvIssues(badEnv); err == nil {
+		t.Fatal("checkEnvIssues accepted malformed DIRECT_LAN=notabool")
+	}
+}

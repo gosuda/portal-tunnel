@@ -20,6 +20,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/cmd/internal/cli"
 	"github.com/gosuda/portal-tunnel/v2/cmd/relay-server/policy"
 	"github.com/gosuda/portal-tunnel/v2/portal"
+	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
 
@@ -41,21 +42,24 @@ func main() {
 }
 
 type appConfig struct {
-	Relay             portal.ServerConfig
-	UDPEnabled        bool
-	TCPEnabled        bool
-	PreAuth           policy.PreAuthConfig
-	ApprovalMode      string
-	TrustProxyHeaders bool
-	TrustedProxyCIDRs string
-	TunnelSourceCIDRs string
-	FrontendDir       string
-	AdminToken        string
-	PprofEnabled      bool
-	PprofListenAddr   string
-	X402Enabled       bool
-	X402Testnet       bool
-	X402PayTo         string
+	Relay                portal.ServerConfig
+	OverlayMode          string
+	OverlayParticipation string
+	OverlayMaxTransitBPS int
+	UDPEnabled           bool
+	TCPEnabled           bool
+	PreAuth              policy.PreAuthConfig
+	ApprovalMode         string
+	TrustProxyHeaders    bool
+	TrustedProxyCIDRs    string
+	TunnelSourceCIDRs    string
+	FrontendDir          string
+	AdminToken           string
+	PprofEnabled         bool
+	PprofListenAddr      string
+	X402Enabled          bool
+	X402Testnet          bool
+	X402PayTo            string
 }
 
 func resolveAppConfig(args []string, environ []string) (appConfig, *cli.Env, error) {
@@ -72,7 +76,15 @@ func resolveAppConfig(args []string, environ []string) (appConfig, *cli.Env, err
 		printRootUsage(os.Stderr)
 		return appConfig{}, env, err
 	}
+	for _, entry := range environ {
+		if k, v, ok := strings.Cut(entry, "="); ok && k == "IVNP_CONFIG" && strings.TrimSpace(v) != "" {
+			return appConfig{}, env, errors.New("IVNP_CONFIG was removed; configure the IVNP v0.11+ overlay with OVERLAY_MODE, OVERLAY_LISTEN, OVERLAY_ADVERTISE, OVERLAY_PARTICIPATION, or OVERLAY_MESH_CONFIG")
+		}
+	}
 	cfg.Relay.StateDir = strings.TrimSpace(cfg.Relay.StateDir)
+	cfg.Relay.Overlay.Mode = ivnpnet.Mode(strings.TrimSpace(cfg.OverlayMode))
+	cfg.Relay.Overlay.Participation = ivnpnet.Participation(strings.TrimSpace(cfg.OverlayParticipation))
+	cfg.Relay.Overlay.MaxTransitBPS = int64(cfg.OverlayMaxTransitBPS)
 	return cfg, env, nil
 }
 
@@ -94,7 +106,16 @@ func registerAppFlags(fs *flag.FlagSet, cfg *appConfig, env *cli.Env) {
 	env.String(fs, &cfg.Relay.StateDir, "identity-path", "./.portal-certs", "directory path for relay identity, policy state, and keyless materials", "IDENTITY_PATH")
 	env.CSV(fs, &cfg.Relay.Bootstraps, "bootstraps", "", "bootstrap relay API URLs; merged with bootstrap relays when discovery is enabled", "BOOTSTRAPS")
 	env.Bool(fs, &cfg.Relay.DiscoveryEnabled, "discovery", false, "serve relay discovery endpoints and poll discovery peers", "DISCOVERY")
-	env.String(fs, &cfg.Relay.IVNPConfigPath, "ivnp-config", "", "optional IVNP RouterConfig JSON file; {} uses in-memory defaults; requires discovery", "IVNP_CONFIG")
+	env.String(fs, &cfg.OverlayMode, "overlay-mode", string(ivnpnet.ModeAuto), "IVNP overlay mode (auto|on|off); auto enables ivnp_net when DISCOVERY=true; on also requires DISCOVERY=true", "OVERLAY_MODE")
+	env.String(fs, &cfg.Relay.Overlay.Listen, "overlay-listen", "", "IVNP shared TCP+UDP listen address as host:port (empty binds an ephemeral shared port)", "OVERLAY_LISTEN")
+	env.String(fs, &cfg.Relay.Overlay.Advertise, "overlay-advertise", "", "explicit public IVNP advertise address as host:port (empty uses PUBLIC_IPS or AutoNAT)", "OVERLAY_ADVERTISE")
+	env.String(fs, &cfg.OverlayParticipation, "overlay-participation", string(ivnpnet.ParticipationContributor), "ivnp_net contribution mode (off|light|warm|contributor); public i2p fallback always stays on-demand", "OVERLAY_PARTICIPATION")
+	env.Int(fs, &cfg.Relay.Overlay.MaxTransitTunnels, "overlay-max-transit-tunnels", ivnpnet.DefaultRelayMaxTransitTunnels, nil, "maximum concurrent ivnp_net transit tunnels (0 uses role default: 512 on contributor/light, uncapped on warm)", "OVERLAY_MAX_TRANSIT_TUNNELS")
+	env.Int(fs, &cfg.OverlayMaxTransitBPS, "overlay-max-transit-bps", int(ivnpnet.DefaultRelayMaxTransitBPS), nil, "maximum ivnp_net transit bandwidth in bytes/second (0 uses role default: 1 MiB/s on contributor/light, uncapped on warm)", "OVERLAY_MAX_TRANSIT_BPS")
+	env.Int(fs, &cfg.Relay.Overlay.Hops, "overlay-hops", ivnpnet.DefaultOverlayHops, nil, "per-direction IVNP overlay tunnel hops on ivnp_net (1..3)", "OVERLAY_HOPS")
+	env.Bool(fs, &cfg.Relay.Overlay.I2PFallback, "overlay-i2p-fallback", false, "enable public I2P (netId=2) as a staggered non-contributing fallback alongside ivnp_net", "OVERLAY_I2P_FALLBACK")
+	env.String(fs, &cfg.Relay.Overlay.MeshConfigPath, "overlay-mesh-config", "", "optional fail-closed dedicated IVNP mesh JSON config path", "OVERLAY_MESH_CONFIG")
+	env.Duration(fs, &cfg.Relay.Overlay.DrainTimeout, "overlay-drain-timeout", portal.DefaultOverlayDrainTimeout, "graceful transit tunnel drain budget on relay shutdown", "OVERLAY_DRAIN_TIMEOUT")
 
 	env.Bool(fs, &cfg.Relay.HTTPRedirect.Enabled, "http-redirect-enabled", false, "enable HTTP redirects to the canonical HTTPS portal URL (not tenant hosts)", "HTTP_REDIRECT_ENABLED")
 	env.String(fs, &cfg.Relay.HTTPRedirect.Addr, "http-redirect-addr", portal.DefaultHTTPRedirectAddr, "HTTP redirect listen address when enabled", "HTTP_REDIRECT_ADDR")
