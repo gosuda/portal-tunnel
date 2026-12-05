@@ -1445,9 +1445,7 @@ func (r *leaseRegistry) verifyRenewClaim(req types.RenewRequest) (identity.Lease
 	return claims, ttl, claims.Identity.ServiceKey(), nil
 }
 
-func (r *leaseRegistry) refreshRenewRecordLocked(record *leaseRecord, req types.RenewRequest, ttl time.Duration, sourceAddr netip.Addr) (types.Identity, string, bool, bool, time.Time) {
-	now := time.Now()
-	expiresAt := now.Add(ttl).UTC().Truncate(time.Second)
+func (r *leaseRegistry) refreshRenewRecordLocked(record *leaseRecord, req types.RenewRequest, now time.Time, expiresAt time.Time, sourceAddr netip.Addr) (types.Identity, string, bool, bool, time.Time) {
 	record.ExpiresAt = expiresAt
 	record.LastSeenAt = now
 	if sourceAddr.IsValid() {
@@ -1486,7 +1484,9 @@ func (r *leaseRegistry) Renew(req types.RenewRequest, sourceAddr netip.Addr, cur
 		r.mu.Unlock()
 		return types.RenewResponse{}, reverseEndpointInput{}, errLeaseNotFound
 	}
-	recordIdentity, leaseID, useOverlay, overlayRequire, expiresAt := r.refreshRenewRecordLocked(record, req, ttl, sourceAddr)
+	now := time.Now()
+	expiresAt := now.Add(ttl).UTC().Truncate(time.Second)
+	recordIdentity, leaseID, useOverlay, overlayRequire, expiresAt := r.refreshRenewRecordLocked(record, req, now, expiresAt, sourceAddr)
 	r.mu.Unlock()
 
 	nextAccessToken, _, err := identity.IssueLeaseAccessToken(r.tokenAuthority, r.tokenIssuer, recordIdentity, leaseID, ttl)
@@ -1513,24 +1513,26 @@ func (r *leaseRegistry) renewWithEndpoint(req types.RenewRequest, sourceAddr net
 	if err != nil {
 		return types.RenewResponse{}, err
 	}
-	r.mu.RLock()
+	r.mu.Lock()
 	record, err := r.recordForVerifiedLeaseLocked(leaseKey, claims.LeaseID, time.Time{})
 	if err != nil {
-		r.mu.RUnlock()
+		r.mu.Unlock()
 		return types.RenewResponse{}, err
 	}
 	if !req.RepinsChain && r.stalePinLocked(record, current) {
-		r.mu.RUnlock()
+		r.mu.Unlock()
 		return types.RenewResponse{}, errLeaseNotFound
 	}
+	now := time.Now()
+	expiresAt := now.Add(ttl).UTC().Truncate(time.Second)
 	plannedInput := reverseEndpointInput{
 		leaseIdentity:  record.Identity,
 		leaseID:        record.id,
-		expiresAt:      time.Now().UTC().Add(ttl),
+		expiresAt:      expiresAt,
 		useOverlay:     record.Overlay,
 		overlayRequire: record.OverlayRequire,
 	}
-	r.mu.RUnlock()
+	r.mu.Unlock()
 
 	// Issue the reverse endpoint BEFORE mutating the lease record so a strict
 	// overlay failure (503) never extends expiry or overwrites lease metadata.
@@ -1552,7 +1554,7 @@ func (r *leaseRegistry) renewWithEndpoint(req types.RenewRequest, sourceAddr net
 		r.mu.Unlock()
 		return types.RenewResponse{}, errLeaseNotFound
 	}
-	recordIdentity, leaseID, _, _, expiresAt := r.refreshRenewRecordLocked(record, req, ttl, sourceAddr)
+	recordIdentity, leaseID, _, _, expiresAt := r.refreshRenewRecordLocked(record, req, now, expiresAt, sourceAddr)
 	r.mu.Unlock()
 
 	nextAccessToken, _, err := identity.IssueLeaseAccessToken(r.tokenAuthority, r.tokenIssuer, recordIdentity, leaseID, ttl)

@@ -196,7 +196,7 @@ var (
 
 func (c Config) validate() error {
 	if c.Direct {
-		part := ivnpnet.ParticipationLight
+		var part ivnpnet.Participation
 		if c.DirectParticipation != "" {
 			normalizedPart, err := ivnpnet.NormalizeParticipation(c.DirectParticipation)
 			if err != nil {
