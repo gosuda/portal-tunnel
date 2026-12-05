@@ -7,28 +7,38 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/rs/zerolog/log"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gateway"
+	"github.com/gosuda/portal-tunnel/v2/portal/direct"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
+	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
 	"github.com/gosuda/portal-tunnel/v2/sdk"
 	"github.com/gosuda/portal-tunnel/v2/sdk/appauth"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
-// Runtime owns the assembled Portal tunnel and its low-level exposure.
+// Runtime owns the assembled Portal tunnel, its low-level exposure, and any
+// parallel Direct Connect IVNP listener.
 type Runtime struct {
-	Identity     types.Identity
-	Exposure     *sdk.Exposure
-	InspectorURL string
-	gateway      *gateway.HTTPGateway
-	handler      http.Handler
-	target       string
-	udpTarget    string
-	authProvider atomic.Pointer[authProviderCheck]
+	Identity        types.Identity
+	Exposure        *sdk.Exposure
+	Direct          *direct.Listener
+	DirectStatement string
+	InspectorURL    string
+	gateway         *gateway.HTTPGateway
+	handler         http.Handler
+	target          string
+	udpTarget       string
+	authProvider    atomic.Pointer[authProviderCheck]
+
+	metadataMu sync.RWMutex
+	metadata   types.LeaseMetadata
 }
 
 type authProviderCheck struct{ err error }
@@ -78,7 +88,9 @@ func buildExposureOptions(resolved Config) []sdk.Option {
 	if resolved.TCPEnabled {
 		opts = append(opts, sdk.WithTCP())
 	}
-	if resolved.Overlay {
+	if resolved.OverlayRequire {
+		opts = append(opts, sdk.WithOverlayRequire())
+	} else if resolved.Overlay {
 		opts = append(opts, sdk.WithOverlay())
 	}
 	if resolved.DiscoveryEnabled() {
@@ -132,11 +144,43 @@ func Start(ctx context.Context, config Config) (*Runtime, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve identity: %w", err)
 	}
-	exposure, err := sdk.Expose(ctx, listenerIdentity, config.RelayURLs, buildExposureOptions(config)...)
-	if err != nil {
-		return nil, fmt.Errorf("failed to start relays: %w", err)
+	usesRelayExposure := config.DiscoveryEnabled() || len(config.RelayURLs) > 0 || !config.Direct
+	// An unnamed Keyless HTTP exposure draws a random service name in sdk.Expose.
+	// Draw it up front when Direct Connect is also enabled so the signed
+	// DirectStatement binds the exact service name registered on the relay.
+	if config.Direct && usesRelayExposure && strings.TrimSpace(listenerIdentity.Name) == "" &&
+		!config.TLSAuto && config.TLSCert == "" && !config.UDPEnabled && !config.TCPEnabled && !config.Replica {
+		listenerIdentity.Name = utils.RandomServiceName()
 	}
-	runtime := &Runtime{Identity: listenerIdentity, Exposure: exposure, target: config.TargetAddr}
+	var (
+		directLn       *direct.Listener
+		statementToken string
+	)
+	if config.Direct {
+		directLn, statementToken, err = startDirectListener(ctx, config, listenerIdentity)
+		if err != nil {
+			return nil, fmt.Errorf("failed to start direct connect listener: %w", err)
+		}
+		config.DirectStatement = statementToken
+	}
+	var exposure *sdk.Exposure
+	if usesRelayExposure {
+		exposure, err = sdk.Expose(ctx, listenerIdentity, config.RelayURLs, buildExposureOptions(config)...)
+		if err != nil {
+			if directLn != nil {
+				_ = directLn.Close()
+			}
+			return nil, fmt.Errorf("failed to start relays: %w", err)
+		}
+	}
+	runtime := &Runtime{
+		Identity:        listenerIdentity,
+		Exposure:        exposure,
+		Direct:          directLn,
+		DirectStatement: statementToken,
+		target:          config.TargetAddr,
+		metadata:        config.Copy(),
+	}
 	if config.UDPEnabled {
 		runtime.udpTarget = cmp.Or(config.UDPAddr, config.TargetAddr)
 	}
@@ -160,7 +204,49 @@ func Start(ctx context.Context, config Config) (*Runtime, error) {
 	}
 	return runtime, nil
 }
+
+func startDirectListener(ctx context.Context, config Config, listenerIdentity types.Identity) (*direct.Listener, string, error) {
+	part, err := ivnpnet.NormalizeParticipation(config.DirectParticipation)
+	if err != nil {
+		return nil, "", err
+	}
+	lanEnabled := config.DirectLANEnabled()
+	ln, err := direct.Listen(ctx, direct.ListenerConfig{
+		Identity:       listenerIdentity,
+		StateDir:       config.DirectStateDir,
+		Listen:         config.DirectListen,
+		Participation:  part,
+		LAN:            &lanEnabled,
+		RelayedOnly:    config.DirectRelayedOnly,
+		MeshConfigPath: config.DirectMeshConfig,
+		EnableUDP:      config.UDPEnabled,
+	})
+	if err != nil {
+		return nil, "", err
+	}
+	statementToken, err := ln.StatementToken()
+	if err != nil {
+		_ = ln.Close()
+		return nil, "", err
+	}
+	ev := log.Info().
+		Str("event", "direct_ready").
+		Str("address", listenerIdentity.Address).
+		Str("direct_destination", ln.Destination()).
+		Str("direct_stream_port", ln.StreamPort()).
+		Bool("relayed_only", config.DirectRelayedOnly).
+		Str("direct_statement", statementToken)
+	if ln.PacketPort() != "" {
+		ev = ev.Str("direct_packet_port", ln.PacketPort())
+	}
+	ev.Msg("direct connect listener ready")
+	return ln, statementToken, nil
+}
+
 func (runtime *Runtime) publicHosts() []appauth.PublicHost {
+	if runtime.Exposure == nil {
+		return nil
+	}
 	var hosts []appauth.PublicHost
 	for _, relay := range runtime.Exposure.Relays() {
 		if relay.PublicURL != relay.AliasURL {
@@ -180,7 +266,44 @@ func (runtime *Runtime) AuthProviderCheck() (checked bool, err error) {
 	return false, nil
 }
 
-func (runtime *Runtime) Run(ctx context.Context) error {
+func (runtime *Runtime) runDirect(ctx context.Context) error {
+	streamLn := runtime.Direct.StreamListener()
+	runStream := func(runCtx context.Context) error {
+		if runtime.handler != nil {
+			return direct.ServeHTTP(runCtx, streamLn, runtime.handler)
+		}
+		return direct.ProxyTCP(runCtx, streamLn, runtime.target)
+	}
+	if runtime.udpTarget == "" || runtime.Direct.PacketPort() == "" {
+		return runStream(ctx)
+	}
+
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var (
+		wg        sync.WaitGroup
+		streamErr error
+		udpErr    error
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		streamErr = runStream(runCtx)
+		cancel()
+	}()
+	go func() {
+		defer wg.Done()
+		udpErr = runtime.Direct.ProxyUDP(runCtx, runtime.udpTarget)
+		cancel()
+	}()
+	wg.Wait()
+	if ctx.Err() != nil {
+		return nil
+	}
+	return errors.Join(streamErr, udpErr)
+}
+
+func (runtime *Runtime) runExposure(ctx context.Context) error {
 	if runtime.handler != nil {
 		return sdk.RunHTTP(ctx, runtime.Exposure, runtime.handler, "")
 	}
@@ -190,8 +313,173 @@ func (runtime *Runtime) Run(ctx context.Context) error {
 	})
 }
 
-// Close stops the exposure and releases the gateway's payment runtime, such
-// as RPC connections and claim logs.
+// CurrentDirectStatement returns the latest signed DirectStatement token.
+func (runtime *Runtime) CurrentDirectStatement() string {
+	if runtime == nil {
+		return ""
+	}
+	runtime.metadataMu.RLock()
+	defer runtime.metadataMu.RUnlock()
+	if runtime.metadata.DirectStatement != "" {
+		return runtime.metadata.DirectStatement
+	}
+	return runtime.DirectStatement
+}
+
+// UpdateMetadata updates lease metadata on the running exposure while preserving
+// any active Direct Connect statement published by this runtime.
+func (runtime *Runtime) UpdateMetadata(meta types.LeaseMetadata) error {
+	if runtime == nil {
+		return nil
+	}
+	runtime.metadataMu.Lock()
+	defer runtime.metadataMu.Unlock()
+	next := meta.Copy()
+	if runtime.Direct != nil && strings.TrimSpace(next.DirectStatement) == "" {
+		next.DirectStatement = runtime.metadata.DirectStatement
+	}
+	runtime.metadata = next
+	if runtime.Exposure == nil {
+		return nil
+	}
+	return runtime.Exposure.UpdateMetadata(next)
+}
+
+func (runtime *Runtime) clearPublishedDirectStatement() {
+	if runtime == nil {
+		return
+	}
+	runtime.metadataMu.Lock()
+	defer runtime.metadataMu.Unlock()
+	if runtime.metadata.DirectStatement == "" && runtime.DirectStatement == "" {
+		return
+	}
+	runtime.metadata.DirectStatement = ""
+	runtime.DirectStatement = ""
+	if runtime.Exposure != nil {
+		if err := runtime.Exposure.UpdateMetadata(runtime.metadata.Copy()); err != nil {
+			log.Warn().Err(err).Msg("failed to withdraw stopped direct connect statement")
+		}
+	}
+}
+
+func (runtime *Runtime) runDirectStatementRefresh(ctx context.Context) {
+	if runtime == nil || runtime.Direct == nil {
+		return
+	}
+	interval := direct.DefaultStatementTTL / 2
+	if interval <= 0 {
+		return
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			token, err := runtime.Direct.StatementToken()
+			if err != nil {
+				log.Warn().Err(err).Msg("failed to refresh direct connect statement")
+				continue
+			}
+			runtime.metadataMu.Lock()
+			if ctx.Err() != nil {
+				runtime.metadataMu.Unlock()
+				return
+			}
+			runtime.metadata.DirectStatement = token
+			runtime.DirectStatement = token
+			next := runtime.metadata.Copy()
+			var pubErr error
+			if runtime.Exposure != nil {
+				pubErr = runtime.Exposure.UpdateMetadata(next)
+			}
+			runtime.metadataMu.Unlock()
+			if pubErr != nil {
+				log.Warn().Err(pubErr).Msg("failed to publish refreshed direct connect statement")
+			}
+		}
+	}
+}
+
+func (runtime *Runtime) Run(ctx context.Context) error {
+	switch {
+	case runtime.Direct == nil && runtime.Exposure != nil:
+		return runtime.runExposure(ctx)
+	case runtime.Direct != nil && runtime.Exposure == nil:
+		directCtx, cancelDirect := context.WithCancel(ctx)
+		defer cancelDirect()
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runtime.runDirectStatementRefresh(directCtx)
+		}()
+		err := runtime.runDirect(directCtx)
+		cancelDirect()
+		wg.Wait()
+		return err
+	case runtime.Direct == nil && runtime.Exposure == nil:
+		return nil
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	directCtx, cancelDirect := context.WithCancel(runCtx)
+	defer cancelDirect()
+	var (
+		wg          sync.WaitGroup
+		refreshWG   sync.WaitGroup
+		exposureErr error
+		directErr   error
+	)
+	refreshWG.Add(1)
+	go func() {
+		defer refreshWG.Done()
+		runtime.runDirectStatementRefresh(directCtx)
+	}()
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		exposureErr = runtime.runExposure(runCtx)
+		cancel()
+	}()
+	go func() {
+		defer wg.Done()
+		directErr = runtime.runDirect(directCtx)
+		cancelDirect()
+		refreshWG.Wait()
+		if ctx.Err() == nil {
+			runtime.clearPublishedDirectStatement()
+			if directErr != nil {
+				log.Warn().Err(directErr).Msg("direct connect listener stopped")
+			}
+		}
+	}()
+	wg.Wait()
+	cancelDirect()
+	refreshWG.Wait()
+	if ctx.Err() != nil {
+		return nil
+	}
+	return errors.Join(exposureErr, directErr)
+}
+
+// Close stops the exposure, drains/closes any Direct Connect listener, and
+// releases the gateway's payment runtime, such as RPC connections and claim logs.
 func (runtime *Runtime) Close() error {
-	return errors.Join(runtime.Exposure.Close(), runtime.gateway.Close())
+	var errs []error
+	if runtime.Direct != nil {
+		drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = runtime.Direct.Drain(drainCtx)
+		cancel()
+		errs = append(errs, runtime.Direct.Close())
+	}
+	if runtime.Exposure != nil {
+		errs = append(errs, runtime.Exposure.Close())
+	}
+	if runtime.gateway != nil {
+		errs = append(errs, runtime.gateway.Close())
+	}
+	return errors.Join(errs...)
 }

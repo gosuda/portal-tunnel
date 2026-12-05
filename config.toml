@@ -7,4 +7,4 @@ base_url = "https://github.com/gosuda/portal-tunnel/releases"
 
 [protocol]
 tunnel    = "10"
-discovery = "9"
+discovery = "10"

@@ -162,7 +162,16 @@ TCP 80 in the firewall; binding privileged ports may require OS permissions.
 |----------|---------|------|-------------|
 | `DISCOVERY` | `false` | bool | Serve relay discovery endpoints and poll discovery peers |
 | `BOOTSTRAPS` | `""` | string | Additional bootstrap relay API URLs used for discovery expansion (comma-separated) |
-| `IVNP_CONFIG` | `""` | path | Optional IVNP `RouterConfig` JSON file; enables the IVNP overlay and requires `DISCOVERY=true`; empty disables the overlay |
+| `OVERLAY_MODE` | `auto` | string | IVNP overlay mode (`auto` \| `on` \| `off`); `auto` enables `ivnp_net` when `DISCOVERY=true` and disables it when `DISCOVERY=false`; `on` also requires `DISCOVERY=true` |
+| `OVERLAY_LISTEN` | `""` | host:port | Shared TCP+UDP listen address for IVNP transports (`VQUIC`, `VTLS`, `NTCP2`, `SSU2`); empty binds an ephemeral shared port |
+| `OVERLAY_ADVERTISE` | `""` | host:port | Explicit public IVNP advertise address; empty derives from `PUBLIC_IPS` or falls back to AutoNAT (NAT-PMP/UPnP) |
+| `OVERLAY_PARTICIPATION` | `contributor` | string | `ivnp_net` (`netId=105`) contribution policy (`off` \| `light` \| `warm` \| `contributor`); public I2P (`netId=2`) fallback always remains `on-demand` |
+| `OVERLAY_MAX_TRANSIT_TUNNELS` | `512` | int | Maximum concurrent participating transit tunnels on `ivnp_net` (`0` uses role default: `512` on `contributor`/`light`, uncapped on `warm`) |
+| `OVERLAY_MAX_TRANSIT_BPS` | `1048576` | int | Maximum `ivnp_net` transit bandwidth in bytes/second (default `1 MiB/s`; `0` uses role default: `1 MiB/s` on `contributor`/`light`, uncapped on `warm`) |
+| `OVERLAY_HOPS` | `1` | int | Per-direction tunnel hops on `ivnp_net` (`1..3`, always `PathRelayed` on relays) |
+| `OVERLAY_I2P_FALLBACK` | `false` | bool | Enable public I2P (`netId=2`) as a staggered non-contributing (`on-demand`) fallback alongside `ivnp_net` |
+| `OVERLAY_MESH_CONFIG` | `""` | path | Optional fail-closed dedicated IVNP mesh JSON config path for self-hosted private relay clusters |
+| `OVERLAY_DRAIN_TIMEOUT` | `15s` | duration | Graceful transit tunnel drain budget before shutting down the embedded IVNP router |
 | `APPROVAL_MODE` | `auto` | string | Initial lease approval mode (`auto` \| `manual`). A mode saved in `policy.json` wins; see [Private relay](/self-hosting#private-relay) |
 | `DEFAULT_IDENTITY_BPS` | `1048576` | int | Stream bytes/second per service identity without an individual admin override (`--default-identity-bps`); shared across all connections and both directions; `0` is unlimited |
 | `UNAPPROVED_LEASES_PER_SOURCE` | `64` | int | Per-source unapproved lease or pending request budget (0 disables the per-source limit); see [Private relay](/self-hosting#private-relay) |
@@ -178,48 +187,63 @@ for the effect and limits of budget tuning.
 
 ### IVNP overlay
 
-`IVNP_CONFIG` now points to a JSON object using the fields of IVNP's
-[`RouterConfig`](https://github.com/gosuda/IVNP/blob/v0.5.1/config.go#L17),
-defined in the pinned revision's `config.go`; newer IVNP revisions dropped the
-`API.md` document that used to describe it.
-Portal applies the file to `ivnp.DefaultRouterConfig()` and lets IVNP validate
-the resulting configuration. An existing file containing `{}` enables the
-overlay with IVNP's defaults: in-memory router state and a transient service
-destination. Unknown fields, invalid values, and legacy `ivnp.conf` syntax fail
-startup; replace the old file explicitly when upgrading. Runtime `Logger` and
-`Resolver` collaborators cannot be configured through this file.
+Portal relays run an embedded IVNP router (`gosuda.org/ivnp`) behind the
+`OVERLAY_*` settings with zero manual router configuration required. The legacy
+`IVNP_CONFIG` environment variable and `--ivnp-config` flag have been removed;
+if `IVNP_CONFIG` is still set, startup fails with migration guidance.
 
-This file configures IVNP's router; Portal applies it, while IVNP owns
-destination reachability and path topology. See
-[IVNP-backed overlay networking](/concepts#ivnp-backed-overlay-networking) for
-the ownership boundary and [the architecture](/architecture#ivnp-backed-overlay-networking)
-for the protocol flow.
+By default, `OVERLAY_MODE=auto` activates the official dedicated IVNP overlay
+(`ivnp_net`, `netId=105`) automatically whenever `DISCOVERY=true` and keeps it
+off when `DISCOVERY=false`. Public relays default to
+`OVERLAY_PARTICIPATION=contributor` (floodfill + transit) with bounded defaults
+of `OVERLAY_MAX_TRANSIT_TUNNELS=512` and `OVERLAY_MAX_TRANSIT_BPS=1048576`
+(`1 MiB/s`), `PathRelayed` hops (`OVERLAY_HOPS=1`, range `1..3`), and
+`PeerAddressPolicyPublicOnly`. Public I2P (`netId=2`) fallback is opt-in via
+`OVERLAY_I2P_FALLBACK=true` and always runs non-contributing (`on-demand`).
 
-For explicit router persistence, mount a private writable directory and use:
+Router NetDB state and the relay's persistent `.b32.i2p` destination key (ECDSA
+P-384 for newly generated identities; legacy Ed25519 files remain readable) are
+stored automatically under `<IDENTITY_PATH>/ivnp` using crash-safe persistence
+(`PersistenceTaintedCopy`). Advertised transport addresses derive from
+`PUBLIC_IPS` when `OVERLAY_ADVERTISE` is empty, falling back to AutoNAT
+(NAT-PMP/UPnP).
+
+To join a self-hosted private relay mesh instead of (or alongside) `ivnp_net`,
+point `OVERLAY_MESH_CONFIG` to a JSON file:
 
 ```json
 {
-  "Persistence": { "Directory": "/var/lib/portal/ivnp-router" }
+  "net_id": 200,
+  "name": "corp_mesh",
+  "floodfills": ["/etc/portal/seed-router.ri"],
+  "admission": "allowlist",
+  "allow_routers": ["<base64-router-hash>"],
+  "exclusive": true
 }
 ```
 
-Relative persistence paths resolve from the relay process working directory.
-Use a dedicated embedded-router directory; an old daemon state directory with
-named application destinations is incompatible and must not be reused.
-Persistence preserves router state only. Portal creates a transient destination
-on each start and republishes its new address through relay discovery.
+Mesh configuration decoding is fail-closed: unknown fields, duplicate JSON keys,
+reserved network IDs (`2`, `105`, `106`, `109`), non-HTTPS reseed URLs, and
+reseed URLs without trusted certificates fail startup rather than falling back
+to public `ivnp_net`.
 
-Other JSON fields use the upstream Go types: addresses such as `NTCP2.Bind`
-are `"0.0.0.0:0"` strings, and durations are integer nanoseconds. Nested fields
-not supplied keep IVNP defaults; disabling a transport requires zeroing all its
-fields as required by IVNP validation. Portal uses
-`ivnp.DefaultDestinationConfig()` for its service; tunnel construction and
-internal routing remain IVNP-owned.
+Router bootstrap and tunnel convergence run asynchronously in the background so
+public HTTPS ingress and direct reverse transport remain immediately available.
+On shutdown, the relay calls `Drain` for up to `OVERLAY_DRAIN_TIMEOUT` (default
+`15s`) to hand off participating transit tunnels cleanly before closing sockets.
 
-Local router configuration and socket setup happen during startup. Destination
-creation waits for tunnels and confirmed publication in the background, while
-public ingress and direct reverse transport remain available. Shutdown explicitly
-closes the router and its destination resources, including pending connections.
+Tunnel clients can opt into strict fail-closed overlay routing with
+`--overlay-require` (`OVERLAY_REQUIRE=true`), which suppresses `ReportedIP`
+self-reporting and rejects relays that cannot establish an overlay gateway.
+Clients can also enable the parallel IVNP Direct Connect stack alongside the
+untouched HTTPS relay path with `portal expose --direct` (add `--udp` to also
+expose Direct Connect UDP on virtual port `4020`, using a 1-RTT authenticated
+IVNP `Datagram2` hybrid `X25519 + ML-KEM-1024` handshake followed by a
+`Datagram3` `AES-256-GCM` fast path with zero per-packet asymmetric
+verification), which publishes a secp256k1-signed `direct_statement` in lease
+metadata so clients can dial via `portal connect https://<portal-url>` (or
+`--udp` / `--udp-listen` for UDP), `portal connect <name>:<0xaddress>`, or an
+offline `<direct-statement | b32.i2p[:port]>` directly over `ivnp_net`.
 
 ### Payments
 
@@ -435,7 +459,15 @@ The `portal expose` subcommand accepts the following flags. Flags that read from
 | `--relays` | | string | _(registry)_ | Additional Portal relay server API URLs (comma-separated; scheme omitted defaults to https) |
 | `--discovery` | | bool | `true` | Include public registry relays and discover additional relay bootstraps |
 | `--max-active-relays` | `MAX_ACTIVE_RELAYS` | int | `3` | Maximum auto-selected relays to keep connected; explicit relays are always included |
-| `--overlay` | `OVERLAY_ENABLED` | bool | `false` | Prefer an [IVNP overlay path](/concepts#ivnp-backed-overlay-networking) when available; retains direct fallback |
+| `--overlay` | `OVERLAY_ENABLED` | bool | `false` | Prefer an [IVNP overlay path](/concepts#ivnp-backed-overlay-networking) for reverse streams when available; retains direct fallback and suppresses `ReportedIP` self-reporting |
+| `--overlay-require` | `OVERLAY_REQUIRE` | bool | `false` | Require an IVNP overlay gateway and fail closed if unavailable; suppresses `ReportedIP` self-reporting; cannot be combined with `--udp` |
+| `--direct` | `DIRECT_ENABLED` | bool | `false` | Enable the parallel IVNP Direct Connect listener alongside the HTTPS relay path and publish a signed `direct_statement` |
+| `--direct-relayed-only` | `DIRECT_RELAYED_ONLY` | bool | `false` | Disable direct WAN dialing and require relayed IVNP paths for Direct Connect |
+| `--direct-lan` | `DIRECT_LAN` | bool | `true` | Allow local LAN peer discovery/dialing for Direct Connect (ignored when `--direct-relayed-only` is set) |
+| `--direct-listen` | `DIRECT_LISTEN` | string | | Optional listen address (`host:port`) for the Direct Connect IVNP node |
+| `--direct-state-dir` | `DIRECT_STATE_DIR` | string | | Optional state directory for persisting Direct Connect IVNP identity and router state |
+| `--direct-participation` | `DIRECT_PARTICIPATION` | string | `off` | IVNP transit participation mode for Direct Connect (`off`, `light`, `warm`, or `contributor`) |
+| `--direct-mesh-config` | `DIRECT_MESH_CONFIG` | string | | Optional path to a dedicated IVNP mesh configuration JSON file for Direct Connect |
 | `--ban-mitm` | `BAN_MITM` | bool | `false` | Ban relay when the MITM self-probe detects TLS termination |
 
 ### Identity
@@ -626,7 +658,15 @@ The agent supports `serve` for static sites. It does not support `cache` or `cac
 | `serve` | string | Static site directory or HTML file, relative to the config file's directory; cannot be combined with `target`, `http_routes`, `tcp`, or `udp`. Directories use `index.html`; unknown paths fall back to the entry file, which must exist when the tunnel starts |
 | `relays` | string array | Explicit relay API URLs |
 | `discovery` | bool | Include registry and relay discovery expansion; defaults to `true` |
-| `overlay` | bool | Prefer an [IVNP overlay path](/concepts#ivnp-backed-overlay-networking) when available; defaults to direct and retains direct fallback |
+| `overlay` | bool | Prefer an [IVNP overlay path](/concepts#ivnp-backed-overlay-networking) for reverse streams when available; defaults to direct, retains direct fallback, and suppresses `ReportedIP` self-reporting |
+| `overlay_require` | bool | Require an IVNP overlay gateway and fail closed if unavailable; suppresses `ReportedIP` self-reporting; cannot be combined with `udp` |
+| `direct` | bool | Enable the parallel IVNP Direct Connect listener alongside the HTTPS relay path |
+| `direct_relayed_only` | bool | Disable direct WAN dialing and require relayed IVNP paths for Direct Connect |
+| `direct_lan` | bool | Allow local LAN peer discovery/dialing for Direct Connect; defaults to `true` (ignored when `direct_relayed_only` is `true`) |
+| `direct_listen` | string | Optional listen address (`host:port`) for the Direct Connect IVNP node |
+| `direct_state_dir` | string | Optional state directory for persisting Direct Connect IVNP identity and router state |
+| `direct_participation` | string | IVNP transit participation mode for Direct Connect (`off` (default), `light`, `warm`, or `contributor`) |
+| `direct_mesh_config` | string | Optional path to a dedicated IVNP mesh configuration JSON file for Direct Connect |
 | `identity_path` | string | Tunnel identity JSON file path. When omitted, one tunnel uses the platform default `identity.json`; multiple tunnels use `<state-dir>/<tunnel-id>/identity.json` |
 | `identity_json` | string | In-memory identity JSON; takes precedence over `identity_path` without reading or writing that file |
 | `tls_auto` | bool | Obtain and renew exact canonical certificates through the relay; defaults to `false` |

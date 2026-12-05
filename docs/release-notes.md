@@ -3,7 +3,7 @@
 Only friendly aliases and negotiated Local TLS canonical URLs remain. Old
 `<address>.<root>`, `<name>-<address>.<root>`, and `<hash>--<address>.<root>`
 canonical URLs, `legacy_canonical_hostname`, and `LegacyURL` are removed with
-no redirects. The tunnel protocol remains `10`; discovery remains `9`.
+no redirects. The tunnel protocol remains `10`.
 SDK v2.7.3 and v2.7.4 require the removed canonical field even when callers use
 only an alias. They pass protocol negotiation but cannot complete registration
 with the current response contract. Keeping protocol 10 preserves main's
@@ -59,6 +59,12 @@ An existing service keeps the old registration until you run
 replaces, not into the temporary directory. A file moved on Windows keeps the
 permissions of the directory it came from, so an elevated update of the copy
 keeps it protected. See [Portal Agent](/portal-agent#service-binary).
+
+### Relay overlay uses discovery protocol 10
+
+Relay peers use yamux on IVNP port 4018. Upgrade relay peers and clients that use
+automatic discovery or overlay gateways before moving overlay traffic. See the
+[deployment compatibility notes](maintainer/sdk-compatibility.md#deployment-compatibility).
 
 ### Default HTTP exposures get a random service name
 
