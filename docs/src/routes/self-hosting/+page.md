@@ -346,6 +346,22 @@ uses TCP `443` by default. A different public port must be included in
 `PORTAL_URL`, published by Docker, and reachable by clients; configure
 `SNI_PORT` separately only when the local bind port differs.
 
+**The relay logs `public ingress source reached INSPECTIONS_PER_SOURCE`**
+
+The relay lets one IPv4 address or IPv6 /64 hold `INSPECTIONS_PER_SOURCE`
+(default `16`) sockets while it reads their TLS ClientHello. Tunnel clients on
+the relay's own network often connect to its public address. The router then
+sends their traffic back in through hairpin NAT, and the relay sees the
+router's address for all of these clients. After each relay restart, the
+clients reconnect at the same time, and the relay closes the connections over
+the limit. The clients retry, and they log `reverse session connect` errors
+until they are ready again.
+
+If the `source` in the warning is your router's address, set a higher limit in
+`.env`, for example `INSPECTIONS_PER_SOURCE=64`, and restart the relay. A
+higher limit lets one source hold more of the 128-socket budget for the whole
+relay.
+
 **DNS not resolving**
 
 Query the relay's authoritative server directly first, then through a public
