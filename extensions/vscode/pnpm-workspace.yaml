@@ -1,0 +1,2 @@
+overrides:
+  "@vscode/vsce>minimatch": ^11.0.10
