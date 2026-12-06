@@ -701,3 +701,42 @@ func TestDashboardActivePaneIsMarkedWithoutColor(t *testing.T) {
 		model, _ = press(model, keyRight)
 	}
 }
+
+func TestDashboardAddTunnelTargetKeepsURLScheme(t *testing.T) {
+	theme := newAgentDashboardTheme("amber", agentDashboardTerminal{})
+	tests := []struct {
+		input string
+		want  string
+	}{
+		{"3000", "127.0.0.1:3000"},
+		{":8080", "127.0.0.1:8080"},
+		{"localhost:3000", "localhost:3000"},
+		{"http://localhost:3000", "http://localhost:3000"},
+		{"https://localhost:8443", "https://localhost:8443"},
+		{"https://localhost", "https://localhost"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.input, func(t *testing.T) {
+			model := newAgentDashboardModel("/etc/portal/config.toml", "/var/lib/portal", theme)
+			model.addName.SetValue("myapp")
+			model.addTarget.SetValue(tt.input)
+			req, err := model.addTunnelRequest()
+			if err != nil {
+				t.Fatalf("addTunnelRequest() with target %q: %v", tt.input, err)
+			}
+			if req.TargetAddr != tt.want {
+				t.Fatalf("addTunnelRequest() target = %q, want %q", req.TargetAddr, tt.want)
+			}
+		})
+	}
+	for _, input := range []string{"ftp://localhost:21", "https://", "https://localhost/api"} {
+		t.Run(input, func(t *testing.T) {
+			model := newAgentDashboardModel("/etc/portal/config.toml", "/var/lib/portal", theme)
+			model.addName.SetValue("myapp")
+			model.addTarget.SetValue(input)
+			if req, err := model.addTunnelRequest(); err == nil {
+				t.Fatalf("addTunnelRequest() with target %q = %q, want an error", input, req.TargetAddr)
+			}
+		})
+	}
+}
