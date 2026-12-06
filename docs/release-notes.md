@@ -21,6 +21,23 @@ when offline and never fall back to cached content.
 
 ## Unreleased
 
+### Relay: TCP/UDP leases run on the host network
+
+Docker Compose and the relay chart no longer publish the lease range. Docker
+wrote one NAT rule for each published port, so a large range kept the relay
+down for many minutes at each start. The Compose default `MAX_PORT` is now
+`49000`.
+
+In Docker Compose, remove `ports:` and uncomment `network_mode: host` and
+`user: "0:0"` for leases. The relay keeps only `NET_BIND_SERVICE`, so give the
+state folder to root first with `sudo chown -R 0:0 ./.portal-certs`. See
+[TCP/UDP Tunneling](/tcp-udp-tunneling#run-the-relay-on-the-host-network).
+
+In the relay chart, `TCP_ENABLED` and `UDP_ENABLED` need `hostNetwork: true`,
+and the Service no longer lists `443/udp` or the lease range. `helm upgrade` of
+a release that published leases on its Service fails until you move it. See
+[Move a release to the node network](/kubernetes#move-a-release-to-the-node-network).
+
 ### Relay overlay uses discovery protocol 10
 
 Relay peers use yamux on IVNP port 4018. Upgrade relay peers and clients that use

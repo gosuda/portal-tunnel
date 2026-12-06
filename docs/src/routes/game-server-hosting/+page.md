@@ -39,6 +39,9 @@ network:
 ```yaml
 network_mode: host
 user: "0:0"
+cap_drop: [ALL]
+cap_add: [NET_BIND_SERVICE]
+security_opt: [no-new-privileges:true]
 environment:
   TCP_ENABLED: "true"
   MIN_PORT: "50000"
@@ -51,6 +54,9 @@ port (`443/udp`) and the UDP lease range directly:
 ```yaml
 network_mode: host
 user: "0:0"
+cap_drop: [ALL]
+cap_add: [NET_BIND_SERVICE]
+security_opt: [no-new-privileges:true]
 environment:
   UDP_ENABLED: "true"
   MIN_PORT: "50000"
@@ -58,7 +64,8 @@ environment:
 ```
 
 Your cloud firewall or security group must allow the same public ports. Host
-networking also needs root, a free port 53, and a reserved lease range. See
+networking also needs root with only `NET_BIND_SERVICE`, a state folder that
+root owns, a free port 53, and a reserved lease range. See
 [TCP/UDP Tunneling](/tcp-udp-tunneling#run-the-relay-on-the-host-network).
 
 ## Minecraft Java Edition

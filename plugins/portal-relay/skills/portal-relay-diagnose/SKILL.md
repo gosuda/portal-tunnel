@@ -49,7 +49,7 @@ Say which place each result came from.
 ## 6. Transport (outside, only when enabled)
 
 - UDP leases need `443/udp` open, because the QUIC backhaul uses the public `PORTAL_URL` port.
-- TCP/UDP lease ports: a Docker relay must run with `network_mode: host`, and the host firewall and the cloud firewall must both cover the same `MIN_PORT`-`MAX_PORT` range. Probe one allocated port only, for example `nc -vz -w 5 <relay IP> <port>`. Never scan the range.
+- TCP/UDP lease ports: a Docker relay must run with `network_mode: host`, and the host firewall and the cloud firewall must both cover the same `MIN_PORT`-`MAX_PORT` range. On the host network the relay runs as root with only `NET_BIND_SERVICE`, so `open /portal-certs/identity.json: permission denied` at start means that the state folder still belongs to UID 65532. Probe one allocated port only, for example `nc -vz -w 5 <relay IP> <port>`. Never scan the range.
 - Error codes from a publisher: `udp_disabled`, `tcp_port_disabled` (lease type off), `*_capacity_exceeded` (`max_leases` reached), and `*_port_exhausted` (range too small).
 
 ## 7. Policy (needs portal-relay-admin)

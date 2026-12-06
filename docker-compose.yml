@@ -6,9 +6,14 @@ services:
       context: .
       dockerfile: Dockerfile
     stop_grace_period: 30s
-    # Binding the default embedded DNS port 53 as a nonroot container.
+    # The relay keeps only NET_BIND_SERVICE, which root needs to bind 443 and
+    # 53 on the host network.
+    cap_drop:
+      - ALL
     cap_add:
       - NET_BIND_SERVICE
+    security_opt:
+      - no-new-privileges:true
     ports:
       - "443:443"
       # Embedded authoritative DNS (the default DNS provider).
@@ -22,7 +27,8 @@ services:
       # Uncomment with PPROF_ENABLED=true and PPROF_ADDR=:6060 to inspect pprof from the host.
       # - "${PPROF_PORT:-6060}:${PPROF_PORT:-6060}"
     # TCP/UDP leases: the relay binds 443, 53 and each lease port on the host.
-    # Root is needed to bind 443 and 53 there. See the TCP/UDP tunneling guide.
+    # Root is needed to bind 443 and 53 there. Root must also own the state:
+    # run `sudo chown -R 0:0 ./.portal-certs` first. See the TCP/UDP tunneling guide.
     # network_mode: host
     # user: "0:0"
     environment:

@@ -311,6 +311,9 @@ To relay raw TCP or UDP traffic (game servers, databases, etc.), enable the tran
 ```yaml
 network_mode: host
 user: "0:0"
+cap_drop: [ALL]
+cap_add: [NET_BIND_SERVICE]
+security_opt: [no-new-privileges:true]
 environment:
   TCP_ENABLED: "true"
   UDP_ENABLED: "true"
@@ -323,7 +326,8 @@ writes NAT rules one port at a time, so a published lease range slows every
 relay start. On the host network, the relay binds the QUIC backhaul port
 (`443/udp`) and the lease range directly. Allow both through the firewall.
 
-Host networking needs root, a free port 53, and a reserved lease range. See
+Host networking needs root with only `NET_BIND_SERVICE`, a state folder that
+root owns, a free port 53, and a reserved lease range. See
 [TCP/UDP Tunneling](/tcp-udp-tunneling#run-the-relay-on-the-host-network) for
 these steps and for usage details.
 

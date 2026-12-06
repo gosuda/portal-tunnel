@@ -181,16 +181,46 @@ select the node by a label that follows that address.
 
 Prepare the node before you install:
 
-- Port `53` must be free. On hosts with systemd-resolved, turn off its stub
-  listener.
+- If the relay serves embedded DNS on port `53`, that port must be free. On
+  hosts with systemd-resolved, turn off its stub listener.
 - Reserve the lease range from the node's ephemeral ports with
-  `net.ipv4.ip_local_reserved_ports`. A pod on the node network cannot set
-  this sysctl.
+  `net.ipv4.ip_local_reserved_ports`, and keep the entries that the list
+  already has. A pod on the node network cannot set this sysctl.
 - Allow the HTTPS port, `53`, and the lease range through the node firewall.
 
 [TCP/UDP Tunneling](/tcp-udp-tunneling#run-the-relay-on-the-host-network) has
 the commands. Turn UDP and raw TCP on in `env`, not only in the admin
 dashboard, so that the chart checks for `hostNetwork`.
+
+### Move a release to the node network
+
+A release that turns on UDP or raw TCP without `hostNetwork` fails
+`helm upgrade` with `UDP_ENABLED and TCP_ENABLED need hostNetwork: true`. Move
+it to the node network as follows.
+
+A relay without `hostNetwork` runs as UID 65532 and writes state files that
+only this user can read. On the node network, the relay runs as root with only
+`NET_BIND_SERVICE`, so it cannot read these files. Stop the relay and give the
+volume to root:
+
+```bash
+kubectl scale deployment/relay-portal-relay --replicas=0
+kubectl run relay-state-owner --rm -i --restart=Never --image=busybox \
+  --overrides='{"spec":{"containers":[{"name":"chown","image":"busybox","command":["chown","-R","0:0","/state"],"volumeMounts":[{"name":"state","mountPath":"/state"}]}],"volumes":[{"name":"state","persistentVolumeClaim":{"claimName":"relay-portal-relay"}}]}}'
+```
+
+If you set `persistence.existingClaim`, use that claim name. Add
+`hostNetwork: true`, `nodeSelector`, and the node's public address in
+`PUBLIC_IPS` to the values file, then upgrade and start the relay:
+
+```bash
+helm upgrade relay oci://ghcr.io/gosuda/charts/portal-relay -f relay.values.yaml
+kubectl scale deployment/relay-portal-relay --replicas=1
+```
+
+The upgrade deletes the Service and its load balancer address. Point the glue
+records of the NS delegation at the node address. To turn `hostNetwork` off
+again, run the same pod with `65532:65532` in place of `0:0`.
 
 The Service uses `externalTrafficPolicy: Local` so the relay sees visitor and
 tunnel source addresses, which pre-auth limits and `TUNNEL_SOURCE_CIDRS`
@@ -386,4 +416,6 @@ certificates logs the warning `tenant_issuance_disabled` instead.
 
 **The relay or client cannot write its volume.** Both run as UID and GID
 65532 and rely on `fsGroup`. With a storage driver that ignores `fsGroup`,
-give the volume to 65532 before the first start.
+give the volume to 65532 before the first start. With `hostNetwork`, the relay
+runs as root and needs a volume that root owns. See
+[Move a release to the node network](#move-a-release-to-the-node-network).

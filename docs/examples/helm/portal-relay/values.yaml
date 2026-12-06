@@ -34,8 +34,9 @@ existingSecret: ""
 
 # Runs the relay on its node's network. The relay then binds the HTTPS port,
 # 53 and 80 on the node, and each lease port, and the chart creates no Service.
-# Raw TCP and UDP leases need it. The relay runs as root to bind ports below
-# 1024. Pin the pod with nodeSelector to the node whose public address is in
+# Raw TCP and UDP leases need it. The relay runs as root with only
+# NET_BIND_SERVICE to bind ports below 1024, so root must own an existing state
+# volume. Pin the pod with nodeSelector to the node whose public address is in
 # env.PUBLIC_IPS, and keep replicas at one: the relay state is one volume.
 hostNetwork: false
 
