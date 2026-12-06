@@ -220,62 +220,36 @@ the default state directory or an explicit `--state-dir`.
 `portal agent run --service` is the internal service entrypoint installed by
 `portal agent run`. Operators normally do not run it directly.
 
-### Service Binary
+### Root Service On Linux And macOS
 
-A system service runs as root on Linux and macOS, and as LocalSystem on
-Windows. The installer puts `portal` in a directory that the user owns, such as
-`~/.local/bin` or `%LOCALAPPDATA%\portal\bin`. Programs of that user can
-replace a file there. For this reason, `portal agent run` and
-`portal agent restart` copy the binary that started them to a protected
-directory, and the service runs the copy:
+If you run `portal agent run` as root, it installs a root service: a systemd
+unit in `/etc/systemd/system` or a LaunchDaemon in `/Library/LaunchDaemons`.
+The service runs the `portal` binary as root. For this reason, root must own
+the binary and every directory above it, and no group or other user can write
+to them. If another user can change the binary, `portal agent run` and
+`portal agent restart` fail and name the path. A user service does not have
+this rule.
 
-| Service | Copy of the binary |
-|---------|--------------------|
-| Linux root (systemd) | `/usr/local/lib/portal-tunnel/portal` |
-| macOS root (launchd) | `/Library/Application Support/Portal Tunnel/portal` |
-| Windows (LocalSystem) | `%ProgramFiles%\Portal Tunnel\portal.exe` |
-
-Only root, or administrators and SYSTEM on Windows, can write to these
-directories. A Linux or macOS user service runs as that user, so it runs the
-binary that started it.
-
-To install a root service on Linux or macOS, run `portal agent run` with
-`sudo`. On Linux, `sudo` often does not search `~/.local/bin`, so give the
-full path:
+For a normal user, the installer puts `portal` in `~/.local/bin` or `~/bin`.
+For a root service, run the installer as root, which puts `portal` in
+`/usr/local/bin`. Then start the service with the full path, because `sudo`
+can find a `portal` in a user directory first:
 
 ```bash
-sudo "$(command -v portal)" agent run
+curl -fsSL https://github.com/gosuda/portal-tunnel/releases/latest/download/install.sh | sudo bash
+sudo /usr/local/bin/portal agent run
 ```
 
-On Windows, run `portal agent run` and `portal agent restart` from an elevated
-terminal.
-
-`portal update` does not change the copy. After an update, run
-`portal agent restart` again as root or from an elevated terminal, so that the
-service uses the new version.
-
-An elevated `portal` command from `PATH` still runs the per-user file, which
-programs of the same user can replace. To run elevated commands from the
-protected copy instead, call it by its path. On Linux:
+To update a root service, update that binary as root and restart the service:
 
 ```bash
-sudo /usr/local/lib/portal-tunnel/portal update
-sudo /usr/local/lib/portal-tunnel/portal agent restart
+sudo /usr/local/bin/portal update
+sudo /usr/local/bin/portal agent restart
 ```
 
-On macOS:
-
-```bash
-sudo "/Library/Application Support/Portal Tunnel/portal" update
-sudo "/Library/Application Support/Portal Tunnel/portal" agent restart
-```
-
-On Windows:
-
-```powershell
-& "$env:ProgramFiles\Portal Tunnel\portal.exe" update
-& "$env:ProgramFiles\Portal Tunnel\portal.exe" agent restart
-```
+On an Intel Mac with Homebrew, the user owns `/usr/local/bin`, so a root
+service cannot run `portal` from there. Run the agent as a user service
+instead.
 
 ### Docker Compose TUI
 

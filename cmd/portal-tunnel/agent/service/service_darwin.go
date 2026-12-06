@@ -10,20 +10,15 @@ import (
 	"strings"
 )
 
-// rootExecutable is not in /usr/local, which Homebrew gives to the user on
-// Intel Macs.
-const rootExecutable = "/Library/Application Support/Portal Tunnel/portal"
-
 func Install(ctx context.Context, def Definition) error {
 	plistPath, domain, err := launchdPlistPath(def.Name)
 	if err != nil {
 		return err
 	}
 	if domain == "system" {
-		if err := installExecutable(def.Executable, rootExecutable); err != nil {
+		if def.Executable, err = rootExecutable(def.Executable); err != nil {
 			return err
 		}
-		def.Executable = rootExecutable
 	}
 	if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
 		return err

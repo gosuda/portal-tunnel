@@ -131,6 +131,14 @@ if [ "$ACTUAL_SHA" != "$EXPECTED_SHA" ]; then
 fi
 
 pick_install_path() {
+  # A root service runs only a binary that no other user can change, so a root
+  # install never goes to a directory that the user who ran sudo owns.
+  if [ "$(id -u)" -eq 0 ]; then
+    mkdir -p /usr/local/bin
+    printf '%s\n' /usr/local/bin/portal
+    return 0
+  fi
+
   EXISTING="$(command -v portal 2>/dev/null || true)"
   if [ -n "$EXISTING" ]; then
     EXISTING_DIR="$(dirname "$EXISTING")"

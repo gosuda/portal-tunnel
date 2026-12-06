@@ -3,7 +3,6 @@ package service
 import (
 	"context"
 	"errors"
-	"path/filepath"
 	"syscall"
 	"time"
 
@@ -18,18 +17,6 @@ func Install(ctx context.Context, def Definition) error {
 		return err
 	}
 	defer m.Disconnect()
-	// The new directory inherits the Program Files ACL, which lets only
-	// administrators and SYSTEM write. The known folder comes from the registry
-	// because the user can change the ProgramFiles variable.
-	programFiles, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, windows.KF_FLAG_DEFAULT)
-	if err != nil {
-		return err
-	}
-	executable := filepath.Join(programFiles, "Portal Tunnel", "portal.exe")
-	if err := installExecutable(def.Executable, executable); err != nil {
-		return err
-	}
-	def.Executable = executable
 
 	cfg := mgr.Config{
 		StartType:        mgr.StartAutomatic,

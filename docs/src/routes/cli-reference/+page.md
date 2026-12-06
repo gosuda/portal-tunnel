@@ -792,10 +792,10 @@ The updater resolves the latest GitHub release, compares it with the installed
 version, downloads the matching asset, verifies its SHA256 checksum, and
 replaces the current executable.
 
-A root agent service on Linux and macOS, and the agent service on Windows, run
-their own copy of `portal`. After an update, run `portal agent restart` again
-as root or from an elevated terminal
-([details](/portal-agent#service-binary)).
+For a root agent service on Linux or macOS, run
+`sudo /usr/local/bin/portal update` and then
+`sudo /usr/local/bin/portal agent restart`
+([details](/portal-agent#root-service-on-linux-and-macos)).
 
 ## `portal version`
 

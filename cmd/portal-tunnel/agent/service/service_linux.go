@@ -9,18 +9,15 @@ import (
 	"strings"
 )
 
-const rootExecutable = "/usr/local/lib/portal-tunnel/portal"
-
 func Install(ctx context.Context, def Definition) error {
 	unitPath, userMode, err := linuxUnitPath(def.Name)
 	if err != nil {
 		return err
 	}
 	if !userMode {
-		if err := installExecutable(def.Executable, rootExecutable); err != nil {
+		if def.Executable, err = rootExecutable(def.Executable); err != nil {
 			return err
 		}
-		def.Executable = rootExecutable
 	}
 	if err := os.MkdirAll(filepath.Dir(unitPath), 0o755); err != nil {
 		return err

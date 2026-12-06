@@ -4,10 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path/filepath"
-	"runtime"
 	"slices"
 	"strings"
 )
@@ -59,32 +57,6 @@ func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
 		return err
 	}
 	return os.Rename(tmpName, path)
-}
-
-// ReplaceExecutable moves src over dst, which can be running or absent, and
-// makes it executable. src must be in the directory of dst: a file moved on
-// Windows keeps the permissions of the directory it came from, and a rename
-// cannot cross volumes. Windows cannot replace a running executable but can
-// rename it, so dst first moves aside to dst.old, which a later call removes
-// after that process exits.
-func ReplaceExecutable(src, dst string) error {
-	if runtime.GOOS != "windows" {
-		if err := os.Chmod(src, 0o755); err != nil {
-			return err
-		}
-		return os.Rename(src, dst)
-	}
-	old := dst + ".old"
-	_ = os.Remove(old)
-	if err := os.Rename(dst, old); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		return err
-	}
-	if err := os.Rename(src, dst); err != nil {
-		_ = os.Rename(old, dst)
-		return err
-	}
-	_ = os.Remove(old)
-	return nil
 }
 
 func ReadJSONFile(path string, out any) error {

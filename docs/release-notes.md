@@ -21,44 +21,28 @@ when offline and never fall back to cached content.
 
 ## Unreleased
 
-### Agent: a root service on Linux and macOS runs a protected copy
+### Agent: a root service on Linux and macOS runs only a protected binary
 
-On Linux and macOS, `portal agent run` as root registered the `portal` that
-started it as a systemd unit or a LaunchDaemon that runs as root. The installer
-puts that file in `~/.local/bin` or `~/bin`, which the user owns. A program of
-that user was able to replace the file and run as root at the next service
-start.
+As root, `portal agent run` registered the `portal` binary that started it as a
+systemd unit or a LaunchDaemon that runs as root. The installer puts that
+binary in `~/.local/bin` or `~/bin`, which the user owns. A program of that user
+was able to replace the file and run as root at the next service start.
 
-`portal agent run` and `portal agent restart` as root now copy the binary to a
-directory that only root can write, and register the copy. The copy is
-`/usr/local/lib/portal-tunnel/portal` on Linux and
-`/Library/Application Support/Portal Tunnel/portal` on macOS. `portal update`
-does not change the copy, so run `portal agent restart` as root after an
-update. A user service does not change.
+`portal agent run` and `portal agent restart` as root now fail unless root owns
+the binary and every directory above it, and no group or other user can write
+to them. The service registers the binary with symbolic links resolved. The
+installer run as root now puts `portal` in `/usr/local/bin`. User services do
+not change.
 
-An existing root service keeps the old registration until you run
-`portal agent restart` as root once after the upgrade. See
-[Portal Agent](/portal-agent#service-binary).
+An existing root service keeps its old binary. To move the service to a
+protected binary, run:
 
-### Agent: the Windows service runs a copy in Program Files
+```bash
+curl -fsSL https://github.com/gosuda/portal-tunnel/releases/latest/download/install.sh | sudo bash
+sudo /usr/local/bin/portal agent restart
+```
 
-On Windows, `portal agent run` registered the `portal.exe` that started it as a
-LocalSystem service. The installer puts that file in `%LOCALAPPDATA%\portal\bin`,
-which the user can write without elevation. A program of that user was able
-to replace the file and run as SYSTEM at the next service start.
-
-`portal agent run` and `portal agent restart` now copy the binary to
-`%ProgramFiles%\Portal Tunnel\portal.exe` and register the copy. Only
-administrators and SYSTEM can write there. `portal update` does not change the
-copy, so run `portal agent restart` from an elevated terminal after an update.
-
-An existing service keeps the old registration until you run
-`portal agent restart` from an elevated terminal once after the upgrade.
-
-`portal update` now downloads into the directory of the binary that it
-replaces, not into the temporary directory. A file moved on Windows keeps the
-permissions of the directory it came from, so an elevated update of the copy
-keeps it protected. See [Portal Agent](/portal-agent#service-binary).
+See [Portal Agent](/portal-agent#root-service-on-linux-and-macos).
 
 ### SDK and agent: a denied registration reports `refused`
 
