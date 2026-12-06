@@ -21,6 +21,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/agent"
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/agent/dashboard"
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/agent/service"
+	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/installer"
 )
 
 var errWaitPortalAgentShutdownAgentStill = errors.New("wait for portal agent shutdown: agent is still running")
@@ -189,6 +190,10 @@ func resolveStartAgentServicePaths(configPath string) (string, string, error) {
 	executable, err = filepath.Abs(executable)
 	if err != nil {
 		return "", "", err
+	}
+	executable, err = installer.ProtectedCLI(executable)
+	if err != nil {
+		return "", "", fmt.Errorf("install portal agent service: %w", err)
 	}
 	return resolvedConfigPath, executable, nil
 }

@@ -50,20 +50,26 @@ func Desktop(cliPath string) (string, bool) {
 }
 
 // CLI is the portal CLI for Portal Desktop at desktopPath, as the installers
-// put them: beside the desktop on Linux and Windows. The macOS app bundle is
-// in an Applications folder, so there it is the portal on PATH, or one in a
-// directory where the shell installer puts it.
+// put them: beside the desktop on Linux. The macOS app bundle is in an
+// Applications folder, so there it is the portal on PATH, or one in a
+// directory where the shell installer puts it. On Windows it is only the CLI
+// in Program Files: Portal Desktop runs the CLI with administrator rights, so
+// it takes no CLI that a program of the user could replace, not even one
+// beside the desktop.
 func CLI(desktopPath string) (string, bool) {
-	name := "portal"
+	var candidates []string
 	if runtime.GOOS == "windows" {
-		name += ".exe"
-	}
-	candidates := []string{filepath.Join(filepath.Dir(desktopPath), name)}
-	if path, err := exec.LookPath(name); err == nil {
-		candidates = append(candidates, path)
-	}
-	if home, err := os.UserHomeDir(); err == nil {
-		candidates = append(candidates, filepath.Join(home, ".local", "bin", name), filepath.Join(home, "bin", name))
+		if cli, err := windowsCLI(); err == nil {
+			candidates = append(candidates, cli)
+		}
+	} else {
+		candidates = append(candidates, filepath.Join(filepath.Dir(desktopPath), "portal"))
+		if path, err := exec.LookPath("portal"); err == nil {
+			candidates = append(candidates, path)
+		}
+		if home, err := os.UserHomeDir(); err == nil {
+			candidates = append(candidates, filepath.Join(home, ".local", "bin", "portal"), filepath.Join(home, "bin", "portal"))
+		}
 	}
 	for _, candidate := range candidates {
 		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -98,8 +99,8 @@ func resolveExecutablePath() (string, error) {
 	return execPath, nil
 }
 
-// fetchUpdateBinary downloads binURL into a new file in dir, or in the
-// temporary directory when dir is empty, and returns its path.
+// fetchUpdateBinary downloads binURL into a new file in dir and returns its
+// path.
 func fetchUpdateBinary(dir, binURL string) (string, error) {
 	tmpFile, err := os.CreateTemp(dir, "portal-update-*")
 	if err != nil {
@@ -239,12 +240,16 @@ func digestVerifyUpdateChecksumFile(tmpPath string) (string, error) {
 // replaces anything, replaces the desktop first, and puts the desktop back
 // when the CLI cannot be replaced. With cliOnly, it replaces the CLI alone and
 // leaves the desktop at its release. It returns the installed desktop, or "".
+// On Windows it replaces only the CLI in Program Files; see ProtectedCLI.
 func Update(version string, cliOnly bool) (string, error) {
 	if _, _, ok := assetURLs(version); !ok {
 		return "", fmt.Errorf("unsupported platform: %s/%s", runtime.GOOS, runtime.GOARCH)
 	}
 	execPath, err := resolveExecutablePath()
 	if err != nil {
+		return "", err
+	}
+	if execPath, err = ProtectedCLI(execPath); err != nil {
 		return "", err
 	}
 	desktop, hasDesktop := Desktop(execPath)
@@ -258,8 +263,16 @@ func Update(version string, cliOnly bool) (string, error) {
 	}
 	binURL, checksumURL, _ := assetURLs(version)
 
-	tmpPath, err := fetchUpdateBinary("", binURL)
+	// The new CLI is written beside the old one, so that it takes the
+	// permissions of that directory. A file renamed into place keeps those of
+	// the directory where it was written; on Windows, a CLI written in the
+	// temporary directory of the user would let the user change it in
+	// Program Files.
+	tmpPath, err := fetchUpdateBinary(filepath.Dir(execPath), binURL)
 	if err != nil {
+		if runtime.GOOS == "windows" && errors.Is(err, fs.ErrPermission) {
+			err = fmt.Errorf("%w; run portal update in a terminal that runs as administrator", err)
+		}
 		return "", err
 	}
 	defer func() { _ = os.Remove(tmpPath) }()
