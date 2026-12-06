@@ -21,6 +21,8 @@ $ProgressPreference = 'SilentlyContinue';
 irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 | iex;
 ```
 
+For relay mirrors and offline installation, see [Verified relay mirrors](https://gosuda.github.io/portal-tunnel/cli-reference#verified-relay-mirrors).
+
 ### Docker Compose
 
 Run the multi-architecture container image (`linux/amd64` and `linux/arm64`) using the bundled `compose.yaml`:
