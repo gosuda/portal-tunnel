@@ -45,6 +45,108 @@ lease at the same time.
 Your firewall or cloud security group must allow inbound traffic on the exposed
 range for each protocol you enable.
 
+### Run the Relay on the Host Network
+
+If the relay runs in Docker with TCP or UDP leases, use host networking. Do not
+publish the lease range with `ports:`.
+
+Docker writes NAT rules for each published port, one rule at a time. With
+thousands of ports, the relay container needs many minutes to start, and Docker
+repeats this work at every restart. On the host network, the relay binds 443, 53,
+and each lease port itself. Docker writes no port rules, and the relay starts in
+seconds.
+
+Remove `ports:` from the relay service. Run the relay as root with only the
+capability that it needs:
+
+```yaml
+services:
+  portal:
+    network_mode: host
+    user: "0:0"
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
+```
+
+The bundled `docker-compose.yml` already sets `cap_drop`, `cap_add`, and
+`security_opt`. Uncomment `network_mode` and `user` there.
+
+The relay must run as root on the host network. The image runs as a non-root
+user, and Docker does not give `cap_add` capabilities to a non-root process. In
+a bridge network, Docker lets any container user bind low ports. On the host
+network, only root can bind 443 and 53. Root keeps only `NET_BIND_SERVICE`, and
+`no-new-privileges` stops the process from getting other privileges.
+
+Without other capabilities, root cannot read files that another user owns. A
+relay that ran as the image user wrote its state as UID 65532. The root relay
+then fails with `open /portal-certs/identity.json: permission denied`. Before
+the first start on the host network, give the state folder to root:
+
+```bash
+sudo chown -R 0:0 ./.portal-certs
+```
+
+Replace `./.portal-certs` with the folder that your compose file mounts. If you
+go back to the bridge network, give the folder back to the image user with
+`sudo chown -R 65532:65532 ./.portal-certs`.
+
+If the relay uses the embedded DNS server on port 53, it binds port 53 on all
+host addresses. The embedded server is the default when `ACME_DNS_PROVIDER` is
+not set. On hosts with systemd-resolved, such as Ubuntu, the stub listener holds
+`127.0.0.53:53`. The relay then fails to start with `address already in use`.
+Skip the next two steps if you use another DNS provider, or if
+`sudo ss -lntup 'sport = :53'` shows no process on port 53.
+
+Before you turn off the stub listener, look at `/etc/resolv.conf`. If it
+contains `nameserver 127.0.0.53`, link it to the upstream servers first.
+Otherwise the host loses name resolution:
+
+```bash
+sudo ln -sf /run/systemd/resolve/resolv.conf /etc/resolv.conf
+```
+
+Then turn off the stub listener:
+
+```bash
+sudo mkdir -p /etc/systemd/resolved.conf.d
+printf '[Resolve]\nDNSStubListener=no\n' | sudo tee /etc/systemd/resolved.conf.d/portal-relay-no-stub.conf
+sudo systemctl restart systemd-resolved
+```
+
+The kernel gives outgoing connections a local port from the ephemeral range,
+usually `32768-60999`. If that range overlaps the lease range, an outgoing
+connection can hold a lease port, and the lease on that port fails. Reserve the
+lease range in `net.ipv4.ip_local_reserved_ports`.
+
+A new value replaces the whole list, so keep the entries that are already
+there. Read the current list and the files that set it:
+
+```bash
+sysctl net.ipv4.ip_local_reserved_ports
+sudo grep -rs ip_local_reserved_ports /etc/sysctl.conf /etc/sysctl.d /run/sysctl.d /usr/lib/sysctl.d
+```
+
+Then write one value that lists the current entries and your
+`MIN_PORT-MAX_PORT` range, separated by commas. If the list is empty and you
+use the default range, the value is `40000-49000`:
+
+```bash
+echo 'net.ipv4.ip_local_reserved_ports = 40000-49000' | sudo tee /etc/sysctl.d/90-portal-relay-lease-ports.conf
+sudo sysctl -p /etc/sysctl.d/90-portal-relay-lease-ports.conf
+```
+
+If the list already contains `8080`, for example, write `8080,40000-49000`. If
+another file in the `grep` output sets the key, put the combined value in one
+file and remove the key from the other file. At boot, the last file that the
+system reads sets the value.
+
+On the host network, the relay listens on all host addresses. Use the host
+firewall to limit which networks reach the relay ports.
+
+On Kubernetes, set `hostNetwork: true` in the relay chart. See
+[Run the relay on the node network](/kubernetes#run-the-relay-on-the-node-network).
+
 ## Dedicated Raw TCP
 
 Raw TCP mode allocates a public TCP port on the relay. Incoming connections to
@@ -106,16 +208,8 @@ is still used for stream traffic on the same lease.
 
 The relay also needs its QUIC backhaul reachable over UDP on the public
 `PORTAL_URL` port (normally `443/udp`), in addition to the lease port range.
-Publish both in Docker and allow both through the firewall:
-
-```yaml
-ports:
-  - "443:443/udp"
-  - "10000-10100:10000-10100/udp"
-```
-
-Use a matching `MIN_PORT=10000` / `MAX_PORT=10100` range. Keep the relay
-HTTPS and DNS mappings from the deployment guide.
+On the [host network](#run-the-relay-on-the-host-network), the relay binds both
+directly. Allow both through the firewall.
 
 ## Minecraft Server Example
 
@@ -127,17 +221,20 @@ Relay docker-compose snippet:
 services:
   relay:
     image: ghcr.io/gosuda/portal:latest
+    network_mode: host
+    user: "0:0"
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: [no-new-privileges:true]
     environment:
       TCP_ENABLED: "true"
       MIN_PORT: "10000"
       MAX_PORT: "20000"
-    ports:
-      - "443:443"
-      - "10000-20000:10000-20000"
 ```
 
-Docker's port range syntax creates one mapping per port. Keep ranges reasonably
-small because very large ranges can slow Docker startup.
+The state folder must belong to root, port 53 must be free, and the lease
+range must be reserved. See
+[Run the Relay on the Host Network](#run-the-relay-on-the-host-network).
 
 Expose the server:
 

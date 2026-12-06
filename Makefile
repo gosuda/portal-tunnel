@@ -125,7 +125,7 @@ check-charts:
 	done; \
 	echo "[charts] portal-relay with lease ports, HTTP redirect and PodMonitor"; \
 	helm template example $(HELM_CHARTS_DIR)/portal-relay -f $(K8S_EXAMPLES_DIR)/relay-embedded-dns.values.yaml \
-		--set env.TCP_ENABLED=true,env.UDP_ENABLED=true,env.HTTP_REDIRECT_ENABLED=true,env.MIN_PORT=40000,env.MAX_PORT=40009,podMonitor.enabled=true \
+		--set env.TCP_ENABLED=true,env.UDP_ENABLED=true,env.HTTP_REDIRECT_ENABLED=true,env.MIN_PORT=40000,env.MAX_PORT=49000,podMonitor.enabled=true \
 		| kubeconform -strict -summary -skip PodMonitor; \
 	echo "[charts] portal-tunnel with PodMonitor"; \
 	helm template example $(HELM_CHARTS_DIR)/portal-tunnel -f $(K8S_EXAMPLES_DIR)/tunnel.values.yaml \

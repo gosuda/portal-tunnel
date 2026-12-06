@@ -17,7 +17,7 @@ optional for clients. The examples live in
 
 | Example | Shows |
 |---|---|
-| [`relay-embedded-dns.values.yaml`](/examples/kubernetes/relay-embedded-dns.values.yaml) | Public relay that serves its own DNS zone |
+| [`relay-embedded-dns.values.yaml`](/examples/kubernetes/relay-embedded-dns.values.yaml) | Public relay on its node's network that serves its own DNS zone and TCP/UDP leases |
 | [`relay-cloudflare.values.yaml`](/examples/kubernetes/relay-cloudflare.values.yaml) | Relay with an external DNS provider |
 | [`relay-private.values.yaml`](/examples/kubernetes/relay-private.values.yaml) | Relay that accepts tunnels only from your networks |
 | [`tunnel.values.yaml`](/examples/kubernetes/tunnel.values.yaml), [`tunnel.yaml`](/examples/kubernetes/tunnel.yaml) | Client with an identity on a persistent volume |
@@ -36,20 +36,24 @@ run. From a checkout, install `docs/examples/helm/portal-relay` or
   from a Secret and lack `--replica`. Until v2.8.0 is published, the `2` image
   tag that charts from a checkout use points at an earlier release.
 - For the relay:
-  - A `LoadBalancer` Service that can publish TCP and UDP on one address. The
-    embedded DNS needs `53/tcp` and `53/udp` on the address its NS delegation
-    points at. Without a load balancer, set `service.type: NodePort` and route
-    the public ports to the node ports yourself.
-  - A static public address for that Service, set as `env.PUBLIC_IPS`. See
-    the next section.
+  - A `LoadBalancer` Service that can publish TCP and UDP on one address, or
+    a node with a static public address for
+    [the node network](#run-the-relay-on-the-node-network). Raw TCP and UDP
+    leases need the node network. The embedded DNS needs `53/tcp` and `53/udp`
+    on the address its NS delegation points at. Without either, set
+    `service.type: NodePort` and route the public ports to the node ports
+    yourself.
+  - That static public address, set as `env.PUBLIC_IPS`. See the next
+    section.
   - A StorageClass that provides `ReadWriteOnce` volumes.
 
 ### The relay's public address
 
 The relay publishes A and AAAA records for its public address, both from the
-embedded DNS and through an external DNS provider. Set that address to the
-Service address with `env.PUBLIC_IPS`: at most one IPv4 and one IPv6 address,
-comma-separated. A family you leave out is not published.
+embedded DNS and through an external DNS provider. Set that address with
+`env.PUBLIC_IPS`. It is the Service address, or the node address with
+`hostNetwork`. Give at most one IPv4 and one IPv6 address, comma-separated. A
+family you leave out is not published.
 
 ```yaml
 env:
@@ -96,7 +100,8 @@ helm install relay oci://ghcr.io/gosuda/charts/portal-relay -f relay.values.yaml
 kubectl get service relay-portal-relay
 ```
 
-With the embedded DNS, delegate the relay domain to the Service address once,
+With the embedded DNS, delegate the relay domain to the Service address (the
+node address with `hostNetwork`) once,
 as described in [DNS Configuration](/self-hosting#dns-configuration), and publish
 the DS record from the startup log for DNSSEC. Follow the first certificate
 issuance in the log:
@@ -118,8 +123,9 @@ keys, such as `ADMIN_TOKEN`, `ACME_EAB_HMAC` or a DNS provider token, go in a
 Secret named by `existingSecret`, or in `secretEnv` for a Secret the chart
 creates.
 
-The chart owns four keys and fails if `env` sets them. The relay listens on
-unprivileged ports, and the Service publishes them on the standard ones:
+The chart owns four keys and fails if `env` sets them. Without `hostNetwork`,
+the relay listens on unprivileged ports, and the Service publishes them on the
+standard ones:
 
 | Key | Chart value | Published as |
 |---|---|---|
@@ -128,20 +134,93 @@ unprivileged ports, and the Service publishes them on the standard ones:
 | `HTTP_REDIRECT_ADDR` | `:8080` | `80/tcp` |
 | `IDENTITY_PATH` | `/portal-certs` | the persistent volume |
 
+With `hostNetwork`, the chart sets the standard ports instead. `SNI_PORT` is
+`443` or the port `PORTAL_URL` names, `EMBEDDED_DNS_PORT` is `53`, and
+`HTTP_REDIRECT_ADDR` is `:80`.
+
 The Service publishes only what the relay serves, judged from `env`:
 
 | Setting in `env` | Service ports |
 |---|---|
 | `ACME_DNS_PROVIDER` empty or `embedded` | `53/tcp`, `53/udp` |
 | `HTTP_REDIRECT_ENABLED` | `80/tcp` |
-| `UDP_ENABLED` | the HTTPS port over UDP for the QUIC backhaul, and each UDP lease port |
-| `TCP_ENABLED` | each TCP lease port |
 
-Lease ports keep their numbers end to end, because the relay announces them to
-clients. A Service cannot declare a port range, so the chart lists each port
-from `MIN_PORT` to `MAX_PORT`. Keep the range small: many load balancers limit
-the ports one Service can publish. Turn UDP and raw TCP on in `env`, not in
-the admin dashboard, so that the Service publishes the ports.
+### Run the relay on the node network
+
+Raw TCP and UDP leases need `hostNetwork: true`, and the chart fails without
+it. Lease ports keep their numbers end to end, because the relay announces
+them to clients. A Service cannot declare a port range, and many load
+balancers limit the ports that one Service can publish.
+
+With `hostNetwork`, the relay binds the HTTPS port, `53`, `80`, and each lease
+port on its node, and the chart creates no Service. The relay runs as root,
+because only root can bind ports below 1024 on the node network. Kubernetes
+rejects the unprivileged-port sysctl for such a pod, and capabilities do not
+reach a non-root process.
+
+```yaml
+env:
+  PORTAL_URL: https://portal.example.com
+  PUBLIC_IPS: 203.0.113.10
+  TCP_ENABLED: "true"
+  UDP_ENABLED: "true"
+  MIN_PORT: "40000"
+  MAX_PORT: "49000"
+existingSecret: portal-relay
+hostNetwork: true
+nodeSelector:
+  kubernetes.io/hostname: relay-node
+```
+
+Run one relay on the node that owns `PUBLIC_IPS`, and pin it there with
+`nodeSelector`. A DaemonSet does not work. The relay keeps its state on one
+`ReadWriteOnce` volume, and DNS publishes one address. If the node fails, the
+relay can move only when the public address and the volume can move too. For
+failover, use an address that moves between nodes, such as a floating IP, and
+select the node by a label that follows that address.
+
+Prepare the node before you install:
+
+- If the relay serves embedded DNS on port `53`, that port must be free. On
+  hosts with systemd-resolved, turn off its stub listener.
+- Reserve the lease range from the node's ephemeral ports with
+  `net.ipv4.ip_local_reserved_ports`, and keep the entries that the list
+  already has. A pod on the node network cannot set this sysctl.
+- Allow the HTTPS port, `53`, and the lease range through the node firewall.
+
+[TCP/UDP Tunneling](/tcp-udp-tunneling#run-the-relay-on-the-host-network) has
+the commands. Turn UDP and raw TCP on in `env`, not only in the admin
+dashboard, so that the chart checks for `hostNetwork`.
+
+### Move a release to the node network
+
+A release that turns on UDP or raw TCP without `hostNetwork` fails
+`helm upgrade` with `UDP_ENABLED and TCP_ENABLED need hostNetwork: true`. Move
+it to the node network as follows.
+
+A relay without `hostNetwork` runs as UID 65532 and writes state files that
+only this user can read. On the node network, the relay runs as root with only
+`NET_BIND_SERVICE`, so it cannot read these files. Stop the relay and give the
+volume to root:
+
+```bash
+kubectl scale deployment/relay-portal-relay --replicas=0
+kubectl run relay-state-owner --rm -i --restart=Never --image=busybox \
+  --overrides='{"spec":{"containers":[{"name":"chown","image":"busybox","command":["chown","-R","0:0","/state"],"volumeMounts":[{"name":"state","mountPath":"/state"}]}],"volumes":[{"name":"state","persistentVolumeClaim":{"claimName":"relay-portal-relay"}}]}}'
+```
+
+If you set `persistence.existingClaim`, use that claim name. Add
+`hostNetwork: true`, `nodeSelector`, and the node's public address in
+`PUBLIC_IPS` to the values file, then upgrade and start the relay:
+
+```bash
+helm upgrade relay oci://ghcr.io/gosuda/charts/portal-relay -f relay.values.yaml
+kubectl scale deployment/relay-portal-relay --replicas=1
+```
+
+The upgrade deletes the Service and its load balancer address. Point the glue
+records of the NS delegation at the node address. To turn `hostNetwork` off
+again, run the same pod with `65532:65532` in place of `0:0`.
 
 The Service uses `externalTrafficPolicy: Local` so the relay sees visitor and
 tunnel source addresses, which pre-auth limits and `TUNNEL_SOURCE_CIDRS`
@@ -312,7 +391,7 @@ delegation with `dig NS portal.example.com`, and check that `53/udp` and
 `53/tcp` reach the pod.
 
 **Names resolve to the wrong address.** Set `env.PUBLIC_IPS` to the Service
-address; see [The relay's public address](#the-relays-public-address). The
+address, or to the node address with `hostNetwork`. See [The relay's public address](#the-relays-public-address). The
 relay logs the addresses it publishes, and whether they come from
 `PUBLIC_IPS` or from discovery, on the line `published relay address records`.
 
@@ -324,8 +403,9 @@ cannot mix TCP and UDP on one Service, or need an annotation for it. Check
 `externalTrafficPolicy: Local`, and use a load balancer that passes source
 addresses through.
 
-**Lease ports are unreachable.** Check that the load balancer accepted every
-port of the range, and that UDP and TCP are on in `env`.
+**Lease ports are unreachable.** Make sure that the relay runs with
+`hostNetwork`, that UDP and TCP are on in `env`, and that the node firewall
+allows the range.
 
 **The client runs but never logs `service ready at`.** The liveness probe
 checks only `/metrics`, so a client whose relays all refused it stays
@@ -336,4 +416,6 @@ certificates logs the warning `tenant_issuance_disabled` instead.
 
 **The relay or client cannot write its volume.** Both run as UID and GID
 65532 and rely on `fsGroup`. With a storage driver that ignores `fsGroup`,
-give the volume to 65532 before the first start.
+give the volume to 65532 before the first start. With `hostNetwork`, the relay
+runs as root and needs a volume that root owns. See
+[Move a release to the node network](#move-a-release-to-the-node-network).

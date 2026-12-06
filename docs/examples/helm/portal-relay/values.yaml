@@ -13,13 +13,13 @@ fullnameOverride: ""
 # relay default. PORTAL_URL is required.
 #
 # The chart sets SNI_PORT, EMBEDDED_DNS_PORT, HTTP_REDIRECT_ADDR and
-# IDENTITY_PATH itself. It reads these keys to decide what the Service publishes:
+# IDENTITY_PATH itself. It reads these keys to decide what the relay serves:
 #   PORTAL_URL             HTTPS port: 443, or the port the URL names
-#   ACME_DNS_PROVIDER      empty or "embedded" publishes 53/tcp and 53/udp
-#   HTTP_REDIRECT_ENABLED  publishes 80/tcp
-#   UDP_ENABLED            publishes the HTTPS port over UDP (QUIC backhaul)
-#                          and every UDP lease port
-#   TCP_ENABLED            publishes every TCP lease port
+#   ACME_DNS_PROVIDER      empty or "embedded" serves 53/tcp and 53/udp
+#   HTTP_REDIRECT_ENABLED  serves 80/tcp
+#   UDP_ENABLED            serves the HTTPS port over UDP (QUIC backhaul) and
+#                          UDP lease ports. Needs hostNetwork.
+#   TCP_ENABLED            serves TCP lease ports. Needs hostNetwork.
 #   MIN_PORT, MAX_PORT     lease port range, required by UDP_ENABLED/TCP_ENABLED
 env:
   PORTAL_URL: ""
@@ -32,6 +32,15 @@ secretEnv: {}
 # instead of secretEnv to keep secrets out of Helm values.
 existingSecret: ""
 
+# Runs the relay on its node's network. The relay then binds the HTTPS port,
+# 53 and 80 on the node, and each lease port, and the chart creates no Service.
+# Raw TCP and UDP leases need it. The relay runs as root with only
+# NET_BIND_SERVICE to bind ports below 1024, so root must own an existing state
+# volume. Pin the pod with nodeSelector to the node whose public address is in
+# env.PUBLIC_IPS, and keep replicas at one: the relay state is one volume.
+hostNetwork: false
+
+# Used only without hostNetwork.
 service:
   type: LoadBalancer
   # Keeps visitor and tunnel source addresses, which pre-auth limits and
