@@ -299,6 +299,46 @@ $Results -join [Environment]::NewLine
 	}
 }
 
+// install.ps1 checks each staged file itself after verifying its checksum.
+// The staged files inherit their access list from Portal, where an
+// inherit-only entry for an unprivileged program, which Assert-ProtectedDir
+// skips on the directory, is effective write access to the file.
+func TestPowerShellInstallerStagedFileRejectsInheritedWriter(t *testing.T) {
+	t.Setenv("INSTALLER_TEST_ROOT", t.TempDir())
+	const snippet = syntheticAccessRuleSnippet + `
+$Privileged = @(
+    (New-AccessRule "S-1-5-18" "FullControl" "None" "Allow"),
+    (New-AccessRule "S-1-5-32-544" "FullControl" "None" "Allow"),
+    (New-AccessRule "S-1-5-80-956008885-3418522649-1831038044-1853296211-2271478464" "FullControl" "None" "Allow")
+)
+$Cases = @(
+    @("privileged", ($Privileged), ""),
+    @("user-write", ($Privileged + (New-AccessRule "S-1-5-21-100-200-300-1001" "WriteData" "None" "Allow")), "S-1-5-21-100-200-300-1001"),
+    @("inherited-user-write", ($Privileged + (New-AccessRule "S-1-5-21-100-200-300-1001" "WriteData" "InheritOnly" "Allow")), "S-1-5-21-100-200-300-1001"),
+    @("creator-inherit-only", ($Privileged + (New-AccessRule "S-1-3-0" "FullControl" "InheritOnly" "Allow")), "S-1-3-0"),
+    @("user-read", ($Privileged + (New-AccessRule "S-1-5-21-100-200-300-1001" "ReadAndExecute" "None" "Allow")), ""),
+    @("user-deny", ($Privileged + (New-AccessRule "S-1-5-21-100-200-300-1001" "FullControl" "None" "Deny")), "")
+)
+$Results = @()
+foreach ($Case in $Cases) {
+    $Offender = Test-StagedAccess $Case[1]
+    $Shown = ""
+    if ($null -ne $Offender) { $Shown = $Offender }
+    $Results += "$($Case[0]):$Shown"
+}
+$Results -join [Environment]::NewLine
+`
+	const want = "privileged:\n" +
+		"user-write:S-1-5-21-100-200-300-1001\n" +
+		"inherited-user-write:S-1-5-21-100-200-300-1001\n" +
+		"creator-inherit-only:S-1-3-0\n" +
+		"user-read:\n" +
+		"user-deny:"
+	if got := runInstallerSnippet(t, snippet); got != want {
+		t.Fatalf("staged access = %q, want %q", got, want)
+	}
+}
+
 // install.ps1 judges an install directory only by the rights that change
 // files. The composite sets also carry read and execute rights, so testing
 // them flagged the inherited read access of a protected installation as

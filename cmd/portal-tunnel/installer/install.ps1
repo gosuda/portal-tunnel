@@ -166,27 +166,55 @@ function Test-DirectoryWriter($Rights, $PropagationFlags) {
     if ($PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { return $false }
     Test-WritableAccess $Rights
 }
-# Test-ProtectedAccess names the first access rule in $Access that lets a
-# program of the user change the directory, else nothing. Only SYSTEM, the
-# Administrators group, and TrustedInstaller may hold an allow entry with
-# the rights that change files; anywhere else the installer refuses the
-# directory before anything is staged or installed. Inherit-only entries
-# grant nothing to the directory itself (see Test-DirectoryWriter), and deny
-# entries never grant, so both are skipped. The rules carry
-# SecurityIdentifier identities, so this test needs no Windows account
-# lookup and runs on any platform.
-function Test-ProtectedAccess($Access) {
+# Get-PrivilegedSids returns the SIDs that may hold an allow entry with the
+# rights that change files: SYSTEM, the Administrators group, and
+# TrustedInstaller. The rules carry SecurityIdentifier identities, so this
+# needs no Windows account lookup and runs on any platform.
+function Get-PrivilegedSids() {
     $Privileged = @("S-1-5-18", "S-1-5-32-544")
     try {
         $Privileged += (New-Object Security.Principal.NTAccount "NT SERVICE\TrustedInstaller").Translate([Security.Principal.SecurityIdentifier]).Value
     } catch {
         $Privileged += "S-1-5-80-956008885-3418522649-1831038044-1853296211-2271478464"
     }
+    $Privileged
+}
+# Test-ProtectedAccess names the first access rule in $Access that lets a
+# program of the user change the directory, else nothing. Only SYSTEM, the
+# Administrators group, and TrustedInstaller may hold an allow entry with
+# the rights that change files; anywhere else the installer refuses the
+# directory before anything is staged or installed. Inherit-only entries
+# grant nothing to the directory itself (see Test-DirectoryWriter), and deny
+# entries never grant, so both are skipped.
+function Test-ProtectedAccess($Access) {
+    $Privileged = Get-PrivilegedSids
     foreach ($Rule in $Access) {
         if ($Rule.AccessControlType -ne "Allow") { continue }
         # Inherit-only entries grant nothing to the directory itself (see
         # Test-DirectoryWriter): the Program Files CREATOR OWNER entry is one.
         if (-not (Test-DirectoryWriter $Rule.FileSystemRights $Rule.PropagationFlags)) { continue }
+        $Sid = $null
+        try {
+            $Sid = $Rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+        } catch {
+            $Sid = $null
+        }
+        if ($Privileged -notcontains $Sid) {
+            return $Rule.IdentityReference.ToString()
+        }
+    }
+    return $null
+}
+# Test-StagedAccess names the first access rule in $Access that lets a
+# program of the user change the staged file, else nothing. Unlike
+# Test-ProtectedAccess, inherit-only entries count: the staged file is the
+# descendant those entries apply to, so an inherit-only write entry on an
+# ancestor is effective write access to it.
+function Test-StagedAccess($Access) {
+    $Privileged = Get-PrivilegedSids
+    foreach ($Rule in $Access) {
+        if ($Rule.AccessControlType -ne "Allow") { continue }
+        if (-not (Test-WritableAccess $Rule.FileSystemRights)) { continue }
         $Sid = $null
         try {
             $Sid = $Rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
@@ -221,6 +249,21 @@ function Assert-ProtectedDir($Path) {
     $Offender = Test-ProtectedAccess (Get-Acl -LiteralPath $Path).Access
     if ($Offender) {
         throw "$Path lets $Offender change it. Remove it, then run the installer again so portal installs in a folder that only administrators can change."
+    }
+}
+# Assert-StagedFile rejects a staged file a program of the user can change.
+# The staged files inherit their access list from Portal, where an
+# inherit-only entry for an unprivileged program, which Assert-ProtectedDir
+# skips on the directory, is effective write access to them. The checksum
+# passes on bytes such a program can replace before they move into place,
+# so the installer checks each staged file after verifying it.
+function Assert-StagedFile($Path) {
+    # The access list below only exists on Windows, and the installer only
+    # runs there. Elsewhere there is nothing to check.
+    if ([Environment]::OSVersion.Platform -ne "Win32NT") { return }
+    $Offender = Test-StagedAccess (Get-Acl -LiteralPath $Path).Access
+    if ($Offender) {
+        throw "$Path lets $Offender change it. Remove the Portal directory, then run the installer again so portal installs in a folder that only administrators can change."
     }
 }
 
@@ -361,6 +404,7 @@ try {
 
     Write-Host "Verifying SHA256 checksum..."
     Assert-Checksum $BinPath $ChecksumUrl "portal binary"
+    Assert-StagedFile $BinPath
 
     # Everything is downloaded and verified before anything is installed.
     if ($WithGui) {
@@ -373,6 +417,7 @@ try {
 
         Write-Host "Verifying SHA256 checksum..."
         Assert-Checksum $DesktopDownload "$DesktopUrl.sha256" "Portal Desktop"
+        Assert-StagedFile $DesktopDownload
     }
 
     New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
