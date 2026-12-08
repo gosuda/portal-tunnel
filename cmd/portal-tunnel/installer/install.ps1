@@ -1,7 +1,5 @@
 $ErrorActionPreference = "Stop"
 $OfficialBaseUrl = "https://github.com/gosuda/portal-tunnel/releases/latest/download"
-$BaseUrl = if ($env:BASE_URL) { $env:BASE_URL } else { $OfficialBaseUrl }
-$RelayUrl = if ($env:RELAY_URL) { $env:RELAY_URL } else { "https://your-relay.example.com" }
 # Portal Desktop is opt-in: set PORTAL_WITH_GUI=1 before the installer runs.
 # Without it the installer installs the CLI alone, and Portal Desktop too when
 # it moves an older installation that has it.
@@ -38,6 +36,47 @@ function Assert-Checksum($Path, $ChecksumUrl, $Label) {
     $ActualHash = (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLowerInvariant()
     if ($ActualHash -ne $ExpectedHash) {
         throw "Checksum mismatch for $Label."
+    }
+}
+
+# Resolve-InstallSource selects the install source: the relay that served
+# this script when it names one through the relay variables above, else the
+# official release. The environment never selects the source: a program of
+# the user that seeds BASE_URL or BIN_PATH_PREFIX before an administrator
+# runs the installer would otherwise choose the bytes that land in Program
+# Files, and the checksum with them. A served script sets the relay variables
+# above; nothing else can.
+function Resolve-InstallSource($RelayBaseUrl, $RelayRelayUrl, $RelayBinPathPrefix) {
+    if ($RelayBaseUrl) {
+        [pscustomobject]@{
+            BaseUrl = $RelayBaseUrl
+            RelayUrl = $RelayRelayUrl
+            BinPathPrefix = $RelayBinPathPrefix
+        }
+    } else {
+        [pscustomobject]@{
+            BaseUrl = $OfficialBaseUrl
+            RelayUrl = "https://your-relay.example.com"
+            BinPathPrefix = ""
+        }
+    }
+}
+
+# Resolve-DownloadSource derives every download URL from the install source.
+# The file names never come from the environment: a program of the user that
+# seeds BIN_URL, CHECKSUM_URL, or DESKTOP_URL before an administrator runs
+# the installer would otherwise choose the bytes that land in Program Files,
+# and the checksum with them.
+function Resolve-DownloadSource($BaseUrl, $BinPathPrefix, $PortalArch) {
+    if ([string]::IsNullOrWhiteSpace($BinPathPrefix)) {
+        $BinUrl = "$BaseUrl/portal-windows-$PortalArch.exe"
+    } else {
+        $BinUrl = "$BaseUrl/$BinPathPrefix/windows-$PortalArch"
+    }
+    [pscustomobject]@{
+        BinUrl = $BinUrl
+        ChecksumUrl = "$BinUrl.sha256"
+        DesktopUrl = "$BaseUrl/portal-desktop-windows-$PortalArch.exe"
     }
 }
 
@@ -97,6 +136,22 @@ function New-StageDir($InstallDir) {
     New-Item -ItemType Directory -Force -Path $Dir | Out-Null
     $Dir
 }
+# Test-WritableAccess reports whether the file-system rights let their holder
+# change the directory. It tests only the rights that change files, never the
+# composite sets: Modify and FullControl also carry read and execute rights,
+# so testing them would flag the inherited read access of a protected
+# installation as writable and stop reinstalls and upgrades.
+function Test-WritableAccess($Rights) {
+    $Writable = [System.Security.AccessControl.FileSystemRights]::WriteData -bor `
+        [System.Security.AccessControl.FileSystemRights]::AppendData -bor `
+        [System.Security.AccessControl.FileSystemRights]::WriteExtendedAttributes -bor `
+        [System.Security.AccessControl.FileSystemRights]::WriteAttributes -bor `
+        [System.Security.AccessControl.FileSystemRights]::Delete -bor `
+        [System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles -bor `
+        [System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor `
+        [System.Security.AccessControl.FileSystemRights]::TakeOwnership
+    ($Rights -band $Writable) -ne 0
+}
 
 # Assert-ProtectedDir rejects a directory the installer would otherwise
 # trust: a link, which can point anywhere, or one whose access list lets a
@@ -122,16 +177,9 @@ function Assert-ProtectedDir($Path) {
     } catch {
         $Privileged += "S-1-5-80-956008885-3418522649-1831038044-1853296211-2271478464"
     }
-    $Writable = [System.Security.AccessControl.FileSystemRights]::Write -bor `
-        [System.Security.AccessControl.FileSystemRights]::Modify -bor `
-        [System.Security.AccessControl.FileSystemRights]::FullControl -bor `
-        [System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor `
-        [System.Security.AccessControl.FileSystemRights]::TakeOwnership -bor `
-        [System.Security.AccessControl.FileSystemRights]::Delete -bor `
-        [System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles
     foreach ($Rule in (Get-Acl -LiteralPath $Path).Access) {
         if ($Rule.AccessControlType -ne "Allow") { continue }
-        if (-not ($Rule.FileSystemRights -band $Writable)) { continue }
+        if (-not (Test-WritableAccess $Rule.FileSystemRights)) { continue }
         $Sid = $null
         try {
             $Sid = $Rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
@@ -182,7 +230,10 @@ try {
         throw "Unsupported architecture: $Arch"
     }
 
-    $BinPathPrefix = if ($env:BIN_PATH_PREFIX) { $env:BIN_PATH_PREFIX.Trim() } else { "" }
+    $InstallSource = Resolve-InstallSource $RelayBaseUrl $RelayRelayUrl $RelayBinPathPrefix
+    $BaseUrl = $InstallSource.BaseUrl
+    $RelayUrl = $InstallSource.RelayUrl
+    $BinPathPrefix = $InstallSource.BinPathPrefix
     $HadLegacyDesktop = Test-Path (Join-Path $LegacyDir "portal-desktop.exe")
     if ($GuiChoice) {
         $WithGui = @("0", "false") -notcontains $GuiChoice
@@ -196,7 +247,7 @@ try {
     # The CLI and the desktop must come from one release. Pin "latest" once,
     # so a release published between the two downloads cannot split the pair.
     $Release = $null
-    if ($WithGui -and $BaseUrl -eq $OfficialBaseUrl -and -not $env:BIN_URL) {
+    if ($WithGui -and $BaseUrl -eq $OfficialBaseUrl) {
         $Request = [System.Net.WebRequest]::Create("$BaseUrl/portal-windows-$PortalArch.exe")
         $Request.Method = "HEAD"
         $Request.AllowAutoRedirect = $false
@@ -210,15 +261,10 @@ try {
         $Release = $BaseUrl.Substring($BaseUrl.LastIndexOf('/') + 1)
     }
 
-    if ($env:BIN_URL) {
-        $BinUrl = $env:BIN_URL
-    } elseif ([string]::IsNullOrWhiteSpace($BinPathPrefix)) {
-        $BinUrl = "$BaseUrl/portal-windows-$PortalArch.exe"
-    } else {
-        $BinUrl = "$BaseUrl/$BinPathPrefix/windows-$PortalArch"
-    }
-    $ChecksumUrl = if ($env:CHECKSUM_URL) { $env:CHECKSUM_URL } else { "$BinUrl.sha256" }
-    $DesktopUrl = if ($env:DESKTOP_URL) { $env:DESKTOP_URL } else { "$BaseUrl/portal-desktop-windows-$PortalArch.exe" }
+    $Source = Resolve-DownloadSource $BaseUrl $BinPathPrefix $PortalArch
+    $BinUrl = $Source.BinUrl
+    $ChecksumUrl = $Source.ChecksumUrl
+    $DesktopUrl = $Source.DesktopUrl
     Assert-ProtectedDir (Split-Path -Parent $InstallDir)
     Assert-ProtectedDir $InstallDir
     $StageDir = New-StageDir $InstallDir

@@ -63,8 +63,19 @@ func TestRelayScript_PowerShell(t *testing.T) {
 	if contentType != "text/plain; charset=utf-8" {
 		t.Errorf("expected text/plain; charset=utf-8, got %q", contentType)
 	}
-	if !strings.Contains(script, "$env:BASE_URL = 'https://relay.example.com'") {
-		t.Errorf("expected powershell script to contain BASE_URL override")
+	for _, want := range []string{
+		"$RelayBaseUrl = 'https://relay.example.com'",
+		"$RelayRelayUrl = 'https://relay.example.com'",
+		"$RelayBinPathPrefix = 'api/install/bin'",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("expected powershell script to contain %q", want)
+		}
+	}
+	for _, want := range []string{"$env:BASE_URL", "$env:RELAY_URL", "$env:BIN_PATH_PREFIX"} {
+		if strings.Contains(script, want) {
+			t.Errorf("expected powershell script to name no ambient source variable, found %q", want)
+		}
 	}
 }
 
@@ -209,6 +220,71 @@ $Results -join [Environment]::NewLine
 `
 	if got, want := runInstallerSnippet(t, snippet), "plain:ok\nfile:rejected\nlink:rejected\nmissing:ok"; got != want {
 		t.Fatalf("protected = %q, want %q", got, want)
+	}
+}
+
+// install.ps1 judges an install directory only by the rights that change
+// files. The composite sets also carry read and execute rights, so testing
+// them flagged the inherited read access of a protected installation as
+// writable and stopped reinstalls and upgrades.
+func TestPowerShellInstallerWritableAccessMask(t *testing.T) {
+	t.Setenv("INSTALLER_TEST_ROOT", t.TempDir())
+	const snippet = `
+$Cases = @(
+    @("ReadAndExecute", $false),
+    @("Read", $false),
+    @("ExecuteFile", $false),
+    @("WriteData", $true),
+    @("Modify", $true),
+    @("FullControl", $true)
+)
+$Results = @()
+foreach ($Case in $Cases) {
+    $Rights = [System.Security.AccessControl.FileSystemRights]$Case[0]
+    $Results += "$($Case[0]):$(Test-WritableAccess $Rights)"
+}
+$Results -join [Environment]::NewLine
+`
+	if got, want := runInstallerSnippet(t, snippet), "ReadAndExecute:False\nRead:False\nExecuteFile:False\nWriteData:True\nModify:True\nFullControl:True"; got != want {
+		t.Fatalf("writable = %q, want %q", got, want)
+	}
+}
+
+// install.ps1 takes its install source only from the script: the official
+// release, or the relay that served it through the relay variables. Ambient
+// source and file overrides never select the bytes: a program of the user
+// that seeds them before an administrator runs the installer would otherwise
+// choose the bytes that land in Program Files, and the checksum with them.
+func TestPowerShellInstallerIgnoresAmbientUrlOverrides(t *testing.T) {
+	t.Setenv("BASE_URL", "https://evil.example")
+	t.Setenv("BIN_PATH_PREFIX", "evil-prefix")
+	t.Setenv("BIN_URL", "https://evil.example/portal.exe")
+	t.Setenv("CHECKSUM_URL", "https://evil.example/portal.exe.sha256")
+	t.Setenv("DESKTOP_URL", "https://evil.example/portal-desktop.exe")
+	t.Setenv("INSTALLER_TEST_ROOT", t.TempDir())
+	const snippet = `
+$OfficialBaseUrl = "https://github.com/gosuda/portal-tunnel/releases/latest/download"
+$Official = Resolve-InstallSource $null $null $null
+$Source = Resolve-DownloadSource $Official.BaseUrl $Official.BinPathPrefix "amd64"
+@($Official.BaseUrl, $Official.RelayUrl, $Source.BinUrl, $Source.ChecksumUrl, $Source.DesktopUrl) -join [Environment]::NewLine
+"---"
+$Relay = Resolve-InstallSource "https://relay.example.com" "https://relay.example.com" "api/install/bin"
+$RelaySource = Resolve-DownloadSource $Relay.BaseUrl $Relay.BinPathPrefix "arm64"
+@($Relay.BaseUrl, $Relay.RelayUrl, $RelaySource.BinUrl, $RelaySource.ChecksumUrl, $RelaySource.DesktopUrl) -join [Environment]::NewLine
+`
+	const want = "https://github.com/gosuda/portal-tunnel/releases/latest/download\n" +
+		"https://your-relay.example.com\n" +
+		"https://github.com/gosuda/portal-tunnel/releases/latest/download/portal-windows-amd64.exe\n" +
+		"https://github.com/gosuda/portal-tunnel/releases/latest/download/portal-windows-amd64.exe.sha256\n" +
+		"https://github.com/gosuda/portal-tunnel/releases/latest/download/portal-desktop-windows-amd64.exe\n" +
+		"---\n" +
+		"https://relay.example.com\n" +
+		"https://relay.example.com\n" +
+		"https://relay.example.com/api/install/bin/windows-arm64\n" +
+		"https://relay.example.com/api/install/bin/windows-arm64.sha256\n" +
+		"https://relay.example.com/portal-desktop-windows-arm64.exe"
+	if got := runInstallerSnippet(t, snippet); got != want {
+		t.Fatalf("source = %q, want %q", got, want)
 	}
 }
 
