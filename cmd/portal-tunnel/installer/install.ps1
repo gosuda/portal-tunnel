@@ -13,8 +13,11 @@ $ProgramFiles = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.Regi
 $InstallDir = Join-Path $ProgramFiles "Portal\bin"
 $InstallPath = Join-Path $InstallDir "portal.exe"
 # Older installers put portal in the user profile, where any program of the
-# user can replace it. The installer moves such an installation.
-$LegacyDir = Join-Path $env:LOCALAPPDATA "portal\bin"
+# user can replace it. The installer moves such an installation. The folder
+# comes from the known folder, never the environment: a program of the user
+# that seeds LOCALAPPDATA before an administrator runs the installer would
+# otherwise steer the cleanup below into the protected installation.
+$LegacyDir = Join-Path ([Environment]::GetFolderPath("LocalApplicationData")) "portal\bin"
 $LegacyPath = Join-Path $LegacyDir "portal.exe"
 $OriginalSecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol
 [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
@@ -152,6 +155,17 @@ function Test-WritableAccess($Rights) {
         [System.Security.AccessControl.FileSystemRights]::TakeOwnership
     ($Rights -band $Writable) -ne 0
 }
+# Test-DirectoryWriter reports whether an access entry lets its holder change
+# the directory itself. Inherit-only entries grant nothing to the directory:
+# Windows keeps generic SIDs such as CREATOR OWNER (S-1-3-0) in inherit-only
+# ACEs as placeholders and maps them onto created children, so the standard
+# Program Files ACL carries an inherit-only CREATOR OWNER FullControl entry
+# on every protected folder. Only the rights that change files count, never
+# the composite sets (see Test-WritableAccess).
+function Test-DirectoryWriter($Rights, $PropagationFlags) {
+    if ($PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { return $false }
+    Test-WritableAccess $Rights
+}
 
 # Assert-ProtectedDir rejects a directory the installer would otherwise
 # trust: a link, which can point anywhere, or one whose access list lets a
@@ -179,7 +193,9 @@ function Assert-ProtectedDir($Path) {
     }
     foreach ($Rule in (Get-Acl -LiteralPath $Path).Access) {
         if ($Rule.AccessControlType -ne "Allow") { continue }
-        if (-not (Test-WritableAccess $Rule.FileSystemRights)) { continue }
+        # Inherit-only entries grant nothing to the directory itself (see
+        # Test-DirectoryWriter): the Program Files CREATOR OWNER entry is one.
+        if (-not (Test-DirectoryWriter $Rule.FileSystemRights $Rule.PropagationFlags)) { continue }
         $Sid = $null
         try {
             $Sid = $Rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
@@ -195,7 +211,30 @@ function Assert-ProtectedDir($Path) {
 # Remove-LegacyInstall removes what older installers put in $Dir, in the user
 # profile, where any program of the user can replace it, and $Shortcut, the
 # Start menu shortcut of the user that started Portal Desktop there.
-function Remove-LegacyInstall($Dir, $Shortcut) {
+# $InstallDir names the protected installation: $Dir is cleaned only when it
+# is a plain directory outside of it. A seeded LOCALAPPDATA or a junction
+# planted before the elevated install can steer $Dir at or inside $InstallDir,
+# where deleting would remove the verified portal, so such a $Dir is left in
+# place with a warning instead.
+function Remove-LegacyInstall($Dir, $Shortcut, $InstallDir) {
+    if (-not [string]::IsNullOrWhiteSpace($Dir)) {
+        if (-not [string]::IsNullOrWhiteSpace($InstallDir)) {
+            $FullDir = [IO.Path]::GetFullPath($Dir)
+            $FullInstall = [IO.Path]::GetFullPath($InstallDir).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
+            if ($FullDir.Equals($FullInstall, [StringComparison]::OrdinalIgnoreCase) -or $FullDir.StartsWith($FullInstall + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+                Write-Warning "Not removing ${Dir}: it is the protected installation or inside it. Remove it by hand when no program runs from it."
+                return
+            }
+        }
+        foreach ($Check in @($Dir, (Split-Path -Parent $Dir))) {
+            if ([string]::IsNullOrWhiteSpace($Check)) { continue }
+            $Link = Get-Item -LiteralPath $Check -Force -ErrorAction SilentlyContinue
+            if ($Link -and ($Link.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                Write-Warning "Not removing ${Dir}: it is a link. Remove it by hand when no program runs from it, then run the installer again."
+                return
+            }
+        }
+    }
     foreach ($Name in @("portal.exe", "portal.exe.old", "portal-desktop.exe", "portal-desktop.exe.old")) {
         $Legacy = Join-Path $Dir $Name
         if (Test-Path $Legacy) {
@@ -389,7 +428,7 @@ try {
 
     # The services of an older installation run the CLI here now, and the
     # PATH of the user no longer names its directory.
-    Remove-LegacyInstall $LegacyDir (Join-Path ([Environment]::GetFolderPath("Programs")) "Portal Desktop.lnk")
+    Remove-LegacyInstall $LegacyDir (Join-Path ([Environment]::GetFolderPath("Programs")) "Portal Desktop.lnk") $InstallDir
     if ($HadLegacyDesktop -and -not $WithGui) {
         Write-Host "Portal Desktop of the older installation is not in $InstallDir. To install it there: `$env:PORTAL_WITH_GUI = '1'; irm $OfficialBaseUrl/install.ps1 | iex"
     }

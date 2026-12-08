@@ -327,10 +327,103 @@ func TestPowerShellInstallerRemovesTheLegacyInstall(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	runInstallerFunction(t, "Remove-LegacyInstall", legacy, shortcut)
+	runInstallerFunction(t, "Remove-LegacyInstall", legacy, shortcut, filepath.Join(root, "Program Files", "Portal", "bin"))
 	for _, left := range append(files, legacy, filepath.Dir(legacy)) {
 		if _, err := os.Stat(left); !errors.Is(err, os.ErrNotExist) {
 			t.Errorf("%s is still there: %v", left, err)
+		}
+	}
+}
+
+// install.ps1 judges an access entry by what it grants the directory itself.
+// Windows keeps generic SIDs such as CREATOR OWNER (S-1-3-0) in inherit-only
+// ACEs as placeholders and maps them onto created children, so the standard
+// Program Files ACL carries an inherit-only FullControl entry that must not
+// read as an unprivileged writer.
+func TestPowerShellInstallerDirectoryWriterSkipsInheritOnly(t *testing.T) {
+	t.Setenv("INSTALLER_TEST_ROOT", t.TempDir())
+	const snippet = `
+$Cases = @(
+    @("ReadAndExecute", "None", $false),
+    @("WriteData", "None", $true),
+    @("Modify", "None", $true),
+    @("FullControl", "None", $true),
+    @("Modify", "NoPropagateInherit", $true),
+    @("FullControl", "InheritOnly", $false),
+    @("WriteData", "InheritOnly", $false),
+    @("FullControl", "NoPropagateInherit, InheritOnly", $false)
+)
+$Results = @()
+foreach ($Case in $Cases) {
+    $Rights = [System.Security.AccessControl.FileSystemRights]$Case[0]
+    $Flags = [System.Security.AccessControl.PropagationFlags]$Case[1]
+    $Results += "$($Case[0])/$($Case[1]):$(Test-DirectoryWriter $Rights $Flags)"
+}
+$Results -join [Environment]::NewLine
+`
+	const want = "ReadAndExecute/None:False\n" +
+		"WriteData/None:True\n" +
+		"Modify/None:True\n" +
+		"FullControl/None:True\n" +
+		"Modify/NoPropagateInherit:True\n" +
+		"FullControl/InheritOnly:False\n" +
+		"WriteData/InheritOnly:False\n" +
+		"FullControl/NoPropagateInherit, InheritOnly:False"
+	if got := runInstallerSnippet(t, snippet); got != want {
+		t.Fatalf("directory writer = %q, want %q", got, want)
+	}
+}
+
+// install.ps1 cleans the legacy directory only when it is a plain directory
+// outside the protected installation. A seeded LOCALAPPDATA or a junction
+// planted before the elevated install can steer it at or inside the install
+// directory, where deleting would remove the verified portal.
+func TestPowerShellInstallerLegacyCleanupRejectsRedirectedDir(t *testing.T) {
+	root := t.TempDir()
+	install := filepath.Join(root, "Program Files", "Portal", "bin")
+	if err := os.MkdirAll(install, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	guarded := filepath.Join(install, "portal.exe")
+	if err := os.WriteFile(guarded, []byte("protected"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	shortcut := filepath.Join(root, "Programs", "Portal Desktop.lnk")
+	if err := os.MkdirAll(filepath.Dir(shortcut), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(shortcut, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// A link that steers the legacy directory into the installation.
+	link := filepath.Join(root, "profile", "bin")
+	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(install, link); err != nil {
+		t.Fatal(err)
+	}
+	runInstallerFunction(t, "Remove-LegacyInstall", link, shortcut, install)
+	for _, want := range []string{guarded, shortcut} {
+		if _, err := os.Stat(want); err != nil {
+			t.Errorf("%s is gone: %v", want, err)
+		}
+	}
+	// The legacy directory naming the installation itself, and one inside
+	// it, are left alone too.
+	inner := filepath.Join(install, "staged")
+	if err := os.MkdirAll(inner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	innerFile := filepath.Join(inner, "portal.exe")
+	if err := os.WriteFile(innerFile, []byte("protected"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runInstallerFunction(t, "Remove-LegacyInstall", install, shortcut, install)
+	runInstallerFunction(t, "Remove-LegacyInstall", inner, shortcut, install)
+	for _, want := range []string{guarded, innerFile, shortcut} {
+		if _, err := os.Stat(want); err != nil {
+			t.Errorf("%s is gone: %v", want, err)
 		}
 	}
 }
