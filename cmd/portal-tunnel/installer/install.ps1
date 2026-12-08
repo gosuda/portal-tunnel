@@ -224,6 +224,18 @@ function Assert-ProtectedDir($Path) {
     }
 }
 
+# Test-LegacyLink reports whether $Path or its parent is a link, which can
+# point anywhere. The legacy directory lives in the user profile, so a link
+# there steers the elevated cleanup wherever it points.
+function Test-LegacyLink($Path) {
+    foreach ($Check in @($Path, (Split-Path -Parent $Path))) {
+        if ([string]::IsNullOrWhiteSpace($Check)) { continue }
+        $Link = Get-Item -LiteralPath $Check -Force -ErrorAction SilentlyContinue
+        if ($Link -and ($Link.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $true }
+    }
+    return $false
+}
+
 # Remove-LegacyInstall removes what older installers put in $Dir, in the user
 # profile, where any program of the user can replace it, and $Shortcut, the
 # Start menu shortcut of the user that started Portal Desktop there.
@@ -242,10 +254,28 @@ function Remove-LegacyInstall($Dir, $Shortcut, $InstallDir) {
                 return
             }
         }
-        foreach ($Check in @($Dir, (Split-Path -Parent $Dir))) {
-            if ([string]::IsNullOrWhiteSpace($Check)) { continue }
-            $Link = Get-Item -LiteralPath $Check -Force -ErrorAction SilentlyContinue
-            if ($Link -and ($Link.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        if (Test-LegacyLink $Dir) {
+            Write-Warning "Not removing ${Dir}: it is a link. Remove it by hand when no program runs from it, then run the installer again."
+            return
+        }
+        # $Dir lives in the user profile, where any program of the user can
+        # replace it with a link after the check above and steer the deletes
+        # below into the protected installation. Move it aside to a name only
+        # this run knows before deleting anything: a moved link is still a
+        # link, and the check below refuses it, while a moved directory can
+        # only be swapped back by winning a blind race for the new name. The
+        # containment check above still holds: the new name only extends the
+        # checked one, so it cannot name the installation or anything in it.
+        if (Test-Path -LiteralPath $Dir) {
+            $Staged = "$Dir-$([Guid]::NewGuid().ToString("N"))"
+            try {
+                Move-Item -LiteralPath $Dir -Destination $Staged
+            } catch {
+                Write-Warning "Not removing ${Dir}: it changed while the installer ran. Remove it by hand when no program runs from it."
+                return
+            }
+            $Dir = $Staged
+            if (Test-LegacyLink $Dir) {
                 Write-Warning "Not removing ${Dir}: it is a link. Remove it by hand when no program runs from it, then run the installer again."
                 return
             }
