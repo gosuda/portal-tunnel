@@ -119,7 +119,7 @@ describe("Portal commands", () => {
     assert.match(command, /"\$PORTAL_BIN" expose -- localhost:3000/);
   });
 
-  it("buildCommand runs the PowerShell release installer on windows when portal is not in Program Files", () => {
+  it("buildCommand installs on windows only when elevated, else names the elevated install", () => {
     const command = buildCommand({
       host: "localhost:3000",
       name: "my-app",
@@ -132,7 +132,8 @@ describe("Portal commands", () => {
 
     assert.match(command, /\$PortalBin = Join-Path \$PortalProgramFiles 'Portal\\bin\\portal\.exe'/);
     assert.doesNotMatch(command, /\$env:ProgramFiles/);
-    assert.match(command, /if \(-not \(Test-Path \$PortalBin\)\) \{ irm https:\/\/github\.com\/gosuda\/portal-tunnel\/releases\/latest\/download\/install\.ps1 \| iex \}/);
+    assert.match(command, /\$PortalAdmin = \(\[Security\.Principal\.WindowsPrincipal\]\[Security\.Principal\.WindowsIdentity\]::GetCurrent\(\)\)\.IsInRole\(\[Security\.Principal\.WindowsBuiltInRole\]::Administrator\)/);
+    assert.match(command, /if \(-not \(Test-Path \$PortalBin\)\) \{ if \(\$PortalAdmin\) \{ irm https:\/\/github\.com\/gosuda\/portal-tunnel\/releases\/latest\/download\/install\.ps1 \| iex \} else \{ throw 'Portal is not installed\. Run PowerShell as administrator, then install it:/);
     assert.match(command, /& \$PortalBin expose --name my-app --relays https:\/\/relay\.example\.com --thumbnail https:\/\/example\.com\/thumb\.png -- localhost:3000/);
   });
 });
