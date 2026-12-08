@@ -166,6 +166,39 @@ function Test-DirectoryWriter($Rights, $PropagationFlags) {
     if ($PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly) { return $false }
     Test-WritableAccess $Rights
 }
+# Test-ProtectedAccess names the first access rule in $Access that lets a
+# program of the user change the directory, else nothing. Only SYSTEM, the
+# Administrators group, and TrustedInstaller may hold an allow entry with
+# the rights that change files; anywhere else the installer refuses the
+# directory before anything is staged or installed. Inherit-only entries
+# grant nothing to the directory itself (see Test-DirectoryWriter), and deny
+# entries never grant, so both are skipped. The rules carry
+# SecurityIdentifier identities, so this test needs no Windows account
+# lookup and runs on any platform.
+function Test-ProtectedAccess($Access) {
+    $Privileged = @("S-1-5-18", "S-1-5-32-544")
+    try {
+        $Privileged += (New-Object Security.Principal.NTAccount "NT SERVICE\TrustedInstaller").Translate([Security.Principal.SecurityIdentifier]).Value
+    } catch {
+        $Privileged += "S-1-5-80-956008885-3418522649-1831038044-1853296211-2271478464"
+    }
+    foreach ($Rule in $Access) {
+        if ($Rule.AccessControlType -ne "Allow") { continue }
+        # Inherit-only entries grant nothing to the directory itself (see
+        # Test-DirectoryWriter): the Program Files CREATOR OWNER entry is one.
+        if (-not (Test-DirectoryWriter $Rule.FileSystemRights $Rule.PropagationFlags)) { continue }
+        $Sid = $null
+        try {
+            $Sid = $Rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+        } catch {
+            $Sid = $null
+        }
+        if ($Privileged -notcontains $Sid) {
+            return $Rule.IdentityReference.ToString()
+        }
+    }
+    return $null
+}
 
 # Assert-ProtectedDir rejects a directory the installer would otherwise
 # trust: a link, which can point anywhere, or one whose access list lets a
@@ -185,26 +218,9 @@ function Assert-ProtectedDir($Path) {
     # The access list below only exists on Windows, and the installer only
     # runs there. Elsewhere the link check above is the whole check.
     if ([Environment]::OSVersion.Platform -ne "Win32NT") { return }
-    $Privileged = @("S-1-5-18", "S-1-5-32-544")
-    try {
-        $Privileged += (New-Object Security.Principal.NTAccount "NT SERVICE\TrustedInstaller").Translate([Security.Principal.SecurityIdentifier]).Value
-    } catch {
-        $Privileged += "S-1-5-80-956008885-3418522649-1831038044-1853296211-2271478464"
-    }
-    foreach ($Rule in (Get-Acl -LiteralPath $Path).Access) {
-        if ($Rule.AccessControlType -ne "Allow") { continue }
-        # Inherit-only entries grant nothing to the directory itself (see
-        # Test-DirectoryWriter): the Program Files CREATOR OWNER entry is one.
-        if (-not (Test-DirectoryWriter $Rule.FileSystemRights $Rule.PropagationFlags)) { continue }
-        $Sid = $null
-        try {
-            $Sid = $Rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
-        } catch {
-            $Sid = $null
-        }
-        if ($Privileged -notcontains $Sid) {
-            throw "$Path lets $($Rule.IdentityReference) change it. Remove it, then run the installer again so portal installs in a folder that only administrators can change."
-        }
+    $Offender = Test-ProtectedAccess (Get-Acl -LiteralPath $Path).Access
+    if ($Offender) {
+        throw "$Path lets $Offender change it. Remove it, then run the installer again so portal installs in a folder that only administrators can change."
     }
 }
 

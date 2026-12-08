@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -191,11 +192,16 @@ Get-RestartableService $Running $Programs $InstallPath
 // install.ps1 stages and installs only beside and in Portal\bin, which take
 // their permissions from Program Files. An existing directory that breaks
 // that rule, a link or one a program of the user can change, stops the
-// installer before anything is staged.
+// installer before anything is staged. The positive fixture carries only
+// privileged allow entries, like the protected installation; an ordinary
+// user-writable directory is judged as its own rejection case.
 func TestPowerShellInstallerRejectsUnsafeInstallDirectory(t *testing.T) {
 	root := t.TempDir()
 	plain := filepath.Join(root, "plain")
 	if err := os.MkdirAll(plain, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(root, "userwritable"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(root, "file"), nil, 0o644); err != nil {
@@ -206,8 +212,24 @@ func TestPowerShellInstallerRejectsUnsafeInstallDirectory(t *testing.T) {
 	}
 	t.Setenv("INSTALLER_TEST_ROOT", root)
 	const snippet = `
+$Plain = Join-Path $env:INSTALLER_TEST_ROOT "plain"
+if ([Environment]::OSVersion.Platform -eq "Win32NT") {
+    # The per-user temporary directory grants the user write access, which
+    # the protected installation never grants. Harden the positive fixture
+    # into a directory only privileged holders can change; the unhardened
+    # user directory below pins the rejection of such access.
+    $Acl = Get-Acl -LiteralPath $Plain
+    $Acl.SetAccessRuleProtection($true, $false)
+    $Full = [Security.AccessControl.FileSystemRights]::FullControl
+    $Inherit = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
+    $Allow = [Security.AccessControl.AccessControlType]::Allow
+    foreach ($Sid in @("S-1-5-18", "S-1-5-32-544")) {
+        $Acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $Sid), $Full, $Inherit, [Security.AccessControl.PropagationFlags]::None, $Allow)))
+    }
+    Set-Acl -LiteralPath $Plain -AclObject $Acl
+}
 $Results = @()
-foreach ($Name in @("plain", "file", "link", "missing")) {
+foreach ($Name in @("plain", "userwritable", "file", "link", "missing")) {
     $Path = Join-Path $env:INSTALLER_TEST_ROOT $Name
     try {
         Assert-ProtectedDir $Path
@@ -218,8 +240,59 @@ foreach ($Name in @("plain", "file", "link", "missing")) {
 }
 $Results -join [Environment]::NewLine
 `
-	if got, want := runInstallerSnippet(t, snippet), "plain:ok\nfile:rejected\nlink:rejected\nmissing:ok"; got != want {
+	want := "plain:ok\nuserwritable:ok\nfile:rejected\nlink:rejected\nmissing:ok"
+	if runtime.GOOS == "windows" {
+		// The per-user temporary directory grants the user write access,
+		// which Assert-ProtectedDir rejects; only the hardened positive
+		// fixture above is accepted there.
+		want = "plain:ok\nuserwritable:rejected\nfile:rejected\nlink:rejected\nmissing:ok"
+	}
+	if got := runInstallerSnippet(t, snippet); got != want {
 		t.Fatalf("protected = %q, want %q", got, want)
+	}
+}
+
+// install.ps1 judges an access list only by the entries that let their
+// holder change the directory itself. The allowlist names only SYSTEM, the
+// Administrators group, and TrustedInstaller, so a user write entry is
+// rejected while read entries, inherit-only placeholders such as CREATOR
+// OWNER, and deny entries are accepted.
+func TestPowerShellInstallerProtectedAccessNamesUnprivilegedWriters(t *testing.T) {
+	t.Setenv("INSTALLER_TEST_ROOT", t.TempDir())
+	const snippet = `
+function New-AccessRule($Sid, $Rights, $Propagation, $Type) {
+    $Identity = New-Object Security.Principal.SecurityIdentifier $Sid
+    $Inherit = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
+    New-Object Security.AccessControl.FileSystemAccessRule($Identity, ([Security.AccessControl.FileSystemRights]$Rights), $Inherit, ([Security.AccessControl.PropagationFlags]$Propagation), ([Security.AccessControl.AccessControlType]$Type))
+}
+$Privileged = @(
+    (New-AccessRule "S-1-5-18" "FullControl" "None" "Allow"),
+    (New-AccessRule "S-1-5-32-544" "FullControl" "None" "Allow"),
+    (New-AccessRule "S-1-5-80-956008885-3418522649-1831038044-1853296211-2271478464" "FullControl" "None" "Allow")
+)
+$Cases = @(
+    @("privileged", ($Privileged), ""),
+    @("user-write", ($Privileged + (New-AccessRule "S-1-5-21-100-200-300-1001" "WriteData" "None" "Allow")), "S-1-5-21-100-200-300-1001"),
+    @("user-read", ($Privileged + (New-AccessRule "S-1-5-21-100-200-300-1001" "ReadAndExecute" "None" "Allow")), ""),
+    @("creator-inherit-only", ($Privileged + (New-AccessRule "S-1-3-0" "FullControl" "InheritOnly" "Allow")), ""),
+    @("user-deny", ($Privileged + (New-AccessRule "S-1-5-21-100-200-300-1001" "FullControl" "None" "Deny")), "")
+)
+$Results = @()
+foreach ($Case in $Cases) {
+    $Offender = Test-ProtectedAccess $Case[1]
+    $Shown = ""
+    if ($null -ne $Offender) { $Shown = $Offender }
+    $Results += "$($Case[0]):$Shown"
+}
+$Results -join [Environment]::NewLine
+`
+	const want = "privileged:\n" +
+		"user-write:S-1-5-21-100-200-300-1001\n" +
+		"user-read:\n" +
+		"creator-inherit-only:\n" +
+		"user-deny:"
+	if got := runInstallerSnippet(t, snippet); got != want {
+		t.Fatalf("protected access = %q, want %q", got, want)
 	}
 }
 
