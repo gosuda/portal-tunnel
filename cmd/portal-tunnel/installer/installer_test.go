@@ -239,6 +239,27 @@ $Results -join [Environment]::NewLine
 	}
 }
 
+// syntheticAccessRuleSnippet defines New-AccessRule, which builds a synthetic
+// access rule from plain values. The Windows security constructors throw on
+// Linux and macOS, while the installer judges only these properties, so the
+// tests below run everywhere pwsh runs.
+const syntheticAccessRuleSnippet = `
+class FakeIdentity {
+    [string]$Sid
+    FakeIdentity([string]$Sid) { $this.Sid = $Sid }
+    [object] Translate($Type) { return [PSCustomObject]@{ Value = $this.Sid } }
+    [string] ToString() { return $this.Sid }
+}
+function New-AccessRule($Sid, $Rights, $Propagation, $Type) {
+    [PSCustomObject]@{
+        IdentityReference = [FakeIdentity]::new($Sid)
+        FileSystemRights = [Security.AccessControl.FileSystemRights]$Rights
+        PropagationFlags = [Security.AccessControl.PropagationFlags]$Propagation
+        AccessControlType = $Type
+    }
+}
+`
+
 // install.ps1 judges an access list only by the entries that let their
 // holder change the directory itself. The allowlist names only SYSTEM, the
 // Administrators group, and TrustedInstaller, so a user write entry is
@@ -246,12 +267,7 @@ $Results -join [Environment]::NewLine
 // OWNER, and deny entries are accepted.
 func TestPowerShellInstallerProtectedAccessNamesUnprivilegedWriters(t *testing.T) {
 	t.Setenv("INSTALLER_TEST_ROOT", t.TempDir())
-	const snippet = `
-function New-AccessRule($Sid, $Rights, $Propagation, $Type) {
-    $Identity = New-Object Security.Principal.SecurityIdentifier $Sid
-    $Inherit = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
-    New-Object Security.AccessControl.FileSystemAccessRule($Identity, ([Security.AccessControl.FileSystemRights]$Rights), $Inherit, ([Security.AccessControl.PropagationFlags]$Propagation), ([Security.AccessControl.AccessControlType]$Type))
-}
+	const snippet = syntheticAccessRuleSnippet + `
 $Privileged = @(
     (New-AccessRule "S-1-5-18" "FullControl" "None" "Allow"),
     (New-AccessRule "S-1-5-32-544" "FullControl" "None" "Allow"),
