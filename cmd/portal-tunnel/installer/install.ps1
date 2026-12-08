@@ -55,6 +55,38 @@ function Get-PortalService($Paths) {
     }
 }
 
+# Get-ServiceProgram returns the program the service control manager stores
+# for the service Name: the first word of its command line, in quotes when
+# it holds a space. It returns nothing when the service is gone or cannot
+# be read, so a service that cannot be verified never counts as verified.
+function Get-ServiceProgram($Name) {
+    try {
+        $Service = Get-CimInstance -ClassName Win32_Service -Filter "Name = '$Name'" -ErrorAction Stop
+    } catch {
+        return $null
+    }
+    if ($Service.PathName -match '^\s*(?:"([^"]+)"|(\S+))(.*)$') {
+        if ($Matches[1]) { $Matches[1] } else { $Matches[2] }
+    } else {
+        $null
+    }
+}
+
+# Get-RestartableService returns the names of the entries of Running that
+# may start again: only those whose current program in the service control
+# manager is InstallPath, which exists. A service whose move failed, or was
+# never reached because an earlier step failed, still names the old program,
+# which other programs of the user can replace, so it stays stopped.
+# $Programs maps each service name to its current program.
+function Get-RestartableService($Running, $Programs, $InstallPath) {
+    foreach ($Entry in $Running) {
+        $Current = $Programs[$Entry.Service.Name]
+        if ($Current -and $Current -eq $InstallPath -and (Test-Path -LiteralPath $InstallPath)) {
+            $Entry.Service.Name
+        }
+    }
+}
+
 # New-StageDir creates the directory for downloads: a new directory beside
 # $InstallDir, which only administrators can change, so the files that pass
 # the checksum are the files that the installer moves into place. It is not
@@ -64,6 +96,52 @@ function New-StageDir($InstallDir) {
     $Dir = Join-Path (Split-Path -Parent $InstallDir) ("install-" + [Guid]::NewGuid().ToString())
     New-Item -ItemType Directory -Force -Path $Dir | Out-Null
     $Dir
+}
+
+# Assert-ProtectedDir rejects a directory the installer would otherwise
+# trust: a link, which can point anywhere, or one whose access list lets a
+# program of the user change it. Portal\bin takes its permissions from
+# Program Files, where only administrators and SYSTEM can change files, so
+# an existing directory that breaks that rule must go before anything is
+# staged or installed.
+function Assert-ProtectedDir($Path) {
+    $Item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $Item) { return }
+    if (-not $Item.PSIsContainer) {
+        throw "$Path is not a directory. Remove it, then run the installer again."
+    }
+    if ($Item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        throw "$Path is a link. Remove it, then run the installer again so portal installs in a folder that only administrators can change."
+    }
+    # The access list below only exists on Windows, and the installer only
+    # runs there. Elsewhere the link check above is the whole check.
+    if ([Environment]::OSVersion.Platform -ne "Win32NT") { return }
+    $Privileged = @("S-1-5-18", "S-1-5-32-544")
+    try {
+        $Privileged += (New-Object Security.Principal.NTAccount "NT SERVICE\TrustedInstaller").Translate([Security.Principal.SecurityIdentifier]).Value
+    } catch {
+        $Privileged += "S-1-5-80-956008885-3418522649-1831038044-1853296211-2271478464"
+    }
+    $Writable = [System.Security.AccessControl.FileSystemRights]::Write -bor `
+        [System.Security.AccessControl.FileSystemRights]::Modify -bor `
+        [System.Security.AccessControl.FileSystemRights]::FullControl -bor `
+        [System.Security.AccessControl.FileSystemRights]::ChangePermissions -bor `
+        [System.Security.AccessControl.FileSystemRights]::TakeOwnership -bor `
+        [System.Security.AccessControl.FileSystemRights]::Delete -bor `
+        [System.Security.AccessControl.FileSystemRights]::DeleteSubdirectoriesAndFiles
+    foreach ($Rule in (Get-Acl -LiteralPath $Path).Access) {
+        if ($Rule.AccessControlType -ne "Allow") { continue }
+        if (-not ($Rule.FileSystemRights -band $Writable)) { continue }
+        $Sid = $null
+        try {
+            $Sid = $Rule.IdentityReference.Translate([Security.Principal.SecurityIdentifier]).Value
+        } catch {
+            $Sid = $null
+        }
+        if ($Privileged -notcontains $Sid) {
+            throw "$Path lets $($Rule.IdentityReference) change it. Remove it, then run the installer again so portal installs in a folder that only administrators can change."
+        }
+    }
 }
 
 # Remove-LegacyInstall removes what older installers put in $Dir, in the user
@@ -141,6 +219,8 @@ try {
     }
     $ChecksumUrl = if ($env:CHECKSUM_URL) { $env:CHECKSUM_URL } else { "$BinUrl.sha256" }
     $DesktopUrl = if ($env:DESKTOP_URL) { $env:DESKTOP_URL } else { "$BaseUrl/portal-desktop-windows-$PortalArch.exe" }
+    Assert-ProtectedDir (Split-Path -Parent $InstallDir)
+    Assert-ProtectedDir $InstallDir
     $StageDir = New-StageDir $InstallDir
     $BinPath = Join-Path $StageDir "portal.exe"
     $DesktopDownload = Join-Path $StageDir "portal-desktop.exe"
@@ -228,14 +308,34 @@ try {
             }
         }
     } finally {
+        # A service starts again only from the protected installation. One
+        # whose move failed, or was never reached because an earlier step
+        # failed, still names the old program, which other programs of the
+        # user can replace, so it stays stopped until its move runs again. A
+        # service that already ran from the protected installation starts
+        # again, which keeps the restart and rollback of such installations.
+        $Programs = @{}
         foreach ($Entry in $Running) {
+            $Programs[$Entry.Service.Name] = Get-ServiceProgram $Entry.Service.Name
+        }
+        foreach ($Name in Get-RestartableService $Running $Programs $InstallPath) {
             try {
-                Start-Service -Name $Entry.Service.Name
+                Start-Service -Name $Name
             } catch {
-                Write-Warning "Could not start the service $($Entry.Service.Name) again: $_"
+                Write-Warning "Could not start the service ${Name} again: $_"
             }
         }
-    }
+        foreach ($Entry in $Running) {
+            $Current = $Programs[$Entry.Service.Name]
+            if ($Current -ne $InstallPath) {
+                if ($Current) {
+                    Write-Warning "Left the service $($Entry.Service.Name) stopped. It still runs $Current, which other programs of the user can replace. Move it to $InstallPath, then start it again."
+                } else {
+                    Write-Warning "Left the service $($Entry.Service.Name) stopped. Its program could not be read from the service control manager. Move it to $InstallPath, then start it again."
+                }
+            }
+        }
+        }
     foreach ($Backup in @($CliBackup, $DesktopBackup)) {
         # A program that is still running keeps its file until it exits.
         if ($Backup) { Remove-Item -Force -ErrorAction SilentlyContinue $Backup }
