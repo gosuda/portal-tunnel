@@ -89,10 +89,13 @@ export function buildCommand(
   const exposeCommand = `expose ${[...exposeArgs, "--", formatToken(host.trim(), target)].join(" ")}`;
 
   if (target === "windows") {
+    const installCommand = `irm ${formatToken(tunnelInstallerURL, target)} | iex`;
     return [
       `$ProgressPreference = 'SilentlyContinue'`,
-      `irm ${formatToken(tunnelInstallerURL, target)} | iex`,
-      `$PortalBin = Join-Path $env:LOCALAPPDATA 'portal\\bin\\portal.exe'`,
+      `$PortalProgramFiles = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64).OpenSubKey('SOFTWARE\\Microsoft\\Windows\\CurrentVersion').GetValue('ProgramFilesDir')`,
+      `$PortalBin = Join-Path $PortalProgramFiles 'Portal\\bin\\portal.exe'`,
+      `$PortalAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)`,
+      `if (-not (Test-Path $PortalBin)) { if ($PortalAdmin) { ${installCommand} } else { throw 'Portal is not installed. Run PowerShell as administrator, then install it: ${installCommand}' } }`,
       `if (-not (Test-Path $PortalBin)) { throw 'Portal install failed: portal.exe not found.' }`,
       `& $PortalBin ${exposeCommand}`,
     ].join(";\n");

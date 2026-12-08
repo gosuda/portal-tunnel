@@ -54,7 +54,7 @@ curl -fsSL https://github.com/gosuda/portal-tunnel/releases/latest/download/inst
 portal expose 3000
 ```
 
-**Windows (PowerShell):**
+**Windows（以管理员身份运行 PowerShell，安装到 `%ProgramFiles%\Portal\bin`）：**
 ```powershell
 $ProgressPreference = 'SilentlyContinue';
 irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 | iex;
