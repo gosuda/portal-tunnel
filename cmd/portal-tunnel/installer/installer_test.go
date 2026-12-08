@@ -192,9 +192,11 @@ Get-RestartableService $Running $Programs $InstallPath
 // install.ps1 stages and installs only beside and in Portal\bin, which take
 // their permissions from Program Files. An existing directory that breaks
 // that rule, a link or one a program of the user can change, stops the
-// installer before anything is staged. The positive fixture carries only
-// privileged allow entries, like the protected installation; an ordinary
-// user-writable directory is judged as its own rejection case.
+// installer before anything is staged. Whether a plain directory passes
+// depends on its access list: the per-user temporary directory grants the
+// user write access, so Windows rejects it while the check is skipped
+// elsewhere. The protected allowlist itself is pinned with synthetic
+// rules in TestPowerShellInstallerProtectedAccessNamesUnprivilegedWriters.
 func TestPowerShellInstallerRejectsUnsafeInstallDirectory(t *testing.T) {
 	root := t.TempDir()
 	plain := filepath.Join(root, "plain")
@@ -212,22 +214,6 @@ func TestPowerShellInstallerRejectsUnsafeInstallDirectory(t *testing.T) {
 	}
 	t.Setenv("INSTALLER_TEST_ROOT", root)
 	const snippet = `
-$Plain = Join-Path $env:INSTALLER_TEST_ROOT "plain"
-if ([Environment]::OSVersion.Platform -eq "Win32NT") {
-    # The per-user temporary directory grants the user write access, which
-    # the protected installation never grants. Harden the positive fixture
-    # into a directory only privileged holders can change; the unhardened
-    # user directory below pins the rejection of such access.
-    $Acl = Get-Acl -LiteralPath $Plain
-    $Acl.SetAccessRuleProtection($true, $false)
-    $Full = [Security.AccessControl.FileSystemRights]::FullControl
-    $Inherit = [Security.AccessControl.InheritanceFlags]::ContainerInherit -bor [Security.AccessControl.InheritanceFlags]::ObjectInherit
-    $Allow = [Security.AccessControl.AccessControlType]::Allow
-    foreach ($Sid in @("S-1-5-18", "S-1-5-32-544")) {
-        $Acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier $Sid), $Full, $Inherit, [Security.AccessControl.PropagationFlags]::None, $Allow)))
-    }
-    Set-Acl -LiteralPath $Plain -AclObject $Acl
-}
 $Results = @()
 foreach ($Name in @("plain", "userwritable", "file", "link", "missing")) {
     $Path = Join-Path $env:INSTALLER_TEST_ROOT $Name
@@ -243,9 +229,10 @@ $Results -join [Environment]::NewLine
 	want := "plain:ok\nuserwritable:ok\nfile:rejected\nlink:rejected\nmissing:ok"
 	if runtime.GOOS == "windows" {
 		// The per-user temporary directory grants the user write access,
-		// which Assert-ProtectedDir rejects; only the hardened positive
-		// fixture above is accepted there.
-		want = "plain:ok\nuserwritable:rejected\nfile:rejected\nlink:rejected\nmissing:ok"
+		// which Assert-ProtectedDir rejects. Mutating the fixture DACL
+		// instead would lock a non-admin test owner out of listing it
+		// and break the temporary directory cleanup.
+		want = "plain:rejected\nuserwritable:rejected\nfile:rejected\nlink:rejected\nmissing:ok"
 	}
 	if got := runInstallerSnippet(t, snippet); got != want {
 		t.Fatalf("protected = %q, want %q", got, want)
