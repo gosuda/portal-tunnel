@@ -48,7 +48,7 @@ The extension requires a trusted VS Code workspace and validates the requested l
 
 The extension runs the platform-appropriate installer script from the latest GitHub release assets and then runs `portal expose ...` with the selected relay settings.
 
-On Windows, the installer puts `portal.exe` in `%ProgramFiles%\Portal\bin` and needs administrator rights. The extension runs it only when `portal.exe` is not there yet, so run VS Code as administrator for the first tunnel, or install Portal first in PowerShell run as administrator. To update Portal on Windows, run `portal update` in a terminal that runs as administrator.
+On Windows, the installer puts `portal.exe` in `%ProgramFiles%\Portal\bin` and needs administrator rights. The extension runs it only when `portal.exe` is not there yet, so install Portal first in PowerShell run as administrator, then use the extension without elevation. To update Portal on Windows, run `portal update` in a terminal that runs as administrator.
 
 To stop, run `Portal: Stop Tunnel` or close the `Portal Tunnel` terminal.
 

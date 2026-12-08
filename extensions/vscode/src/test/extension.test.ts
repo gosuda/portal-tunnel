@@ -130,7 +130,8 @@ describe("Portal commands", () => {
       arch: "x64",
     });
 
-    assert.match(command, /\$PortalBin = Join-Path \$env:ProgramFiles 'Portal\\bin\\portal\.exe'/);
+    assert.match(command, /\$PortalBin = Join-Path \$PortalProgramFiles 'Portal\\bin\\portal\.exe'/);
+    assert.doesNotMatch(command, /\$env:ProgramFiles/);
     assert.match(command, /if \(-not \(Test-Path \$PortalBin\)\) \{ irm https:\/\/github\.com\/gosuda\/portal-tunnel\/releases\/latest\/download\/install\.ps1 \| iex \}/);
     assert.match(command, /& \$PortalBin expose --name my-app --relays https:\/\/relay\.example\.com --thumbnail https:\/\/example\.com\/thumb\.png -- localhost:3000/);
   });

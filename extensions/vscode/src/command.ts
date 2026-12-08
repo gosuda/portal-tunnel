@@ -91,7 +91,8 @@ export function buildCommand(
   if (target === "windows") {
     return [
       `$ProgressPreference = 'SilentlyContinue'`,
-      `$PortalBin = Join-Path $env:ProgramFiles 'Portal\\bin\\portal.exe'`,
+      `$PortalProgramFiles = [Microsoft.Win32.RegistryKey]::OpenBaseKey([Microsoft.Win32.RegistryHive]::LocalMachine, [Microsoft.Win32.RegistryView]::Registry64).OpenSubKey('SOFTWARE\\Microsoft\\Windows\\CurrentVersion').GetValue('ProgramFilesDir')`,
+      `$PortalBin = Join-Path $PortalProgramFiles 'Portal\\bin\\portal.exe'`,
       `if (-not (Test-Path $PortalBin)) { irm ${formatToken(tunnelInstallerURL, target)} | iex }`,
       `if (-not (Test-Path $PortalBin)) { throw 'Portal install failed: portal.exe not found.' }`,
       `& $PortalBin ${exposeCommand}`,
