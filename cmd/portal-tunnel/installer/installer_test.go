@@ -108,6 +108,110 @@ Invoke-Expression $Function.Extent.Text
 	return strings.TrimSpace(string(out))
 }
 
+// install.ps1 runs its installer at load, so tests cannot load the whole
+// file. runInstallerSnippet defines every function of install.ps1 with pwsh
+// and runs snippet against them, with $env:INSTALLER_TEST_ROOT naming a
+// directory the test owns. It returns what the snippet writes.
+func runInstallerSnippet(t *testing.T, snippet string) string {
+	t.Helper()
+	pwsh, err := exec.LookPath("pwsh")
+	if err != nil {
+		t.Skip("pwsh is not installed")
+	}
+	dir := t.TempDir()
+	script := filepath.Join(dir, "install.ps1")
+	loader := filepath.Join(dir, "loader.ps1")
+	snippetFile := filepath.Join(dir, "snippet.ps1")
+	if err := os.WriteFile(script, []byte(installPowerShellScript), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const loaderScript = `param($Script, $Snippet)
+$ErrorActionPreference = "Stop"
+$Ast = [System.Management.Automation.Language.Parser]::ParseFile($Script, [ref]$null, [ref]$null)
+$Functions = $Ast.FindAll({ param($Node) $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)
+foreach ($Function in $Functions) { Invoke-Expression $Function.Extent.Text }
+Invoke-Expression (Get-Content -Raw $Snippet)
+`
+	if err := os.WriteFile(loader, []byte(loaderScript), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(snippetFile, []byte(snippet), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.CommandContext(t.Context(), pwsh, "-NoProfile", "-NonInteractive", "-File", loader, script, snippetFile).CombinedOutput()
+	if err != nil {
+		t.Fatalf("snippet: %v: %s", err, out)
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// A service whose move to Program Files failed, or was never reached
+// because an earlier step failed, still runs the old program, which other
+// programs of the user can replace. The installer leaves such a service
+// stopped and starts again only the services whose current program is the
+// protected installation.
+func TestPowerShellInstallerRestartsOnlyMigratedServices(t *testing.T) {
+	root := t.TempDir()
+	install := filepath.Join(root, "Portal", "bin", "portal.exe")
+	if err := os.MkdirAll(filepath.Dir(install), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(install, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("INSTALLER_TEST_ROOT", root)
+	const snippet = `
+$InstallPath = Join-Path $env:INSTALLER_TEST_ROOT "Portal/bin/portal.exe"
+$LegacyPath = Join-Path $env:INSTALLER_TEST_ROOT "legacy/portal.exe"
+$Migrated = [pscustomobject]@{ Service = [pscustomobject]@{ Name = "portal-migrated" } }
+$Legacy = [pscustomobject]@{ Service = [pscustomobject]@{ Name = "portal-legacy" } }
+$Running = @($Migrated, $Legacy)
+$Programs = @{ "portal-migrated" = $InstallPath; "portal-legacy" = $LegacyPath }
+Get-RestartableService $Running $Programs $InstallPath
+$Programs["portal-migrated"] = $LegacyPath
+"---"
+Get-RestartableService $Running $Programs $InstallPath
+`
+	if got, want := runInstallerSnippet(t, snippet), "portal-migrated\n---"; got != want {
+		t.Fatalf("restartable = %q, want %q", got, want)
+	}
+}
+
+// install.ps1 stages and installs only beside and in Portal\bin, which take
+// their permissions from Program Files. An existing directory that breaks
+// that rule, a link or one a program of the user can change, stops the
+// installer before anything is staged.
+func TestPowerShellInstallerRejectsUnsafeInstallDirectory(t *testing.T) {
+	root := t.TempDir()
+	plain := filepath.Join(root, "plain")
+	if err := os.MkdirAll(plain, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "file"), nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(plain, filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("INSTALLER_TEST_ROOT", root)
+	const snippet = `
+$Results = @()
+foreach ($Name in @("plain", "file", "link", "missing")) {
+    $Path = Join-Path $env:INSTALLER_TEST_ROOT $Name
+    try {
+        Assert-ProtectedDir $Path
+        $Results += "${Name}:ok"
+    } catch {
+        $Results += "${Name}:rejected"
+    }
+}
+$Results -join [Environment]::NewLine
+`
+	if got, want := runInstallerSnippet(t, snippet), "plain:ok\nfile:rejected\nlink:rejected\nmissing:ok"; got != want {
+		t.Fatalf("protected = %q, want %q", got, want)
+	}
+}
+
 // install.ps1 runs as administrator and installs what it downloads into
 // Program Files. Any program of the user can swap a file in the temporary
 // directory of the user between the checksum and the install, so the
