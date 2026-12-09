@@ -729,7 +729,7 @@ func TestDashboardAddTunnelTargetKeepsURLScheme(t *testing.T) {
 			}
 		})
 	}
-	for _, input := range []string{"ftp://localhost:21", "https://", "https://localhost/api"} {
+	for _, input := range []string{"ftp://localhost:21", "https://", "https://localhost/api", "https://user:secret@localhost:8443"} {
 		t.Run(input, func(t *testing.T) {
 			model := newAgentDashboardModel("/etc/portal/config.toml", "/var/lib/portal", theme)
 			model.addName.SetValue("myapp")
