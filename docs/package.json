@@ -9,6 +9,8 @@
   "scripts": {
     "dev": "vite dev",
     "build": "vite build && npx pagefind --site build && cp -r build/pagefind static/",
+    "typecheck": "svelte-kit sync && tsc --noEmit",
+    "test": "bun test",
     "preview": "vite preview"
   },
   "devDependencies": {

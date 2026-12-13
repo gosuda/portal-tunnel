@@ -8,17 +8,14 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Button } from "@/components/ui/button";
-
-type BulkAction = "approve" | "deny" | "ban";
+import type { LeaseAction } from "@/hooks/useAdmin";
 
 interface FloatingActionBarProps {
   selectedCount: number;
   totalCount: number;
   isAllSelected: boolean;
   onSelectAll: () => void;
-  onApprove: () => void;
-  onDeny: () => void;
-  onBan: () => void;
+  onExecute: (action: LeaseAction) => void;
 }
 
 export const FloatingActionBar = ({
@@ -26,25 +23,9 @@ export const FloatingActionBar = ({
   totalCount,
   isAllSelected,
   onSelectAll,
-  onApprove,
-  onDeny,
-  onBan,
+  onExecute,
 }: FloatingActionBarProps): JSX.Element => {
-  const [selectedAction, setSelectedAction] = useState<BulkAction>("approve");
-
-  const handleExecute = () => {
-    switch (selectedAction) {
-      case "approve":
-        onApprove();
-        break;
-      case "deny":
-        onDeny();
-        break;
-      case "ban":
-        onBan();
-        break;
-    }
-  };
+  const [selectedAction, setSelectedAction] = useState<LeaseAction>("approve");
 
   const getExecuteButtonStyle = () => {
     switch (selectedAction) {
@@ -77,7 +58,7 @@ export const FloatingActionBar = ({
           <>
             <Select
               value={selectedAction}
-              onValueChange={(v) => setSelectedAction(v as BulkAction)}
+              onValueChange={(v) => setSelectedAction(v as LeaseAction)}
             >
               <SelectTrigger className="w-25 h-10">
                 <SelectValue />
@@ -89,7 +70,7 @@ export const FloatingActionBar = ({
               </SelectContent>
             </Select>
             <Button
-              onClick={handleExecute}
+              onClick={() => onExecute(selectedAction)}
               className={`h-10 px-4 text-white ${getExecuteButtonStyle()}`}
             >
               Run

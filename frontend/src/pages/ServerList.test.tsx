@@ -56,9 +56,6 @@ describe("ServerList active identity and URL synchronization", () => {
     window.IntersectionObserver = MockIntersectionObserver as unknown as typeof IntersectionObserver;
     globalThis.IntersectionObserver = MockIntersectionObserver as unknown as typeof IntersectionObserver;
     vi.mocked(apiClient.get).mockImplementation(async (path) => {
-      if (path === "/api/public/state") {
-        return { leases: [] };
-      }
       if (path.includes(IDENTITY_A)) {
         return discoveryFor(IDENTITY_A, "service-alpha");
       }

@@ -1,8 +1,8 @@
 import type { JSX } from "react";
 import { MoonStar, Sun } from "lucide-react";
-import clsx from "clsx";
 import { Button } from "@/components/ui/button";
 import { useTheme } from "@/components/ThemeProvider";
+import { cn } from "@/lib/utils";
 
 interface ThemeToggleButtonProps {
   className?: string;
@@ -18,7 +18,7 @@ export function ThemeToggleButton({ className }: ThemeToggleButtonProps): JSX.El
       variant="outline"
       size="icon"
       onClick={toggleTheme}
-      className={clsx(
+      className={cn(
         "h-[38px] w-[38px] cursor-pointer rounded-[9px] border border-border bg-card/80 text-foreground shadow-sm transition-colors hover:border-primary/45 hover:text-primary",
         className
       )}

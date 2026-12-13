@@ -1,8 +1,11 @@
-	import { resolve } from '$app/paths';
+import { resolve } from '$app/paths';
+import type { RouteId } from '$app/types';
+
+export type NavHref = Exclude<RouteId, `${string}[${string}`>;
 
 export interface NavItem {
 	title: string;
-	href: string;
+	href: NavHref;
 }
 
 export interface NavSection {
@@ -23,7 +26,7 @@ export function flattenNavigation(): FlatNavItem[] {
 export function getPrevNext(pathname: string): { prev: FlatNavItem | null; next: FlatNavItem | null } {
 	const items = flattenNavigation();
 	const index = items.findIndex((item) => {
-		const target = resolve(item.href);
+		const target = resolve(item.href as '/');
 		return pathname === `${target}/` || pathname === target;
 	});
 	if (index === -1) return { prev: null, next: null };
@@ -91,6 +94,6 @@ export const navigation: NavSection[] = [...guidesNavigation, ...referencesNavig
 export function isReferencePage(pathname: string): boolean {
 	const normalized = pathname.length > 1 ? pathname.replace(/\/$/, '') : pathname;
 	return referencesNavigation.some((section) =>
-		section.items.some((item) => resolve(item.href) === normalized)
+		section.items.some((item) => resolve(item.href as '/') === normalized)
 	);
 }

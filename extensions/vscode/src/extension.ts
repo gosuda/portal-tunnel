@@ -3,7 +3,9 @@ import * as vscode from "vscode";
 import {
   buildCommand,
   defaultRelayRegistryURL,
+  validateName,
   validateRelayUrl,
+  validateThumbnailUrl,
   validateHost,
 } from "./command";
 
@@ -114,6 +116,7 @@ async function promptName(): Promise<string | undefined> {
     title: "Portal: Service Name",
     prompt: "Optional public hostname prefix. Leave empty to omit --name.",
     value: defaultName,
+    validateInput: validateName,
   });
 }
 
@@ -169,10 +172,7 @@ async function promptThumbnail(): Promise<string | undefined> {
     title: "Portal: Thumbnail URL (optional)",
     prompt: "Image URL to display as thumbnail. Leave empty to skip.",
     placeHolder: "https://example.com/image.png",
-    validateInput: (v) => {
-      if (!v.trim()) { return undefined; }
-      try { new URL(v.trim()); return undefined; } catch { return "Enter a valid URL or leave empty"; }
-    },
+    validateInput: validateThumbnailUrl,
   });
 }
 

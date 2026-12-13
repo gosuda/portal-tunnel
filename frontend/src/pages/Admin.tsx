@@ -38,9 +38,7 @@ export function Admin(): JSX.Element {
     handleTCPPortSettingsChange,
     handleApproveStatus,
     handleDenyStatus,
-    handleBulkApprove,
-    handleBulkDeny,
-    handleBulkBan,
+    handleBulkAction,
   } = useAdmin(isAuthenticated);
 
   if (authLoading) {
@@ -105,9 +103,7 @@ export function Admin(): JSX.Element {
         onTCPPortSettingsChange={handleTCPPortSettingsChange}
         onApproveStatusChange={handleApproveStatus}
         onDenyStatusChange={handleDenyStatus}
-        onBulkApprove={handleBulkApprove}
-        onBulkDeny={handleBulkDeny}
-        onBulkBan={handleBulkBan}
+        onBulkAction={handleBulkAction}
         auth={auth}
       />
     </SsgoiTransition>

@@ -122,12 +122,11 @@ export function OIDCSetup({
           name={name}
           discovery={discovery}
         >
-          When the tunnel is ready, Portal prints each relay's address-bound
-          URL after <code>service ready at</code>, and its short URL only if
-          that relay granted the name. Register every address it prints that is
-          not listed here, including the address-bound one: the address
-          followed by <code>{AUTH_CALLBACK_PATH}</code>, without{" "}
-          <code>:443</code>.
+          When the tunnel is ready, Portal prints each relay's active URL after{" "}
+          <code>service ready at</code> (and <code>short URL</code> when a
+          Local TLS lease also holds the friendly alias). Register every origin
+          visitors will open that is not listed here: the origin followed by{" "}
+          <code>{AUTH_CALLBACK_PATH}</code>, without <code>:443</code>.
         </RegisterNote>
       </div>
 

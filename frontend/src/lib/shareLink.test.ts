@@ -1,8 +1,24 @@
 import { describe, expect, it } from "vitest";
 
 import { classifyShareInput } from "@/lib/shareLink";
+import { formatToken } from "@/lib/tunnelShell";
+import vectors from "@/lib/tunnelInputVectors.json";
 
 describe("classifyShareInput", () => {
+  it("matches shared shareInput and shellToken vectors", () => {
+    for (const row of vectors.shareInput) {
+      expect(classifyShareInput(row.input)).toEqual({
+        kind: row.kind,
+        target: row.target,
+        path: row.path,
+      });
+    }
+    for (const row of vectors.shellToken) {
+      expect(formatToken(row.value, "unix")).toBe(row.unix);
+      expect(formatToken(row.value, "windows")).toBe(row.windows);
+    }
+  });
+
   it("treats bare ports and host:port as port shares", () => {
     expect(classifyShareInput("3000")).toMatchObject({
       kind: "port",
@@ -14,14 +30,29 @@ describe("classifyShareInput", () => {
     });
   });
 
-  it("extracts host:port from http(s) URLs", () => {
+  it("extracts targets from http(s) URLs while preserving https scheme and port 443", () => {
     expect(classifyShareInput("http://localhost:3000/x")).toMatchObject({
       kind: "url",
       target: "localhost:3000",
     });
     expect(classifyShareInput("https://example.com")).toMatchObject({
       kind: "url",
-      target: "example.com",
+      target: "https://example.com:443",
+    });
+    expect(classifyShareInput("https://localhost:8443/app")).toMatchObject({
+      kind: "url",
+      target: "https://localhost:8443",
+    });
+  });
+
+  it("treats relative paths and HTML entry files as file shares", () => {
+    expect(classifyShareInput("index.html")).toMatchObject({
+      kind: "file",
+      path: "index.html",
+    });
+    expect(classifyShareInput("./dist")).toMatchObject({
+      kind: "file",
+      path: "./dist",
     });
   });
 

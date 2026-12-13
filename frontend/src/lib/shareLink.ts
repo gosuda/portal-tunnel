@@ -8,6 +8,18 @@ export interface ShareInput {
 
 const WINDOWS_PATH = /^[A-Za-z]:[\\/]/;
 const UNC_PATH = /^\\\\/;
+const HTML_ENTRY_FILE = /\.html?$/i;
+
+function isFilesystemPathInput(trimmed: string): boolean {
+  return (
+    WINDOWS_PATH.test(trimmed) ||
+    UNC_PATH.test(trimmed) ||
+    trimmed === "." ||
+    trimmed === ".." ||
+    /[\\/]/.test(trimmed) ||
+    HTML_ENTRY_FILE.test(trimmed)
+  );
+}
 
 export function classifyShareInput(raw: string): ShareInput {
   const trimmed = raw.trim();
@@ -25,7 +37,7 @@ export function classifyShareInput(raw: string): ShareInput {
     return { kind: "file", target: "", path };
   }
 
-  if (WINDOWS_PATH.test(trimmed) || UNC_PATH.test(trimmed) || trimmed.startsWith("/")) {
+  if (isFilesystemPathInput(trimmed)) {
     return { kind: "file", target: "", path: trimmed };
   }
 
@@ -38,7 +50,14 @@ function urlToExposeTarget(raw: string): string {
     if (parsed.hostname === "") {
       return "";
     }
-    return parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
+    if (parsed.protocol === "https:") {
+      const port = parsed.port || "443";
+      return `https://${parsed.hostname}:${port}`;
+    }
+    if (parsed.protocol === "http:") {
+      return parsed.port ? `${parsed.hostname}:${parsed.port}` : parsed.hostname;
+    }
+    return "";
   } catch {
     return "";
   }
