@@ -27,6 +27,8 @@ const (
 	maxListenerBacklog     = 1024
 	connReadChunkSize      = 32 * 1024
 	maxConnReadWindow      = 256 * 1024
+	maxConnWriteWindow     = 256 * 1024
+	maxConnWriteRequests   = 64
 )
 
 var (
@@ -38,6 +40,8 @@ var (
 	errSocketClosed                    = errors.New("socket is closed")
 	errSocketWriteClosed               = errors.New("socket write side is closed")
 	errInvalidWriteBuffer              = errors.New("write payload must be a Uint8Array")
+	errWritePayloadTooLarge            = errors.New("write payload exceeds socket write window")
+	errWriteBufferFull                 = errors.New("socket write buffer full")
 )
 
 type browserConnector struct {
@@ -82,11 +86,13 @@ type socketConn struct {
 	buffered     int
 	creditSignal chan struct{}
 
-	writeMu     sync.Mutex
-	writeQueue  []writeRequest
-	writeClosed bool
-	connClosed  bool
-	writeSignal chan struct{}
+	writeMu           sync.Mutex
+	writeQueue        []writeRequest
+	pendingWriteBytes int
+	pendingWriteCount int
+	writeClosed       bool
+	connClosed        bool
+	writeSignal       chan struct{}
 
 	closeOnce sync.Once
 }
@@ -396,12 +402,22 @@ func (c *browserConnector) writeConn(_ js.Value, args []js.Value) any {
 	if sc == nil {
 		return rejectedPromise(errSocketClosed)
 	}
-	data, err := copyJSBytes(chunk)
+	length, err := inspectJSBytes(chunk)
 	if err != nil {
 		return rejectedPromise(err)
 	}
+	if length > maxConnWriteWindow {
+		return rejectedPromise(errWritePayloadTooLarge)
+	}
+	if err := sc.reserveWrite(length); err != nil {
+		return rejectedPromise(err)
+	}
+	data := make([]byte, length)
+	if length > 0 {
+		js.CopyBytesToGo(data, chunk)
+	}
 	p, resolve, reject := newDeferredPromise()
-	sc.enqueueWrite(writeRequest{
+	sc.enqueueReservedWrite(writeRequest{
 		data:    data,
 		resolve: resolve,
 		reject:  reject,
@@ -426,7 +442,7 @@ func (c *browserConnector) closeWriteConn(_ js.Value, args []js.Value) any {
 		return p
 	}
 	p, resolve, reject := newDeferredPromise()
-	sc.enqueueWrite(writeRequest{
+	sc.enqueueCloseWrite(writeRequest{
 		closeWrite: true,
 		resolve:    resolve,
 		reject:     reject,
@@ -463,10 +479,10 @@ func (c *browserConnector) removeListener(listener *socketListener) {
 func (c *browserConnector) shutdownListener(listener *socketListener, reason string) error {
 	c.removeListener(listener)
 	exposure, conns := listener.detach()
-	for _, sc := range conns {
-		c.closeSocketConn(sc, false)
-	}
 	listener.emitClose(reason)
+	for _, sc := range conns {
+		c.closeSocketConn(sc, true)
+	}
 	if exposure != nil {
 		return exposure.Close()
 	}
@@ -535,6 +551,10 @@ func (c *browserConnector) closeSocketConn(sc *socketConn, notifyJS bool) {
 		sc.cancel()
 		_ = sc.conn.Close()
 
+		sc.creditMu.Lock()
+		sc.buffered = 0
+		sc.creditMu.Unlock()
+
 		sc.writeMu.Lock()
 		sc.connClosed = true
 		sc.writeMu.Unlock()
@@ -554,10 +574,9 @@ func (c *browserConnector) closeSocketConn(sc *socketConn, notifyJS bool) {
 
 		sc.listener.mu.Lock()
 		delete(sc.listener.conns, sc.id)
-		closedListener := sc.listener.closed
 		sc.listener.mu.Unlock()
 
-		if notifyJS && !closedListener {
+		if notifyJS {
 			sc.listener.callbacks.Call("onConnClose", float64(sc.id))
 		}
 	})
@@ -578,11 +597,15 @@ func (c *browserConnector) runConnReadLoop(sc *socketConn) {
 			sc.listener.callbacks.Call("onData", float64(sc.id), chunk)
 		}
 		if err != nil {
-			if sc.ctx.Err() != nil || errors.Is(err, net.ErrClosed) {
+			if sc.ctx.Err() != nil {
 				return
 			}
 			if errors.Is(err, io.EOF) {
 				sc.listener.callbacks.Call("onEnd", float64(sc.id))
+				return
+			}
+			if errors.Is(err, net.ErrClosed) {
+				c.closeSocketConn(sc, true)
 				return
 			}
 			sc.listener.callbacks.Call("onConnError", float64(sc.id), err.Error())
@@ -605,6 +628,9 @@ func (c *browserConnector) runConnWriteLoop(sc *socketConn) {
 }
 
 func (c *browserConnector) executeWriteRequest(sc *socketConn, req writeRequest) {
+	if !req.closeWrite {
+		defer sc.releaseWrite(len(req.data))
+	}
 	if sc.ctx.Err() != nil {
 		rejectError(req.reject, errSocketClosed)
 		return
@@ -703,29 +729,61 @@ func (sc *socketConn) waitReadWindow() bool {
 	}
 }
 
-func (sc *socketConn) enqueueWrite(req writeRequest) {
+func (sc *socketConn) reserveWrite(length int) error {
 	sc.writeMu.Lock()
+	defer sc.writeMu.Unlock()
 	if sc.connClosed {
-		sc.writeMu.Unlock()
-		if req.closeWrite {
-			req.resolve.Invoke(js.Undefined())
-		} else {
-			rejectError(req.reject, errSocketClosed)
-		}
-		return
+		return errSocketClosed
 	}
 	if sc.writeClosed {
+		return errSocketWriteClosed
+	}
+	if sc.pendingWriteCount >= maxConnWriteRequests || sc.pendingWriteBytes+length > maxConnWriteWindow {
+		return errWriteBufferFull
+	}
+	sc.pendingWriteBytes += length
+	sc.pendingWriteCount++
+	return nil
+}
+
+func (sc *socketConn) releaseWrite(length int) {
+	sc.writeMu.Lock()
+	sc.pendingWriteBytes = max(sc.pendingWriteBytes-length, 0)
+	sc.pendingWriteCount = max(sc.pendingWriteCount-1, 0)
+	sc.writeMu.Unlock()
+}
+
+func (sc *socketConn) enqueueReservedWrite(req writeRequest) {
+	sc.writeMu.Lock()
+	if sc.connClosed || sc.writeClosed {
+		closed := sc.connClosed
+		sc.pendingWriteBytes = max(sc.pendingWriteBytes-len(req.data), 0)
+		sc.pendingWriteCount = max(sc.pendingWriteCount-1, 0)
 		sc.writeMu.Unlock()
-		if req.closeWrite {
-			req.resolve.Invoke(js.Undefined())
+		if closed {
+			rejectError(req.reject, errSocketClosed)
 		} else {
 			rejectError(req.reject, errSocketWriteClosed)
 		}
 		return
 	}
-	if req.closeWrite {
-		sc.writeClosed = true
+	sc.writeQueue = append(sc.writeQueue, req)
+	sc.writeMu.Unlock()
+
+	select {
+	case sc.writeSignal <- struct{}{}:
+	default:
 	}
+}
+
+func (sc *socketConn) enqueueCloseWrite(req writeRequest) {
+	sc.writeMu.Lock()
+	if sc.connClosed || sc.writeClosed {
+		sc.writeMu.Unlock()
+		req.resolve.Invoke(js.Undefined())
+		return
+	}
+	sc.writeClosed = true
 	sc.writeQueue = append(sc.writeQueue, req)
 	sc.writeMu.Unlock()
 
@@ -865,22 +923,18 @@ func jsUint64(v js.Value) (uint64, bool) {
 	return u, true
 }
 
-func copyJSBytes(chunk js.Value) ([]byte, error) {
+func inspectJSBytes(chunk js.Value) (int, error) {
 	if chunk.Type() != js.TypeObject {
-		return nil, errInvalidWriteBuffer
+		return 0, errInvalidWriteBuffer
 	}
 	uint8ArrayCtor := js.Global().Get("Uint8Array")
 	clampedCtor := js.Global().Get("Uint8ClampedArray")
 	if !chunk.InstanceOf(uint8ArrayCtor) && (clampedCtor.Type() != js.TypeFunction || !chunk.InstanceOf(clampedCtor)) {
-		return nil, errInvalidWriteBuffer
+		return 0, errInvalidWriteBuffer
 	}
 	length := jsInt(chunk.Get("byteLength"), -1)
 	if length < 0 {
-		return nil, errInvalidWriteBuffer
+		return 0, errInvalidWriteBuffer
 	}
-	data := make([]byte, length)
-	if length > 0 {
-		js.CopyBytesToGo(data, chunk)
-	}
-	return data, nil
+	return length, nil
 }

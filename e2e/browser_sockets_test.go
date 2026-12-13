@@ -3,11 +3,14 @@ package e2e_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -19,7 +22,7 @@ import (
 )
 
 const browserSocketsPage = `<!doctype html>
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' wss:; script-src 'self' 'wasm-unsafe-eval'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https: wss:; script-src 'self' 'wasm-unsafe-eval'">
 <script src="/portal-sockets.js"></script>
 <script src="/wasm_exec.js"></script>
 <script src="/browser-sockets-app.js"></script>`
@@ -33,176 +36,11 @@ window.addEventListener("unhandledrejection", (event) => {
   fetch("/browser-error", { method: "POST", body: String(event?.reason?.stack ?? event?.reason ?? event) });
 });
 
-function uleb(v) {
-  const out = [];
-  let n = v >>> 0;
-  do {
-    let b = n & 0x7f;
-    n >>>= 7;
-    if (n !== 0) b |= 0x80;
-    out.push(b);
-  } while (n !== 0);
-  return out;
-}
-
-function sleb(v) {
-  const out = [];
-  let n = v | 0;
-  let more = true;
-  while (more) {
-    let b = n & 0x7f;
-    n >>= 7;
-    if ((n === 0 && (b & 0x40) === 0) || (n === -1 && (b & 0x40) !== 0)) {
-      more = false;
-    } else {
-      b |= 0x80;
-    }
-    out.push(b);
-  }
-  return out;
-}
-
-function wasmStr(s) {
-  const bytes = Array.from(new TextEncoder().encode(s));
-  return [...uleb(bytes.length), ...bytes];
-}
-
-function wasmVec(items) {
-  return [...uleb(items.length), ...items.flat()];
-}
-
-function wasmSec(id, payload) {
-  return [id, ...uleb(payload.length), ...payload];
-}
-
-// Builds a real WebAssembly binary module importing wasi_snapshot_preview1
-// sock_accept, sock_recv, sock_send, sock_shutdown, and fd_close.
-// It accepts connections on a pre-opened listening socket FD, uppercases ASCII
-// letters in WASM linear memory, echoes them back, and half-closes on EOF.
-function buildWasiPreview1UpperEchoWasm() {
-  const I32 = 0x7f;
-  const types = wasmVec([
-    [0x60, 3, I32, I32, I32, 1, I32],
-    [0x60, 6, I32, I32, I32, I32, I32, I32, 1, I32],
-    [0x60, 5, I32, I32, I32, I32, I32, 1, I32],
-    [0x60, 2, I32, I32, 1, I32],
-    [0x60, 1, I32, 1, I32],
-  ]);
-
-  const mod = "wasi_snapshot_preview1";
-  const imports = wasmVec([
-    [...wasmStr(mod), ...wasmStr("sock_accept"), 0x00, 0],
-    [...wasmStr(mod), ...wasmStr("sock_recv"), 0x00, 1],
-    [...wasmStr(mod), ...wasmStr("sock_send"), 0x00, 2],
-    [...wasmStr(mod), ...wasmStr("sock_shutdown"), 0x00, 3],
-    [...wasmStr(mod), ...wasmStr("fd_close"), 0x00, 4],
-  ]);
-
-  const funcs = wasmVec([[4], [4]]);
-  const memories = wasmVec([[0x00, 1]]);
-  const exportsSec = wasmVec([
-    [...wasmStr("memory"), 0x02, 0],
-    [...wasmStr("try_accept"), 0x00, 5],
-    [...wasmStr("step_echo_upper"), 0x00, 6],
-  ]);
-
-  const tryAcceptInstructions = [
-    0x20, 0,          // local.get 0 (listen_fd)
-    0x41, ...sleb(0), // flags = 0
-    0x41, ...sleb(0), // ro_fd_ptr = 0
-    0x10, 0,          // call sock_accept
-    0x21, 1,          // local.set 1 (rc)
-    0x20, 1,          // local.get 1
-    0x04, 0x40,       // if
-      0x41, ...sleb(0),
-      0x20, 1,
-      0x6b,           // 0 - rc
-      0x0f,           // return
-    0x0b,             // end
-    0x41, ...sleb(0),
-    0x28, 2, 0,       // i32.load offset=0
-    0x0b,             // end func
-  ];
-  const tryAcceptBody = [...wasmVec([[1, I32]]), ...tryAcceptInstructions];
-
-  const stepInstructions = [
-    0x41, ...sleb(16), 0x41, ...sleb(64), 0x36, 2, 0,   // mem32[16] = 64
-    0x41, ...sleb(20), 0x41, ...sleb(1024), 0x36, 2, 0, // mem32[20] = 1024
-    0x20, 0,
-    0x41, ...sleb(16),
-    0x41, ...sleb(1),
-    0x41, ...sleb(0),
-    0x41, ...sleb(24),
-    0x41, ...sleb(28),
-    0x10, 1,          // call sock_recv
-    0x21, 1,
-    0x20, 1,
-    0x04, 0x40,
-      0x41, ...sleb(0), 0x20, 1, 0x6b, 0x0f,
-    0x0b,
-    0x41, ...sleb(24), 0x28, 2, 0, 0x21, 2, // n = mem32[24]
-    0x20, 2, 0x45,    // n == 0 (EOF)
-    0x04, 0x40,
-      0x20, 0, 0x41, ...sleb(2), 0x10, 3, 0x1a, // sock_shutdown(fd, SHUT_WR)
-      0x20, 0, 0x10, 4, 0x1a,                   // fd_close(fd)
-      0x41, ...sleb(0), 0x0f,
-    0x0b,
-    0x41, ...sleb(0), 0x21, 3, // i = 0
-    0x02, 0x40,       // block
-      0x03, 0x40,     // loop
-        0x20, 3, 0x20, 2, 0x4f, 0x0d, 1, // br_if 1 if i >= n
-        0x41, ...sleb(64), 0x20, 3, 0x6a, 0x2d, 0, 0, 0x21, 4, // ch = mem8[64+i]
-        0x20, 4, 0x41, ...sleb(97), 0x4f,
-        0x20, 4, 0x41, ...sleb(122), 0x4d,
-        0x71,
-        0x04, 0x40,
-          0x41, ...sleb(64), 0x20, 3, 0x6a,
-          0x20, 4, 0x41, ...sleb(32), 0x6b,
-          0x3a, 0, 0, // mem8[64+i] = ch - 32
-        0x0b,
-        0x20, 3, 0x41, ...sleb(1), 0x6a, 0x21, 3, // i += 1
-        0x0c, 0,      // br 0
-      0x0b,
-    0x0b,
-    0x41, ...sleb(16), 0x41, ...sleb(64), 0x36, 2, 0,
-    0x41, ...sleb(20), 0x20, 2, 0x36, 2, 0,
-    0x20, 0,
-    0x41, ...sleb(16),
-    0x41, ...sleb(1),
-    0x41, ...sleb(0),
-    0x41, ...sleb(32),
-    0x10, 2,          // call sock_send
-    0x21, 1,
-    0x20, 1,
-    0x04, 0x40,
-      0x41, ...sleb(0), 0x20, 1, 0x6b, 0x0f,
-    0x0b,
-    0x41, ...sleb(32), 0x28, 2, 0,
-    0x0b,
-  ];
-  const stepBody = [...wasmVec([[4, I32]]), ...stepInstructions];
-
-  const code = wasmVec([
-    [...uleb(tryAcceptBody.length), ...tryAcceptBody],
-    [...uleb(stepBody.length), ...stepBody],
-  ]);
-
-  return new Uint8Array([
-    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-    ...wasmSec(1, types),
-    ...wasmSec(2, imports),
-    ...wasmSec(3, funcs),
-    ...wasmSec(5, memories),
-    ...wasmSec(7, exportsSec),
-    ...wasmSec(10, code),
-  ]);
-}
-
 function assert(cond, msg) {
   if (!cond) throw new Error("Assertion failed: " + msg);
 }
 
-async function bootPortalWasm() {
+async function bootPortalWasm(relayURL) {
   const go = new Go();
   const result = await WebAssembly.instantiateStreaming(fetch("/portal-js-wasm.wasm"), go.importObject);
   void go.run(result.instance);
@@ -211,438 +49,265 @@ async function bootPortalWasm() {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
   if (!window.portalTunnel) throw new Error("portalTunnel was not installed");
-  window.portalTunnel.configure({ relayURL: window.location.origin });
+  window.portalTunnel.configure({ relayURL });
 }
 
-async function runDirectSocketsMode() {
-  const { TCPSocket, TCPServerSocket, UDPSocket } = window.portalTunnel.installDirectSockets();
-  assert(window.TCPServerSocket === TCPServerSocket, "TCPServerSocket installed on window");
-
-  let threwInvalidIP = false;
-  try {
-    new TCPServerSocket("not-an-ip");
-  } catch (err) {
-    threwInvalidIP = err instanceof TypeError;
+async function readAll(readable) {
+  const reader = readable.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.byteLength;
   }
-  assert(threwInvalidIP, "invalid IP must throw TypeError");
-
-  let threwIPv6Only = false;
-  try {
-    new TCPServerSocket("127.0.0.1", { ipv6Only: true });
-  } catch (err) {
-    threwIPv6Only = err instanceof TypeError;
+  reader.releaseLock();
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
   }
-  assert(threwIPv6Only, "ipv6Only with IPv4 address must throw TypeError");
+  return out;
+}
 
-  let outboundRejected = false;
-  try {
-    await new TCPSocket("127.0.0.1", 80).opened;
-  } catch (err) {
-    outboundRejected = err && err.name === "NotSupportedError";
-  }
-  assert(outboundRejected, "outbound TCPSocket must reject with NotSupportedError");
-
-  let udpRejected = false;
-  try {
-    await new UDPSocket({ remoteAddress: "127.0.0.1", remotePort: 53 }).opened;
-  } catch (err) {
-    udpRejected = err && err.name === "NotSupportedError";
-  }
-  assert(udpRejected, "UDPSocket must reject with NotSupportedError");
-
-  // Pre-open close() must resolve .closed cleanly and release localPort 8080.
-  const abortedServer = new TCPServerSocket("0.0.0.0", { localPort: 8080 });
-  await abortedServer.close();
-  await abortedServer.closed;
-
-  // Verify IPv6 "::" with ipv6Only: true is accepted and cleans up cleanly.
-  const v6Aborted = new TCPServerSocket("::", { localPort: 8089, ipv6Only: true });
-  await v6Aborted.close();
-
-  const server = new TCPServerSocket("0.0.0.0", { localPort: 8080, backlog: 16 });
-  const openInfo = await server.opened;
-  assert(openInfo.localAddress === "0.0.0.0" && openInfo.localPort === 8080, "bound localAddress/localPort");
-  assert(Boolean(openInfo.tcpAddr), "relay allocated tcpAddr");
-
-  let portInUseRejected = false;
-  try {
-    await new TCPServerSocket("0.0.0.0", { localPort: 8080 }).opened;
-  } catch (err) {
-    portInUseRejected = err && err.code === "EADDRINUSE";
-  }
-  assert(portInUseRejected, "duplicate localPort must reject with EADDRINUSE");
-
-  const acceptReader = openInfo.readable.getReader();
-  const handleAccepted = async (clientSocket, idx) => {
-    const connInfo = await clientSocket.opened;
-    const reader = connInfo.readable.getReader();
-    const writer = connInfo.writable.getWriter();
-    if (idx === 3) {
-      // Connection 4: cancel readable early while remote peer sends > 256 KiB,
-      // verifying read-window credits are still returned after shutdownRead().
-      const first = await reader.read();
-      assert(!first.done && first.value.byteLength > 0, "read first chunk before cancel");
-      await reader.cancel();
-      await writer.write(new TextEncoder().encode("iwa-cancelled-read-ok"));
-      await writer.close();
-      return;
+async function runCoreTCPMode() {
+  // Verify local-only bind options are explicitly rejected rather than silently exposed publicly.
+  for (const forbidden of [{ host: "127.0.0.1" }, { localAddress: "::1" }, { hostname: "localhost" }]) {
+    let rejected = false;
+    try {
+      await window.portalTunnel.listen(forbidden);
+    } catch (err) {
+      rejected = err instanceof TypeError;
     }
-    const decoder = new TextDecoder();
-    let requestText = "";
-    while (true) {
-      const { value, done } = await reader.read();
-      if (done) break;
-      requestText += decoder.decode(value, { stream: true });
+    assert(rejected, "local-only bind option must reject with TypeError: " + JSON.stringify(forbidden));
+  }
+
+  const events = [];
+  const unsub = window.portalTunnel.onListener((type, meta) => {
+    events.push({ type, tcpAddr: meta.tcpAddr, tls: meta.tls });
+  });
+
+  const listener = await window.portalTunnel.listen({ name: "core-tcp" });
+  assert(typeof listener.tcpAddr === "string" && listener.tcpAddr.includes(":"), "listener must expose public tcpAddr");
+  assert(listener.tls === false, "raw TCP listener tls flag must be false");
+  assert(window.portalTunnel.listeners().some((l) => l.id === listener.id), "listener must appear in listeners()");
+  assert(events.some((e) => e.type === "open" && e.tcpAddr === listener.tcpAddr), "onListener must observe open");
+
+  await fetch("/socket-ready", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mode: "core-tcp", tcpAddr: listener.tcpAddr }),
+  });
+
+  // Handle 1 binary half-close, 1 large (>256 KiB) payload, 4 concurrent clients, and 1 cancelled-read stream.
+  const handleEcho = async (conn) => {
+    assert(conn.endpoint.tcpAddr === listener.tcpAddr, "connection endpoint must match listener tcpAddr");
+    assert(conn.remoteAddress === null || typeof conn.remoteAddress === "string", "remoteAddress must be string or null");
+    assert(conn.remotePort === null || (Number.isInteger(conn.remotePort) && conn.remotePort >= 1 && conn.remotePort <= 65535), "remotePort must be valid port or null");
+    // Never synthesize loopback when raw remote address is absent.
+    if (conn.rawRemoteAddress === null) {
+      assert(conn.remoteAddress === null && conn.remotePort === null, "must not fabricate peer address when unavailable");
     }
-    requestText += decoder.decode();
-    await writer.write(new TextEncoder().encode("iwa-reply:" + requestText));
-    await writer.close();
-    await clientSocket.closed;
+
+    const received = await readAll(conn.readable);
+    const prefix = new TextEncoder().encode("echo:");
+    const writer = conn.writable.getWriter();
+    await writer.write(prefix);
+    await writer.write(received);
+    await writer.close(); // TCP half-close
+    writer.releaseLock();
+    await conn.close();
   };
 
-  const serveDone = (async () => {
-    for (let i = 0; i < 4; i += 1) {
-      const { value: clientSocket, done } = await acceptReader.read();
-      assert(!done && clientSocket instanceof TCPSocket, "accepted TCPSocket instance");
-      await handleAccepted(clientSocket, i);
-    }
-    acceptReader.releaseLock();
-    await fetch("/wait-client-done");
-    await server.close();
-    await server.closed;
-  })();
-
-  await fetch("/socket-ready", {
-    method: "POST",
-    body: JSON.stringify({ mode: "direct", tcpAddr: openInfo.tcpAddr }),
-  });
-  await serveDone;
-  await fetch("/socket-done", { method: "POST", body: "ok" });
-}
-
-async function runNodeNetMode() {
-  const net = window.portalTunnel.net;
-  assert(net.isIP("127.0.0.1") === 4, "isIP v4");
-  assert(net.isIP("::1") === 6, "isIP v6");
-  assert(net.isIP("example.com") === 0, "isIP hostname");
-
-  await new Promise((resolve, reject) => {
-    const c = net.connect(80, "127.0.0.1");
-    c.on("error", (err) => {
-      if (err && err.code === "ENOTSUP") resolve();
-      else reject(new Error("unexpected connect error: " + err));
-    });
-  });
-
-  // Pre-listen close() must emit 'close' without emitting an uncaught 'error'.
-  await new Promise((resolve) => {
-    const aborted = net.createServer();
-    aborted.listen(8095, "0.0.0.0");
-    aborted.close(() => resolve());
-  });
-
-  let connectionIndex = 0;
-  let serverClosedEmitted = false;
-  let resolveServerClosed;
-  const serverClosedPromise = new Promise((res) => { resolveServerClosed = res; });
-
-  const server = net.createServer({ allowHalfOpen: true }, (socket) => {
-    connectionIndex += 1;
-    const idx = connectionIndex;
-    socket.setNoDelay(true).setKeepAlive(true, 1000);
-
-    if (idx === 1) {
-      socket.setEncoding("utf8");
-      socket.pause();
-      let received = "";
-      socket.on("data", (chunk) => {
-        received += chunk;
-      });
-      socket.on("end", () => {
-        socket.end("node-reply-1:" + received);
-      });
-      setTimeout(() => socket.resume(), 15);
-    } else if (idx === 2) {
-      // Streaming base64 across non-3-byte-aligned chunks + paused 'readable'/read() pull mode.
-      socket.setEncoding("base64");
-      let b64 = "";
-      socket.on("readable", () => {
-        let part;
-        while ((part = socket.read()) !== null) {
-          b64 += part;
-        }
-      });
-      socket.on("end", () => {
-        socket.end("node-b64:" + b64);
-      });
-    } else {
-      // Connection 3: attach data listener AFTER a delay (verifying readableFlowing === null
-      // buffers incoming data without dropping it), call server.close() while connection 3 is
-      // still active (verifying server.close() drains active connections), and pipeline write+end.
-      (async () => {
-        assert(socket.readableFlowing === null, "initial readableFlowing must be null");
-        server.close(() => {
-          serverClosedEmitted = true;
-          resolveServerClosed();
-        });
-        assert(server.listening === false && !serverClosedEmitted, "server.close() must wait for active socket");
-        await new Promise((r) => setTimeout(r, 25));
-        socket.setEncoding("utf8");
-        let received = "";
-        socket.on("data", (chunk) => {
-          received += chunk;
-          if (received.includes("\n")) {
-            socket.write("node-reply-3a:");
-            socket.end("node-reply-3b:" + received.trim());
-          }
-        });
-      })().catch((err) => {
-        fetch("/browser-error", { method: "POST", body: String(err?.stack ?? err) });
-      });
-    }
-  });
-
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(0, "0.0.0.0", resolve);
-  });
-
-  const addr = server.address();
-  assert(addr && addr.family === "IPv4" && addr.port > 0, "server.address() populated");
-  assert(server.endpoints && server.endpoints.tcpAddr, "server.endpoints.tcpAddr populated");
-
-  await fetch("/socket-ready", {
-    method: "POST",
-    body: JSON.stringify({ mode: "node-net", tcpAddr: server.endpoints.tcpAddr }),
-  });
-
-  await serverClosedPromise;
-  await fetch("/socket-done", { method: "POST", body: "ok" });
-}
-
-async function runWasiSocketsMode() {
-  const wasi = window.portalTunnel.wasi;
-  const netHandle = wasi.imports["wasi:sockets/instance-network@0.2.2"].instanceNetwork();
-  const { createTcpSocket } = wasi.imports["wasi:sockets/tcp-create-socket@0.2.2"];
-  const { poll } = wasi.imports["wasi:io/poll@0.2.2"];
-  const { resolveAddresses } = wasi.imports["wasi:sockets/ip-name-lookup@0.2.2"];
-  const udpMod = wasi.imports["wasi:sockets/udp@0.2.2"];
-  assert(
-    typeof udpMod.IncomingDatagramStream === "function" && typeof udpMod.OutgoingDatagramStream === "function",
-    "wasi:sockets/udp exports datagram stream resources"
-  );
-  const resolvedLocal = resolveAddresses(netHandle, "localhost");
-  const firstLocal = resolvedLocal.resolveNextAddress();
-  const secondLocal = resolvedLocal.resolveNextAddress();
-  assert(
-    firstLocal && firstLocal.tag === "ipv4" && secondLocal && secondLocal.tag === "ipv6" && resolvedLocal.resolveNextAddress() === undefined,
-    "wasi ip-name-lookup resolves localhost ipv4 + ipv6"
-  );
-  resolvedLocal[Symbol.dispose]();
-
-  // Verify WASI IPv6 address bind/format/release round-trip.
-  const v6Sock = createTcpSocket("ipv6");
-  v6Sock.startBind(netHandle, {
-    tag: "ipv6",
-    val: { port: 9099, flowInfo: 0, address: [0, 0, 0, 0, 0, 0, 0, 0], scopeId: 0 },
-  });
-  v6Sock.finishBind();
-  assert(v6Sock.localAddress().tag === "ipv6" && v6Sock.localAddress().val.port === 9099, "wasi ipv6 localAddress");
-  await v6Sock.close();
-
-  const sock = createTcpSocket("ipv4");
-  let invalidListenThrew = false;
-  try {
-    sock.startListen();
-  } catch (err) {
-    invalidListenThrew = err && err.payload === "invalid-state";
+  // 1. Arbitrary binary round-trip + 2. Large (>256 KiB read window) round-trip
+  for (let i = 0; i < 2; i += 1) {
+    const conn = await listener.accept();
+    assert(conn !== null, "expected accepted connection " + i);
+    await handleEcho(conn);
   }
-  assert(invalidListenThrew, "startListen before bind must throw invalid-state");
 
-  sock.setListenBacklogSize(32n);
-  sock.startBind(netHandle, { tag: "ipv4", val: { port: 9000, address: [0, 0, 0, 0] } });
-  sock.finishBind();
-  const boundAddr = sock.localAddress();
-  assert(boundAddr.tag === "ipv4" && boundAddr.val.port === 9000, "wasi bound port 9000");
-
-  sock.startListen();
-  while (true) {
-    try {
-      sock.finishListen();
-      break;
-    } catch (err) {
-      assert(err && err.payload === "would-block", "expected would-block during finishListen, got " + err);
-      await sock.subscribe().promise();
-    }
+  // 3. Four concurrent connections
+  const concurrentTasks = [];
+  for (let i = 0; i < 4; i += 1) {
+    const conn = await listener.accept();
+    assert(conn !== null, "expected concurrent connection " + i);
+    concurrentTasks.push(handleEcho(conn));
   }
-  assert(sock.isListening() === true, "sock.isListening() === true");
+  await Promise.all(concurrentTasks);
 
-  let emptyAcceptWouldBlock = false;
-  try {
-    sock.accept();
-  } catch (err) {
-    emptyAcceptWouldBlock = err && err.payload === "would-block";
-  }
-  assert(emptyAcceptWouldBlock, "empty accept must throw would-block");
+  // 4. Cancelled read stream while write side still replies cleanly
+  const cancelConn = await listener.accept();
+  assert(cancelConn !== null, "expected cancel-read connection");
+  const cancelReader = cancelConn.readable.getReader();
+  const first = await cancelReader.read();
+  assert(!first.done && first.value.byteLength > 0, "expected initial chunk before cancel");
+  await cancelReader.cancel();
+  cancelReader.releaseLock();
+  const cancelWriter = cancelConn.writable.getWriter();
+  await cancelWriter.write(new TextEncoder().encode("cancelled-read-ok"));
+  await cancelWriter.close();
+  cancelWriter.releaseLock();
+  await cancelConn.close();
 
-  // Also boot a real WebAssembly binary module using wasi_snapshot_preview1 sockets.
-  const p1Host = await wasi.createPreview1SocketHost({ localPort: 9001 });
-  const wasmBytes = buildWasiPreview1UpperEchoWasm();
-  const { instance } = await WebAssembly.instantiate(wasmBytes, {
-    wasi_snapshot_preview1: p1Host.wasi_snapshot_preview1,
-  });
-  p1Host.bindMemory(instance.exports.memory);
-
-  const p2Done = (async () => {
-    const listenPollable = sock.subscribe();
-    while (poll([listenPollable]).length === 0) {
-      await listenPollable.promise();
-    }
-    const [client, input, output] = sock.accept();
-    assert(client.remoteAddress().tag === "ipv4", "client remoteAddress ipv4");
-
-    const chunks = [];
-    let total = 0;
-    while (true) {
-      const part = input.read(7n); // Exercise partial-chunk slicing across boundaries
-      if (part.byteLength > 0) {
-        chunks.push(part);
-        total += part.byteLength;
-        continue;
-      }
-      const inPoll = input.subscribe();
-      await inPoll.promise();
-      try {
-        const next = input.read(7n);
-        if (next.byteLength > 0) {
-          chunks.push(next);
-          total += next.byteLength;
-        }
-      } catch (err) {
-        if (err && err.payload && err.payload.tag === "closed") break;
-        throw err;
-      }
-    }
-    const full = new Uint8Array(total);
-    let off = 0;
-    for (const c of chunks) {
-      full.set(c, off);
-      off += c.byteLength;
-    }
-    const reqStr = new TextDecoder().decode(full);
-    assert(output.checkWrite() > 0n, "output.checkWrite() > 0n");
-    output.blockingWriteAndFlush(new TextEncoder().encode("wasi-p2:" + reqStr));
-    output[Symbol.dispose]();
-    input[Symbol.dispose]();
-    client[Symbol.dispose]();
-  })();
-
-  const p1Done = (async () => {
-    let clientFd = -6;
-    while (clientFd === -6) {
-      await p1Host.waitReadable(p1Host.fd);
-      clientFd = instance.exports.try_accept(p1Host.fd);
-    }
-    assert(clientFd >= 4, "wasi preview1 accepted fd >= 4, got " + clientFd);
-    while (true) {
-      const rc = instance.exports.step_echo_upper(clientFd);
-      if (rc === 0) break;
-      if (rc === -6) {
-        await p1Host.waitReadable(clientFd);
-        continue;
-      }
-      if (rc < 0) throw new Error("wasi preview1 step_echo_upper failed with errno " + (-rc));
-    }
-  })();
-
-  await fetch("/socket-ready", {
-    method: "POST",
-    body: JSON.stringify({
-      mode: "wasi",
-      tcpAddr: sock.endpoints.tcpAddr,
-      secondTCPAddr: p1Host.endpoints.tcpAddr,
-    }),
-  });
-
-  await Promise.all([p2Done, p1Done]);
   await fetch("/wait-client-done");
-  await Promise.all([sock.close(), p1Host.close()]);
-  await fetch("/socket-done", { method: "POST", body: "ok" });
+  await listener.close();
+  await listener.closed;
+  unsub();
+  assert(events.some((e) => e.type === "close" && e.tcpAddr === listener.tcpAddr), "onListener must observe close");
+  assert(await listener.accept() === null, "accept after clean close must return null");
+  await fetch("/socket-done", { method: "POST" });
 }
 
-async function runNodeNetTLSMode() {
-  // On a relay with raw TCP disabled, raw TCP WASI listen must fail terminally with access-denied.
-  const wasi = window.portalTunnel.wasi;
-  const netHandle = wasi.instanceNetwork.instanceNetwork();
-  const deniedSock = wasi.tcpCreateSocket.createTcpSocket("ipv4");
-  deniedSock.startBind(netHandle, { tag: "ipv4", val: { port: 8443, address: [0, 0, 0, 0] } });
-  deniedSock.finishBind();
-  deniedSock.startListen();
-  let deniedCode = "";
-  while (true) {
-    try {
-      deniedSock.finishListen();
-      break;
-    } catch (err) {
-      if (err && err.payload === "would-block") {
-        await deniedSock.subscribe().promise();
-        continue;
-      }
-      deniedCode = err && err.payload;
-      break;
-    }
+async function runBackpressureMode() {
+  const listener = await window.portalTunnel.listen({ name: "core-backpressure" });
+  await fetch("/socket-ready", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mode: "backpressure", tcpAddr: listener.tcpAddr }),
+  });
+
+  // Connection 1: write 1 MiB (> 256 KiB write window) to a slow/non-reading peer via WritableStream.
+  const conn1 = await listener.accept();
+  assert(conn1 !== null, "expected backpressure connection 1");
+  const totalBytes = 1024 * 1024;
+  const payload = new Uint8Array(totalBytes);
+  for (let i = 0; i < totalBytes; i += 1) {
+    payload[i] = (i * 31 + 7) & 0xff;
   }
-  assert(deniedCode === "not-supported", "disabled raw TCP must map to not-supported, got " + deniedCode);
+  const writer1 = conn1.writable.getWriter();
+  // Fire concurrent writer.write() calls (8 x 128 KiB) to exercise Web Streams queuing + Go bounded write admission.
+  const writes = [];
+  for (let off = 0; off < totalBytes; off += 128 * 1024) {
+    writes.push(writer1.write(payload.subarray(off, off + 128 * 1024)));
+  }
+  await Promise.all(writes);
+  await writer1.close();
+  writer1.releaseLock();
+  await conn1.close();
 
-  const net = window.portalTunnel.createNodeNet({
-    relayURL: window.location.origin,
-    name: "wasm-net-http",
-    tls: true,
-  });
-  const server = net.createServer((socket) => {
-    socket.setEncoding("utf8");
-    let rawReq = "";
-    socket.on("data", (chunk) => {
-      rawReq += chunk;
-      if (rawReq.includes("\r\n\r\n")) {
-        const body = "portal-node-net-tls-ok";
-        socket.end(
-          "HTTP/1.1 200 OK\r\n" +
-          "Content-Type: text/plain; charset=utf-8\r\n" +
-          "Content-Length: " + body.length + "\r\n" +
-          "Connection: close\r\n\r\n" +
-          body
-        );
-      }
-    });
-  });
+  await fetch("/wait-client-done");
+  await listener.close();
+  await listener.closed;
+  await fetch("/socket-done", { method: "POST" });
+}
 
-  await new Promise((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(8443, "0.0.0.0", resolve);
-  });
+async function runLeaseLossMode() {
+  // Part A: listener.close() must propagate to active streams (with pending reads),
+  // queued unaccepted streams, and pending listener.accept() calls.
+  const listener1 = await window.portalTunnel.listen({ name: "core-shutdown-prop" });
+  // Part B: abrupt relay shutdown must settle active stream reads without hanging.
+  const listener2 = await window.portalTunnel.listen({ name: "core-lease-loss" });
 
   await fetch("/socket-ready", {
     method: "POST",
+    headers: { "Content-Type": "application/json" },
     body: JSON.stringify({
-      mode: "node-net-tls",
-      publicURL: server.endpoints.publicURL,
+      mode: "lease-loss",
+      tcpAddr: listener1.tcpAddr,
+      secondTCPAddr: listener2.tcpAddr,
     }),
   });
+
+  // Wait for active stream on listener1 and arm both a pending read and a pending accept().
+  const active1 = await listener1.accept();
+  assert(active1 !== null, "expected active stream on listener1");
+  const reader1 = active1.readable.getReader();
+  const pendingRead1 = reader1.read().then(() => "settled", () => "settled");
+  const pendingAccept1 = listener1.accept();
+
+  // Also accept active stream on listener2 and leave a pending read armed before relay shutdown.
+  const active2 = await listener2.accept();
+  assert(active2 !== null, "expected active stream on listener2");
+  const reader2 = active2.readable.getReader();
+  const pendingRead2 = reader2.read().then(() => "settled", () => "settled");
+
+  // Part A: Close listener1 while active1 has a pending read and listener1.accept() is pending.
+  await listener1.close();
+  const [read1Outcome, nextConn1] = await Promise.all([
+    pendingRead1,
+    pendingAccept1,
+    active1.closed,
+    listener1.closed,
+  ]);
+  assert(read1Outcome === "settled", "active child stream read must settle on listener shutdown");
+  assert(nextConn1 === null, "pending listener.accept() must resolve to null on clean shutdown");
+  assert(active1.isClosed === true, "active child stream must transition to closed on listener shutdown");
+  assert(await listener1.accept() === null, "accept after listener close must return null");
+
+  // Part B: Tell Go harness to abruptly shut down the relay server; active2's pending read must settle.
+  await fetch("/armed", { method: "POST" });
+  const read2Outcome = await pendingRead2;
+  assert(read2Outcome === "settled", "active stream read must settle when relay shuts down");
+  await listener2.close();
+  await Promise.all([active2.closed, listener2.closed]);
+  assert(active2.isClosed === true, "active2 must transition to closed");
+
+  await fetch("/socket-done", { method: "POST" });
 }
 
-async function main() {
-  await bootPortalWasm();
-  const mode = new URLSearchParams(window.location.search).get("mode");
-  if (mode === "direct") await runDirectSocketsMode();
-  else if (mode === "node-net") await runNodeNetMode();
-  else if (mode === "wasi") await runWasiSocketsMode();
-  else if (mode === "node-net-tls") await runNodeNetTLSMode();
-  else throw new Error("unknown mode: " + mode);
+async function runKeylessTLSMode() {
+  const listener = await window.portalTunnel.listen({ name: "core-tls", tls: true });
+  assert(typeof listener.publicURL === "string" && listener.publicURL.startsWith("https://"), "TLS listener must expose publicURL");
+  assert(listener.tls === true, "TLS listener tls flag must be true");
+
+  await fetch("/socket-ready", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mode: "keyless-tls", publicURL: listener.publicURL }),
+  });
+
+  const conn = await listener.accept();
+  assert(conn !== null, "expected TLS connection");
+  const reader = conn.readable.getReader();
+  let headerText = "";
+  const decoder = new TextDecoder();
+  while (!headerText.includes("\r\n\r\n")) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    headerText += decoder.decode(value, { stream: true });
+  }
+  await reader.cancel();
+  reader.releaseLock();
+
+  const body = "portal-core-tls-ok";
+  const response =
+    "HTTP/1.1 200 OK\r\n" +
+    "Content-Type: text/plain; charset=utf-8\r\n" +
+    "Content-Length: " + body.length + "\r\n" +
+    "Connection: close\r\n\r\n" +
+    body;
+  const writer = conn.writable.getWriter();
+  await writer.write(new TextEncoder().encode(response));
+  await writer.close();
+  writer.releaseLock();
+  await conn.close();
+
+  await fetch("/wait-client-done");
+  await listener.close();
+  await listener.closed;
+  await fetch("/socket-done", { method: "POST" });
 }
 
-main().catch(async (error) => {
-  await fetch("/browser-error", { method: "POST", body: String(error?.stack ?? error) });
+(async () => {
+  const params = new URLSearchParams(window.location.search);
+  const mode = params.get("mode") || "core-tcp";
+  const relayURL = params.get("relay") || window.location.origin;
+  await bootPortalWasm(relayURL);
+  if (mode === "core-tcp") {
+    await runCoreTCPMode();
+  } else if (mode === "backpressure") {
+    await runBackpressureMode();
+  } else if (mode === "lease-loss") {
+    await runLeaseLossMode();
+  } else if (mode === "keyless-tls") {
+    await runKeylessTLSMode();
+  } else {
+    throw new Error("unknown socket mode: " + mode);
+  }
+})().catch((err) => {
+  fetch("/browser-error", { method: "POST", body: String(err?.stack ?? err) });
 });
 `
 
@@ -654,7 +319,29 @@ type browserSocketReady struct {
 	err           error
 }
 
-func TestBrowserWASMSocketAPIs(t *testing.T) {
+type browserSocketHarness struct {
+	relay        *portal.Server
+	sniAddr      string
+	certPath     string
+	ready        browserSocketReady
+	armedCh      <-chan struct{}
+	doneCh       <-chan error
+	finish       func()
+	awaitDone    func()
+	browserLog   func() string
+	shutdownOnce sync.Once
+}
+
+func (h *browserSocketHarness) shutdownRelayNow() {
+	h.shutdownOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_ = h.relay.Shutdown(ctx)
+		_ = h.relay.Wait()
+	})
+}
+
+func TestBrowserWASMSocketCore(t *testing.T) {
 	wasmPath := filepath.Join("..", "cmd", "relay-server", "dist", "tunnel", "portal-js-wasm.wasm")
 	socketsJSPath := filepath.Join("..", "cmd", "relay-server", "dist", "tunnel", "portal-sockets.js")
 	wasmExecPath := filepath.Join("..", "cmd", "relay-server", "dist", "tunnel", "wasm_exec.js")
@@ -665,139 +352,181 @@ func TestBrowserWASMSocketAPIs(t *testing.T) {
 	}
 	browser := requireBrowser(t)
 
-	t.Run("iwa_direct_sockets", func(t *testing.T) {
-		runBrowserSocketSubtest(t, browser, wasmPath, socketsJSPath, wasmExecPath, "direct", true, func(t *testing.T, _ string, _ string, ready browserSocketReady, finish func()) {
-			largePayload := string(bytes.Repeat([]byte("0123456789abcdef"), (512*1024)/16)) // 512 KiB (> 256 KiB read window)
-			for i, msg := range []string{"direct-chunk-1|direct-chunk-2", largePayload, "final-after-512k-payload"} {
-				got := exchangeHalfClosedTCP(t, ready.TCPAddr, []string{msg[:12], msg[12:]})
-				want := "iwa-reply:" + msg
-				if got != want {
-					t.Fatalf("connection %d reply len=%d, want len=%d", i+1, len(got), len(want))
+	t.Run("raw_tcp_binary_half_close_and_concurrent", func(t *testing.T) {
+		h := startBrowserSocketHarness(t, browser, wasmPath, socketsJSPath, wasmExecPath, "core-tcp", true)
+
+		// 1. Arbitrary binary bytes (0x00..0xFF repeated) over half-closed TCP.
+		binPayload := make([]byte, 256*4)
+		for i := range binPayload {
+			binPayload[i] = byte(i)
+		}
+		gotBin := exchangeHalfClosedTCPBytes(t, h.ready.TCPAddr, [][]byte{binPayload[:300], binPayload[300:]})
+		wantBin := append([]byte("echo:"), binPayload...)
+		if !bytes.Equal(gotBin, wantBin) {
+			t.Fatalf("binary round-trip mismatch: got len=%d, want len=%d", len(gotBin), len(wantBin))
+		}
+
+		// 2. Large (> 256 KiB read window) payload.
+		largePayload := bytes.Repeat([]byte("0123456789abcdef"), (512*1024)/16)
+		gotLarge := exchangeHalfClosedTCPBytes(t, h.ready.TCPAddr, [][]byte{largePayload[:64*1024], largePayload[64*1024:]})
+		wantLarge := append([]byte("echo:"), largePayload...)
+		if !bytes.Equal(gotLarge, wantLarge) {
+			t.Fatalf("large payload mismatch: got len=%d, want len=%d", len(gotLarge), len(wantLarge))
+		}
+
+		// 3. Four concurrent connections.
+		var wg sync.WaitGroup
+		errs := make(chan error, 4)
+		for i := range 4 {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				msg := []byte(fmt.Sprintf("concurrent-worker-%d-payload", idx))
+				got := exchangeHalfClosedTCPBytes(t, h.ready.TCPAddr, [][]byte{msg})
+				want := append([]byte("echo:"), msg...)
+				if !bytes.Equal(got, want) {
+					errs <- fmt.Errorf("worker %d mismatch: got %q, want %q", idx, got, want)
 				}
-			}
-			// Connection 4: stream 320 KiB (> 256 KiB read window) while server cancels readable early.
-			discardPayload := bytes.Repeat([]byte("x"), 320*1024)
-			got4 := exchangeCancelledReadTCP(t, ready.TCPAddr, discardPayload)
-			if got4 != "iwa-cancelled-read-ok" {
-				t.Fatalf("connection 4 reply = %q, want %q", got4, "iwa-cancelled-read-ok")
-			}
-			finish()
-		})
+			}(i)
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			t.Fatal(err)
+		}
+
+		// 4. Cancelled read stream while write side still replies cleanly.
+		discardPayload := bytes.Repeat([]byte("x"), 320*1024)
+		gotCancel := exchangeCancelledReadTCP(t, h.ready.TCPAddr, discardPayload)
+		if gotCancel != "cancelled-read-ok" {
+			t.Fatalf("cancelled-read reply = %q, want %q", gotCancel, "cancelled-read-ok")
+		}
+
+		h.finish()
 	})
 
-	t.Run("nodejs_net", func(t *testing.T) {
-		runBrowserSocketSubtest(t, browser, wasmPath, socketsJSPath, wasmExecPath, "node-net", true, func(t *testing.T, _ string, _ string, ready browserSocketReady, finish func()) {
-			utf8Msg := "hello-포털-🚀"
-			// Split inside multi-byte UTF-8 sequences to verify streaming TextDecoder behavior.
-			raw := []byte(utf8Msg)
-			got1 := exchangeHalfClosedTCP(t, ready.TCPAddr, []string{string(raw[:7]), string(raw[7:])})
-			if want1 := "node-reply-1:" + utf8Msg; got1 != want1 {
-				t.Fatalf("node connection 1 reply = %q, want %q", got1, want1)
-			}
+	t.Run("slow_peer_backpressure_and_concurrent_writes", func(t *testing.T) {
+		h := startBrowserSocketHarness(t, browser, wasmPath, socketsJSPath, wasmExecPath, "backpressure", true)
 
-			// Connection 2: split 4-byte input ("a" + "bcd") across delayed writes so streaming
-			// base64 encoding exercises non-3-byte chunk remainder buffering + 'readable'/read().
-			got2 := exchangeDelayedChunksTCP(t, ready.TCPAddr, []string{"a", "bcd"}, 15*time.Millisecond)
-			if want2 := "node-b64:YWJjZA=="; got2 != want2 {
-				t.Fatalf("node connection 2 base64 reply = %q, want %q", got2, want2)
-			}
+		conn, err := net.DialTimeout("tcp", h.ready.TCPAddr, 10*time.Second)
+		if err != nil {
+			t.Fatalf("dial relay TCP %s: %v", h.ready.TCPAddr, err)
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
 
-			// Connection 3: full-duplex (keep client->server open until server reply + FIN are read)
-			// while server delays data listener attachment, calls server.close() mid-connection,
-			// and pipelines write() + end().
-			got3 := exchangeFullDuplexLineTCP(t, ready.TCPAddr, "ping-while-closing\n")
-			if want3 := "node-reply-3a:node-reply-3b:ping-while-closing"; got3 != want3 {
-				t.Fatalf("node connection 3 reply = %q, want %q", got3, want3)
-			}
-			finish()
-		})
+		// Intentionally stall before reading so the browser's 1 MiB concurrent writes
+		// exercise backpressure across the 256 KiB write admission window.
+		time.Sleep(150 * time.Millisecond)
+
+		got, err := io.ReadAll(conn)
+		if err != nil {
+			t.Fatalf("read backpressure payload: %v", err)
+		}
+		const wantLen = 1024 * 1024
+		if len(got) != wantLen {
+			t.Fatalf("backpressure payload len = %d, want %d", len(got), wantLen)
+		}
+		want := make([]byte, wantLen)
+		for i := range want {
+			want[i] = byte((i*31 + 7) & 0xff)
+		}
+		if sha256.Sum256(got) != sha256.Sum256(want) {
+			t.Fatal("backpressure payload digest mismatch")
+		}
+
+		h.finish()
 	})
 
-	t.Run("wasi_sockets_preview2_and_preview1_wasm_binary", func(t *testing.T) {
-		runBrowserSocketSubtest(t, browser, wasmPath, socketsJSPath, wasmExecPath, "wasi", true, func(t *testing.T, _ string, _ string, ready browserSocketReady, finish func()) {
-			var wg sync.WaitGroup
-			var p2Reply, p1Reply string
-			wg.Add(2)
-			go func() {
-				defer wg.Done()
-				p2Reply = exchangeHalfClosedTCP(t, ready.TCPAddr, []string{"rust-c-go-", "wasip2-payload"})
-			}()
-			go func() {
-				defer wg.Done()
-				p1Reply = exchangeHalfClosedTCP(t, ready.SecondTCPAddr, []string{"wasm-binary-", "ping-123"})
-			}()
-			wg.Wait()
+	t.Run("listener_shutdown_and_lease_loss_propagation", func(t *testing.T) {
+		h := startBrowserSocketHarness(t, browser, wasmPath, socketsJSPath, wasmExecPath, "lease-loss", true)
 
-			if want := "wasi-p2:rust-c-go-wasip2-payload"; p2Reply != want {
-				t.Fatalf("wasi preview2 reply = %q, want %q", p2Reply, want)
-			}
-			if want := "WASM-BINARY-PING-123"; p1Reply != want {
-				t.Fatalf("wasi preview1 binary reply = %q, want %q", p1Reply, want)
-			}
-			finish()
-		})
+		// Active stream on listener1, and active stream on listener2.
+		conn1Active, err := net.DialTimeout("tcp", h.ready.TCPAddr, 10*time.Second)
+		if err != nil {
+			t.Fatalf("dial listener1 active TCP %s: %v", h.ready.TCPAddr, err)
+		}
+		defer conn1Active.Close()
+		conn2Active, err := net.DialTimeout("tcp", h.ready.SecondTCPAddr, 10*time.Second)
+		if err != nil {
+			t.Fatalf("dial listener2 active TCP %s: %v", h.ready.SecondTCPAddr, err)
+		}
+		defer conn2Active.Close()
+
+		select {
+		case <-h.armedCh:
+		case err := <-h.doneCh:
+			t.Fatalf("browser failed before armed: %v", err)
+		case <-time.After(15 * time.Second):
+			t.Fatalf("timed out waiting for browser active streams to be armed; log=%s", h.browserLog())
+		}
+
+		// Abruptly shut down the relay server to trigger unexpected disconnect on listener2.
+		h.shutdownRelayNow()
+		h.awaitDone()
 	})
 
-	t.Run("nodejs_net_over_keyless_tls", func(t *testing.T) {
-		runBrowserSocketSubtest(t, browser, wasmPath, socketsJSPath, wasmExecPath, "node-net-tls", false, func(t *testing.T, sniAddr, certPath string, ready browserSocketReady, _ func()) {
-			body, ok := tenantGet(sniAddr, certPath, ready.PublicURL)
-			if !ok || body != "portal-node-net-tls-ok" {
-				t.Fatalf("node net TLS response = %q, ok=%v, want %q", body, ok, "portal-node-net-tls-ok")
-			}
-		})
+	t.Run("keyless_tls_stream", func(t *testing.T) {
+		h := startBrowserSocketHarness(t, browser, wasmPath, socketsJSPath, wasmExecPath, "keyless-tls", false)
+
+		body, ok := tenantGet(h.sniAddr, h.certPath, h.ready.PublicURL)
+		if !ok || body != "portal-core-tls-ok" {
+			t.Fatalf("keyless TLS stream response = %q, ok=%v, want %q", body, ok, "portal-core-tls-ok")
+		}
+		h.finish()
 	})
 }
 
-func runBrowserSocketSubtest(
+func startBrowserSocketHarness(
 	t *testing.T,
 	browser, wasmPath, socketsJSPath, wasmExecPath, mode string,
 	enableRawTCP bool,
-	verify func(t *testing.T, sniAddr, certPath string, ready browserSocketReady, finish func()),
-) {
+) *browserSocketHarness {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 
 	port := harnessPort(t, "127.0.0.1")
 	minRawPort := harnessPort(t, "127.0.0.1")
-
 	stateDir := t.TempDir()
 	sniAddr := "127.0.0.1:" + strconv.Itoa(port)
 	relayURL := "https://" + sniAddr
 
 	readyCh := make(chan browserSocketReady, 1)
 	doneCh := make(chan error, 2)
+	armedCh := make(chan struct{}, 1)
 	clientDone := make(chan struct{})
 	var closeClientDone sync.Once
-	defer closeClientDone.Do(func() { close(clientDone) })
-	mux := http.NewServeMux()
-	mux.HandleFunc("GET /wait-client-done", func(w http.ResponseWriter, r *http.Request) {
+	t.Cleanup(func() { closeClientDone.Do(func() { close(clientDone) }) })
+
+	controlMux := http.NewServeMux()
+	controlMux.HandleFunc("GET /wait-client-done", func(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-clientDone:
 			w.WriteHeader(http.StatusNoContent)
 		case <-r.Context().Done():
 		}
 	})
-	mux.HandleFunc("GET /browser-sockets", func(w http.ResponseWriter, _ *http.Request) {
+	controlMux.HandleFunc("GET /browser-sockets", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte(browserSocketsPage))
 	})
-	mux.HandleFunc("GET /browser-sockets-app.js", func(w http.ResponseWriter, _ *http.Request) {
+	controlMux.HandleFunc("GET /browser-sockets-app.js", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		_, _ = w.Write([]byte(browserSocketsAppJS))
 	})
-	mux.HandleFunc("GET /portal-sockets.js", func(w http.ResponseWriter, r *http.Request) {
+	controlMux.HandleFunc("GET /portal-sockets.js", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
 		http.ServeFile(w, r, socketsJSPath)
 	})
-	mux.HandleFunc("GET /wasm_exec.js", func(w http.ResponseWriter, r *http.Request) {
+	controlMux.HandleFunc("GET /wasm_exec.js", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, wasmExecPath)
 	})
-	mux.HandleFunc("GET /portal-js-wasm.wasm", func(w http.ResponseWriter, r *http.Request) {
+	controlMux.HandleFunc("GET /portal-js-wasm.wasm", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/wasm")
 		http.ServeFile(w, r, wasmPath)
 	})
-	mux.HandleFunc("POST /socket-ready", func(w http.ResponseWriter, r *http.Request) {
+	controlMux.HandleFunc("POST /socket-ready", func(w http.ResponseWriter, r *http.Request) {
 		var payload browserSocketReady
 		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
 			readyCh <- browserSocketReady{err: fmt.Errorf("decode socket-ready: %w", err)}
@@ -806,11 +535,18 @@ func runBrowserSocketSubtest(
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
-	mux.HandleFunc("POST /socket-done", func(w http.ResponseWriter, _ *http.Request) {
+	controlMux.HandleFunc("POST /armed", func(w http.ResponseWriter, _ *http.Request) {
+		select {
+		case armedCh <- struct{}{}:
+		default:
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	controlMux.HandleFunc("POST /socket-done", func(w http.ResponseWriter, _ *http.Request) {
 		doneCh <- nil
 		w.WriteHeader(http.StatusNoContent)
 	})
-	mux.HandleFunc("POST /browser-error", func(w http.ResponseWriter, r *http.Request) {
+	controlMux.HandleFunc("POST /browser-error", func(w http.ResponseWriter, r *http.Request) {
 		var message bytes.Buffer
 		_, _ = message.ReadFrom(http.MaxBytesReader(w, r.Body, 64<<10))
 		err := fmt.Errorf("browser socket script failed: %s", message.String())
@@ -824,6 +560,9 @@ func runBrowserSocketSubtest(
 		}
 		w.WriteHeader(http.StatusNoContent)
 	})
+
+	controlServer := httptest.NewServer(controlMux)
+	t.Cleanup(controlServer.Close)
 
 	cfg := portal.ServerConfig{
 		PortalURL:     relayURL,
@@ -844,22 +583,38 @@ func runBrowserSocketSubtest(
 			t.Fatalf("enable raw TCP transport: %v", err)
 		}
 	}
-	if err := relay.Start(ctx, relayHandler(relay, mux)); err != nil {
+	baseHandler := relayHandler(relay, http.NewServeMux())
+	corsHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS")
+		w.Header().Set("Access-Control-Allow-Headers", "*")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		baseHandler.ServeHTTP(w, r)
+	})
+	if err := relay.Start(ctx, corsHandler); err != nil {
 		t.Fatalf("start relay: %v", err)
 	}
-	t.Cleanup(func() {
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer shutdownCancel()
-		_ = relay.Shutdown(shutdownCtx)
-		_ = relay.Wait()
-	})
+
+	h := &browserSocketHarness{
+		relay:    relay,
+		sniAddr:  sniAddr,
+		certPath: filepath.Join(stateDir, "fullchain.pem"),
+		armedCh:  armedCh,
+		doneCh:   doneCh,
+	}
+	t.Cleanup(h.shutdownRelayNow)
 
 	logFile, err := os.Create(filepath.Join(t.TempDir(), "browser.log"))
 	if err != nil {
 		t.Fatalf("create browser log: %v", err)
 	}
 	t.Cleanup(func() { _ = logFile.Close() })
-	browserDone, browserErr := launchSmokeBrowser(t, ctx, browser, relayURL+"/browser-sockets?mode="+mode, logFile)
+
+	pageURL := controlServer.URL + "/browser-sockets?mode=" + url.QueryEscape(mode) + "&relay=" + url.QueryEscape(relayURL)
+	browserDone, browserErr := launchSmokeBrowser(t, ctx, browser, pageURL, logFile)
 
 	var ready browserSocketReady
 	waitBrowser := browserDone
@@ -881,18 +636,17 @@ waitReady:
 		t.Fatal(ready.err)
 	}
 
-	finish := func() {
+	h.ready = ready
+	h.browserLog = func() string { return readBrowserLog(logFile.Name()) }
+	h.awaitDone = func() { awaitBrowserSocketDone(t, doneCh) }
+	h.finish = func() {
 		closeClientDone.Do(func() { close(clientDone) })
 		awaitBrowserSocketDone(t, doneCh)
 	}
-	verify(t, sniAddr, filepath.Join(stateDir, "fullchain.pem"), ready, finish)
+	return h
 }
 
-func exchangeHalfClosedTCP(t *testing.T, addr string, chunks []string) string {
-	return exchangeDelayedChunksTCP(t, addr, chunks, 0)
-}
-
-func exchangeDelayedChunksTCP(t *testing.T, addr string, chunks []string, delay time.Duration) string {
+func exchangeHalfClosedTCPBytes(t *testing.T, addr string, chunks [][]byte) []byte {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
 	if err != nil {
@@ -900,11 +654,8 @@ func exchangeDelayedChunksTCP(t *testing.T, addr string, chunks []string, delay 
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-	for i, chunk := range chunks {
-		if i > 0 && delay > 0 {
-			time.Sleep(delay)
-		}
-		if _, err := conn.Write([]byte(chunk)); err != nil {
+	for _, chunk := range chunks {
+		if _, err := conn.Write(chunk); err != nil {
 			t.Fatalf("write TCP chunk to %s: %v", addr, err)
 		}
 	}
@@ -919,25 +670,7 @@ func exchangeDelayedChunksTCP(t *testing.T, addr string, chunks []string, delay 
 	if err != nil {
 		t.Fatalf("read TCP reply from %s: %v", addr, err)
 	}
-	return string(reply)
-}
-
-func exchangeFullDuplexLineTCP(t *testing.T, addr, line string) string {
-	t.Helper()
-	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
-	if err != nil {
-		t.Fatalf("dial relay TCP %s: %v", addr, err)
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-	if _, err := conn.Write([]byte(line)); err != nil {
-		t.Fatalf("write full-duplex TCP line to %s: %v", addr, err)
-	}
-	reply, err := io.ReadAll(conn)
-	if err != nil {
-		t.Fatalf("read full-duplex TCP reply from %s: %v", addr, err)
-	}
-	return string(reply)
+	return reply
 }
 
 func exchangeCancelledReadTCP(t *testing.T, addr string, payload []byte) string {

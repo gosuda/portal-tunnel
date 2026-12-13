@@ -415,35 +415,39 @@ Compile the application with `GOOS=js GOARCH=wasm`. The SDK detects the JS
 runtime and uses WebSocket plus yamux for reverse connections; callers do not
 select that transport through an option.
 
-A relay exposes the maintained connector, standard socket runtime layer, and
-matching Go runtime glue at `/api/install/bin/js-wasm`,
-`/api/install/bin/js-sockets`, and `/api/install/bin/wasm-exec`. Use the
-`release_version` returned by `/sdk/domain` as their `version` query parameter
-so the relay rejects an incompatible cached artifact. Standard pages only need
-`wasm-exec` and `js-wasm` (the socket layer is embedded); strict-CSP contexts
-such as Isolated Web Apps (`script-src 'self' 'wasm-unsafe-eval'`) can load
-`js-sockets` directly via `<script src="...">` before starting the WASM binary.
+A relay exposes the maintained connector, browser socket layer, and matching Go
+runtime glue at `/api/install/bin/js-wasm`, `/api/install/bin/js-sockets`, and
+`/api/install/bin/wasm-exec`. Use the `release_version` returned by `/sdk/domain`
+as their `version` query parameter so the relay rejects an incompatible cached
+artifact. Standard pages only need `wasm-exec` and `js-wasm` (the socket layer
+is embedded); strict-CSP contexts such as Isolated Web Apps
+(`script-src 'self' 'wasm-unsafe-eval'`) can load `js-sockets` directly via
+`<script src="...">` before starting the WASM binary.
 
 The maintained connector's `portalTunnel.start(options)` resolves to an object
-with `publicURL` and `aliasURL`. Beyond static HTTP handler responses, the
-connector provides one unified Portal socket core (`portalTunnel.configure({ relayURL })`)
-with three standard server-socket compatibility surfaces:
+with `publicURL` (the identity-bound canonical URL) and `aliasURL` (the granted
+short URL, or an empty string when no alias was granted). Beyond static HTTP
+handler responses, the connector provides a Portal-native browser socket API:
 
-- **WASI Sockets (`portalTunnel.wasi` / `createWASISockets`):** `wasi:sockets@0.2.x`
-  and `wasi:io@0.2.x` component imports (`createTcpSocket`, `startBind`/`finishBind`,
-  `startListen`/`finishListen`, `accept`, `resolveAddresses`, `InputStream`,
-  `OutputStream`, `Pollable`) plus `createPreview1SocketHost`
-  (`wasi_snapshot_preview1` `sock_accept`, `sock_recv`, `sock_send`,
-  `sock_shutdown`, `fd_read`, `fd_write`, `fd_close`).
-- **IWA Direct Sockets (`portalTunnel.directSockets` / `installDirectSockets`):**
-  `TCPServerSocket`, `TCPSocket`, and `UDPSocket` WebIDL-compatible classes.
-- **Node.js `net` (`portalTunnel.net` / `createNodeNet`):** `createServer`,
-  `Server`, `Socket`, `isIP`, `isIPv4`, and `isIPv6`.
+- `portalTunnel.configure({ relayURL, relays, name })` sets default listener
+  options.
+- `await portalTunnel.listen({ relayURL, relays, name, tls, backlog })` opens a
+  public relay listener and resolves to a `PortalListener` with granted endpoint
+  metadata (`tcpAddr`, `publicURL`, `aliasURL`, `relayURL`, `tls`), a
+  `connections` `ReadableStream`, `accept()`, `closed`, and `close()`. Local-only
+  bind options (`host`, `hostname`, `localAddress`) are rejected rather than
+  silently exposed publicly.
+- Each accepted `PortalConnection` provides browser-native `readable`
+  (`ReadableStream<Uint8Array>`) and `writable` (`WritableStream`) streams with
+  bounded read/write flow control, explicit `closeWrite()` (TCP half-close) and
+  `close()`, `closed`, `endpoint`, and transport-reported `remoteAddress` /
+  `remotePort` (`null` when unavailable).
+- `portalTunnel.listeners()` and `portalTunnel.onListener(fn)` observe active
+  public listeners.
 
-By default, listening sockets allocate a public raw TCP port on the relay
+By default, `portalTunnel.listen()` allocates a public raw TCP port on the relay
 (`sdk.WithTCP()`); passing `tls: true` accepts end-to-end Keyless TLS streams on
-the granted HTTPS alias instead. Use `portalTunnel.listeners()` or
-`portalTunnel.onListener(fn)` to observe allocated public endpoints.
+the granted HTTPS endpoint instead.
 
 Browser runtime limits:
 
