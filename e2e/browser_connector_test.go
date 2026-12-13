@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
@@ -61,9 +62,19 @@ func readBrowserLog(path string) string {
 
 func requireBrowser(t *testing.T) string {
 	t.Helper()
-	for _, candidate := range []string{"google-chrome", "chromium", "chromium-browser"} {
+	for _, candidate := range []string{"google-chrome", "chromium", "chromium-browser", "chrome"} {
 		if path, err := exec.LookPath(candidate); err == nil {
 			return path
+		}
+	}
+	if runtime.GOOS == "windows" {
+		for _, envKey := range []string{"ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"} {
+			if base := os.Getenv(envKey); base != "" {
+				candidate := filepath.Join(base, "Google", "Chrome", "Application", "chrome.exe")
+				if info, err := os.Stat(candidate); err == nil && !info.IsDir() {
+					return candidate
+				}
+			}
 		}
 	}
 	if os.Getenv("CI") != "" {

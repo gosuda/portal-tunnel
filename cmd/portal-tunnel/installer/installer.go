@@ -44,6 +44,8 @@ func AssetFilename(slug string) (string, bool) {
 		return "portal-" + slug + ".exe", true
 	case "js-wasm":
 		return "portal-js-wasm.wasm", true
+	case "js-sockets":
+		return "portal-sockets.js", true
 	case "wasm-exec":
 		return "wasm_exec.js", true
 	default:

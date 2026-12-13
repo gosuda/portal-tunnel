@@ -27,21 +27,21 @@ import (
 )
 
 var (
-	errAutomaticTLSStateRequired           = errors.New("automatic TLS requires a certificate state directory")
-	errAutomaticTLSFilesConflict           = errors.New("automatic TLS cannot be combined with manual certificate files")
-	errLocalTLSCertificatePairRequired     = errors.New("tenant TLS requires both certificate and key files")
-	errLocalTLSModeUnsupported             = errors.New("local tenant TLS cannot be combined with raw TCP or the browser runtime")
-	errCertificateMonitorModeUnsupported   = errors.New("TLS certificate monitoring cannot be combined with raw TCP or the browser runtime")
-	errPortalSDKOptionIsNil                = errors.New("portal sdk: option is nil")
-	errReplicaRequiresDirectHTTP           = errors.New("replicas require direct HTTP tunnels without dedicated TCP/UDP ports, relay cache, or overlay")
-	errReplicaServiceNameRequired          = errors.New("keyless HTTP replicas require an explicit service name")
-	errPortalSDKContextIsNil               = errors.New("portal sdk: context is nil")
-	errPortalSDKThisRuntimeSupportsHTTPS   = errors.New("portal sdk: this runtime supports HTTPS exposure only")
-	errRelayStaticCacheCannotCombinedUDP   = errors.New("relay static cache cannot be combined with UDP, raw TCP, or MITM blocking")
-	errPortalSDKIdentityMustIncludeAddress = errors.New("portal sdk: identity must include address, public key, and private key")
-	errPortalSDKLeastOneInitialRelay       = errors.New("portal sdk: at least one initial relay is required")
-	errExposureDoesNotHaveUDPEnabled       = errors.New("exposure does not have udp enabled")
-	errExposureDoesNotHaveTCPEnabled       = errors.New("exposure does not have tcp enabled")
+	errAutomaticTLSStateRequired            = errors.New("automatic TLS requires a certificate state directory")
+	errAutomaticTLSFilesConflict            = errors.New("automatic TLS cannot be combined with manual certificate files")
+	errLocalTLSCertificatePairRequired      = errors.New("tenant TLS requires both certificate and key files")
+	errLocalTLSModeUnsupported              = errors.New("local tenant TLS cannot be combined with raw TCP or the browser runtime")
+	errCertificateMonitorModeUnsupported    = errors.New("TLS certificate monitoring cannot be combined with raw TCP or the browser runtime")
+	errPortalSDKOptionIsNil                 = errors.New("portal sdk: option is nil")
+	errReplicaRequiresDirectHTTP            = errors.New("replicas require direct HTTP tunnels without dedicated TCP/UDP ports, relay cache, or overlay")
+	errReplicaServiceNameRequired           = errors.New("keyless HTTP replicas require an explicit service name")
+	errPortalSDKContextIsNil                = errors.New("portal sdk: context is nil")
+	errPortalSDKUnsupportedBrowserTransport = errors.New("portal sdk: this runtime supports HTTPS and raw TCP exposure only")
+	errRelayStaticCacheCannotCombinedUDP    = errors.New("relay static cache cannot be combined with UDP, raw TCP, or MITM blocking")
+	errPortalSDKIdentityMustIncludeAddress  = errors.New("portal sdk: identity must include address, public key, and private key")
+	errPortalSDKLeastOneInitialRelay        = errors.New("portal sdk: at least one initial relay is required")
+	errExposureDoesNotHaveUDPEnabled        = errors.New("exposure does not have udp enabled")
+	errExposureDoesNotHaveTCPEnabled        = errors.New("exposure does not have tcp enabled")
 )
 
 // RelayState is the lifecycle state of one relay.
@@ -352,7 +352,7 @@ func Expose(ctx context.Context, identity types.Identity, relays []string, opts 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := validateExposeConfig(cfg); err != nil {
+	if err := validateExposeConfig(cfg, runtime.GOOS); err != nil {
 		return nil, err
 	}
 	source, err := newRelayCache(cfg)
@@ -416,7 +416,7 @@ func Expose(ctx context.Context, identity types.Identity, relays []string, opts 
 	return exposure, nil
 }
 
-func validateExposeConfig(cfg options) error {
+func validateExposeConfig(cfg options, goos string) error {
 	if (cfg.TLSCertFile == "") != (cfg.TLSKeyFile == "") {
 		return errLocalTLSCertificatePairRequired
 	}
@@ -429,7 +429,7 @@ func validateExposeConfig(cfg options) error {
 		}
 	}
 	localTLSConfigured := cfg.TLSCertFile != "" || cfg.AutomaticTLS
-	localTLSUnsupported := cfg.TCPEnabled || runtime.GOOS == "js"
+	localTLSUnsupported := cfg.TCPEnabled || goos == "js"
 	if localTLSConfigured && localTLSUnsupported {
 		return errLocalTLSModeUnsupported
 	}
@@ -456,9 +456,9 @@ func validateExposeConfig(cfg options) error {
 	if cfg.UDPEnabled && cfg.OverlayRequire {
 		return errors.New("strict relay overlay cannot be combined with UDP transport")
 	}
-	requiresSocketTransport := cfg.Overlay || cfg.OverlayRequire || cfg.UDPEnabled || cfg.TCPEnabled || cfg.BanMITM
-	if runtime.GOOS == "js" && requiresSocketTransport {
-		return errPortalSDKThisRuntimeSupportsHTTPS
+	requiresNativeTransport := cfg.Overlay || cfg.OverlayRequire || cfg.UDPEnabled || cfg.BanMITM
+	if goos == "js" && requiresNativeTransport {
+		return errPortalSDKUnsupportedBrowserTransport
 	}
 	return nil
 }

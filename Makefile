@@ -163,6 +163,7 @@ build-wasm:
 	@mkdir -p cmd/relay-server/dist/tunnel
 	@test "$$(go env GOVERSION)" = "$(GO_TOOLCHAIN_VERSION)"
 	@CGO_ENABLED=0 GOOS=js GOARCH=wasm go build $(GO_BUILD_FLAGS) -o cmd/relay-server/dist/tunnel/portal-js-wasm.wasm ./cmd/portal-tunnel/wasm
+	@cp cmd/portal-tunnel/wasm/portal-sockets.js cmd/relay-server/dist/tunnel/portal-sockets.js
 	@cp "$$(go env GOROOT)/lib/wasm/wasm_exec.js" cmd/relay-server/dist/tunnel/wasm_exec.js
 
 # Build portal-tunnel binaries for installer distribution

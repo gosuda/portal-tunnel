@@ -650,10 +650,10 @@ func TestOverlayReportedIPSuppressionAndStrictValidation(t *testing.T) {
 	if !isTerminalRelayError(directFallbackErr) {
 		t.Fatalf("errOverlayRequiredButRelayServedDirect must be terminal so discovery rotates away")
 	}
-	if err := validateExposeConfig(options{Overlay: true, UDPEnabled: true}); err != nil {
+	if err := validateExposeConfig(options{Overlay: true, UDPEnabled: true}, "linux"); err != nil {
 		t.Fatalf("validateExposeConfig rejected best-effort overlay + UDPEnabled: %v", err)
 	}
-	if err := validateExposeConfig(options{OverlayRequire: true, UDPEnabled: true}); err == nil {
+	if err := validateExposeConfig(options{OverlayRequire: true, UDPEnabled: true}, "linux"); err == nil {
 		t.Fatal("validateExposeConfig accepted OverlayRequire + UDPEnabled")
 	}
 	if err := strictListener.validateReverseEndpointTransport(types.ReverseEndpoint{
@@ -662,5 +662,29 @@ func TestOverlayReportedIPSuppressionAndStrictValidation(t *testing.T) {
 		Gateway: &gatewayDesc,
 	}); err != nil {
 		t.Fatalf("strict overlay rejected overlay transport: %v", err)
+	}
+}
+
+func TestBrowserRuntimeConfigValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cfg     options
+		wantErr error
+	}{
+		{"https", options{}, nil},
+		{"https replica", options{Replica: true}, nil},
+		{"raw tcp", options{TCPEnabled: true}, nil},
+		{"udp unsupported", options{UDPEnabled: true}, errPortalSDKUnsupportedBrowserTransport},
+		{"overlay unsupported", options{Overlay: true}, errPortalSDKUnsupportedBrowserTransport},
+		{"strict overlay unsupported", options{OverlayRequire: true}, errPortalSDKUnsupportedBrowserTransport},
+		{"mitm probe unsupported", options{BanMITM: true}, errPortalSDKUnsupportedBrowserTransport},
+		{"local tls unsupported", options{AutomaticTLS: true, TLSStateDir: "certs"}, errLocalTLSModeUnsupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateExposeConfig(tc.cfg, "js")
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("validateExposeConfig(%+v, \"js\") = %v, want %v", tc.cfg, err, tc.wantErr)
+			}
+		})
 	}
 }
