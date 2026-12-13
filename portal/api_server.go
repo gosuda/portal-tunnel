@@ -603,25 +603,8 @@ func (s *Server) serveReverseMux(lease *leaseRecord, session *transport.ReverseM
 }
 
 func (s *Server) hijackReverseConn(w http.ResponseWriter) (net.Conn, bool) {
-	hijacker, ok := w.(http.Hijacker)
-	if !ok {
-		utils.WriteAPIError(w, http.StatusInternalServerError, types.APIErrorCodeHijackUnsupported, "hijacking is not supported")
-		return nil, false
-	}
-	conn, rw, err := hijacker.Hijack()
-	if err != nil {
-		utils.WriteAPIError(w, http.StatusInternalServerError, types.APIErrorCodeHijackFailed, err.Error())
-		return nil, false
-	}
-	if _, err := rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: raw\r\nConnection: Upgrade\r\n\r\n"); err != nil {
-		_ = conn.Close()
-		return nil, false
-	}
-	if err := rw.Flush(); err != nil {
-		_ = conn.Close()
-		return nil, false
-	}
-	return conn, true
+	conn, _, ok := transport.HijackRawUpgrade(w)
+	return conn, ok
 }
 
 func (s *Server) offerReverseLease(lease *leaseRecord, conn net.Conn, sourceAddr netip.Addr) {

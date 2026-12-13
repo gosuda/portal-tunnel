@@ -193,8 +193,7 @@ func (s *ReputationStore) AllowVote(source netip.Addr, comment bool) time.Durati
 	if comment {
 		limiter = s.commentVoteLimiter
 	}
-	retry, _ := limiter.Allow(source, 1)
-	return retry
+	return limiter.Allow(source, 1)
 }
 
 func voterCapacityExceededLocked(previous map[string]string, hash, vote string) bool {
@@ -211,7 +210,7 @@ func (s *ReputationStore) admitAppVoteCapacityLocked(source netip.Addr, minted s
 		return ErrReputationCapacity
 	}
 	if minted != "" {
-		if retry, _ := s.limiter.Allow(source, 10); retry > 0 {
+		if retry := s.limiter.Allow(source, 10); retry > 0 {
 			return ErrReputationCapacity
 		}
 	}

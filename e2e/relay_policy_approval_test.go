@@ -71,12 +71,12 @@ func dialReverseWithCapability(t *testing.T, ctx context.Context, client *http.C
 func TestManualReleaseInvalidatesLease(t *testing.T) {
 	ctx, base, client := startPolicyRelay(t, t.TempDir(), "--approval-mode", "manual")
 	id := generatePolicyIdentities(t, "approval-capability")[0]
-	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: id.Key(), IsApproved: ptr(true)})
+	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: id.Key(), IsApproved: new(true)})
 	registered := registerRawLease(t, ctx, client, base, id)
 	if err := dialReverseWithCapability(t, ctx, client, base, registered.ReverseEndpoint.Capability); err != nil {
 		t.Fatal(err)
 	}
-	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: id.Key(), IsApproved: ptr(false)})
+	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: id.Key(), IsApproved: new(false)})
 	if err := dialReverseWithCapability(t, ctx, client, base, registered.ReverseEndpoint.Capability); err == nil {
 		t.Fatal("revoked capability accepted")
 	}
@@ -90,8 +90,8 @@ func TestAutoRefusesDeniedPublishersBeforeAllocatingResources(t *testing.T) {
 	port := strconv.Itoa(harnessPort(t, "127.0.0.1"))
 	ctx, base, client := startPolicyRelay(t, t.TempDir(), "--approval-mode=auto", "--tcp-enabled=true", "--min-port="+port, "--max-port="+port)
 	ids := generatePolicyIdentities(t, "admission", "admission", "admission")
-	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: ids[0].Key(), IsDenied: ptr(true)})
-	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: ids[1].Key(), IsBanned: ptr(true)})
+	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: ids[0].Key(), IsDenied: new(true)})
+	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: ids[1].Key(), IsBanned: new(true)})
 	for _, id := range ids[:2] {
 		registered, err := tryRegisterLease(ctx, client, base, types.RegisterChallengeRequest{Identity: id, TCPEnabled: true})
 		if !errors.Is(err, &types.APIRequestError{Code: types.APIErrorCodeLeaseDenied}) {
@@ -125,16 +125,16 @@ func TestAutoBlockingReleasesRegisteredResources(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: ids[0].Key(), IsApproved: ptr(true)})
-			setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: ids[0].Key(), IsApproved: ptr(false)})
+			setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: ids[0].Key(), IsApproved: new(true)})
+			setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: ids[0].Key(), IsApproved: new(false)})
 			if err := utils.HTTPDoAPIPath(ctx, client, base, http.MethodPost, types.PathSDKRenew, types.RenewRequest{AccessToken: registered.AccessToken}, nil, new(types.RenewResponse)); err != nil {
 				t.Fatal("revoking approval in auto mode removed a routable lease:", err)
 			}
 			update := types.LeasePolicyUpdate{IdentityKey: ids[0].Key()}
 			if action == "ban" {
-				update.IsBanned = ptr(true)
+				update.IsBanned = new(true)
 			} else {
-				update.IsDenied = ptr(true)
+				update.IsDenied = new(true)
 			}
 			setLeasePolicy(t, ctx, client, base, update)
 			if err := dialReverseWithCapability(t, ctx, client, base, registered.ReverseEndpoint.Capability); err == nil {
@@ -221,19 +221,19 @@ func TestManualRelayApprovalLifecycle(t *testing.T) {
 	ctx, base, client := startPolicyRelay(t, t.TempDir(), "--approval-mode", "manual")
 	exposure, key := startManualApprovalExposure(t, ctx, base, client)
 
-	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: key, IsApproved: ptr(true)})
+	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: key, IsApproved: new(true)})
 	publicURL := waitRelayReadyURL(t, exposure)
 	tenantClient := relayTenantClient(t, client, base)
 	assertApprovedTenantServed(t, tenantClient, publicURL)
 
-	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: key, IsApproved: ptr(false)})
+	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: key, IsApproved: new(false)})
 	waitRelayApproval(t, exposure, sdk.RelayApprovalPending)
 	waitPendingApproval(t, ctx, client, base)
 
-	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: key, IsApproved: ptr(true)})
+	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: key, IsApproved: new(true)})
 	waitRelayReadyURL(t, exposure)
 
-	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: key, IsDenied: ptr(true)})
+	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: key, IsDenied: new(true)})
 	status := waitRelayStatus(t, exposure, "terminal denial", func(s sdk.RelayStatus) bool { return s.State == sdk.RelayFailed })
 	if !errors.Is(status.Err, &types.APIRequestError{Code: types.APIErrorCodeLeaseDenied}) || status.Approval != sdk.RelayApprovalRefused {
 		t.Fatalf("denied publisher: %+v", status)
@@ -389,7 +389,7 @@ func assertUnapprovedLeaseBlocked(t *testing.T, ctx context.Context, exposure *s
 
 func approveManualLease(t *testing.T, ctx context.Context, client *http.Client, base *url.URL, exposure *sdk.Exposure, leaseIdentity types.Identity) {
 	t.Helper()
-	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: leaseIdentity.Key(), IsApproved: ptr(true)})
+	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: leaseIdentity.Key(), IsApproved: new(true)})
 	readyCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
 	if _, err := exposure.WaitReady(readyCtx); err != nil {
@@ -491,7 +491,7 @@ func TestManualProtocol10Compatibility(t *testing.T) {
 			} else {
 				key = waitPendingApproval(t, ctx, client, base).IdentityKey
 			}
-			setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: key, IsApproved: ptr(true)})
+			setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: key, IsApproved: new(true)})
 			publicURL := assertExposeReady(t, records, relayURL)
 			assertApprovedTenantServed(t, relayTenantClient(t, client, base), publicURL)
 		})
@@ -502,7 +502,7 @@ func TestManualModeSwitchReleasesOnlyUnapprovedResources(t *testing.T) {
 	port := strconv.Itoa(harnessPort(t, "127.0.0.1"))
 	ctx, base, client := startPolicyRelay(t, t.TempDir(), "--tcp-enabled=true", "--min-port="+port, "--max-port="+port)
 	ids := generatePolicyIdentities(t, "keeper", "same-alias", "same-alias")
-	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: ids[0].Key(), IsApproved: ptr(true)})
+	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: ids[0].Key(), IsApproved: new(true)})
 	keeper := registerRawLease(t, ctx, client, base, ids[0])
 	req := types.RegisterChallengeRequest{Identity: ids[1], TCPEnabled: true}
 	evicted, err := tryRegisterLease(ctx, client, base, req)

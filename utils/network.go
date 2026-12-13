@@ -2,6 +2,7 @@ package utils
 
 import (
 	"context"
+	"encoding/base32"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +10,8 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"path"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,6 +19,17 @@ import (
 	"unicode"
 
 	"golang.org/x/net/idna"
+)
+
+var (
+	errTargetAddressIsRequired       = errors.New("target address is required")
+	errTargetURLHostIsEmpty          = errors.New("target url host is empty")
+	errTargetURLPathNotSupported     = errors.New("target url path is not supported")
+	errTargetURLQueryNotSupported    = errors.New("target url query is not supported")
+	errTargetURLFragmentNotSupported = errors.New("target url fragment is not supported")
+	errTargetPortMustBetween1        = errors.New("target port must be between 1 and 65535")
+	errURLHostIsRequired             = errors.New("url host is required")
+	errURLSchemeMustBeHTTP           = errors.New("url scheme must be http or https")
 )
 
 var (
@@ -288,6 +302,152 @@ func blockedIsPublicIPV6Address(ip netip.Addr) bool {
 		}
 	}
 	return false
+}
+
+func NormalizeURLPath(raw string) string {
+	clean := path.Clean(strings.TrimSpace(raw))
+	if clean == "." || clean == "" {
+		return "/"
+	}
+	if !strings.HasPrefix(clean, "/") {
+		clean = "/" + clean
+	}
+	// Prevent scheme-relative or otherwise ambiguous paths like "//example" or "/\example".
+	if len(clean) > 1 && (clean[1] == '/' || clean[1] == '\\') {
+		clean = "/"
+	}
+	if clean != "/" {
+		clean = strings.TrimSuffix(clean, "/")
+	}
+	return clean
+}
+
+func NormalizeTargetAddr(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", errTargetAddressIsRequired
+	}
+	defaultPort := "80"
+	if strings.Contains(raw, "://") {
+		host, scheme, err := splitNormalizeTargetAddrHost(raw)
+		if err != nil {
+			return "", err
+		}
+		raw = host
+		if strings.EqualFold(scheme, "https") {
+			defaultPort = "443"
+		}
+	}
+	return formatNormalizeTargetAddrEndpoint(raw, defaultPort)
+}
+
+func splitNormalizeTargetAddrHost(raw string) (string, string, error) {
+	targetURL, err := url.Parse(raw)
+	if err != nil {
+		return "", "", fmt.Errorf("parse target url: %w", err)
+	}
+	if !strings.EqualFold(targetURL.Scheme, "http") && !strings.EqualFold(targetURL.Scheme, "https") {
+		return "", "", fmt.Errorf("unsupported target url scheme %q", targetURL.Scheme)
+	}
+	if targetURL.Host == "" {
+		return "", "", errTargetURLHostIsEmpty
+	}
+	if targetURL.Path != "" && targetURL.Path != "/" {
+		return "", "", errTargetURLPathNotSupported
+	}
+	if targetURL.RawQuery != "" {
+		return "", "", errTargetURLQueryNotSupported
+	}
+	if targetURL.Fragment != "" {
+		return "", "", errTargetURLFragmentNotSupported
+	}
+	return targetURL.Host, targetURL.Scheme, nil
+}
+
+func formatNormalizeTargetAddrEndpoint(raw, defaultPort string) (string, error) {
+	if _, port, err := net.SplitHostPort(raw); err == nil {
+		if err := checkPort(port, errTargetPortMustBetween1); err != nil {
+			return "", fmt.Errorf("target address %q: %w", raw, err)
+		}
+		return raw, nil
+	}
+	if strings.Count(raw, ":") == 0 && !strings.ContainsAny(raw, "[]") {
+		return net.JoinHostPort(raw, defaultPort), nil
+	}
+	host := raw
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return net.JoinHostPort(host, defaultPort), nil
+	}
+	return "", fmt.Errorf("invalid target address %q", raw)
+}
+
+// IsLoopbackHost reports whether hostname is a loopback address: "localhost",
+// "::1", or a valid IP address that reports true from IsLoopback().
+func IsLoopbackHost(hostname string) bool {
+	if hostname == "localhost" || hostname == "::1" {
+		return true
+	}
+	if addr, err := netip.ParseAddr(hostname); err == nil && addr.IsLoopback() {
+		return true
+	}
+	return false
+}
+
+func EnsurePort(host string) string {
+	if _, _, err := net.SplitHostPort(host); err == nil {
+		return host
+	}
+	if strings.HasPrefix(host, "[") && strings.HasSuffix(host, "]") {
+		host = host[1 : len(host)-1]
+	}
+	return net.JoinHostPort(host, "443")
+}
+
+// DialPublicTCP resolves address and dials only public IP addresses to prevent
+// DNS rebinding to loopback, private, or link-local endpoints.
+func DialPublicTCP(ctx context.Context, network, address string, timeout time.Duration) (net.Conn, error) {
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	if network != "tcp" && network != "tcp4" && network != "tcp6" {
+		return nil, fmt.Errorf("unsupported dial network %q", network)
+	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, fmt.Errorf("invalid dial address: %w", err)
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	if err != nil {
+		return nil, fmt.Errorf("resolve %q: %w", host, err)
+	}
+	ips = slices.DeleteFunc(ips, func(ip netip.Addr) bool { return !IsPublicIP(ip) })
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("host %q has no public IP addresses", host)
+	}
+	deadline, hasDeadline := ctx.Deadline()
+	var dialErr error
+	for idx, ip := range ips {
+		if err := ctx.Err(); err != nil {
+			return nil, fmt.Errorf("dial %q: %w", host, err)
+		}
+		var dialer net.Dialer
+		if hasDeadline {
+			if rem := time.Until(deadline); rem > 0 {
+				dialer.Timeout = rem / time.Duration(len(ips)-idx)
+			}
+		}
+		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
+		if err == nil {
+			return conn, nil
+		}
+		dialErr = err
+	}
+	return nil, fmt.Errorf("dial %q: %w", host, dialErr)
 }
 
 func NormalizeLoopbackTarget(raw string) (string, error) {
@@ -627,4 +787,23 @@ func IsLocalRelayHost(host string) bool {
 func IsLocalOnlyRelayHost(host string) bool {
 	host = NormalizeHostname(host)
 	return IsLocalRelayHost(host) || strings.Contains(host, "%") || strings.HasSuffix(host, ".local")
+}
+
+// ErrInvalidIVNPDestination reports that a destination is not a canonical 32-byte .b32.i2p address.
+var ErrInvalidIVNPDestination = errors.New("destination must be a canonical 32-byte .b32.i2p address")
+
+var ivnpDestinationBase32 = base32.StdEncoding.WithPadding(base32.NoPadding)
+
+// ParseIVNPDestination validates and returns a canonical lowercase 32-byte .b32.i2p address.
+func ParseIVNPDestination(raw string) (string, error) {
+	dest := strings.ToLower(strings.TrimSpace(raw))
+	label, ok := strings.CutSuffix(dest, ".b32.i2p")
+	if !ok || len(label) != 52 {
+		return "", ErrInvalidIVNPDestination
+	}
+	decoded, err := ivnpDestinationBase32.DecodeString(strings.ToUpper(label))
+	if err != nil || len(decoded) != 32 || strings.ToLower(ivnpDestinationBase32.EncodeToString(decoded)) != label {
+		return "", ErrInvalidIVNPDestination
+	}
+	return dest, nil
 }

@@ -38,8 +38,7 @@ func admitPreAuth(admission *SourceLimiter, ingress *Ingress, cost int, next sou
 	return func(w http.ResponseWriter, r *http.Request) {
 		source := ingress.SourceAddr(r)
 		if admission != nil {
-			retry, _ := admission.Allow(source, cost)
-			if retry > 0 {
+			if retry := admission.Allow(source, cost); retry > 0 {
 				WriteRetryAfter(w, retry, "pre-auth request budget exhausted")
 				return
 			}

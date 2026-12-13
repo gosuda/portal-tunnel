@@ -4,8 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
-	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -38,7 +36,7 @@ type Provider struct {
 func New(apiToken string) *Provider {
 	return &Provider{
 		apiToken: strings.TrimSpace(apiToken),
-		zones:    utils.NewSnapshot(map[string]string{}, maps.Clone[map[string]string]),
+		zones:    dnsrecord.NewZoneCache(),
 	}
 }
 
@@ -147,22 +145,15 @@ func (p *Provider) EnsureAddressRecords(ctx context.Context, baseDomain, publicI
 	if p == nil {
 		return errHetznerProviderIsNil
 	}
-	baseDomain, recordType, publicIP, err := dnsrecord.AddressRecordsInputs(baseDomain, publicIP)
-	if err != nil {
-		return err
-	}
-
-	client, zone, err := p.clientAndZone(ctx, baseDomain)
-	if err != nil {
-		return err
-	}
-
-	for _, recordName := range dnsrecord.ApexWildcard(baseDomain) {
-		if err := ensureRecord(ctx, client, zone, recordName, hcloud.ZoneRRSetType(recordType), publicIP); err != nil {
-			return fmt.Errorf("upsert hetzner %s record %s: %w", recordType, recordName, err)
+	return dnsrecord.EnsureApexWildcardRecords(baseDomain, publicIP, func(normalizedBaseDomain string) (func(string, string, string) error, error) {
+		client, zone, err := p.clientAndZone(ctx, normalizedBaseDomain)
+		if err != nil {
+			return nil, err
 		}
-	}
-	return nil
+		return func(recordName, recordType, canonicalIP string) error {
+			return ensureRecord(ctx, client, zone, recordName, hcloud.ZoneRRSetType(recordType), canonicalIP)
+		}, nil
+	})
 }
 
 func (p *Provider) EnsureAddressRecord(ctx context.Context, name, publicIP string) error {
@@ -279,7 +270,7 @@ func (p *Provider) newClient() (*hcloud.Client, error) {
 	}
 	return hcloud.NewClient(
 		hcloud.WithToken(p.apiToken),
-		hcloud.WithHTTPClient(&http.Client{Timeout: 30 * time.Second}),
+		hcloud.WithHTTPClient(utils.NewHTTPClient(utils.WithHTTPTimeout(30*time.Second))),
 		hcloud.WithPollOpts(hcloud.PollOpts{BackoffFunc: hcloud.ConstantBackoff(2 * time.Second)}),
 	), nil
 }
@@ -321,17 +312,8 @@ func fetchFindZoneCandidate(ctx context.Context, p *Provider, client *hcloud.Cli
 	if zoneName == "" {
 		return nil, nil
 	}
-	storeFindZoneEntry(p, candidate, zoneName)
+	dnsrecord.CacheZone(p.zones, candidate, zoneName)
 	return zone, nil
-}
-
-func storeFindZoneEntry(p *Provider, candidate, zoneName string) {
-	p.zones.UpdateCopy(func(cached *map[string]string) {
-		if *cached == nil {
-			*cached = make(map[string]string)
-		}
-		(*cached)[candidate] = zoneName
-	})
 }
 
 func ensureRecord(ctx context.Context, client *hcloud.Client, zone *hcloud.Zone, fqdn string, recordType hcloud.ZoneRRSetType, value string) error {
@@ -411,10 +393,9 @@ func appendTXTRecordHetzner(ctx context.Context, client *hcloud.Client, existing
 		}
 	}
 
-	ttl := defaultRecordTTL
 	action, _, err := client.Zone.AddRRSetRecords(ctx, existing, hcloud.ZoneRRSetAddRecordsOpts{
 		Records: desired,
-		TTL:     &ttl,
+		TTL:     existing.TTL,
 	})
 	if err != nil {
 		return err

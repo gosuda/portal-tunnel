@@ -1,6 +1,16 @@
 package policy
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/gosuda/portal-tunnel/v2/utils"
+)
+
+// SourceLimiter re-exports utils.SourceLimiter for relay admission wiring.
+type SourceLimiter = utils.SourceLimiter
+
+// NewSourceLimiter constructs a SourceLimiter.
+var NewSourceLimiter = utils.NewSourceLimiter
 
 // PreAuthConfig configures the relay's pre-auth request budgets and endpoint costs.
 type PreAuthConfig struct {

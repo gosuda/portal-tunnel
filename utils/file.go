@@ -53,8 +53,17 @@ func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
 		_ = tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
+	}
+	if mode.Perm()&0o077 == 0 {
+		if err := EnsurePrivateFile(tmpName); err != nil {
+			return err
+		}
 	}
 	return os.Rename(tmpName, path)
 }

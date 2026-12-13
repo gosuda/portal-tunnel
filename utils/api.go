@@ -4,6 +4,9 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,10 +22,16 @@ import (
 
 var errRequestBodyMustContainSingleJSON = errors.New("request body must contain a single JSON value")
 
-const maxAPIResponseBytes int64 = 4 << 20
+const (
+	maxAPIResponseBytes int64 = 4 << 20
+	MaxAPIRetryAfter          = time.Hour
+)
 
 // ErrAPIResponseTooLarge reports that an API response exceeded its decoded-byte limit.
 var ErrAPIResponseTooLarge = errors.New("api response too large")
+
+// ErrInvalidSignedJSON reports that a signed JSON token failed syntax or HMAC verification.
+var ErrInvalidSignedJSON = errors.New("invalid signed json")
 
 type APIErrorResponse struct {
 	Status  int
@@ -100,7 +109,8 @@ func PublicURLForPath(r *http.Request, path string) string {
 }
 
 func ResolveAPIURL(baseURL *url.URL, path string) *url.URL {
-	ref := &url.URL{Path: path}
+	pathPart, rawQuery, _ := strings.Cut(path, "?")
+	ref := &url.URL{Path: pathPart, RawQuery: rawQuery}
 	if baseURL == nil {
 		return ref
 	}
@@ -122,24 +132,6 @@ func httpDo(ctx context.Context, client *http.Client, method, rawURL string, bod
 		}
 	}
 	return client.Do(req)
-}
-
-func HTTPDoJSON(ctx context.Context, client *http.Client, method, rawURL string, payload any, headers http.Header, out any) error {
-	body, reqHeaders, err := httpJSONRequest(payload, headers)
-	if err != nil {
-		return err
-	}
-
-	resp, err := httpDo(ctx, client, method, rawURL, body, reqHeaders)
-	if err != nil {
-		return err
-	}
-	defer resp.Body.Close()
-
-	if out == nil {
-		return nil
-	}
-	return json.NewDecoder(resp.Body).Decode(out)
 }
 
 func HTTPDoAPIPath(ctx context.Context, client *http.Client, baseURL *url.URL, method, path string, payload any, headers http.Header, out any) error {
@@ -206,14 +198,64 @@ func decodeAPIData(body []byte, out any) error {
 	return json.Unmarshal(envelope.Data, out)
 }
 
+// ParseRetryAfter parses an HTTP Retry-After header (delta-seconds or HTTP-date)
+// relative to now, bounding positive delays to maxDelay. It returns false when
+// raw is empty or malformed.
+func ParseRetryAfter(raw string, now time.Time, maxDelay time.Duration) (time.Duration, bool) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" || maxDelay <= 0 {
+		return 0, false
+	}
+	if seconds, err := strconv.ParseUint(raw, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
+		maxSeconds := uint64(maxDelay / time.Second)
+		if errors.Is(err, strconv.ErrRange) || seconds >= maxSeconds {
+			return maxDelay, true
+		}
+		return time.Duration(seconds) * time.Second, true
+	}
+	if when, err := http.ParseTime(raw); err == nil {
+		return min(maxDelay, max(0, when.Sub(now))), true
+	}
+	return 0, false
+}
+
+// EncodeSignedJSON serializes value as base64url(json) + "." + base64url(hmac_sha256(key, json)).
+func EncodeSignedJSON(key []byte, value any) (string, error) {
+	payload, err := json.Marshal(value)
+	if err != nil {
+		return "", err
+	}
+	return base64.RawURLEncoding.EncodeToString(payload) + "." + base64.RawURLEncoding.EncodeToString(signJSONPayload(key, payload)), nil
+}
+
+// DecodeSignedJSON verifies a token produced by EncodeSignedJSON and unmarshals the payload into dst.
+func DecodeSignedJSON(key []byte, token string, dst any) error {
+	encodedPayload, encodedMAC, ok := strings.Cut(token, ".")
+	if !ok {
+		return ErrInvalidSignedJSON
+	}
+	payload, err := base64.RawURLEncoding.DecodeString(encodedPayload)
+	if err != nil {
+		return ErrInvalidSignedJSON
+	}
+	mac, err := base64.RawURLEncoding.DecodeString(encodedMAC)
+	if err != nil || !hmac.Equal(mac, signJSONPayload(key, payload)) {
+		return ErrInvalidSignedJSON
+	}
+	return json.Unmarshal(payload, dst)
+}
+
+func signJSONPayload(key, payload []byte) []byte {
+	mac := hmac.New(sha256.New, key)
+	_, _ = mac.Write(payload)
+	return mac.Sum(nil)
+}
+
 func DecodeAPIRequestError(resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<10))
 	apiErr := &types.APIRequestError{StatusCode: resp.StatusCode, Message: strings.TrimSpace(string(body))}
-	retryAfter := strings.TrimSpace(resp.Header.Get("Retry-After"))
-	if seconds, err := strconv.ParseUint(retryAfter, 10, 31); err == nil {
-		apiErr.RetryAfter = time.Duration(seconds) * time.Second
-	} else if at, err := http.ParseTime(retryAfter); err == nil {
-		apiErr.RetryAfter = max(0, time.Until(at))
+	if delay, ok := ParseRetryAfter(resp.Header.Get("Retry-After"), time.Now(), MaxAPIRetryAfter); ok {
+		apiErr.RetryAfter = delay
 	}
 	var envelope types.APIEnvelope[json.RawMessage]
 	if err := json.Unmarshal(body, &envelope); err == nil && !envelope.OK {

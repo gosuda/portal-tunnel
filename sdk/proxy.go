@@ -253,10 +253,14 @@ func proxyConnection(ctx context.Context, localAddr string, relayConn net.Conn) 
 
 func relayProxyCopies(localConn, relayConn net.Conn) error {
 	errCh := make(chan error, 2)
+	abort := func() {
+		_ = relayConn.SetDeadline(time.Now())
+		_ = relayConn.Close()
+		_ = localConn.Close()
+	}
 
-	go relayProxyCopiesForward(localConn, relayConn, errCh)
-
-	go relayProxyCopiesBackward(localConn, relayConn, errCh)
+	go copyHalf(localConn, relayConn, abort, errCh)
+	go copyHalf(relayConn, localConn, abort, errCh)
 
 	var firstErr error
 	for range 2 {
@@ -267,29 +271,13 @@ func relayProxyCopies(localConn, relayConn net.Conn) error {
 	return firstErr
 }
 
-func relayProxyCopiesForward(localConn, relayConn net.Conn, errCh chan error) {
+func copyHalf(dst, src net.Conn, abort func(), errCh chan<- error) {
 	bufPtr := bufferPool.Get().(*[]byte)
 	defer bufferPool.Put(bufPtr)
-	_, err := io.CopyBuffer(localConn, relayConn, *bufPtr)
+	_, err := io.CopyBuffer(dst, src, *bufPtr)
 	if err != nil {
-		_ = relayConn.SetDeadline(time.Now())
-		_ = relayConn.Close()
-		_ = localConn.Close()
-	} else if tcpConn, ok := localConn.(*net.TCPConn); ok {
-		_ = tcpConn.CloseWrite()
-	}
-	errCh <- err
-}
-
-func relayProxyCopiesBackward(localConn, relayConn net.Conn, errCh chan error) {
-	bufPtr := bufferPool.Get().(*[]byte)
-	defer bufferPool.Put(bufPtr)
-	_, err := io.CopyBuffer(relayConn, localConn, *bufPtr)
-	if err != nil {
-		_ = relayConn.SetDeadline(time.Now())
-		_ = relayConn.Close()
-		_ = localConn.Close()
-	} else if half, ok := relayConn.(interface{ CloseWrite() error }); ok {
+		abort()
+	} else if half, ok := dst.(interface{ CloseWrite() error }); ok {
 		_ = half.CloseWrite()
 	}
 	errCh <- err

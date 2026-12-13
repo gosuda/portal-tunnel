@@ -2,7 +2,6 @@ package ivnpnet
 
 import (
 	"bytes"
-	"encoding/base32"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -16,6 +15,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 const (
@@ -256,14 +257,8 @@ func NormalizeParticipation(raw string) (Participation, error) {
 
 // ParseDestination validates and returns a canonical lowercase 32-byte .b32.i2p address.
 func ParseDestination(raw string) (string, error) {
-	dest := strings.ToLower(strings.TrimSpace(raw))
-	label, ok := strings.CutSuffix(dest, ".b32.i2p")
-	if !ok || len(label) != 52 {
-		return "", ErrInvalidDestination
-	}
-	enc := base32.StdEncoding.WithPadding(base32.NoPadding)
-	decoded, err := enc.DecodeString(strings.ToUpper(label))
-	if err != nil || len(decoded) != 32 || strings.ToLower(enc.EncodeToString(decoded)) != label {
+	dest, err := utils.ParseIVNPDestination(raw)
+	if err != nil {
 		return "", ErrInvalidDestination
 	}
 	return dest, nil

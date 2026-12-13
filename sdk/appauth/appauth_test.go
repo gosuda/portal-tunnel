@@ -16,6 +16,7 @@ import (
 
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/types"
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 func TestApplicationAuthRequiresLogin(t *testing.T) {
@@ -185,7 +186,7 @@ func issueStrippedHeaderSession(t *testing.T, gate *applicationAuth) string {
 
 func issueProviderlessSession(t *testing.T, gate *applicationAuth) string {
 	t.Helper()
-	providerlessToken, err := encodeSignedApplicationAuthJSON(gate.signingKey, applicationAuthClaims{Subject: applicationAuthTestWallet(t, "2").Identity().Address, Host: "app.example", ExpiresAt: applicationAuthTestTime().Add(applicationAuthSessionTTL).Unix()})
+	providerlessToken, err := utils.EncodeSignedJSON(gate.signingKey, applicationAuthClaims{Subject: applicationAuthTestWallet(t, "2").Identity().Address, Host: "app.example", ExpiresAt: applicationAuthTestTime().Add(applicationAuthSessionTTL).Unix()})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -363,7 +364,7 @@ func checkCredentialHostPortPairs(t *testing.T, tunnelIdentity types.Identity, k
 func checkClaimedHostAccepted(t *testing.T, tunnelIdentity types.Identity, key []byte) {
 	t.Helper()
 	for _, claimedHost := range []string{"app.example:443", "App.Example.:443"} {
-		token, err := encodeSignedApplicationAuthJSON(key, applicationCredentialClaims{
+		token, err := utils.EncodeSignedJSON(key, applicationCredentialClaims{
 			Version: applicationCredentialVersion, Subject: "alice", Tunnel: tunnelIdentity.Key(), Host: claimedHost,
 			ExpiresAt: time.Now().UTC().Add(time.Hour).Unix(),
 		})
@@ -700,7 +701,7 @@ func serveLoginStateAtHold(gate *applicationAuth, since time.Time, req *http.Req
 func seedOIDCLoginStateCase(t *testing.T, alias string, expires int64) (*applicationAuth, func() *http.Request, string) {
 	t.Helper()
 	oidcGate := newOIDCTestGate(t, newOIDCTestIdP(t, nil), "alice@example.com")
-	oidcState, err := encodeSignedApplicationAuthJSON(oidcGate.oidc.stateKey, oidcStateClaims{State: "state", Nonce: "nonce", CodeVerifier: "verifier", Host: alias, Next: "/", ExpiresAt: expires})
+	oidcState, err := utils.EncodeSignedJSON(oidcGate.oidc.stateKey, oidcStateClaims{State: "state", Nonce: "nonce", CodeVerifier: "verifier", Host: alias, Next: "/", ExpiresAt: expires})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -715,7 +716,7 @@ func seedOIDCLoginStateCase(t *testing.T, alias string, expires int64) (*applica
 func seedSAMLLoginStateCase(t *testing.T, alias string, expires int64) (*applicationAuth, func() *http.Request, string) {
 	t.Helper()
 	samlGate := newSAMLTestGate(t, newSAMLTestIdP(t), http.NotFoundHandler(), nil)
-	samlState, err := encodeSignedApplicationAuthJSON(samlGate.saml.stateKey, samlStateClaims{RequestID: "request", Host: alias, Next: "/", ExpiresAt: expires})
+	samlState, err := utils.EncodeSignedJSON(samlGate.saml.stateKey, samlStateClaims{RequestID: "request", Host: alias, Next: "/", ExpiresAt: expires})
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -92,12 +92,13 @@ func TestDecodeJSONRequestRejectsOversizedBody(t *testing.T) {
 }
 
 func TestDecodeAPIRequestErrorRetryAfter(t *testing.T) {
-	for _, header := range []string{"7", time.Now().Add(7 * time.Second).UTC().Format(http.TimeFormat), "", "bad", "-1", "99999999999999999999999999"} {
-		checkRetryAfterHeader(t, header)
+	farFuture := time.Now().Add(48 * time.Hour).UTC().Format(http.TimeFormat)
+	for _, header := range []string{"7", time.Now().Add(7 * time.Second).UTC().Format(http.TimeFormat), farFuture, "", "bad", "-1", "99999999999999999999999999"} {
+		checkRetryAfterHeader(t, header, farFuture)
 	}
 }
 
-func checkRetryAfterHeader(t *testing.T, header string) {
+func checkRetryAfterHeader(t *testing.T, header, farFuture string) {
 	t.Helper()
 	response := &http.Response{StatusCode: http.StatusTooManyRequests, Header: http.Header{"Retry-After": {header}}, Body: io.NopCloser(strings.NewReader("busy"))}
 	apiErr, ok := errors.AsType[*types.APIRequestError](DecodeAPIRequestError(response))
@@ -107,16 +108,50 @@ func checkRetryAfterHeader(t *testing.T, header string) {
 	if !apiErr.IsRateLimited() {
 		t.Fatal("non-JSON HTTP 429 lost its retryable status")
 	}
-	if header == "7" {
+	switch {
+	case header == "7":
 		if apiErr.RetryAfter != 7*time.Second {
 			t.Fatalf("delta-seconds = %v", apiErr.RetryAfter)
 		}
-	} else if strings.Contains(header, "GMT") {
+	case header == farFuture || header == "99999999999999999999999999":
+		if apiErr.RetryAfter != MaxAPIRetryAfter {
+			t.Fatalf("bounded header %q = %v, want %v", header, apiErr.RetryAfter, MaxAPIRetryAfter)
+		}
+	case strings.Contains(header, "GMT"):
 		if apiErr.RetryAfter <= 5*time.Second || apiErr.RetryAfter > 7*time.Second {
 			t.Fatalf("HTTP-date = %v", apiErr.RetryAfter)
 		}
-	} else if apiErr.RetryAfter != 0 {
+	case apiErr.RetryAfter != 0:
 		t.Fatalf("invalid header %q = %v", header, apiErr.RetryAfter)
+	}
+}
+
+func TestSignedJSONRoundTripAndTamperRejection(t *testing.T) {
+	t.Parallel()
+
+	type sample struct {
+		Subject string `json:"sub"`
+		Exp     int64  `json:"exp"`
+	}
+	key := []byte("0123456789abcdef0123456789abcdef")
+	token, err := EncodeSignedJSON(key, sample{Subject: "alice", Exp: 42})
+	if err != nil {
+		t.Fatalf("EncodeSignedJSON(): %v", err)
+	}
+	var got sample
+	if err := DecodeSignedJSON(key, token, &got); err != nil {
+		t.Fatalf("DecodeSignedJSON(): %v", err)
+	}
+	if got.Subject != "alice" || got.Exp != 42 {
+		t.Fatalf("decoded = %+v", got)
+	}
+	for _, bad := range []string{"", "no-dot", token + "x", "x" + token, token + ".extra"} {
+		if err := DecodeSignedJSON(key, bad, &got); err == nil {
+			t.Fatalf("DecodeSignedJSON(%q) succeeded, want error", bad)
+		}
+	}
+	if err := DecodeSignedJSON([]byte("wrong-key"), token, &got); err == nil {
+		t.Fatal("DecodeSignedJSON(wrong key) succeeded, want error")
 	}
 }
 

@@ -209,3 +209,52 @@ func TestListZonesUsesSupportedPageSizeAndFollowsPagination(t *testing.T) {
 		t.Fatalf("zone pages returned %v", zones)
 	}
 }
+
+func TestEnsureAndDeleteTXTRecordsUnquoteContent(t *testing.T) {
+	t.Parallel()
+
+	var deleted []string
+	var creates int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodGet && r.URL.Path == "/client/v4/zones":
+			_ = json.NewEncoder(w).Encode(zonesResult{Success: true, Result: []zone{{ID: "z1", Name: "example.com"}}, Info: resultInfo{TotalPages: 1}})
+		case r.Method == http.MethodGet && r.URL.Path == "/client/v4/zones/z1/dns_records":
+			_ = json.NewEncoder(w).Encode(recordsResult{
+				Success: true,
+				Result: []dnsRecord{
+					{ID: "r1", Type: "TXT", Name: "_ens.example.com", Content: `"a=0x1234"`},
+					{ID: "r2", Type: "TXT", Name: "_ens.example.com", Content: `"other=keep"`},
+				},
+				Info: resultInfo{TotalPages: 1},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/client/v4/zones/z1/dns_records":
+			creates++
+			_ = json.NewEncoder(w).Encode(recordResult{Success: true})
+		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/client/v4/zones/z1/dns_records/"):
+			deleted = append(deleted, strings.TrimPrefix(r.URL.Path, "/client/v4/zones/z1/dns_records/"))
+			_ = json.NewEncoder(w).Encode(recordResult{Success: true})
+		default:
+			t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer server.Close()
+
+	endpoint, _ := url.Parse(server.URL)
+	p := New("test-token")
+	p.client = &http.Client{Transport: localTransport{base: server.Client().Transport, url: endpoint}}
+
+	if err := p.EnsureTXTRecord(t.Context(), "_ens.example.com", "a=0x1234"); err != nil {
+		t.Fatalf("EnsureTXTRecord(): %v", err)
+	}
+	if creates != 0 {
+		t.Fatalf("EnsureTXTRecord created duplicate for quoted TXT record (creates=%d)", creates)
+	}
+	if err := p.DeleteTXTRecords(t.Context(), "_ens.example.com", "a="); err != nil {
+		t.Fatalf("DeleteTXTRecords(): %v", err)
+	}
+	if len(deleted) != 1 || deleted[0] != "r1" {
+		t.Fatalf("deleted record IDs = %v, want [r1]", deleted)
+	}
+}

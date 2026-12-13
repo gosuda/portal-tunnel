@@ -1,7 +1,6 @@
 package identity
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -16,44 +15,34 @@ var (
 	errRelayIdentityFileIsIncomplete = errors.New("relay identity file is incomplete")
 )
 
-type relayIdentityFile struct {
-	Name           string `json:"name,omitempty"`
-	Address        string `json:"address,omitempty"`
-	PublicKey      string `json:"public_key,omitempty"`
-	PrivateKey     string `json:"private_key,omitempty"`
-	Mnemonic       string `json:"mnemonic,omitempty"`
-	DerivationPath string `json:"derivation_path,omitempty"`
-	TokenSecret    string `json:"token_secret,omitempty"`
-}
-
-type RelayIdentity struct {
-	types.Identity
-}
-
 // LoadOrCreateRelayIdentity loads the relay identity from path or creates it
 // during relay startup. The file is written by the relay itself, so a
 // loaded identity is trusted as-is; only the relay hostname is applied.
 // The file is rewritten only when something changed.
-func LoadOrCreateRelayIdentity(path, rootHost string) (RelayIdentity, error) {
+func LoadOrCreateRelayIdentity(path, rootHost string) (types.Identity, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
-		return RelayIdentity{}, errIdentityPathIsRequired
+		return types.Identity{}, errIdentityPathIsRequired
 	}
 	relay, err := loadRelayIdentityFile(path)
 	created := errors.Is(err, os.ErrNotExist)
 	switch {
 	case err == nil:
+		if relay.Mnemonic != "" && relay.PrivateKey == "" {
+			if err := applyMnemonicKeyMaterial(&relay); err != nil {
+				return types.Identity{}, fmt.Errorf("load identity: %w", err)
+			}
+		}
 		if relay.Address == "" || relay.PublicKey == "" || relay.PrivateKey == "" {
-			return RelayIdentity{}, errRelayIdentityFileIsIncomplete
+			return types.Identity{}, errRelayIdentityFileIsIncomplete
 		}
 	case created:
-		generated, generateErr := Generate("relay")
-		if generateErr != nil {
-			return RelayIdentity{}, fmt.Errorf("generate relay identity: %w", generateErr)
+		relay, err = Generate("relay")
+		if err != nil {
+			return types.Identity{}, fmt.Errorf("generate relay identity: %w", err)
 		}
-		relay = RelayIdentity{Identity: generated}
 	default:
-		return RelayIdentity{}, fmt.Errorf("load identity: %w", err)
+		return types.Identity{}, fmt.Errorf("load identity: %w", err)
 	}
 	trimmedRootHost := strings.TrimSpace(rootHost)
 	rootHostname := utils.NormalizeHostname(trimmedRootHost)
@@ -63,7 +52,7 @@ func LoadOrCreateRelayIdentity(path, rootHost string) (RelayIdentity, error) {
 	return persistRelayIdentity(path, relay, rootHostname, created)
 }
 
-func persistRelayIdentity(path string, relay RelayIdentity, rootHost string, created bool) (RelayIdentity, error) {
+func persistRelayIdentity(path string, relay types.Identity, rootHost string, created bool) (types.Identity, error) {
 	changed := created
 	if rootHost != "" && relay.Name != rootHost {
 		relay.Name = rootHost
@@ -71,54 +60,34 @@ func persistRelayIdentity(path string, relay RelayIdentity, rootHost string, cre
 	}
 	if changed {
 		if err := saveRelayIdentity(path, relay); err != nil {
-			return RelayIdentity{}, fmt.Errorf("persist identity: %w", err)
+			return types.Identity{}, fmt.Errorf("persist identity: %w", err)
 		}
 	}
 	return relay, nil
 }
 
-func loadRelayIdentityFile(path string) (RelayIdentity, error) {
+func loadRelayIdentityFile(path string) (types.Identity, error) {
+	if err := utils.EnsurePrivateFile(path); err != nil {
+		return types.Identity{}, err
+	}
 	data, err := os.ReadFile(path)
 	if err != nil {
-		return RelayIdentity{}, err
+		return types.Identity{}, err
 	}
-	var payload relayIdentityFile
-	if err := json.Unmarshal(data, &payload); err != nil {
-		return RelayIdentity{}, fmt.Errorf("decode identity file: %w", err)
+	relay, err := decode(data)
+	if err != nil {
+		return types.Identity{}, fmt.Errorf("decode identity file: %w", err)
 	}
-	return RelayIdentity{Identity: types.Identity{
-		Name:           payload.Name,
-		Address:        payload.Address,
-		PublicKey:      payload.PublicKey,
-		PrivateKey:     payload.PrivateKey,
-		Mnemonic:       payload.Mnemonic,
-		DerivationPath: payload.DerivationPath,
-		TokenSecret:    payload.TokenSecret,
-	}}, nil
+	return relay, nil
 }
 
-func saveRelayIdentity(path string, relay RelayIdentity) error {
-	privateKey := relay.PrivateKey
-	if strings.TrimSpace(relay.Mnemonic) != "" {
-		privateKey = ""
-	}
-	data, err := json.MarshalIndent(relayIdentityFile{
-		Name:           relay.Name,
-		Address:        relay.Address,
-		PublicKey:      relay.PublicKey,
-		PrivateKey:     privateKey,
-		Mnemonic:       relay.Mnemonic,
-		DerivationPath: relay.DerivationPath,
-		TokenSecret:    relay.TokenSecret,
-	}, "", "  ")
+func saveRelayIdentity(path string, relay types.Identity) error {
+	data, err := Marshal(relay)
 	if err != nil {
 		return err
 	}
 	if err := utils.EnsureParentDir(path); err != nil {
 		return err
 	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return err
-	}
-	return nil
+	return utils.WriteFileAtomic(path, data, 0o600)
 }

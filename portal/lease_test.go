@@ -29,8 +29,8 @@ import (
 
 	"github.com/gosuda/portal-tunnel/v2/portal/acme"
 	"github.com/gosuda/portal-tunnel/v2/portal/cache"
-	"github.com/gosuda/portal-tunnel/v2/portal/direct"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
+	"github.com/gosuda/portal-tunnel/v2/portal/internal/directstatement"
 	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
 	"github.com/gosuda/portal-tunnel/v2/portal/transport"
 	"github.com/gosuda/portal-tunnel/v2/types"
@@ -159,7 +159,7 @@ func TestLeaseRegistryCleanupExpiredPreservesIdentityBPS(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Register() error = %v", err)
 	}
-	registry.bps.SetIdentityBPS(record.ServiceKey(), 1024)
+	registry.bps.SetServiceIdentityBPSLimits(map[types.ServiceIdentityKey]int64{record.ServiceKey(): 1024})
 
 	registry.mu.Lock()
 	record.ExpiresAt = time.Now().Add(-time.Second)
@@ -221,7 +221,7 @@ func TestMissingLeaseRecordReportsLeaseNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadOrCreateRelayIdentity() error = %v", err)
 	}
-	relayAuthority := identity.NewLocalAuthority(relay.Identity)
+	relayAuthority := identity.NewLocalAuthority(relay)
 	newRegistry := func() *leaseRegistry {
 		t.Helper()
 		registry, registryErr := newLeaseRegistry(0, 0, relay.Name, relayAuthority, "https://example.com", 0)
@@ -384,7 +384,7 @@ func checkUnapprovedSlotOtherSource(t *testing.T, registry *leaseRegistry, newco
 
 func renewUnapprovedSlotLease(t *testing.T, registry *leaseRegistry, firstLease types.RegisterResponse, other netip.Addr) {
 	t.Helper()
-	if _, _, err := registry.Renew(types.RenewRequest{AccessToken: firstLease.AccessToken, TTL: 60}, other, nil); err != nil {
+	if _, err := registry.renewWithEndpoint(types.RenewRequest{AccessToken: firstLease.AccessToken, TTL: 60}, other, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -554,8 +554,8 @@ func checkRestartedLeaseNotFound(t *testing.T, restarted *leaseRegistry, resp ty
 	if _, err := restarted.admitReverseCapability(resp.ReverseEndpoint.Capability); !errors.Is(err, errLeaseNotFound) {
 		t.Fatalf("admitReverseCapability() after restart = %v, want lease not found", err)
 	}
-	if _, _, err := restarted.Renew(types.RenewRequest{AccessToken: resp.AccessToken}, netip.MustParseAddr("203.0.113.10"), nil); !errors.Is(err, errLeaseNotFound) {
-		t.Fatalf("Renew() after restart = %v, want lease not found", err)
+	if _, err := restarted.renewWithEndpoint(types.RenewRequest{AccessToken: resp.AccessToken}, netip.MustParseAddr("203.0.113.10"), nil, nil); !errors.Is(err, errLeaseNotFound) {
+		t.Fatalf("renewWithEndpoint() after restart = %v, want lease not found", err)
 	}
 	if _, err := restarted.resolveReverseEndpoint(types.ReverseEndpointRequest{AccessToken: resp.AccessToken}); !errors.Is(err, errLeaseNotFound) {
 		t.Fatalf("RefreshReverseEndpoint() after restart = %v, want lease not found", err)
@@ -570,8 +570,8 @@ func checkForgedLeaseUnauthorized(t *testing.T, restarted *leaseRegistry) {
 	if _, err := restarted.admitReverseCapability("forged"); !errors.Is(err, errUnauthorized) {
 		t.Fatalf("admitReverseCapability() forged = %v, want unauthorized", err)
 	}
-	if _, _, err := restarted.Renew(types.RenewRequest{AccessToken: "forged"}, netip.MustParseAddr("203.0.113.10"), nil); !errors.Is(err, errUnauthorized) {
-		t.Fatalf("Renew() forged = %v, want unauthorized", err)
+	if _, err := restarted.renewWithEndpoint(types.RenewRequest{AccessToken: "forged"}, netip.MustParseAddr("203.0.113.10"), nil, nil); !errors.Is(err, errUnauthorized) {
+		t.Fatalf("renewWithEndpoint() forged = %v, want unauthorized", err)
 	}
 }
 
@@ -972,12 +972,16 @@ func checkLifecycleRegistration(t *testing.T, registry *leaseRegistry, resp type
 
 func renewLifecycleLease(t *testing.T, registry *leaseRegistry, resp types.RegisterResponse) (types.RenewResponse, reverseEndpointInput) {
 	t.Helper()
-	renewed, endpointInput, err := registry.Renew(types.RenewRequest{
+	var endpointInput reverseEndpointInput
+	renewed, err := registry.renewWithEndpoint(types.RenewRequest{
 		AccessToken: resp.AccessToken,
 		TTL:         600,
-	}, netip.MustParseAddr("203.0.113.11"), nil)
+	}, netip.MustParseAddr("203.0.113.11"), nil, func(in reverseEndpointInput) (types.ReverseEndpoint, error) {
+		endpointInput = in
+		return registry.issueReverseEndpoint(in, types.RelayDescriptor{}, nil)
+	})
 	if err != nil {
-		t.Fatalf("Renew() error = %v", err)
+		t.Fatalf("renewWithEndpoint() error = %v", err)
 	}
 	if !renewed.ExpiresAt.After(resp.ExpiresAt) {
 		t.Fatalf("Renew() expires at = %v, want later than register expiry %v", renewed.ExpiresAt, resp.ExpiresAt)
@@ -1106,7 +1110,7 @@ func rejectInvalidRenew(t *testing.T, registry *leaseRegistry, fixture leaseRegi
 	t.Helper()
 	request.AccessToken = fixture.response.AccessToken
 	request.ReportedIP = "198.51.100.11"
-	if _, _, err := registry.Renew(request, netip.MustParseAddr("203.0.113.11"), nil); err == nil {
+	if _, err := registry.renewWithEndpoint(request, netip.MustParseAddr("203.0.113.11"), nil, nil); err == nil {
 		t.Fatal("Renew() accepted invalid metadata or TTL")
 	}
 	if after := registry.publicLease(fixture.record, time.Now()); !reflect.DeepEqual(after, fixture.before) {
@@ -1294,7 +1298,7 @@ func rejectStaleInstanceTokens(t *testing.T, registry *leaseRegistry, firstRespo
 	if _, err := registry.admitLeaseByToken(firstResponse.AccessToken, false); !errors.Is(err, errUnauthorized) {
 		t.Fatalf("old access token admission error = %v, want unauthorized", err)
 	}
-	if _, _, err := registry.Renew(types.RenewRequest{AccessToken: firstResponse.AccessToken}, netip.MustParseAddr("203.0.113.12"), nil); !errors.Is(err, errUnauthorized) {
+	if _, err := registry.renewWithEndpoint(types.RenewRequest{AccessToken: firstResponse.AccessToken}, netip.MustParseAddr("203.0.113.12"), nil, nil); !errors.Is(err, errUnauthorized) {
 		t.Fatalf("old access token renew error = %v, want unauthorized", err)
 	}
 	if _, err := registry.resolveReverseEndpoint(types.ReverseEndpointRequest{AccessToken: firstResponse.AccessToken}); !errors.Is(err, errUnauthorized) {
@@ -1522,7 +1526,7 @@ func TestRenewJudgesAgainstTheChainTheLeaseRegisteredUnder(t *testing.T) {
 		t.Fatalf("Register() error = %v", err)
 	}
 	renew := func(current *acme.TLSMaterial) error {
-		_, _, err := registry.Renew(types.RenewRequest{AccessToken: registered.AccessToken, TTL: 600}, netip.MustParseAddr("203.0.113.10"), current)
+		_, err := registry.renewWithEndpoint(types.RenewRequest{AccessToken: registered.AccessToken, TTL: 600}, netip.MustParseAddr("203.0.113.10"), current, nil)
 		return err
 	}
 	if err := renew(withRoot); err != nil {
@@ -1715,7 +1719,7 @@ func checkBridgeCapacityRecovered(t *testing.T, registry *leaseRegistry, record 
 func renewLeaseConcurrently(t *testing.T, registry *leaseRegistry, token string) {
 	t.Helper()
 	for range 100 {
-		if _, _, err := registry.Renew(types.RenewRequest{AccessToken: token, TTL: 120}, netip.Addr{}, nil); err != nil {
+		if _, err := registry.renewWithEndpoint(types.RenewRequest{AccessToken: token, TTL: 120}, netip.Addr{}, nil, nil); err != nil {
 			t.Error(err)
 			return
 		}
@@ -1755,7 +1759,7 @@ func registerLeftBehindLease(t *testing.T, registry *leaseRegistry, tenant types
 
 func renewLeftBehindLease(t *testing.T, registry *leaseRegistry, req types.RenewRequest, current *acme.TLSMaterial) error {
 	t.Helper()
-	_, _, err := registry.Renew(req, netip.MustParseAddr("203.0.113.10"), current)
+	_, err := registry.renewWithEndpoint(req, netip.MustParseAddr("203.0.113.10"), current, nil)
 	return err
 }
 
@@ -1956,7 +1960,7 @@ func newTestRegistry(t *testing.T, udpEnabled, tcpPortEnabled bool) *leaseRegist
 	if err != nil {
 		t.Fatalf("LoadOrCreateRelayIdentity() error = %v", err)
 	}
-	relayAuthority := identity.NewLocalAuthority(relay.Identity)
+	relayAuthority := identity.NewLocalAuthority(relay)
 	registry, err := newLeaseRegistry(minPort, maxPort, relay.Name, relayAuthority, "https://example.com", 0)
 	if err != nil {
 		t.Fatalf("newLeaseRegistry() error = %v", err)
@@ -2246,9 +2250,9 @@ func TestCanonicalReadinessFollowsRenewedCertificateValidity(t *testing.T) {
 		t.Fatalf("registration advertised unreported local material: %+v", leases)
 	}
 	expires := now.Add(time.Minute)
-	renewed, _, err := registry.Renew(types.RenewRequest{
+	renewed, err := registry.renewWithEndpoint(types.RenewRequest{
 		AccessToken: registered.AccessToken, LocalTLSNotAfter: expires,
-	}, netip.Addr{}, nil)
+	}, netip.Addr{}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -2258,7 +2262,7 @@ func TestCanonicalReadinessFollowsRenewedCertificateValidity(t *testing.T) {
 	if leases := registry.PolicyLeases(expires); len(leases) != 1 || leases[0].CanonicalReady {
 		t.Fatalf("expired local material still advertised: %+v", leases)
 	}
-	if _, _, err := registry.Renew(types.RenewRequest{AccessToken: renewed.AccessToken}, netip.Addr{}, nil); err != nil {
+	if _, err := registry.renewWithEndpoint(types.RenewRequest{AccessToken: renewed.AccessToken}, netip.Addr{}, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if leases := registry.PolicyLeases(now); len(leases) != 1 || leases[0].CanonicalReady {
@@ -2405,7 +2409,7 @@ func TestReplicaLeaseLifecycleIsIndependent(t *testing.T) {
 		}
 	}
 	secondExpiry, secondSeen := second.ExpiresAt, second.LastSeenAt
-	if _, _, err := registry.Renew(types.RenewRequest{AccessToken: firstResponse.AccessToken, TTL: 600}, netip.MustParseAddr("203.0.113.11"), nil); err != nil {
+	if _, err := registry.renewWithEndpoint(types.RenewRequest{AccessToken: firstResponse.AccessToken, TTL: 600}, netip.MustParseAddr("203.0.113.11"), nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	registry.Touch(identity.ServiceKey(), first.id, netip.MustParseAddr("203.0.113.12"), time.Now())
@@ -2418,7 +2422,7 @@ func TestReplicaLeaseLifecycleIsIndependent(t *testing.T) {
 	if _, ok := registry.verifySigningAccessTokenLease(signLeaseRequest(t, firstResponse.AccessToken)); ok {
 		t.Fatal("removed replica retained signing authority")
 	}
-	if _, _, err := registry.Renew(types.RenewRequest{AccessToken: secondResponse.AccessToken}, netip.Addr{}, nil); err != nil {
+	if _, err := registry.renewWithEndpoint(types.RenewRequest{AccessToken: secondResponse.AccessToken}, netip.Addr{}, nil, nil); err != nil {
 		t.Fatalf("removing one replica invalidated the other: %v", err)
 	}
 }
@@ -2481,14 +2485,14 @@ func TestExclusiveRegistrationReplacesAllReplicas(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, previous := range []types.RegisterResponse{first, second} {
-		if _, _, err := registry.Renew(types.RenewRequest{AccessToken: previous.AccessToken}, netip.Addr{}, nil); !errors.Is(err, errUnauthorized) {
+		if _, err := registry.renewWithEndpoint(types.RenewRequest{AccessToken: previous.AccessToken}, netip.Addr{}, nil, nil); !errors.Is(err, errUnauthorized) {
 			t.Fatalf("replaced token remains valid: %v", err)
 		}
 	}
 	if _, _, _, err := registry.Register(types.RegisterChallengeRequest{Identity: identity, Replica: true}, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil); !errors.Is(err, errReplicaConflict) {
 		t.Fatalf("replica joined exclusive lease: %v", err)
 	}
-	if _, _, err := registry.Renew(types.RenewRequest{AccessToken: exclusive.AccessToken}, netip.Addr{}, nil); err != nil {
+	if _, err := registry.renewWithEndpoint(types.RenewRequest{AccessToken: exclusive.AccessToken}, netip.Addr{}, nil, nil); err != nil {
 		t.Fatalf("rejected replica changed exclusive lease: %v", err)
 	}
 }
@@ -2711,10 +2715,10 @@ func TestRegisterOverlayRequireFailsClosedWithoutOverlay(t *testing.T) {
 	if overlayRec.ReportedIP != "" {
 		t.Fatalf("overlay Register ReportedIP = %q, want empty", overlayRec.ReportedIP)
 	}
-	if _, _, err := registry.Renew(types.RenewRequest{
+	if _, err := registry.renewWithEndpoint(types.RenewRequest{
 		AccessToken: overlayResp.AccessToken,
 		ReportedIP:  "198.51.100.88",
-	}, netip.MustParseAddr("203.0.113.20"), nil); err != nil {
+	}, netip.MustParseAddr("203.0.113.20"), nil, nil); err != nil {
 		t.Fatalf("overlay Renew: %v", err)
 	}
 	if overlayRec.ReportedIP != "" {
@@ -2733,8 +2737,8 @@ func TestRegisterAndRenewValidateDirectStatementMetadata(t *testing.T) {
 
 	signToken := func(id types.Identity, dest string, expiresAt time.Time) string {
 		t.Helper()
-		stmt, err := direct.SignStatement(direct.Statement{
-			Version:         direct.StatementVersion,
+		stmt, err := directstatement.Sign(directstatement.Statement{
+			Version:         directstatement.Version,
 			Address:         id.Address,
 			Name:            id.Name,
 			IVNPDestination: dest,
@@ -2745,7 +2749,7 @@ func TestRegisterAndRenewValidateDirectStatementMetadata(t *testing.T) {
 		if err != nil {
 			t.Fatalf("SignStatement(): %v", err)
 		}
-		tok, err := direct.EncodeStatement(stmt)
+		tok, err := directstatement.Encode(stmt)
 		if err != nil {
 			t.Fatalf("EncodeStatement(): %v", err)
 		}
@@ -2788,17 +2792,17 @@ func TestRegisterAndRenewValidateDirectStatementMetadata(t *testing.T) {
 	}
 
 	// Renew rejects forged DirectStatement and accepts refreshed valid DirectStatement.
-	if _, _, err := registry.Renew(types.RenewRequest{
+	if _, err := registry.renewWithEndpoint(types.RenewRequest{
 		AccessToken: regResp.AccessToken,
 		Metadata:    types.LeaseMetadata{DirectStatement: forgedToken},
-	}, netip.MustParseAddr("203.0.113.10"), nil); err == nil {
+	}, netip.MustParseAddr("203.0.113.10"), nil, nil); err == nil {
 		t.Fatal("Renew accepted DirectStatement signed by a different identity")
 	}
 	refreshedToken := signToken(serviceID, destB, now.Add(2*time.Hour))
-	if _, _, err := registry.Renew(types.RenewRequest{
+	if _, err := registry.renewWithEndpoint(types.RenewRequest{
 		AccessToken: regResp.AccessToken,
 		Metadata:    types.LeaseMetadata{DirectStatement: refreshedToken},
-	}, netip.MustParseAddr("203.0.113.10"), nil); err != nil {
+	}, netip.MustParseAddr("203.0.113.10"), nil, nil); err != nil {
 		t.Fatalf("Renew with refreshed DirectStatement failed: %v", err)
 	}
 	public = registry.PublicLeases(time.Now())

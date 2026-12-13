@@ -1,14 +1,17 @@
 package cloudflare
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
+	"io"
 	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/go-acme/lego/v4/challenge"
 	"github.com/go-acme/lego/v4/providers/dns/cloudflare"
@@ -24,13 +27,15 @@ var (
 )
 
 const (
-	apiBase = "https://api.cloudflare.com/client/v4"
+	apiBase              = "https://api.cloudflare.com/client/v4"
+	defaultTimeout       = 30 * time.Second
+	maxCloudflareBodyLen = 4 << 20
 )
 
 type Provider struct {
-	token string
-
-	zones *utils.Snapshot[map[string]string]
+	token  string
+	client *http.Client
+	zones  *utils.Snapshot[map[string]string]
 }
 
 type apiError struct {
@@ -88,8 +93,9 @@ type dnssecResult struct {
 
 func New(token string) *Provider {
 	return &Provider{
-		token: strings.TrimSpace(token),
-		zones: utils.NewSnapshot(map[string]string{}, maps.Clone[map[string]string]),
+		token:  strings.TrimSpace(token),
+		client: utils.NewHTTPClient(utils.WithHTTPTimeout(defaultTimeout)),
+		zones:  dnsrecord.NewZoneCache(),
 	}
 }
 
@@ -154,7 +160,7 @@ func presentChallenge(ctx context.Context, client *http.Client, token, zoneID, f
 	endpoint := fmt.Sprintf("%s/zones/%s/dns_records", apiBase, zoneID)
 	body := map[string]any{"type": "TXT", "name": name, "content": `"` + value + `"`, "ttl": ttl}
 	var out recordResult
-	if err := utils.HTTPDoJSON(ctx, client, http.MethodPost, endpoint, body, cloudflareHeaders(token), &out); err != nil {
+	if err := doJSON(ctx, client, http.MethodPost, endpoint, token, body, &out); err != nil {
 		return cleanup, err
 	}
 	if !out.Success {
@@ -171,22 +177,15 @@ func (p *Provider) EnsureAddressRecords(ctx context.Context, baseDomain, publicI
 	if p.token == "" {
 		return errCloudflareTokenIsRequired
 	}
-	baseDomain, recordType, publicIP, err := dnsrecord.AddressRecordsInputs(baseDomain, publicIP)
-	if err != nil {
-		return err
-	}
-
-	zoneID, err := p.findZoneID(ctx, nil, baseDomain)
-	if err != nil {
-		return fmt.Errorf("find cloudflare zone: %w", err)
-	}
-
-	for _, name := range dnsrecord.ApexWildcard(baseDomain) {
-		if err := ensureDNSRecord(ctx, p.token, zoneID, name, recordType, publicIP); err != nil {
-			return fmt.Errorf("ensure %s record for %s: %w", recordType, name, err)
+	return dnsrecord.EnsureApexWildcardRecords(baseDomain, publicIP, func(normalizedBaseDomain string) (func(string, string, string) error, error) {
+		zoneID, err := p.findZoneID(ctx, p.client, normalizedBaseDomain)
+		if err != nil {
+			return nil, fmt.Errorf("find cloudflare zone: %w", err)
 		}
-	}
-	return nil
+		return func(recordName, recordType, canonicalIP string) error {
+			return ensureDNSRecord(ctx, p.client, p.token, zoneID, recordName, recordType, canonicalIP)
+		}, nil
+	})
 }
 
 func (p *Provider) EnsureAddressRecord(ctx context.Context, name, publicIP string) error {
@@ -201,12 +200,12 @@ func (p *Provider) EnsureAddressRecord(ctx context.Context, name, publicIP strin
 		return err
 	}
 
-	zoneID, err := p.findZoneID(ctx, nil, name)
+	zoneID, err := p.findZoneID(ctx, p.client, name)
 	if err != nil {
 		return fmt.Errorf("find cloudflare zone: %w", err)
 	}
-	if err := ensureDNSRecord(ctx, p.token, zoneID, name, recordType, publicIP); err != nil {
-		return fmt.Errorf("ensure %s record for %s: %w", recordType, name, err)
+	if err := ensureDNSRecord(ctx, p.client, p.token, zoneID, name, recordType, publicIP); err != nil {
+		return fmt.Errorf("upsert cloudflare %s record %s: %w", recordType, name, err)
 	}
 	return nil
 }
@@ -223,22 +222,22 @@ func (p *Provider) DeleteAddressRecords(ctx context.Context, name string) error 
 		return err
 	}
 
-	zoneID, err := p.findZoneID(ctx, nil, name)
+	zoneID, err := p.findZoneID(ctx, p.client, name)
 	if err != nil {
 		return fmt.Errorf("find cloudflare zone: %w", err)
 	}
 
 	var errs []error
 	for _, recordType := range []string{"A", "AAAA"} {
-		if err := deleteAddressRecordsCloudflare(ctx, p.token, zoneID, name, recordType); err != nil {
+		if err := deleteAddressRecordsCloudflare(ctx, p.client, p.token, zoneID, name, recordType); err != nil {
 			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)
 }
 
-func deleteAddressRecordsCloudflare(ctx context.Context, token, zoneID, name, recordType string) error {
-	records, err := listDNSRecords(ctx, nil, token, zoneID, name, recordType)
+func deleteAddressRecordsCloudflare(ctx context.Context, client *http.Client, token, zoneID, name, recordType string) error {
+	records, err := listDNSRecords(ctx, client, token, zoneID, name, recordType)
 	if err != nil {
 		return fmt.Errorf("list %s records %s: %w", recordType, name, err)
 	}
@@ -247,7 +246,7 @@ func deleteAddressRecordsCloudflare(ctx context.Context, token, zoneID, name, re
 		if !strings.EqualFold(record.Name, name) || !strings.EqualFold(record.Type, recordType) {
 			continue
 		}
-		if err := deleteDNSRecord(ctx, nil, token, zoneID, record.ID); err != nil {
+		if err := deleteDNSRecord(ctx, client, token, zoneID, record.ID); err != nil {
 			errs = append(errs, fmt.Errorf("delete %s record %s: %w", recordType, name, err))
 		}
 	}
@@ -266,11 +265,11 @@ func (p *Provider) EnsureTXTRecord(ctx context.Context, name, value string) erro
 		return err
 	}
 
-	zoneID, err := p.findZoneID(ctx, nil, name)
+	zoneID, err := p.findZoneID(ctx, p.client, name)
 	if err != nil {
 		return fmt.Errorf("find cloudflare zone: %w", err)
 	}
-	if err := ensureTXTRecord(ctx, p.token, zoneID, name, value); err != nil {
+	if err := ensureTXTRecord(ctx, p.client, p.token, zoneID, name, value); err != nil {
 		return fmt.Errorf("ensure TXT record for %s: %w", name, err)
 	}
 	return nil
@@ -288,20 +287,20 @@ func (p *Provider) DeleteTXTRecords(ctx context.Context, name, matchPrefix strin
 		return err
 	}
 
-	zoneID, err := p.findZoneID(ctx, nil, name)
+	zoneID, err := p.findZoneID(ctx, p.client, name)
 	if err != nil {
 		return fmt.Errorf("find cloudflare zone: %w", err)
 	}
 
-	records, err := listDNSRecords(ctx, nil, p.token, zoneID, name, "TXT")
+	records, err := listDNSRecords(ctx, p.client, p.token, zoneID, name, "TXT")
 	if err != nil {
 		return err
 	}
 	for _, record := range records {
-		if !strings.EqualFold(record.Name, name) || !strings.HasPrefix(strings.TrimSpace(record.Content), matchPrefix) {
+		if !strings.EqualFold(record.Name, name) || !strings.HasPrefix(dnsrecord.TXTContent(record.Content), matchPrefix) {
 			continue
 		}
-		if err := deleteDNSRecord(ctx, nil, p.token, zoneID, record.ID); err != nil {
+		if err := deleteDNSRecord(ctx, p.client, p.token, zoneID, record.ID); err != nil {
 			return fmt.Errorf("delete TXT record %s: %w", name, err)
 		}
 	}
@@ -320,12 +319,12 @@ func (p *Provider) EnsureDNSSEC(ctx context.Context, baseDomain string) (state, 
 		return "", "", "", err
 	}
 
-	zoneID, err := p.findZoneID(ctx, nil, baseDomain)
+	zoneID, err := p.findZoneID(ctx, p.client, baseDomain)
 	if err != nil {
 		return "", "", "", fmt.Errorf("find cloudflare zone: %w", err)
 	}
 
-	details, err := getDNSSEC(ctx, p.token, zoneID)
+	details, err := getDNSSEC(ctx, p.client, p.token, zoneID)
 	if err != nil {
 		return "", "", "", fmt.Errorf("get cloudflare dnssec status: %w", err)
 	}
@@ -333,10 +332,10 @@ func (p *Provider) EnsureDNSSEC(ctx context.Context, baseDomain string) (state, 
 	switch strings.ToLower(strings.TrimSpace(details.Status)) {
 	case "active", "pending":
 	default:
-		if err := enableDNSSEC(ctx, p.token, zoneID); err != nil {
+		if err := enableDNSSEC(ctx, p.client, p.token, zoneID); err != nil {
 			return "", "", "", fmt.Errorf("enable cloudflare dnssec: %w", err)
 		}
-		details, err = getDNSSEC(ctx, p.token, zoneID)
+		details, err = getDNSSEC(ctx, p.client, p.token, zoneID)
 		if err != nil {
 			return "", "", "", fmt.Errorf("refresh cloudflare dnssec status: %w", err)
 		}
@@ -351,12 +350,11 @@ func (p *Provider) EnsureDNSSEC(ctx context.Context, baseDomain string) (state, 
 }
 
 func (p *Provider) findZoneID(ctx context.Context, client *http.Client, domain string) (string, error) {
+	if client == nil {
+		client = p.client
+	}
 	domain = utils.NormalizeHostname(domain)
 	candidates := utils.DomainCandidates(domain)
-	return searchFindZoneIDCandidates(ctx, p, client, candidates, domain)
-}
-
-func searchFindZoneIDCandidates(ctx context.Context, p *Provider, client *http.Client, candidates []string, domain string) (string, error) {
 	for _, candidate := range candidates {
 		if zoneID := p.zones.Load()[candidate]; zoneID != "" {
 			return zoneID, nil
@@ -385,20 +383,14 @@ func fetchFindZoneIDCandidate(ctx context.Context, p *Provider, client *http.Cli
 		if zoneID == "" {
 			continue
 		}
-		zoneName := utils.NormalizeHostname(z.Name)
-		p.zones.UpdateCopy(func(cached *map[string]string) {
-			if *cached == nil {
-				*cached = make(map[string]string)
-			}
-			(*cached)[zoneName] = zoneID
-		})
+		dnsrecord.CacheZone(p.zones, utils.NormalizeHostname(z.Name), zoneID)
 		return zoneID, nil
 	}
 	return "", nil
 }
 
-func ensureDNSRecord(ctx context.Context, token, zoneID, name, recordType, content string) error {
-	records, err := listDNSRecords(ctx, nil, token, zoneID, name, recordType)
+func ensureDNSRecord(ctx context.Context, client *http.Client, token, zoneID, name, recordType, content string) error {
+	records, err := listDNSRecords(ctx, client, token, zoneID, name, recordType)
 	if err != nil {
 		return err
 	}
@@ -410,14 +402,14 @@ func ensureDNSRecord(ctx context.Context, token, zoneID, name, recordType, conte
 		if record.Content == content && !record.Proxied {
 			return nil
 		}
-		return updateDNSRecord(ctx, token, zoneID, record.ID, recordType, name, content)
+		return updateDNSRecord(ctx, client, token, zoneID, record.ID, recordType, name, content)
 	}
 
-	return createDNSRecord(ctx, token, zoneID, recordType, name, content)
+	return createDNSRecord(ctx, client, token, zoneID, recordType, name, content)
 }
 
-func ensureTXTRecord(ctx context.Context, token, zoneID, name, value string) error {
-	records, err := listDNSRecords(ctx, nil, token, zoneID, name, "TXT")
+func ensureTXTRecord(ctx context.Context, client *http.Client, token, zoneID, name, value string) error {
+	records, err := listDNSRecords(ctx, client, token, zoneID, name, "TXT")
 	if err != nil {
 		return err
 	}
@@ -425,11 +417,11 @@ func ensureTXTRecord(ctx context.Context, token, zoneID, name, value string) err
 		if !strings.EqualFold(record.Name, name) {
 			continue
 		}
-		if strings.TrimSpace(record.Content) == value {
+		if dnsrecord.TXTContent(record.Content) == value {
 			return nil
 		}
 	}
-	return createDNSRecord(ctx, token, zoneID, "TXT", name, value)
+	return createDNSRecord(ctx, client, token, zoneID, "TXT", name, value)
 }
 
 func listZones(ctx context.Context, client *http.Client, token, name string) ([]zone, error) {
@@ -442,7 +434,7 @@ func listZones(ctx context.Context, client *http.Client, token, name string) ([]
 		q.Set("page", strconv.Itoa(page))
 		u.RawQuery = q.Encode()
 		var out zonesResult
-		if err := utils.HTTPDoJSON(ctx, client, http.MethodGet, u.String(), nil, cloudflareHeaders(token), &out); err != nil {
+		if err := doJSON(ctx, client, http.MethodGet, u.String(), token, nil, &out); err != nil {
 			return nil, err
 		}
 		if !out.Success {
@@ -466,7 +458,7 @@ func listDNSRecords(ctx context.Context, client *http.Client, token, zoneID, nam
 		q.Set("page", strconv.Itoa(page))
 		u.RawQuery = q.Encode()
 		var out recordsResult
-		if err := utils.HTTPDoJSON(ctx, client, http.MethodGet, u.String(), nil, cloudflareHeaders(token), &out); err != nil {
+		if err := doJSON(ctx, client, http.MethodGet, u.String(), token, nil, &out); err != nil {
 			return nil, err
 		}
 		if !out.Success {
@@ -479,11 +471,11 @@ func listDNSRecords(ctx context.Context, client *http.Client, token, zoneID, nam
 	}
 }
 
-func getDNSSEC(ctx context.Context, token, zoneID string) (dnssecDetails, error) {
+func getDNSSEC(ctx context.Context, client *http.Client, token, zoneID string) (dnssecDetails, error) {
 	endpoint := fmt.Sprintf("%s/zones/%s/dnssec", apiBase, zoneID)
 
 	var out dnssecResult
-	if err := utils.HTTPDoJSON(ctx, nil, http.MethodGet, endpoint, nil, cloudflareHeaders(token), &out); err != nil {
+	if err := doJSON(ctx, client, http.MethodGet, endpoint, token, nil, &out); err != nil {
 		return dnssecDetails{}, err
 	}
 	if !out.Success {
@@ -492,14 +484,14 @@ func getDNSSEC(ctx context.Context, token, zoneID string) (dnssecDetails, error)
 	return out.Result, nil
 }
 
-func enableDNSSEC(ctx context.Context, token, zoneID string) error {
+func enableDNSSEC(ctx context.Context, client *http.Client, token, zoneID string) error {
 	endpoint := fmt.Sprintf("%s/zones/%s/dnssec", apiBase, zoneID)
 	body := map[string]any{
 		"status": "active",
 	}
 
 	var out dnssecResult
-	if err := utils.HTTPDoJSON(ctx, nil, http.MethodPatch, endpoint, body, cloudflareHeaders(token), &out); err != nil {
+	if err := doJSON(ctx, client, http.MethodPatch, endpoint, token, body, &out); err != nil {
 		return err
 	}
 	if !out.Success {
@@ -508,7 +500,7 @@ func enableDNSSEC(ctx context.Context, token, zoneID string) error {
 	return nil
 }
 
-func createDNSRecord(ctx context.Context, token, zoneID, recordType, name, content string) error {
+func createDNSRecord(ctx context.Context, client *http.Client, token, zoneID, recordType, name, content string) error {
 	endpoint := fmt.Sprintf("%s/zones/%s/dns_records", apiBase, zoneID)
 	body := map[string]any{
 		"type":    recordType,
@@ -521,7 +513,7 @@ func createDNSRecord(ctx context.Context, token, zoneID, recordType, name, conte
 	}
 
 	var out recordResult
-	if err := utils.HTTPDoJSON(ctx, nil, http.MethodPost, endpoint, body, cloudflareHeaders(token), &out); err != nil {
+	if err := doJSON(ctx, client, http.MethodPost, endpoint, token, body, &out); err != nil {
 		return err
 	}
 	if !out.Success {
@@ -530,7 +522,7 @@ func createDNSRecord(ctx context.Context, token, zoneID, recordType, name, conte
 	return nil
 }
 
-func updateDNSRecord(ctx context.Context, token, zoneID, recordID, recordType, name, content string) error {
+func updateDNSRecord(ctx context.Context, client *http.Client, token, zoneID, recordID, recordType, name, content string) error {
 	endpoint := fmt.Sprintf("%s/zones/%s/dns_records/%s", apiBase, zoneID, recordID)
 	body := map[string]any{
 		"type":    recordType,
@@ -543,7 +535,7 @@ func updateDNSRecord(ctx context.Context, token, zoneID, recordID, recordType, n
 	}
 
 	var out recordResult
-	if err := utils.HTTPDoJSON(ctx, nil, http.MethodPut, endpoint, body, cloudflareHeaders(token), &out); err != nil {
+	if err := doJSON(ctx, client, http.MethodPut, endpoint, token, body, &out); err != nil {
 		return err
 	}
 	if !out.Success {
@@ -556,7 +548,7 @@ func deleteDNSRecord(ctx context.Context, client *http.Client, token, zoneID, re
 	endpoint := fmt.Sprintf("%s/zones/%s/dns_records/%s", apiBase, zoneID, recordID)
 
 	var out recordResult
-	if err := utils.HTTPDoJSON(ctx, client, http.MethodDelete, endpoint, nil, cloudflareHeaders(token), &out); err != nil {
+	if err := doJSON(ctx, client, http.MethodDelete, endpoint, token, nil, &out); err != nil {
 		return err
 	}
 	if !out.Success {
@@ -565,11 +557,59 @@ func deleteDNSRecord(ctx context.Context, client *http.Client, token, zoneID, re
 	return nil
 }
 
-func cloudflareHeaders(token string) http.Header {
-	return http.Header{
-		"Authorization": []string{"Bearer " + token},
-		"Content-Type":  []string{"application/json"},
+func doJSON(ctx context.Context, client *http.Client, method, rawURL, token string, payload, out any) error {
+	if client == nil {
+		client = utils.NewHTTPClient(utils.WithHTTPTimeout(defaultTimeout))
 	}
+	var body io.Reader
+	if payload != nil {
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			return fmt.Errorf("marshal cloudflare request: %w", err)
+		}
+		body = bytes.NewReader(raw)
+	}
+	req, err := http.NewRequestWithContext(ctx, method, rawURL, body)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, maxCloudflareBodyLen+1))
+	if err != nil {
+		return fmt.Errorf("read cloudflare response: %w", err)
+	}
+	if len(respBytes) > maxCloudflareBodyLen {
+		return fmt.Errorf("cloudflare response exceeds %d bytes", maxCloudflareBodyLen)
+	}
+	if out != nil && len(respBytes) > 0 {
+		if err := json.Unmarshal(respBytes, out); err == nil {
+			if resp.StatusCode >= http.StatusBadRequest {
+				var errEnv struct {
+					Errors  []apiError `json:"errors"`
+					Success bool       `json:"success"`
+				}
+				if json.Unmarshal(respBytes, &errEnv) == nil && !errEnv.Success && len(errEnv.Errors) > 0 {
+					return nil
+				}
+				return fmt.Errorf("cloudflare api HTTP %d", resp.StatusCode)
+			}
+			return nil
+		} else if resp.StatusCode < http.StatusBadRequest {
+			return err
+		}
+	}
+	if resp.StatusCode >= http.StatusBadRequest {
+		return fmt.Errorf("cloudflare api HTTP %d", resp.StatusCode)
+	}
+	return nil
 }
 
 func wrapErrors(errs []apiError) error {

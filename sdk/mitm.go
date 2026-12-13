@@ -8,7 +8,6 @@ import (
 	"crypto/rand"
 	"crypto/subtle"
 	"crypto/tls"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -493,27 +492,40 @@ func verifyTLSChannelBinding(ctx context.Context, conn net.Conn, hostname, expec
 	if conn == nil {
 		return errTLSConnectionIsRequired
 	}
-	var clientExporter []byte
-	var expectedAddr string
-	var nonce [types.TLSChannelBindingNonceSize]byte
-	c, n, err := prepareChannelBindingClient(conn)
+	clientExporter, nonce, err := prepareChannelBindingClient(conn)
 	if err != nil {
 		return err
 	}
-	clientExporter, expectedAddr, nonce = c, expected, n
 	_ = conn.SetDeadline(time.Now().Add(defaultChannelBindingTimeout))
 	defer conn.SetDeadline(time.Time{})
 	stop := context.AfterFunc(ctx, func() { _ = conn.SetDeadline(time.Unix(1, 0)) })
 	defer stop()
-	flow := &exchangeVerifyTLSChannelBindingFlow{
-		conn:           conn,
-		hostname:       hostname,
-		nonce:          nonce,
-		clientExporter: clientExporter,
-		expectedAddr:   expectedAddr,
-		stop:           stop,
+
+	reqFrame := make([]byte, types.TLSChannelBindingRequestSize)
+	copy(reqFrame, types.TLSChannelBindingRequestMagic)
+	copy(reqFrame[len(types.TLSChannelBindingRequestMagic):], nonce[:])
+	if _, err := conn.Write(reqFrame); err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("write channel binding request: %w", cmp.Or(ctx.Err(), err))
 	}
-	return flow.completeVerifyTLSChannelBinding(ctx)
+	tunnelExporter, compactSig, err := readChannelBindingAnswer(ctx, conn)
+	if err != nil {
+		_ = conn.Close()
+		return err
+	}
+	if subtle.ConstantTimeCompare(clientExporter, tunnelExporter) != 1 {
+		_ = conn.Close()
+		return errTLSChannelBindingExporterMismatchRelay
+	}
+	if err := verifyChannelBindingSigner(hostname, nonce[:], clientExporter, expected, compactSig); err != nil {
+		_ = conn.Close()
+		return err
+	}
+	if !stop() {
+		_ = conn.Close()
+		return ctx.Err()
+	}
+	return nil
 }
 
 func prepareChannelBindingClient(conn net.Conn) ([]byte, [types.TLSChannelBindingNonceSize]byte, error) {
@@ -533,53 +545,6 @@ func prepareChannelBindingClient(conn net.Conn) ([]byte, [types.TLSChannelBindin
 		return nil, nonce, fmt.Errorf("generate channel binding nonce: %w", err)
 	}
 	return exported, nonce, nil
-}
-
-type exchangeVerifyTLSChannelBindingFlow struct {
-	conn           net.Conn
-	hostname       string
-	nonce          [types.TLSChannelBindingNonceSize]byte
-	clientExporter []byte
-	expectedAddr   string
-	stop           func() bool
-}
-
-func (f *exchangeVerifyTLSChannelBindingFlow) completeVerifyTLSChannelBinding(ctx context.Context) error {
-	reqFrame := make([]byte, types.TLSChannelBindingRequestSize)
-	copy(reqFrame, types.TLSChannelBindingRequestMagic)
-	copy(reqFrame[len(types.TLSChannelBindingRequestMagic):], f.nonce[:])
-	if _, err := f.conn.Write(reqFrame); err != nil {
-		_ = f.conn.Close()
-		return fmt.Errorf("write channel binding request: %w", cmp.Or(ctx.Err(), err))
-	}
-	var compactSig []byte
-	s, err := f.readBindingFlowAnswer(ctx)
-	if err != nil {
-		return err
-	}
-	compactSig = s
-	if err := verifyChannelBindingSigner(f.hostname, f.nonce[:], f.clientExporter, f.expectedAddr, compactSig); err != nil {
-		_ = f.conn.Close()
-		return err
-	}
-	if !f.stop() {
-		_ = f.conn.Close()
-		return ctx.Err()
-	}
-	return nil
-}
-
-func (f *exchangeVerifyTLSChannelBindingFlow) readBindingFlowAnswer(ctx context.Context) ([]byte, error) {
-	tunnelExporter, compactSig, err := readChannelBindingAnswer(ctx, f.conn)
-	if err != nil {
-		_ = f.conn.Close()
-		return nil, err
-	}
-	if subtle.ConstantTimeCompare(f.clientExporter, tunnelExporter) != 1 {
-		_ = f.conn.Close()
-		return nil, errTLSChannelBindingExporterMismatchRelay
-	}
-	return compactSig, nil
 }
 
 func readChannelBindingAnswer(ctx context.Context, conn net.Conn) ([]byte, []byte, error) {
@@ -661,13 +626,9 @@ func tlsChannelBindingPayload(hostname string, nonce, exported []byte) []byte {
 }
 func verifyChannelBindingSigner(hostname string, nonce, clientExporter []byte, expectedAddr string, compactSig []byte) error {
 	payload := tlsChannelBindingPayload(hostname, nonce, clientExporter)
-	pubKey, err := identity.RecoverSHA256Secp256k1Compact(payload, compactSig)
+	recoveredAddr, err := identity.RecoverSHA256Secp256k1Address(payload, compactSig)
 	if err != nil {
 		return fmt.Errorf("recover channel binding signer: %w", err)
-	}
-	recoveredAddr, err := identity.AddressFromCompressedPublicKeyHex(hex.EncodeToString(pubKey.SerializeCompressed()))
-	if err != nil {
-		return fmt.Errorf("resolve channel binding signer address: %w", err)
 	}
 	if !strings.EqualFold(recoveredAddr, expectedAddr) {
 		return fmt.Errorf("tls channel binding signer %s does not match canonical hostname identity %s", recoveredAddr, expectedAddr)

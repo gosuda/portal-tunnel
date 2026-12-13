@@ -101,8 +101,7 @@ func (s *ReputationStore) validateComments() error {
 }
 
 func (s *ReputationStore) AllowCommentPost(source netip.Addr) time.Duration {
-	retry, _ := s.commentPostLimiter.Allow(source, 1)
-	return retry
+	return s.commentPostLimiter.Allow(source, 1)
 }
 
 func (s *ReputationStore) ListComments(identity, viewerHash, authorHash string) []types.AppComment {

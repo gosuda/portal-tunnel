@@ -2,10 +2,8 @@ package direct
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
 	"net/netip"
@@ -16,15 +14,13 @@ import (
 
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
+	"github.com/gosuda/portal-tunnel/v2/portal/internal/directstatement"
 	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
-const (
-	defaultResolveHTTPTimeout = 10 * time.Second
-	maxResolveResponseBytes   = 2 << 20
-)
+const defaultResolveHTTPTimeout = 10 * time.Second
 
 var (
 	errNoDirectConnectMetadata = errors.New("direct: service does not advertise IVNP Direct Connect metadata (enable --direct on portal expose)")
@@ -172,7 +168,7 @@ func parsePortalTargetQuery(raw string, opts ResolveOptions, pinnedAddr string) 
 	if !strings.EqualFold(parsed.Scheme, "https") {
 		return targetQuery{}, fmt.Errorf("%w: Portal URL must use https", errInvalidTarget)
 	}
-	hostname := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(parsed.Hostname()), "."))
+	hostname := utils.NormalizeHostname(parsed.Hostname())
 	port := strings.TrimSpace(parsed.Port())
 	if hostname == "" {
 		return targetQuery{}, fmt.Errorf("%w: %q", errInvalidTarget, raw)
@@ -429,34 +425,23 @@ func matchesQuery(entry observedServiceEntry, query targetQuery) bool {
 }
 
 func verifyObservedDirectStatement(entry observedServiceEntry, query targetQuery, now time.Time) (Target, error) {
-	stmt, err := DecodeStatement(entry.directStatement)
+	verified, err := directstatement.VerifyForService(entry.directStatement, entry.address, entry.name, now)
 	if err != nil {
 		return Target{}, fmt.Errorf("direct: relay %s served invalid direct_statement: %w", entry.relayURL, err)
-	}
-	verified, err := VerifyStatement(stmt, now)
-	if err != nil {
-		return Target{}, fmt.Errorf("direct: relay %s served unverifiable direct_statement: %w", entry.relayURL, err)
-	}
-	if entry.address != "" && !strings.EqualFold(verified.Address, entry.address) {
-		return Target{}, fmt.Errorf("%w: statement signed by %s, lease claims %s", errStatementMismatch, verified.Address, entry.address)
 	}
 	if query.expectedAddress != "" && !strings.EqualFold(verified.Address, query.expectedAddress) {
 		return Target{}, fmt.Errorf("%w: statement signed by %s, want %s", errExpectedAddressMismatch, verified.Address, query.expectedAddress)
 	}
-	if !strings.EqualFold(verified.Name, entry.name) {
-		return Target{}, fmt.Errorf("direct: statement name %q does not match service name %q", verified.Name, entry.name)
-	}
 	if query.hasName && !strings.EqualFold(verified.Name, query.expectedName) {
 		return Target{}, fmt.Errorf("direct: statement name %q does not match requested service %q", verified.Name, query.expectedName)
 	}
-	name := verified.Name
 	return Target{
 		Destination:       verified.IVNPDestination,
 		StreamPort:        verified.StreamPort,
 		PacketPort:        verified.PacketPort,
 		RelayedOnly:       verified.RelayedOnly,
 		ExpectedAddress:   verified.Address,
-		Name:              name,
+		Name:              verified.Name,
 		ResolvedFromRelay: entry.relayURL,
 		Statement:         &verified,
 	}, nil
@@ -515,41 +500,7 @@ func fetchRelayServiceEntries(ctx context.Context, relayURL string, query target
 }
 
 func dialPublicDirectRelay(ctx context.Context, network, address string, timeout time.Duration) (net.Conn, error) {
-	if network != "tcp" && network != "tcp4" && network != "tcp6" {
-		return nil, fmt.Errorf("direct: unsupported relay dial network %q", network)
-	}
-	host, port, err := net.SplitHostPort(address)
-	if err != nil {
-		return nil, fmt.Errorf("direct: invalid relay dial address: %w", err)
-	}
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	if err != nil {
-		return nil, fmt.Errorf("direct: resolve relay %q: %w", host, err)
-	}
-	ips = slices.DeleteFunc(ips, func(ip netip.Addr) bool { return !utils.IsPublicIP(ip) })
-	if len(ips) == 0 {
-		return nil, fmt.Errorf("direct: relay %q has no public IP addresses", host)
-	}
-	deadline, hasDeadline := ctx.Deadline()
-	var dialErr error
-	for idx, ip := range ips {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-		perAttempt := timeout
-		if hasDeadline {
-			if rem := time.Until(deadline); rem > 0 {
-				perAttempt = rem / time.Duration(len(ips)-idx)
-			}
-		}
-		dialer := net.Dialer{Timeout: perAttempt}
-		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-		if err == nil {
-			return conn, nil
-		}
-		dialErr = err
-	}
-	return nil, fmt.Errorf("direct: dial relay %q: %w", host, dialErr)
+	return utils.DialPublicTCP(ctx, network, address, timeout)
 }
 
 func hostnameMatchesRelayAuthority(host, relayHost string) bool {
@@ -577,32 +528,24 @@ func sameRelayAuthority(a, b string) bool {
 }
 
 func fetchFromServicesEndpoint(ctx context.Context, client *http.Client, base *url.URL, query targetQuery) ([]observedServiceEntry, error) {
-	endpoint := utils.ResolveAPIURL(base, types.PathServices)
+	path := types.PathServices
 	if query.expectedAddress != "" {
-		values := endpoint.Query()
-		values.Set("address", query.expectedAddress)
+		values := url.Values{"address": {query.expectedAddress}}
 		if query.hasName {
 			values.Set("name", query.expectedName)
 		}
-		endpoint.RawQuery = values.Encode()
+		path += "?" + values.Encode()
 	}
 
-	body, err := doBoundedGet(ctx, client, endpoint.String())
-	if err != nil {
+	var data types.ServiceDiscoveryResponse
+	if err := utils.HTTPDoAPIPath(ctx, client, base, http.MethodGet, path, nil, nil, &data); err != nil {
 		return nil, err
-	}
-	var env types.APIEnvelope[types.ServiceDiscoveryResponse]
-	if err := json.Unmarshal(body, &env); err != nil {
-		return nil, err
-	}
-	if !env.OK {
-		return nil, errors.New("relay /api/services returned error")
 	}
 
-	entries := make([]observedServiceEntry, 0, len(env.Data.Services))
+	entries := make([]observedServiceEntry, 0, len(data.Services))
 	unpinnedAliasLookup := query.aliasHost != "" && query.expectedAddress == ""
 	baseHost := base.Hostname()
-	for _, svc := range env.Data.Services {
+	for _, svc := range data.Services {
 		var hosts []string
 		for _, loc := range svc.Locations {
 			locRelayHost := hostFromURLString(loc.RelayURL)
@@ -630,22 +573,14 @@ func fetchFromServicesEndpoint(ctx context.Context, client *http.Client, base *u
 }
 
 func fetchFromStateEndpoint(ctx context.Context, client *http.Client, base *url.URL) ([]observedServiceEntry, error) {
-	endpoint := utils.ResolveAPIURL(base, types.PathState)
-	body, err := doBoundedGet(ctx, client, endpoint.String())
-	if err != nil {
+	var data types.PublicStateResponse
+	if err := utils.HTTPDoAPIPath(ctx, client, base, http.MethodGet, types.PathState, nil, nil, &data); err != nil {
 		return nil, err
-	}
-	var env types.APIEnvelope[types.PublicStateResponse]
-	if err := json.Unmarshal(body, &env); err != nil {
-		return nil, err
-	}
-	if !env.OK {
-		return nil, errors.New("relay /api/state returned error")
 	}
 
-	entries := make([]observedServiceEntry, 0, len(env.Data.Leases))
+	entries := make([]observedServiceEntry, 0, len(data.Leases))
 	baseHost := base.Hostname()
-	for _, lease := range env.Data.Leases {
+	for _, lease := range data.Leases {
 		var hosts []string
 		for _, h := range []string{lease.Hostname, lease.CanonicalHostname} {
 			normalized := utils.NormalizeHostWithoutPort(h)
@@ -662,29 +597,6 @@ func fetchFromStateEndpoint(ctx context.Context, client *http.Client, base *url.
 		})
 	}
 	return entries, nil
-}
-
-func doBoundedGet(ctx context.Context, client *http.Client, targetURL string) ([]byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, targetURL, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("HTTP %d from %s", resp.StatusCode, targetURL)
-	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxResolveResponseBytes+1))
-	if err != nil {
-		return nil, err
-	}
-	if len(body) > maxResolveResponseBytes {
-		return nil, fmt.Errorf("response from %s exceeds %d bytes", targetURL, maxResolveResponseBytes)
-	}
-	return body, nil
 }
 
 func hostFromURLString(raw string) string {
