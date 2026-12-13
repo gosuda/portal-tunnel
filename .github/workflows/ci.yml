@@ -47,7 +47,11 @@ jobs:
               - '!frontend/**'
               - '!docs/**'
               - '!extensions/**'
-              - '!*.md'
+              - '!plugins/**'
+              - '!.agents/**'
+              - '!.claude-plugin/**'
+              - '!.cursor-plugin/**'
+              - '!**/*.md'
             # Shared JSON fixtures are also inputs to sdk/appauth's Go tests.
             appauth:
               - 'frontend/src/lib/*.json'

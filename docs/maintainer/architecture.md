@@ -281,8 +281,7 @@ the published snapshot so rejected replacement uploads fall back to the origin.
 Source IP remains diagnostic metadata and an ephemeral pre-auth admission signal.
 Registration challenges, registration attempts, and discovery announces share weighted
 per-source and global budgets owned by the relay's admission limiter. The relay applies
-these before decoding and signature work, returns 429 with retry guidance, and records
-bounded rejection metrics. Authenticated lease operations do not spend the source
+these before decoding and signature work and returns 429 with retry guidance. Authenticated lease operations do not spend the source
 budget.
 
 ### UDP resource ownership

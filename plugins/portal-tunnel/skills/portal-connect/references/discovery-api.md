@@ -54,13 +54,13 @@ curl -sS --connect-timeout 5 --max-time 15 https://portal.example.com/api/state
       {
         "name": "my-app",
         "hostname": "my-app.portal.example.com",
-        "canonical_hostname": "my-app-7a3b2c4d5e6f708192a3b4c5d6e7f8091a2b3c4d.portal.example.com",
+        "canonical_hostname": "my-app.7a3b2c4d5e6f708192a3b4c5d6e7f8091a2b3c4d.portal.example.com",
         "address": "0x7A3B2C4d5E6F708192a3B4C5D6E7F8091A2b3C4D",
         "expires_at": "2026-09-20T13:40:25Z",
         "first_seen_at": "2026-09-19T16:18:55Z",
         "last_seen_at": "2026-09-20T13:38:25Z",
         "tcp_enabled": true,
-        "tcp_addr": "my-app-7a3b2c4d5e6f708192a3b4c5d6e7f8091a2b3c4d.portal.example.com:50000",
+        "tcp_addr": "portal.example.com:50000",
         "udp_enabled": false,
         "metadata": {
           "description": "publisher-supplied text",
@@ -72,7 +72,7 @@ curl -sS --connect-timeout 5 --max-time 15 https://portal.example.com/api/state
       }
     ],
     "reputation": [
-      { "hostname": "my-app-7a3b2c4d5e6f708192a3b4c5d6e7f8091a2b3c4d.portal.example.com", "up": 3, "down": 0, "total": 3, "viewer_vote": "" }
+      { "hostname": "my-app.portal.example.com", "up": 3, "down": 0, "total": 3, "viewer_vote": "" }
     ]
   }
 }
@@ -80,7 +80,7 @@ curl -sS --connect-timeout 5 --max-time 15 https://portal.example.com/api/state
 
 Field meaning:
 
-- `hostname`: the short HTTPS host without an Ethereum address when available; prefer it for directory links and sharing, falling back to `canonical_hostname` when empty. `canonical_hostname` is the identity-bound host for identity-pinned origins, diagnostics, and opt-in relay caching; `address` is its authenticated owner. Probe the exact URL being handed off, and preserve an exact URL supplied by the user.
+- `hostname`: the friendly HTTPS host `<name>.<relay-host>` when granted (`--cache` serves only this host); prefer it for directory links and sharing, falling back to `canonical_hostname` when `hostname` is empty. `canonical_hostname` (`<name>.<address>.<relay-host>`) is present only on `local-tls-v1` Local TLS leases and never uses relay static cache; `address` is its authenticated owner. Probe the exact URL being handed off, and preserve an exact URL supplied by the user.
 - `ready`: number of reverse connections the publisher holds open right now. Above zero means the tunnel can serve immediately.
 - `tcp_addr`, `udp_addr`: raw endpoints as `host:port`, present only when allocated. `tcp_enabled` and `udp_enabled` are omitted when false.
 - `expires_at`: the default lease TTL is two minutes, so `expires_at` normally sits about 120 seconds after `last_seen_at` and the publisher renews well inside that window. The relay never lists an expired lease, so an `expires_at` in the past only means the snapshot is old or the clocks differ. Because the listing is a snapshot with a two-minute horizon, record the time you fetched it.
@@ -98,9 +98,9 @@ So "not listed" means hidden, gone, elsewhere, or dormant. It never proves the h
 
 ## Hostname rule
 
-The publisher's `--name` is normalized to a DNS label whose ASCII form is at most 63 characters. A lease reports both the friendly `<label>.<relay-host>` hostname (when available) and the canonical hostname: `<label>-<40-lowercase-address-hex>.<relay-host>` for labels of at most 22 characters, or `<21-character-label-hash>--<40-lowercase-address-hex>.<relay-host>` for longer ones. Prefer the returned friendly hostname for directory links and sharing; fall back to `canonical_hostname` when it is empty. Never construct a short hostname by stripping the address suffix: another identity may own that name. Keep the canonical hostname for identity-pinned origins and opt-in relay caching. The address suffix also makes services from the same identity publicly correlatable across relay domains.
+The publisher's `--name` is normalized to a DNS label whose ASCII form is at most 63 characters. Keyless HTTP leases expose only the friendly `<label>.<relay-host>` hostname (`canonical_hostname` is omitted, and `--cache` serves only `<label>.<relay-host>`). Negotiated `local-tls-v1` Local TLS leases additionally report `canonical_hostname` as `<label>.<40-lowercase-address-hex>.<relay-host>` (`default.<40-lowercase-address-hex>.<relay-host>` when unnamed), which terminates Local TLS end-to-end and never uses relay static cache. Legacy `<address>.<relay-host>`, `<label>-<address>.<relay-host>`, and `<hash>--<address>.<relay-host>` canonical URLs were removed. Prefer the returned friendly `hostname` for directory links and sharing; fall back to `canonical_hostname` when `hostname` is empty. Never construct a short hostname by stripping an address label: another identity may own that name.
 
-Raw endpoints use the canonical hostname with the allocated port. The port is stable while the same `(name, identity)` keeps the lease.
+Raw endpoints (`tcp_addr`, `udp_addr`) use the relay control hostname with the allocated port. The port is stable while the same `(name, identity)` keeps the lease.
 
 ## Recipes
 

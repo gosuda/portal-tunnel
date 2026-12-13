@@ -23,7 +23,7 @@ irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1
 
 ### Docker Compose
 
-Run the multi-architecture container image (`linux/amd64` and `linux/arm64`) using the bundled `compose.yaml`:
+Run the multi-architecture container image (`linux/amd64` and `linux/arm64`) using the bundled `docker-compose.yml`:
 
 ```bash
 cd cmd/portal-tunnel
@@ -52,6 +52,8 @@ go build -trimpath -ldflags "-s -w" -o portal ./cmd/portal-tunnel
 portal expose [flags] <target>
 portal expose [flags] --http-route "PATH=UPSTREAM [METHOD[,METHOD...]:AMOUNT]" [...]
 portal expose [flags] --serve <directory|html-file>
+portal connect [flags] <portal-url | name:0xaddr | 0xaddr | direct-statement | b32.i2p[:port]>
+portal auth issue [flags] <host>
 portal list [flags]
 portal agent run [flags]
 portal agent dashboard [flags]
@@ -104,8 +106,8 @@ The CLI enforces the following contractual invariants at startup:
    - `--http-route` cannot be combined with `--tcp` or `--udp`.
    - `--auth` cannot be combined with `--cache`, `--tcp`, or `--udp`.
 4. **Header Manipulation**:
-   - `--strip-request-header` requires `--http-route` or `--auth`.
-   - Portal-reserved headers (`Host`, `X-Forwarded-*`) cannot be removed by `--strip-request-header`.
+   - `--strip-request-header` requires `--target` (positional HTTP target), `--http-route`, or `--auth`.
+   - `Host` and `X-Forwarded-Proto` are rejected by `--strip-request-header`.
 5. **x402 Requirements**:
    - Route payment amounts defined in `--http-route` require `--x402-pay-to`.
    - Casper payments require `--x402-network casper:...` and `--x402-asset`.
@@ -128,9 +130,10 @@ and disable discovery when the certificate covers only that relay's canonical
 hostname. Public browsers require a publicly trusted certificate chain.
 
 Canonical tenant handshakes use Go's ordinary `crypto/tls` with the local private
-key. Friendly and legacy endpoints keep their independent Keyless TLS path.
+key. Friendly aliases keep their independent Keyless TLS path.
 Tenant certificate verification is separate from control API trust. Manual local
-TLS requires namespace support and cannot be combined with `--cache` or raw TCP.
+TLS requires namespace support and cannot be combined with raw TCP or UDP (`--cache`
+remains scoped to the separate granted friendly alias).
 For a persistent agent, set both paths in the tunnel's existing configuration:
 
 ```toml
@@ -162,8 +165,7 @@ key persistence, and timely renewal are the operator's responsibility.
 Local key possession removes the signing round trip and dependency. It is not
 independent visitor authentication or complete MITM prevention: the relay still
 provides routing and availability, authoritative DNS control can permit competing
-certificate issuance, and a relay wildcard certificate covers friendly and legacy names, not the new
-two-label service namespace.
+certificate issuance, and a relay wildcard certificate covers friendly aliases, not the two-label Local TLS service namespace.
 
 ## Automatic tunnel certificates and service namespaces
 
@@ -182,15 +184,16 @@ Hostname policy never changes in place:
 - `<service>.<address>.<root>` uses only tunnel-owned Local TLS. It is advertised
   only after both peers negotiate support and an exact-hostname certificate is
   usable. Issuance failure, expiry, or lost state cannot downgrade it to Keyless.
-- Existing `<name>-<address>.<root>`, `<hash>--<address>.<root>`, and
-  `<address>.<root>` URLs remain legacy compatibility endpoints. Old peers do
-  not silently acquire the new namespace. `--tls-require-local` requires a relay
-  supporting the new namespace instead of accepting a legacy-only relay.
+- Legacy `<name>-<address>.<root>`, `<hash>--<address>.<root>`, and
+  `<address>.<root>` canonical URLs were removed without redirects.
+  `--tls-require-local` requires a usable Local TLS canonical certificate before
+  advertising readiness instead of serving on a granted friendly alias while
+  issuance is pending.
 
-There is no automatic redirect or origin migration. Applications must explicitly
-update links, callback URLs, allowed origins, cookies, and browser storage when
-moving to the new URL. Keep existing URLs during the compatibility period; no
-removal date is currently specified.
+There is no automatic redirect or origin migration between the friendly alias
+and the Local TLS canonical origin. Applications must configure links, callback
+URLs, allowed origins, cookies, and browser storage for the exact origin they
+use.
 
 The tunnel retains its leaf private key and sends only a CSR to the authenticated
 relay API. The relay must enable `--tenant-certificates`. Issuance is lease-scoped:
@@ -231,15 +234,17 @@ identifies the lease; sharing a key does not merge targets or leases.
 The CLI HTTP handler path supports HTTP/2 on Local TLS canonical connections and
 proxies requests to ordinary HTTP/1.1 backends. HTTP/1.1 stays supported. Raw SDK
 byte-stream proxy users must not advertise h2 unless their HTTP consumer handles
-it; changing ALPN alone does not translate protocols. Friendly/legacy Keyless
+it; changing ALPN alone does not translate protocols. Friendly Keyless
 connections retain HTTP/1.1. Relay control-plane and cache ALPN are unchanged.
 
-New canonical URLs never use relay static cache, retained offline responses,
+Local TLS canonical URLs never use relay static cache, retained offline responses,
 snapshot publication, or cache fallback. Their SNI always selects ciphertext
 passthrough to the tunnel, even when the tunnel or certificate is unavailable.
-Existing opt-in cache behavior remains on eligible legacy URLs only. Browser HTTP
-caching and separately configured external CDNs are independent features.
-Automatic/manual local TLS modes cannot be combined with raw TCP or relay cache.
+Opt-in relay cache (`--cache` / `--cache-ttl`) serves only the currently granted
+friendly alias (`<name>.<root>`) and can coexist with Local TLS; an absent alias
+makes caching unavailable. Browser HTTP caching and separately configured external
+CDNs are independent features. Automatic and manual Local TLS modes cannot be
+combined with raw TCP or UDP.
 
 Two hostname labels prevent reuse of the relay's existing `*.<root>` certificate.
 They do not remove its DNS/ACME authority: a malicious relay may obtain a new
@@ -247,7 +252,7 @@ competing certificate. CT/CAA monitoring is warning-only, not prevention. Native
 identity-bound channel binding authenticates the entire hostname, nonce, and
 current TLS Exporter on live tunnel-terminated sessions. Ordinary browser
 JavaScript cannot obtain that exporter and has no equivalent proof. Relay-cached
-legacy sessions have a different TLS trust boundary and no such guarantee.
+friendly-alias sessions have a different TLS trust boundary and no such guarantee.
 ## Certificate monitoring
 
 Monitoring is disabled by default. For a best-effort evaluation pilot, opt in

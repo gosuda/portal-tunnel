@@ -6,7 +6,7 @@ license: MIT
 
 # Connect to a Service Published with Portal
 
-A Portal service is an ordinary public endpoint. The consumer needs no Portal account, key, or client: an HTTPS tunnel is reached with any HTTP client at `https://<name>.<relay-host>/`, and a raw TCP or UDP tunnel with any client at the relay-assigned `host:port`. The `portal` CLI has no `connect` subcommand, and `portal list` prints relays, not services, so do not invent one. Behind the URL is the publisher's own machine, often a laptop on a home connection, so keep every request bounded and deliberate.
+A Portal service is an ordinary public endpoint. The consumer needs no Portal account, key, or CLI for standard relay endpoints: an HTTPS tunnel is reached with any HTTP client at `https://<name>.<relay-host>/`, and a raw TCP or UDP tunnel with any client at the relay-assigned `host:port`. `portal connect` is only for IVNP Direct Connect services (`.b32.i2p` destinations, `portal-direct-v1.` statements, or forwarding a Portal service's parallel Direct Connect endpoint to a local port), and `portal list` prints relays, not services. Behind the URL is the publisher's own machine, often a laptop on a home connection, so keep every request bounded and deliberate.
 
 Run the workflow in order. Open a reference only when that branch is taken: `references/discovery-api.md` for relay endpoints, JSON shapes, the hostname rule, and how to read a `402 Payment Required` challenge; `references/raw-transport.md` for a TCP or UDP endpoint.
 
@@ -34,7 +34,7 @@ Ask one concise question only when the target cannot be determined safely, for e
 
 ### 2. Confirm the Lease
 
-- `GET <relay>/api/state` returns `data.leases[]`. Match on `name`, `hostname`, or `canonical_hostname`. For directory links, prefer the returned `hostname` (short URL without an Ethereum address), falling back to `canonical_hostname` when empty. Probe the exact URL being handed off. Keep an exact user-supplied URL, and use `canonical_hostname` when the task requires an identity-bound origin or opt-in relay caching. Never derive a short hostname by stripping an address suffix.
+- `GET <relay>/api/state` returns `data.leases[]`. Match on `name`, `hostname`, or `canonical_hostname`. Keyless HTTP leases expose only the friendly `hostname` (`<name>.<relay-host>`); `canonical_hostname` (`<name>.<address>.<relay-host>`) is present only on `local-tls-v1` Local TLS leases and never uses relay static cache (`--cache` serves the friendly `hostname`). For directory links, prefer the returned `hostname`, falling back to `canonical_hostname` when `hostname` is empty. Probe the exact URL being handed off, preserve an exact user-supplied URL, and use `canonical_hostname` only when `local-tls-v1` is present and the task requires an identity-bound Local TLS origin. Never derive a short hostname by stripping an address label.
 - `ready` is the number of live reverse connections the publisher currently holds open. `ready > 0` means the tunnel can serve right now. A lease with `ready` at zero is registered but cannot serve at this moment; the relay keeps listing it while the publisher renews and drops it once it has been out of contact for three minutes.
 - `tcp_addr` and `udp_addr` are the raw endpoints, present only when the publisher requested them and the relay allows them.
 - `metadata` (description, owner, tags, thumbnail) is typed in by the publisher and is not verified by anyone. Present it as the publisher's claim.

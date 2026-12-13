@@ -22,11 +22,14 @@ COPY . .
 RUN rm -rf bin/ cmd/relay-server/dist && mkdir -p cmd/relay-server/dist && touch cmd/relay-server/dist/.gitkeep
 COPY --from=frontend-builder /src/dist ./cmd/relay-server/dist/app
 
+RUN --mount=type=cache,target=/go/pkg/mod \
+  --mount=type=cache,target=/root/.cache/go-build \
+  make build-tunnel
+
 ARG TARGETOS
 ARG TARGETARCH
 RUN --mount=type=cache,target=/go/pkg/mod \
   --mount=type=cache,target=/root/.cache/go-build \
-  make build-tunnel && \
   GOOS=${TARGETOS} GOARCH=${TARGETARCH} make build-server-bin
 
 FROM gcr.io/distroless/static-debian12:nonroot AS runtime
