@@ -2,6 +2,7 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	x402http "github.com/gosuda/x402-facilitator/resource/http"
+	"github.com/gosuda/x402-facilitator/resource/paywall"
 	suischeme "github.com/gosuda/x402-facilitator/scheme/sui"
 	suifacilitator "github.com/gosuda/x402-facilitator/scheme/sui/facilitator"
 	suihttp "github.com/gosuda/x402-facilitator/scheme/sui/http"
@@ -28,11 +30,6 @@ var errX402UsdcPaymentRequiresValidSui = errors.New("x402 USDC payment requires 
 var staticFiles embed.FS
 
 const paidPhotoPath = "/paid/photo"
-
-const (
-	x402ClientPath  = "/x402/client.js"
-	x402PreparePath = "/x402/prepare"
-)
 
 const usdcAssetSymbol = "USDC"
 
@@ -81,7 +78,10 @@ type paymentPageData struct {
 }
 
 func resolvePaymentRequirements(cfg paymentHandlerConfig) (facilitatortypes.PaymentRequirements, *paymentHandler, error) {
-	network := suiNetwork(cfg.Testnet)
+	network := "sui:mainnet"
+	if cfg.Testnet {
+		network = "sui:testnet"
+	}
 	asset, ok := suischeme.GetGaslessStablecoinType(network, usdcAssetSymbol)
 	if !ok {
 		return facilitatortypes.PaymentRequirements{}, nil, fmt.Errorf("x402 %s is not registered on %s", usdcAssetSymbol, network)
@@ -122,17 +122,67 @@ func resolvePaymentRequirements(cfg paymentHandlerConfig) (facilitatortypes.Paym
 	return requirements, handler, nil
 }
 
-func newPaidPhotoGate(requirements facilitatortypes.PaymentRequirements, cfg paymentHandlerConfig) (*x402http.Gate, http.Handler, error) {
-	network := requirements.Network
-	facilitator, err := suifacilitator.NewSuiFacilitatorWithOptions(network, firstNonEmpty(cfg.Endpoints), "", suifacilitator.SuiFacilitatorOptions{
+type suiFacilitatorPool []*suifacilitator.SuiFacilitator
+
+func newSuiFacilitatorPool(network string, endpoints []string, opts suifacilitator.SuiFacilitatorOptions) (suiFacilitatorPool, error) {
+	endpoints = utils.CompactStrings(endpoints)
+	if len(endpoints) == 0 {
+		endpoints = []string{""}
+	}
+	pool := make(suiFacilitatorPool, 0, len(endpoints))
+	for _, endpoint := range endpoints {
+		fac, err := suifacilitator.NewSuiFacilitatorWithOptions(network, endpoint, "", opts)
+		if err != nil {
+			_ = pool.Close()
+			return nil, err
+		}
+		pool = append(pool, fac)
+	}
+	return pool, nil
+}
+
+func (p suiFacilitatorPool) Verify(ctx context.Context, payload *facilitatortypes.PaymentPayload, req *facilitatortypes.PaymentRequirements) (*facilitatortypes.PaymentVerifyResponse, error) {
+	var lastErr error
+	for _, fac := range p {
+		resp, err := fac.Verify(ctx, payload, req)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func (p suiFacilitatorPool) Settle(ctx context.Context, payload *facilitatortypes.PaymentPayload, req *facilitatortypes.PaymentRequirements) (*facilitatortypes.PaymentSettleResponse, error) {
+	var lastErr error
+	for _, fac := range p {
+		resp, err := fac.Settle(ctx, payload, req)
+		if err == nil {
+			return resp, nil
+		}
+		lastErr = err
+	}
+	return nil, lastErr
+}
+
+func (p suiFacilitatorPool) Close() error {
+	var errs []error
+	for _, fac := range p {
+		errs = append(errs, fac.Close())
+	}
+	return errors.Join(errs...)
+}
+
+func newPaidPhotoGate(requirements facilitatortypes.PaymentRequirements, cfg paymentHandlerConfig) (*x402http.Gate, http.Handler, func() error, error) {
+	facilitators, err := newSuiFacilitatorPool(requirements.Network, cfg.Endpoints, suifacilitator.SuiFacilitatorOptions{
 		GaslessStablecoinTypes: []string{requirements.Asset},
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	gate, err := x402http.New(x402http.Config{
 		Requirements: requirements,
-		Facilitator:  facilitator,
+		Facilitator:  facilitators,
 		Resource: &facilitatortypes.ResourceInfo{
 			URL:         paidPhotoPath,
 			Description: cfg.Metadata.Description,
@@ -141,58 +191,45 @@ func newPaidPhotoGate(requirements facilitatortypes.PaymentRequirements, cfg pay
 		RequestTimeout: cfg.RequestTimeout,
 	})
 	if err != nil {
-		return nil, nil, err
+		_ = facilitators.Close()
+		return nil, nil, nil, err
 	}
 	prepareHandler, err := suihttp.NewPrepareHandler(suihttp.Config{
 		Requirements:        requirements,
 		ResourcePath:        paidPhotoPath,
 		ResourceDescription: cfg.Metadata.Description,
 		ResourceMimeType:    "text/html",
-		Endpoints:           cfg.Endpoints,
+		Endpoints:           utils.CompactStrings(cfg.Endpoints),
 		RequestTimeout:      cfg.RequestTimeout,
 	})
 	if err != nil {
-		return nil, nil, err
+		_ = facilitators.Close()
+		return nil, nil, nil, err
 	}
-	return gate, prepareHandler, nil
+	return gate, prepareHandler, facilitators.Close, nil
 }
 
-func newHandler(cfg paymentHandlerConfig) (http.Handler, error) {
+func newHandler(cfg paymentHandlerConfig) (http.Handler, func() error, error) {
 	requirements, handler, err := resolvePaymentRequirements(cfg)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	gate, prepareHandler, err := newPaidPhotoGate(requirements, cfg)
+	gate, prepareHandler, closeFn, err := newPaidPhotoGate(requirements, cfg)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	staticFS, err := fs.Sub(staticFiles, "static")
 	if err != nil {
-		return nil, err
+		_ = closeFn()
+		return nil, nil, err
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/static/style.css", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
-	mux.Handle(x402ClientPath, suihttp.ClientHandler())
-	mux.Handle(x402PreparePath, prepareHandler)
+	mux.Handle(paywall.ClientPath, suihttp.ClientHandler())
+	mux.Handle(paywall.PreparePath, prepareHandler)
 	mux.HandleFunc("/", handler.handleIndex)
 	mux.Handle(paidPhotoPath, gate.Wrap(http.HandlerFunc(handler.renderPaidPhoto)))
-	return mux, nil
-}
-
-func suiNetwork(testnet bool) string {
-	if testnet {
-		return "sui:testnet"
-	}
-	return "sui:mainnet"
-}
-
-func firstNonEmpty(values []string) string {
-	for _, value := range values {
-		if value = strings.TrimSpace(value); value != "" {
-			return value
-		}
-	}
-	return ""
+	return mux, closeFn, nil
 }
 
 func (h *paymentHandler) handleIndex(w http.ResponseWriter, r *http.Request) {
@@ -233,7 +270,7 @@ func (h *paymentHandler) newPaymentPageData(r *http.Request) paymentPageData {
 		"asset":         h.asset,
 		"amount":        h.amount,
 		"payTo":         h.payTo,
-		"preparePath":   x402PreparePath,
+		"preparePath":   paywall.PreparePath,
 		"protectedPath": paidPhotoPath,
 	}
 	configJSON, err := json.Marshal(config)

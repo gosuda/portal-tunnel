@@ -26,9 +26,6 @@ var (
 	errMaxActiveRelaysMustPositiveInteger = errors.New("max_active_relays must be a positive integer")
 	errAuthEmptyWhichTurnsSignOff         = errors.New("auth is empty, which turns sign-in off: leave out the other auth fields")
 	errTunnelNameIsRequired               = errors.New("tunnel name is required")
-	errTargetCannotCombinedHTTPRoutes     = errors.New("target cannot be combined with http_routes")
-	errMaxActiveRelaysCannotNegative      = errors.New("max_active_relays cannot be negative")
-	errTunnelIDIsRequired                 = errors.New("tunnel id is required")
 	errTunnelIsNotRunning                 = errors.New("tunnel is not running")
 )
 
@@ -147,6 +144,9 @@ func (m *manager) UpdateTunnel(id string, req AgentTunnelUpdateRequest) error {
 		if err := applyTunnelMetadata(tunnel, req.Metadata); err != nil {
 			return err
 		}
+		if req.X402FacilitatorToken != nil {
+			tunnel.FacilitatorToken = strings.TrimSpace(*req.X402FacilitatorToken)
+		}
 		return req.applyAuth(&tunnel.AuthConfig)
 	})
 }
@@ -214,15 +214,11 @@ func newTunnelConfig(req AgentTunnelRequest) (TunnelConfig, error) {
 		return TunnelConfig{}, err
 	}
 	target := strings.TrimSpace(req.TargetAddr)
-	if target != "" && len(req.HTTPRoutes) > 0 {
-		return TunnelConfig{}, errTargetCannotCombinedHTTPRoutes
-	}
 	if target == "" && strings.TrimSpace(req.Serve) == "" && len(req.HTTPRoutes) == 0 {
 		target = defaultTargetAddr
 	}
-	if req.MaxActiveRelays < 0 {
-		return TunnelConfig{}, errMaxActiveRelaysCannotNegative
-	}
+	x402 := req.X402Config
+	x402.FacilitatorToken = cmp.Or(strings.TrimSpace(req.X402FacilitatorToken), strings.TrimSpace(x402.FacilitatorToken))
 	return TunnelConfig{ID: id, Config: tunnel.Config{
 		Name:                cmp.Or(name, id),
 		TargetAddr:          target,
@@ -233,14 +229,14 @@ func newTunnelConfig(req AgentTunnelRequest) (TunnelConfig, error) {
 		InspectBodies:       req.InspectBodies,
 		RelayURLs:           req.RelayURLs,
 		Discovery:           req.Discovery,
-		Overlay:             req.Overlay || req.OverlayRequire,
+		Overlay:             req.Overlay,
 		OverlayRequire:      req.OverlayRequire,
-		Direct:              req.Direct || req.DirectRelayedOnly,
+		Direct:              req.Direct,
 		DirectRelayedOnly:   req.DirectRelayedOnly,
 		Replica:             req.Replica,
 		MaxActiveRelays:     req.MaxActiveRelays,
 		AuthConfig:          req.AuthConfig,
-		X402Config:          req.X402Config,
+		X402Config:          x402,
 	}}, nil
 }
 
@@ -290,13 +286,14 @@ func (m *manager) updateTunnelConfig(id string, update func(*TunnelConfig) error
 }
 
 func (m *manager) DeleteTunnel(id string) error {
+	id = strings.TrimSpace(id)
+	if err := validateAgentPathComponent("tunnel id", id); err != nil {
+		return err
+	}
+
 	m.configMu.Lock()
 	defer m.configMu.Unlock()
 
-	id = strings.TrimSpace(id)
-	if id == "" {
-		return errTunnelIDIsRequired
-	}
 	cfg, path, mode, err := m.loadConfigDocument()
 	if err != nil {
 		return err
@@ -306,14 +303,7 @@ func (m *manager) DeleteTunnel(id string) error {
 	if index < 0 {
 		return fmt.Errorf("tunnel %q not found", id)
 	}
-	next := cfg.Tunnels[:0]
-	for i, tunnel := range cfg.Tunnels {
-		if i == index {
-			continue
-		}
-		next = append(next, tunnel)
-	}
-	cfg.Tunnels = next
+	cfg.Tunnels = slices.Delete(cfg.Tunnels, index, index+1)
 	return m.writeConfigAndApply(path, mode, cfg)
 }
 
@@ -574,6 +564,7 @@ func (cfg TunnelConfig) renderTunnelStatus(runtime *tunnel.Runtime, done chan st
 		AuthOIDCClientSecretSet: auth.OIDCClientSecret != "",
 		AuthSMTPPasswordSet:     auth.SMTPPassword != "",
 		X402Config:              cfg.X402Config,
+		X402FacilitatorTokenSet: cfg.FacilitatorToken != "",
 	}
 	status.Endpoints = slices.Clone(status.Endpoints)
 	status.Options = maps.Clone(status.Options)

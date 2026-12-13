@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/gosuda/x402-facilitator/resource/paywall"
@@ -65,6 +66,38 @@ func ParseX402Option(raw string) (string, string, error) {
 		return "", "", fmt.Errorf("x402 option %q must be KEY=VALUE", raw)
 	}
 	return key, strings.TrimSpace(value), nil
+}
+
+func (c X402Config) paywallConfig() paywall.Config {
+	return paywall.Config{
+		Network:          c.Network,
+		Testnet:          c.Testnet,
+		Asset:            c.Asset,
+		PayTo:            c.PayTo,
+		Endpoints:        c.Endpoints,
+		FacilitatorToken: c.FacilitatorToken,
+		Options:          c.Options,
+	}
+}
+
+func NormalizePaymentMethods(methods []string) ([]string, error) {
+	set := make(map[string]struct{}, len(methods))
+	for _, raw := range methods {
+		method := strings.ToUpper(strings.TrimSpace(raw))
+		if method == "" {
+			return nil, errX402PaymentMethodIsRequired
+		}
+		set[method] = struct{}{}
+	}
+	if len(set) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(set))
+	for method := range set {
+		out = append(out, method)
+	}
+	slices.Sort(out)
+	return out, nil
 }
 
 // X402PreparePath and X402ClientPath are the payment helper endpoints the

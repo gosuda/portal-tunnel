@@ -24,17 +24,16 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
 
-var (
-	errOnlyOneHelpTopicSupported = errors.New("only one help topic is supported")
-)
-
 func main() {
 	log.Logger = log.Output(zerolog.NewConsoleWriter())
 	if err := cli.RunCommands(os.Args[1:], os.Stdout, os.Stderr, printRootUsage, map[string]cli.CommandFunc{
 		"":       runServeCommand,
 		"serve":  runServeCommand,
 		"config": runConfigCommand,
-		"help":   runHelpCommand,
+		"help": cli.MakeHelpCommand(printRootUsage, []cli.HelpTopic{
+			{Name: "serve", Usage: printRootUsage},
+			{Name: "config", Usage: printConfigUsage},
+		}),
 	}); err != nil {
 		log.Error().Err(err).Msg("execute root command")
 		os.Exit(1)
@@ -77,7 +76,7 @@ func resolveAppConfig(args []string, environ []string) (appConfig, *cli.Env, err
 		return appConfig{}, env, err
 	}
 	for _, entry := range environ {
-		if k, v, ok := strings.Cut(entry, "="); ok && k == "IVNP_CONFIG" && strings.TrimSpace(v) != "" {
+		if k, v, ok := strings.Cut(entry, "="); ok && strings.EqualFold(k, "IVNP_CONFIG") && strings.TrimSpace(v) != "" {
 			return appConfig{}, env, errors.New("IVNP_CONFIG was removed; configure the IVNP v0.11+ overlay with OVERLAY_MODE, OVERLAY_LISTEN, OVERLAY_ADVERTISE, OVERLAY_PARTICIPATION, or OVERLAY_MESH_CONFIG")
 		}
 	}
@@ -164,31 +163,12 @@ func registerAppFlags(fs *flag.FlagSet, cfg *appConfig, env *cli.Env) {
 	env.String(fs, &cfg.Relay.ACME.NjallaToken, "njalla-token", "", "Njalla API token for DNS automation (required when acme-dns-provider=njalla)", "NJALLA_TOKEN")
 }
 
-func runHelpCommand(args []string) error {
-	switch len(args) {
-	case 0:
-		printRootUsage(os.Stdout)
-		return nil
-	case 1:
-		switch strings.TrimSpace(args[0]) {
-		case "", "help", "-h", "--help", "serve":
-			printRootUsage(os.Stdout)
-			return nil
-		default:
-			printRootUsage(os.Stderr)
-			return fmt.Errorf("unknown help topic %q", strings.TrimSpace(args[0]))
-		}
-	default:
-		printRootUsage(os.Stderr)
-		return errOnlyOneHelpTopicSupported
-	}
-}
-
 func printRootUsage(w io.Writer) {
 	cli.WriteCommandUsage(w,
 		[]string{
 			"relay-server [flags]",
 			"relay-server serve [flags]",
+			"relay-server config [flags]",
 			"relay-server help",
 		},
 		[]string{
@@ -197,6 +177,7 @@ func printRootUsage(w io.Writer) {
 			"relay-server --portal-url https://portal.example.com",
 			"relay-server --discovery --bootstraps https://bootstrap.example.com",
 			"relay-server --udp-enabled --min-port 40000 --max-port 40099",
+			"relay-server config --env-file .env",
 			"relay-server help",
 		},
 	)
@@ -299,9 +280,11 @@ func runServer(ctx context.Context, cfg appConfig, ingress *policy.Ingress, x402
 	defer relayAPI.close()
 
 	appRoutes := relayAPI.Handler()
-	if err := mountRelayRoutes(x402Settings, server, policies, appRoutes); err != nil {
+	closeX402, err := mountRelayRoutes(x402Settings, server, policies, appRoutes)
+	if err != nil {
 		return err
 	}
+	defer func() { _ = closeX402() }()
 	base := policy.ControlBodyHandler(appRoutes)
 	handler := policy.Mux(server, base, ingress,
 		policy.NewSourceLimiter(cfg.PreAuth.SourcePerMinute, cfg.PreAuth.SourceBurst, cfg.PreAuth.GlobalPerMinute, cfg.PreAuth.GlobalBurst),

@@ -61,8 +61,9 @@ type AgentTunnelStatus struct {
 	AuthProviderChecked bool   `json:"auth_provider_checked,omitempty"`
 	AuthProviderError   string `json:"auth_provider_error,omitempty"`
 	gateway.X402Config
-	HTTPRoutes []tunnel.HTTPRoute `json:"http_routes,omitempty"`
-	Relays     []AgentRelayStatus `json:"relays,omitempty"`
+	X402FacilitatorTokenSet bool               `json:"x402_facilitator_token_set,omitempty"`
+	HTTPRoutes              []tunnel.HTTPRoute `json:"http_routes,omitempty"`
+	Relays                  []AgentRelayStatus `json:"relays,omitempty"`
 }
 
 type AgentRelayStatus struct {
@@ -100,6 +101,7 @@ type AgentTunnelRequest struct {
 	MaxActiveRelays     int                `json:"max_active_relays,omitempty"`
 	tunnel.AuthConfig
 	gateway.X402Config
+	X402FacilitatorToken string `json:"x402_facilitator_token,omitempty"`
 }
 
 type AgentRelayRequest struct {
@@ -114,9 +116,10 @@ type AgentRelayRequest struct {
 // settings. The OIDC client secret and the SMTP password are write-only: an
 // empty value clears one.
 type AgentTunnelUpdateRequest struct {
-	MaxActiveRelays *int                       `json:"max_active_relays,omitempty"`
-	Metadata        *AgentMetadataRequest      `json:"metadata,omitempty"`
-	Auth            map[string]json.RawMessage `json:"-"`
+	MaxActiveRelays      *int                       `json:"max_active_relays,omitempty"`
+	Metadata             *AgentMetadataRequest      `json:"metadata,omitempty"`
+	X402FacilitatorToken *string                    `json:"x402_facilitator_token,omitempty"`
+	Auth                 map[string]json.RawMessage `json:"-"`
 }
 
 type agentTunnelUpdateFields AgentTunnelUpdateRequest
@@ -171,7 +174,7 @@ func (r AgentTunnelUpdateRequest) MarshalJSON() ([]byte, error) {
 }
 
 func (r AgentTunnelUpdateRequest) Empty() bool {
-	return r.MaxActiveRelays == nil && (r.Metadata == nil || r.Metadata.Empty()) && len(r.Auth) == 0
+	return r.MaxActiveRelays == nil && (r.Metadata == nil || r.Metadata.Empty()) && r.X402FacilitatorToken == nil && len(r.Auth) == 0
 }
 
 func (r AgentTunnelUpdateRequest) applyAuth(auth *appauth.Config) error {

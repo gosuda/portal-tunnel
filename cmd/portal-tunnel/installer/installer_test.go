@@ -2,6 +2,8 @@ package installer
 
 import (
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 )
@@ -69,5 +71,30 @@ func TestRelayScript_EmptyPortalURL(t *testing.T) {
 	_, _, _, err := RelayScript("   ", false)
 	if !errors.Is(err, errPortalURLIsRequired) {
 		t.Errorf("expected errPortalURLIsRequired, got %v", err)
+	}
+}
+
+func TestVerifyUpdateChecksumValidation(t *testing.T) {
+	validHex := strings.Repeat("ab", 32)
+	got, err := parseVerifyUpdateChecksumExpected([]byte(validHex + "  portal-linux-amd64\n"))
+	if err != nil || got != validHex {
+		t.Fatalf("parseVerifyUpdateChecksumExpected(valid) = %q, %v; want %q, nil", got, err, validHex)
+	}
+	for _, bad := range []string{
+		"",
+		"short",
+		strings.Repeat("zz", 32) + "  portal-linux-amd64",
+	} {
+		if _, err := parseVerifyUpdateChecksumExpected([]byte(bad)); err == nil {
+			t.Fatalf("parseVerifyUpdateChecksumExpected(%q) unexpectedly succeeded", bad)
+		}
+	}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(strings.Repeat("a", (64<<10)+10)))
+	}))
+	defer srv.Close()
+	if _, err := fetchVerifyUpdateChecksumBody(srv.URL); err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("fetchVerifyUpdateChecksumBody(oversized) = %v, want size limit error", err)
 	}
 }

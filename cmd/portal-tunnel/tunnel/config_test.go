@@ -128,7 +128,8 @@ func TestConfigResolveModes(t *testing.T) {
 		{name: "strip identity headers", edit: func(c *Config) {
 			c.TargetAddr, c.Provider, c.StripRequestHeaders = "3000", "siwe", []string{"X-Portal-User", "X-Portal-Auth"}
 		}, valid: true},
-		{name: "gateway validates header syntax", edit: func(c *Config) { c.TargetAddr, c.StripRequestHeaders = "3000", []string{"X Tenant"} }, valid: true},
+		{name: "strip invalid header syntax", edit: func(c *Config) { c.TargetAddr, c.StripRequestHeaders = "3000", []string{"X Tenant"} }},
+		{name: "negative max active relays", edit: func(c *Config) { c.TargetAddr, c.MaxActiveRelays = "3000", -1 }},
 		{name: "strip request headers on static", edit: func(c *Config) { c.Serve, c.StripRequestHeaders = "./dist", []string{"X-Tenant-User"} }},
 		{name: "strip request headers without upstream", edit: func(c *Config) { c.Provider, c.StripRequestHeaders = "siwe", []string{"X-Tenant-User"} }},
 		{name: "siwe", edit: func(c *Config) { c.TargetAddr, c.Provider = "localhost:3000", "siwe" }, valid: true},
