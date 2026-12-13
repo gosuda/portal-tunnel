@@ -1,4 +1,8 @@
-type ShellTarget = "unix" | "windows";
+export type ShellTarget = "unix" | "windows";
+
+const LEASE_NAME_MAX_LENGTH = 63;
+const DNS_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
+const CANONICAL_SHAPE_PATTERN = /(^|-)[0-9a-f]{40}$/;
 
 export const defaultRelayRegistryURL = "https://raw.githubusercontent.com/gosuda/portal-tunnel/main/registry.json";
 export const defaultTunnelDownloadBaseURL = "https://github.com/gosuda/portal-tunnel/releases/latest/download";
@@ -13,6 +17,90 @@ export interface TunnelCommandOptions {
 export interface TunnelCommandRuntime {
   readonly platform: NodeJS.Platform;
   readonly arch: string;
+}
+
+export function normalizeExposeName(value: string): string {
+  const name = normalizeLabel(value);
+  return CANONICAL_SHAPE_PATTERN.test(name) ? "" : name;
+}
+
+function normalizeLabel(value: string): string {
+  const cleaned = sanitizeExposeNameInput(value);
+  if (cleaned === "") {
+    return "";
+  }
+  if (/^[a-z0-9-]+$/.test(cleaned)) {
+    if (cleaned.startsWith("xn--") && cleaned.length > LEASE_NAME_MAX_LENGTH) {
+      return "";
+    }
+    return cleaned.slice(0, LEASE_NAME_MAX_LENGTH).replace(/-+$/, "");
+  }
+  const ascii = toASCIILabel(cleaned);
+  if (ascii.length > LEASE_NAME_MAX_LENGTH || !DNS_LABEL_PATTERN.test(ascii)) {
+    return "";
+  }
+  return ascii;
+}
+
+function sanitizeExposeNameInput(value: string): string {
+  const input = value.trim().toLowerCase().normalize("NFC");
+  if (input === "") {
+    return "";
+  }
+  let output = "";
+  let previousHyphen = false;
+  for (const char of input) {
+    if (char === "-" || /[\p{L}\p{N}]/u.test(char)) {
+      output += char;
+      previousHyphen = false;
+      continue;
+    }
+    if (!previousHyphen) {
+      output += "-";
+      previousHyphen = true;
+    }
+  }
+  return output.replace(/^-+|-+$/g, "");
+}
+
+function toASCIILabel(label: string): string {
+  const suffix = ".example.test";
+  try {
+    const hostname = new URL(`https://${label}${suffix}`).hostname;
+    if (!hostname.endsWith(suffix)) {
+      return "";
+    }
+    return hostname.slice(0, -suffix.length);
+  } catch {
+    return "";
+  }
+}
+
+export function validateName(value: string): string | undefined {
+  if (!value.trim()) {
+    return undefined;
+  }
+  if (normalizeExposeName(value) === "") {
+    return "Enter a valid DNS service name (not a 40-character hex address)";
+  }
+  return undefined;
+}
+
+export function validateThumbnailUrl(value: string): string | undefined {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return "Enter a valid http:// or https:// URL, or leave empty";
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return "Thumbnail URL must use http:// or https://";
+  }
+  return undefined;
 }
 
 export function validateHost(value: string): string | undefined {
@@ -66,6 +154,14 @@ export function buildCommand(
   if (hostError !== undefined) {
     throw new Error(`Invalid tunnel host: ${hostError}`);
   }
+  const nameError = validateName(name);
+  if (nameError !== undefined) {
+    throw new Error(`Invalid tunnel name: ${nameError}`);
+  }
+  const thumbnailError = validateThumbnailUrl(thumbnail);
+  if (thumbnailError !== undefined) {
+    throw new Error(`Invalid thumbnail URL: ${thumbnailError}`);
+  }
   const target: ShellTarget = runtime.platform === "win32" ? "windows" : "unix";
   const tunnelInstallerURL = resolveTunnelInstallerURL(runtime.platform, runtime.arch);
   if (!tunnelInstallerURL) {
@@ -75,12 +171,12 @@ export function buildCommand(
   }
   const exposeArgs: string[] = [];
 
-  const trimmedName = name.trim();
-  if (trimmedName) {
-    exposeArgs.push(`--name ${formatToken(trimmedName, target)}`);
+  const normalizedName = normalizeExposeName(name);
+  if (normalizedName) {
+    exposeArgs.push(`--name ${formatToken(normalizedName, target)}`);
   }
   if (relayList.trim()) {
-    exposeArgs.push(`--relays ${formatToken(relayList, target)}`);
+    exposeArgs.push(`--relays ${formatToken(relayList.trim(), target)}`);
   }
   if (thumbnail.trim()) {
     exposeArgs.push(`--thumbnail ${formatToken(thumbnail.trim(), target)}`);
@@ -117,11 +213,11 @@ function quoteShellValue(value: string): string {
 }
 
 function quotePowerShellValue(value: string): string {
-  return `'${value.replace(/'/g, "''")}'`;
+  return `'${value.replace(/['\u2018-\u201b]/g, "$&$&")}'`;
 }
 
-function formatToken(value: string, target: ShellTarget): string {
-  if (/^[A-Za-z0-9:/.=_,-]+$/.test(value)) {
+export function formatToken(value: string, target: ShellTarget): string {
+  if (/^[A-Za-z0-9:/.=_-]+$/.test(value)) {
     return value;
   }
   return target === "windows" ? quotePowerShellValue(value) : quoteShellValue(value);

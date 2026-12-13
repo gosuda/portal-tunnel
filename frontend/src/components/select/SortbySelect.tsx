@@ -6,14 +6,13 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { cn } from "@/lib/utils";
 import type { SortOption } from "@/types/filters";
-import clsx from "clsx";
 
 interface SortbySelectProps {
   sortBy: SortOption;
   onSortByChange: (value: SortOption) => void;
   hideFiltersOnMobile?: boolean;
-  allowRecommendationSort?: boolean;
   className?: string;
 }
 
@@ -21,7 +20,6 @@ export const SortbySelect = ({
   sortBy,
   onSortByChange,
   hideFiltersOnMobile,
-  allowRecommendationSort = false,
   className,
 }: SortbySelectProps): JSX.Element => (
   <Select
@@ -30,9 +28,8 @@ export const SortbySelect = ({
   >
     <SelectTrigger
       aria-label="Sort by"
-      className={clsx(
-        "h-10 border-border!",
-        allowRecommendationSort ? "w-48" : "w-37.5",
+      className={cn(
+        "h-10 w-37.5 border-border",
         hideFiltersOnMobile && "hidden sm:flex",
         className
       )}
@@ -41,9 +38,6 @@ export const SortbySelect = ({
     </SelectTrigger>
     <SelectContent>
       <SelectItem value="default">Newest</SelectItem>
-      {allowRecommendationSort && (
-        <SelectItem value="recommended">Most recommended</SelectItem>
-      )}
       <SelectItem value="name-asc">Name (A-Z)</SelectItem>
       <SelectItem value="name-desc">Name (Z-A)</SelectItem>
       <SelectItem value="updated">Recently Updated</SelectItem>

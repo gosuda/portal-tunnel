@@ -6,8 +6,8 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { cn } from "@/lib/utils";
 import type { StatusFilter } from "@/types/filters";
-import clsx from "clsx";
 
 interface StatusSelectProps {
   status: StatusFilter;
@@ -27,8 +27,8 @@ export const StatusSelect = ({
     onValueChange={(value) => onStatusChange(value as StatusFilter)}
   >
     <SelectTrigger
-      className={clsx(
-        "w-32.5 h-10 border-border!",
+      className={cn(
+        "h-10 w-32.5 border-border",
         hideFiltersOnMobile && "hidden sm:flex",
         className
       )}

@@ -31,7 +31,7 @@ export function TransportPolicyControl({ label, settings, disabled, onChange }: 
   return (
     <>
       <div className="flex items-center gap-3">
-        <span className="text-sm font-medium text-text-muted">{label}</span>
+        <span className="text-sm font-medium text-muted-foreground">{label}</span>
         <div className="flex rounded-lg overflow-hidden border border-foreground/20">
           {[false, true].map((enabled) => (
             <button
@@ -46,7 +46,7 @@ export function TransportPolicyControl({ label, settings, disabled, onChange }: 
         </div>
       </div>
       <div className="flex items-center gap-3">
-        <span className="text-sm font-medium text-text-muted">Max {label}</span>
+        <span className="text-sm font-medium text-muted-foreground">Max {label}</span>
         <div className="flex items-center gap-2">
           <input
             type="number"

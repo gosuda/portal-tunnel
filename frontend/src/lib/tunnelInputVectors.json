@@ -1,0 +1,54 @@
+{
+  "notes": "Shared command-builder input and shell-quoting vectors exercised by frontend (vitest), docs (bun test), and extensions/vscode (node:test) so exposeName, shareLink, and shell token quoting never drift across packages.",
+  "exposeName": [
+    { "input": "my-app", "expected": "my-app" },
+    { "input": "  My App  ", "expected": "my-app" },
+    { "input": "münchen", "expected": "xn--mnchen-3ya" },
+    { "input": "⑴", "expected": "" },
+    { "input": "---", "expected": "" },
+    { "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "expected": "" },
+    { "input": "blog-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "expected": "" },
+    { "input": "xn--aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "expected": "" }
+  ],
+  "shareInput": [
+    { "input": "   ", "kind": "port", "target": "", "path": "" },
+    { "input": "3000", "kind": "port", "target": "3000", "path": "" },
+    { "input": "localhost:8080", "kind": "port", "target": "localhost:8080", "path": "" },
+    { "input": "myserver.local", "kind": "port", "target": "myserver.local", "path": "" },
+    { "input": "http://localhost:3000/x", "kind": "url", "target": "localhost:3000", "path": "" },
+    { "input": "http://example.com", "kind": "url", "target": "example.com", "path": "" },
+    { "input": "https://example.com", "kind": "url", "target": "https://example.com:443", "path": "" },
+    { "input": "https://localhost:8443/api", "kind": "url", "target": "https://localhost:8443", "path": "" },
+    { "input": "file:///Users/me/site/main.html", "kind": "file", "target": "", "path": "/Users/me/site/main.html" },
+    { "input": "file:///C:/Users/me/site/main.html", "kind": "file", "target": "", "path": "C:/Users/me/site/main.html" },
+    { "input": "C:\\Users\\me\\site\\main.html", "kind": "file", "target": "", "path": "C:\\Users\\me\\site\\main.html" },
+    { "input": "\\\\host\\share\\index.html", "kind": "file", "target": "", "path": "\\\\host\\share\\index.html" },
+    { "input": "/Users/me/site", "kind": "file", "target": "", "path": "/Users/me/site" },
+    { "input": "index.html", "kind": "file", "target": "", "path": "index.html" },
+    { "input": "app.HTM", "kind": "file", "target": "", "path": "app.HTM" },
+    { "input": "./dist", "kind": "file", "target": "", "path": "./dist" },
+    { "input": "site/index.html", "kind": "file", "target": "", "path": "site/index.html" }
+  ],
+  "shellToken": [
+    {
+      "value": "https://relay.example.com",
+      "unix": "https://relay.example.com",
+      "windows": "https://relay.example.com"
+    },
+    {
+      "value": "https://a.example.com,https://b.example.com",
+      "unix": "'https://a.example.com,https://b.example.com'",
+      "windows": "'https://a.example.com,https://b.example.com'"
+    },
+    {
+      "value": "/Users/me/my site/main.html",
+      "unix": "'/Users/me/my site/main.html'",
+      "windows": "'/Users/me/my site/main.html'"
+    },
+    {
+      "value": "a'b\u2018c\u2019d\u201ae\u201bf",
+      "unix": "'a'\"'\"'b\u2018c\u2019d\u201ae\u201bf'",
+      "windows": "'a''b\u2018\u2018c\u2019\u2019d\u201a\u201ae\u201b\u201bf'"
+    }
+  ]
+}

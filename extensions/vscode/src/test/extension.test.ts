@@ -1,12 +1,30 @@
 import * as assert from "node:assert/strict";
+import * as fs from "node:fs";
+import * as path from "node:path";
 import { describe, it } from "node:test";
 
 import {
   buildCommand,
+  formatToken,
+  normalizeExposeName,
   resolveTunnelInstallerURL,
+  validateName,
   validateRelayUrl,
+  validateThumbnailUrl,
   validateHost,
 } from "../command";
+
+interface TunnelInputVectors {
+  exposeName: { input: string; expected: string }[];
+  shellToken: { value: string; unix: string; windows: string }[];
+}
+
+const sharedVectors = JSON.parse(
+  fs.readFileSync(
+    path.resolve(__dirname, "../../../../frontend/src/lib/tunnelInputVectors.json"),
+    "utf8"
+  )
+) as TunnelInputVectors;
 
 describe("Portal commands", () => {
   it("validateRelayUrl accepts only https URLs", () => {
@@ -133,5 +151,60 @@ describe("Portal commands", () => {
     assert.match(command, /irm https:\/\/github\.com\/gosuda\/portal-tunnel\/releases\/latest\/download\/install\.ps1 \| iex/);
     assert.match(command, /\$PortalBin = Join-Path \$env:LOCALAPPDATA 'portal\\bin\\portal\.exe'/);
     assert.match(command, /& \$PortalBin expose --name my-app --relays https:\/\/relay\.example\.com --thumbnail https:\/\/example\.com\/thumb\.png -- localhost:3000/);
+  });
+
+  it("matches shared exposeName and shellToken vectors", () => {
+    for (const row of sharedVectors.exposeName) {
+      assert.strictEqual(normalizeExposeName(row.input), row.expected, row.input);
+    }
+    for (const row of sharedVectors.shellToken) {
+      assert.strictEqual(formatToken(row.value, "unix"), row.unix, row.value);
+      assert.strictEqual(formatToken(row.value, "windows"), row.windows, row.value);
+    }
+  });
+
+  it("quotes comma-separated relay lists on Windows PowerShell", () => {
+    const command = buildCommand({
+      host: "localhost:3000",
+      name: "My App",
+      relayList: "https://relay-a.example.com,https://relay-b.example.com",
+      thumbnail: "",
+    }, {
+      platform: "win32",
+      arch: "x64",
+    });
+
+    assert.ok(
+      command.includes("& $PortalBin expose --name my-app --relays 'https://relay-a.example.com,https://relay-b.example.com' -- localhost:3000"),
+      command
+    );
+  });
+
+  it("rejects canonical-shaped service names and non-http(s) thumbnail URLs", () => {
+    const canonical = "a".repeat(40);
+    assert.notStrictEqual(validateName(canonical), undefined);
+    assert.strictEqual(validateName(""), undefined);
+    assert.strictEqual(validateName("my-app"), undefined);
+    assert.throws(
+      () => buildCommand({
+        host: "localhost:3000",
+        name: canonical,
+        relayList: "",
+        thumbnail: "",
+      }, { platform: "linux", arch: "x64" }),
+      /Invalid tunnel name/
+    );
+
+    assert.notStrictEqual(validateThumbnailUrl("javascript:alert(1)"), undefined);
+    assert.strictEqual(validateThumbnailUrl("https://example.com/a.png"), undefined);
+    assert.throws(
+      () => buildCommand({
+        host: "localhost:3000",
+        name: "",
+        relayList: "",
+        thumbnail: "javascript:alert(1)",
+      }, { platform: "linux", arch: "x64" }),
+      /Invalid thumbnail URL/
+    );
   });
 });
