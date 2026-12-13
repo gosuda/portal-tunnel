@@ -23,21 +23,10 @@ func DefaultConfigPath() string {
 	case "windows":
 		return filepath.Join(windowsProgramDataDir(), "Portal Tunnel", "Agent", defaultConfigFilename)
 	case "darwin":
-		return darwinAgentConfigPath()
+		return filepath.Join(darwinAgentDataDir(), defaultConfigFilename)
 	default:
 		return linuxAgentConfigPath()
 	}
-}
-
-func darwinAgentConfigPath() string {
-	if os.Geteuid() == 0 {
-		return filepath.Join(string(filepath.Separator), "Library", "Application Support", "Portal Tunnel", "Agent", defaultConfigFilename)
-	}
-	home, err := os.UserHomeDir()
-	if err != nil {
-		return filepath.Join(".", "Library", "Application Support", "Portal Tunnel", "Agent", defaultConfigFilename)
-	}
-	return filepath.Join(home, "Library", "Application Support", "Portal Tunnel", "Agent", defaultConfigFilename)
 }
 
 func linuxAgentConfigPath() string {

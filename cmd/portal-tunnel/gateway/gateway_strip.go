@@ -8,10 +8,28 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
+// ValidateStripRequestHeaders verifies that every request header name can be
+// stripped at the gateway boundary.
+func ValidateStripRequestHeaders(names []string) error {
+	_, err := canonicalStripHeaders(names)
+	return err
+}
+
 // NewStripRequestHeaders removes the listed client request headers, in any
 // case or underscore spelling, before Portal processing. Host and other
 // invalid names are rejected.
 func NewStripRequestHeaders(next http.Handler, names []string) (http.Handler, error) {
+	headers, err := canonicalStripHeaders(names)
+	if err != nil {
+		return nil, err
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		utils.DelHeaderSpellings(r.Header, headers...)
+		next.ServeHTTP(w, r)
+	}), nil
+}
+
+func canonicalStripHeaders(names []string) ([]string, error) {
 	headers := make([]string, 0, len(names))
 	seen := make(map[string]struct{}, len(names))
 	for _, name := range names {
@@ -25,10 +43,7 @@ func NewStripRequestHeaders(next http.Handler, names []string) (http.Handler, er
 		seen[canonical] = struct{}{}
 		headers = append(headers, canonical)
 	}
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		utils.DelHeaderSpellings(r.Header, headers...)
-		next.ServeHTTP(w, r)
-	}), nil
+	return headers, nil
 }
 
 func canonicalStripName(name string) (string, error) {

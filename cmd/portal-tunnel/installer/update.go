@@ -182,9 +182,13 @@ func fetchVerifyUpdateChecksumBody(checksumURL string) ([]byte, error) {
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("checksum download returned status %d", resp.StatusCode)
 	}
-	body, err := io.ReadAll(resp.Body)
+	const maxChecksumBodyBytes = 64 << 10
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxChecksumBodyBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("failed to read checksum response: %w", err)
+	}
+	if len(body) > maxChecksumBodyBytes {
+		return nil, fmt.Errorf("checksum response exceeds %d bytes", maxChecksumBodyBytes)
 	}
 	return body, nil
 }
@@ -197,6 +201,9 @@ func parseVerifyUpdateChecksumExpected(body []byte) (string, error) {
 	expectedHash := strings.ToLower(fields[0])
 	if len(expectedHash) != 64 {
 		return "", fmt.Errorf("invalid checksum format (expected 64 hex chars, got %d)", len(expectedHash))
+	}
+	if _, err := hex.DecodeString(expectedHash); err != nil {
+		return "", fmt.Errorf("invalid checksum format: %w", err)
 	}
 	return expectedHash, nil
 }
@@ -271,64 +278,35 @@ func replaceBinary(srcPath, dstPath string) error {
 }
 
 func replaceBinaryUnix(srcPath, dstPath string) error {
-	done, err := finalizeReplaceBinaryUnixFastPath(srcPath, dstPath)
-	if err != nil {
-		return err
-	}
-	if done {
-		return nil
-	}
-	return fallbackReplaceBinaryUnix(srcPath, dstPath)
-}
-
-func finalizeReplaceBinaryUnixFastPath(srcPath, dstPath string) (bool, error) {
-	if err := os.Chmod(srcPath, 0755); err != nil {
-		return false, fmt.Errorf("failed to set permissions: %w", err)
+	if err := os.Chmod(srcPath, 0o755); err != nil {
+		return fmt.Errorf("failed to set permissions: %w", err)
 	}
 	if err := os.Rename(srcPath, dstPath); err == nil {
-		return true, nil
+		return nil
 	}
-	return false, nil
-}
 
-func fallbackReplaceBinaryUnix(srcPath, dstPath string) error {
-	src, tmp, tmpPath, err := openReplaceBinaryUnixPair(srcPath, dstPath)
+	src, err := os.Open(srcPath)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = src.Close() }()
-	defer func() { _ = os.Remove(tmpPath) }()
 
-	if err := copyReplaceBinaryUnixPayload(src, tmp); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, dstPath); err != nil {
-		return fmt.Errorf("failed to replace destination: %w", err)
-	}
-	tmpPath = ""
-	return nil
-}
-
-func openReplaceBinaryUnixPair(srcPath, dstPath string) (*os.File, *os.File, string, error) {
-	src, err := os.Open(srcPath)
+	tmp, err := os.CreateTemp(filepath.Dir(dstPath), "."+filepath.Base(dstPath)+".update-*")
 	if err != nil {
-		return nil, nil, "", err
+		return fmt.Errorf("failed to create replacement file: %w", err)
 	}
-	dstDir := filepath.Dir(dstPath)
-	tmp, err := os.CreateTemp(dstDir, "."+filepath.Base(dstPath)+".update-*")
-	if err != nil {
-		_ = src.Close()
-		return nil, nil, "", fmt.Errorf("failed to create replacement file: %w", err)
-	}
-	return src, tmp, tmp.Name(), nil
-}
+	tmpPath := tmp.Name()
+	defer func() {
+		if tmpPath != "" {
+			_ = os.Remove(tmpPath)
+		}
+	}()
 
-func copyReplaceBinaryUnixPayload(src, tmp *os.File) error {
 	if _, err := io.Copy(tmp, src); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("failed to copy binary: %w", err)
 	}
-	if err := tmp.Chmod(0755); err != nil {
+	if err := tmp.Chmod(0o755); err != nil {
 		_ = tmp.Close()
 		return fmt.Errorf("failed to set replacement permissions: %w", err)
 	}
@@ -339,6 +317,10 @@ func copyReplaceBinaryUnixPayload(src, tmp *os.File) error {
 	if err := tmp.Close(); err != nil {
 		return fmt.Errorf("failed to close replacement binary: %w", err)
 	}
+	if err := os.Rename(tmpPath, dstPath); err != nil {
+		return fmt.Errorf("failed to replace destination: %w", err)
+	}
+	tmpPath = ""
 	return nil
 }
 

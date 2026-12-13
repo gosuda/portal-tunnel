@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"crypto/subtle"
 	"errors"
 	"fmt"
 	"net"
@@ -83,14 +84,26 @@ type controlCredentials struct {
 }
 
 func (s *controlHandler) controlCredentials(r *http.Request) controlCredentials {
-	auth := strings.TrimSpace(r.Header.Get("Authorization"))
-	bearerAuthenticated := strings.HasPrefix(auth, "Bearer ") && strings.TrimSpace(strings.TrimPrefix(auth, "Bearer ")) == s.token
+	bearerAuthenticated := bearerTokenAllowed(r.Header.Get("Authorization"), s.token)
 	walletAddress, walletAuthenticated := s.authenticatedWallet(r)
 	return controlCredentials{
 		bearer:   bearerAuthenticated,
 		wallet:   walletAddress,
 		walletOK: walletAuthenticated,
 	}
+}
+
+func bearerTokenAllowed(header, expected string) bool {
+	parts := strings.Fields(header)
+	if len(parts) != 2 || !strings.EqualFold(parts[0], "Bearer") {
+		return false
+	}
+	token := strings.TrimSpace(parts[1])
+	expected = strings.TrimSpace(expected)
+	if token == "" || expected == "" || len(token) != len(expected) {
+		return false
+	}
+	return subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1
 }
 
 func (s *controlHandler) trustedLocalRequest(r *http.Request) bool {
@@ -117,16 +130,17 @@ func (s *controlHandler) trustedLocalRequest(r *http.Request) bool {
 func (s *controlHandler) serveWalletAuth(w http.ResponseWriter, r *http.Request) bool {
 	switch r.URL.Path {
 	case types.PathAgentAuthChallenge:
-		return s.serveAuthChallenge(w, r)
+		s.serveAuthChallenge(w, r)
 	case types.PathAgentAuthLogin:
-		return s.serveAuthLogin(w, r)
+		s.serveAuthLogin(w, r)
 	case types.PathAgentAuthLogout:
-		return s.serveAuthLogout(w, r)
+		s.serveAuthLogout(w, r)
 	case types.PathAgentAuthStatus:
-		return s.serveAuthStatus(w, r)
+		s.serveAuthStatus(w, r)
 	default:
 		return false
 	}
+	return true
 }
 
 func (s *controlHandler) authenticatedWallet(r *http.Request) (string, bool) {
@@ -339,35 +353,34 @@ func (s *controlHandler) serveTunnelConfig(w http.ResponseWriter, r *http.Reques
 	utils.WriteAPIData(w, http.StatusAccepted, map[string]bool{"accepted": true})
 }
 
-func (s *controlHandler) serveAuthChallenge(w http.ResponseWriter, r *http.Request) bool {
+func (s *controlHandler) serveAuthChallenge(w http.ResponseWriter, r *http.Request) {
 	if !utils.RequireMethod(w, r, http.MethodPost) {
-		return true
+		return
 	}
 	req, ok := utils.DecodeJSONRequest[types.WalletAuthChallengeRequest](w, r, controlRequestBodyLimit)
 	if !ok {
-		return true
+		return
 	}
 	resp, err := s.auth.issueChallenge(req, agentAuthDomain(r), agentAuthURI(r, types.PathAgentAuthLogin), time.Now().UTC())
 	if err != nil {
 		writeAgentWalletAuthError(w, err)
-		return true
+		return
 	}
 	utils.WriteAPIData(w, http.StatusCreated, resp)
-	return true
 }
 
-func (s *controlHandler) serveAuthLogin(w http.ResponseWriter, r *http.Request) bool {
+func (s *controlHandler) serveAuthLogin(w http.ResponseWriter, r *http.Request) {
 	if !utils.RequireMethod(w, r, http.MethodPost) {
-		return true
+		return
 	}
 	req, ok := utils.DecodeJSONRequest[types.WalletAuthLoginRequest](w, r, controlRequestBodyLimit)
 	if !ok {
-		return true
+		return
 	}
 	token, walletAddress, err := s.auth.login(req, agentAuthDomain(r), time.Now().UTC())
 	if err != nil {
 		writeAgentWalletAuthError(w, err)
-		return true
+		return
 	}
 	http.SetCookie(w, &http.Cookie{
 		Name:     agentCookieName,
@@ -379,12 +392,11 @@ func (s *controlHandler) serveAuthLogin(w http.ResponseWriter, r *http.Request) 
 		MaxAge:   86400,
 	})
 	utils.WriteAPIData(w, http.StatusOK, types.WalletAuthLoginResponse{WalletAddress: walletAddress})
-	return true
 }
 
-func (s *controlHandler) serveAuthLogout(w http.ResponseWriter, r *http.Request) bool {
+func (s *controlHandler) serveAuthLogout(w http.ResponseWriter, r *http.Request) {
 	if !utils.RequireMethod(w, r, http.MethodPost) {
-		return true
+		return
 	}
 	if cookie, err := r.Cookie(agentCookieName); err == nil && cookie.Value != "" {
 		s.auth.deleteSession(cookie.Value)
@@ -399,19 +411,17 @@ func (s *controlHandler) serveAuthLogout(w http.ResponseWriter, r *http.Request)
 		MaxAge:   -1,
 	})
 	utils.WriteAPIData(w, http.StatusOK, map[string]any{})
-	return true
 }
 
-func (s *controlHandler) serveAuthStatus(w http.ResponseWriter, r *http.Request) bool {
+func (s *controlHandler) serveAuthStatus(w http.ResponseWriter, r *http.Request) {
 	if !utils.RequireMethod(w, r, http.MethodGet) {
-		return true
+		return
 	}
 	walletAddress, authenticated := s.authenticatedWallet(r)
 	utils.WriteAPIData(w, http.StatusOK, types.WalletAuthStatusResponse{
 		Authenticated: authenticated,
 		WalletAddress: walletAddress,
 	})
-	return true
 }
 
 func writeAgentWalletAuthError(w http.ResponseWriter, err error) {

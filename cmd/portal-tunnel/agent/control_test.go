@@ -5,11 +5,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
-	"strings"
 	"testing"
 	"time"
 
-	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/sdk/appauth"
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
@@ -112,7 +110,7 @@ func TestWalletSessionDoesNotSeeTunnelAllowlists(t *testing.T) {
 	session := testWalletSession(t, auth, domain)
 
 	handler := &controlHandler{manager: m, token: "control-token", auth: auth, authority: domain, localhostAuthority: "localhost:4018"}
-	token := fetchTunnelStatusMap(t, handler, domain, func(r *http.Request) { r.Header.Set("Authorization", "Bearer control-token") })
+	token := fetchTunnelStatusMap(t, handler, domain, func(r *http.Request) { r.Header.Set("Authorization", "bearer control-token") })
 	signedIn := fetchTunnelStatusMap(t, handler, domain, func(r *http.Request) { r.AddCookie(&http.Cookie{Name: agentCookieName, Value: session}) })
 	checkTunnelAllowlistViews(t, token, signedIn)
 }
@@ -142,28 +140,9 @@ func fetchTunnelStatusMap(t *testing.T, handler *controlHandler, domain string, 
 
 func testWalletSession(t *testing.T, auth *walletAuthenticator, domain string) string {
 	t.Helper()
-	resolved, err := identity.ResolveSecp256k1Identity(strings.Repeat("0", 63) + "3")
-	if err != nil {
-		t.Fatal(err)
-	}
-	wallet := identity.NewLocalAuthority(resolved)
 	now := time.Now().UTC()
-	challenge, err := auth.issueChallenge(
-		types.WalletAuthChallengeRequest{Address: wallet.Identity().Address},
-		domain, "http://"+domain+types.PathAgentAuthLogin, now,
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	signature, err := wallet.SignEthereumPersonalMessage(challenge.SIWEMessage)
-	if err != nil {
-		t.Fatal(err)
-	}
-	session, _, err := auth.login(types.WalletAuthLoginRequest{
-		ChallengeID:   challenge.ChallengeID,
-		SIWEMessage:   challenge.SIWEMessage,
-		SIWESignature: signature,
-	}, domain, now)
+	_, login := testSignedWalletLogin(t, auth, domain, now)
+	session, _, err := auth.login(login, domain, now)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -202,6 +181,21 @@ func TestControlRelayEndpointsRefuseTheWrongMethod(t *testing.T) {
 		handler.ServeHTTP(rec, req)
 		if rec.Code != http.StatusMethodNotAllowed {
 			t.Fatalf("%s status = %d, want %d", method, rec.Code, http.StatusMethodNotAllowed)
+		}
+	}
+}
+
+func TestConfigValidateRequiresLoopbackControlAddr(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1:4018", "localhost:0", "[::1]:4018"} {
+		cfg := Config{Agent: AgentConfig{StateDir: t.TempDir(), ControlAddr: addr, ServiceName: DefaultServiceName}}
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("Validate(%q) unexpected error: %v", addr, err)
+		}
+	}
+	for _, addr := range []string{"", ":4018", "0.0.0.0:4018", "192.168.1.10:4018", "bad-addr"} {
+		cfg := Config{Agent: AgentConfig{StateDir: t.TempDir(), ControlAddr: addr, ServiceName: DefaultServiceName}}
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("Validate(%q) unexpectedly succeeded", addr)
 		}
 	}
 }

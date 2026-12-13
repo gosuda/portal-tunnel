@@ -86,12 +86,10 @@ func (m *manager) openControlServer(runtimeCtx context.Context, cancel context.C
 func (s *agentControlServer) publishEndpoint(token string) error {
 	if err := utils.WriteJSONFile(s.endpointPath, endpoint{ControlAddr: s.listenAddr, Token: token}, 0o600); err != nil {
 		_ = s.listener.Close()
-		_ = s.server.Shutdown(context.Background())
 		return err
 	}
 	if err := utils.EnsurePrivateFile(s.endpointPath); err != nil {
 		_ = s.listener.Close()
-		_ = s.server.Shutdown(context.Background())
 		_ = os.Remove(s.endpointPath)
 		return fmt.Errorf("secure agent endpoint: %w", err)
 	}
@@ -129,24 +127,32 @@ func secureAgentState(cfg Config) (string, string, error) {
 	return endpointStateDir, utils.RandomID("agent_"), nil
 }
 
-func listenAgentControl(runtimeCtx context.Context, controlAddr string) (net.Listener, string, string, error) {
+func validateControlAddr(controlAddr string) error {
 	controlAddr = strings.TrimSpace(controlAddr)
 	if controlAddr == "" {
-		return nil, "", "", errControlAddressIsRequired
+		return errControlAddressIsRequired
 	}
 	host, _, err := net.SplitHostPort(controlAddr)
 	if err != nil {
-		return nil, "", "", fmt.Errorf("control address must be host:port: %w", err)
+		return fmt.Errorf("control address must be host:port: %w", err)
 	}
 	host = strings.Trim(host, "[]")
 	if host == "" {
-		return nil, "", "", errControlAddressMustIncludeLoopbackHost
+		return errControlAddressMustIncludeLoopbackHost
 	}
 	if !strings.EqualFold(host, "localhost") {
 		ip := net.ParseIP(host)
 		if ip == nil || !ip.IsLoopback() {
-			return nil, "", "", fmt.Errorf("control address must bind to loopback, got %q", host)
+			return fmt.Errorf("control address must bind to loopback, got %q", host)
 		}
+	}
+	return nil
+}
+
+func listenAgentControl(runtimeCtx context.Context, controlAddr string) (net.Listener, string, string, error) {
+	controlAddr = strings.TrimSpace(controlAddr)
+	if err := validateControlAddr(controlAddr); err != nil {
+		return nil, "", "", err
 	}
 	var listenConfig net.ListenConfig
 	listener, err := listenConfig.Listen(runtimeCtx, "tcp", controlAddr)

@@ -43,8 +43,6 @@ var embeddedDistFS embed.FS
 const (
 	controlBodyLimit = 1 << 16
 
-	pathReputationVote    = types.PathAPIPrefix + "/reputation/vote"
-	reputationFilename    = "reputation.json"
 	reputationVoterCookie = "portal_voter"
 	commentAuthorCookie   = "portal_comment_author"
 )
@@ -84,7 +82,7 @@ func openNewRelayAPIStores(frontendDir, policyStatePath string) (fs.FS, *os.Root
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	reputationStore, err := policy.NewReputationStore(filepath.Join(filepath.Dir(policyStatePath), reputationFilename))
+	reputationStore, err := policy.NewReputationStore(filepath.Join(filepath.Dir(policyStatePath), types.RelayReputationFilename))
 	if err != nil {
 		if frontendRoot != nil {
 			_ = frontendRoot.Close()
@@ -148,7 +146,7 @@ func registerRelayHandlerPolicyRoutes(mux *http.ServeMux, api *RelayAPI) {
 	mux.HandleFunc(types.PathState, api.servePublicState)
 	mux.HandleFunc(types.PathServices, api.server.HandleServices)
 	mux.HandleFunc(types.PathServiceComments, api.server.HandleServiceComments)
-	mux.HandleFunc(pathReputationVote, api.serveVote)
+	mux.HandleFunc(types.PathReputationVote, api.serveVote)
 	mux.HandleFunc(types.PathComments, api.serveComments)
 	mux.HandleFunc(types.PathCommentsVote, api.serveVote)
 	mux.HandleFunc(types.PathCommentsDelete, api.deleteComment)
@@ -194,7 +192,7 @@ func (api *RelayAPI) serveAdmin(w http.ResponseWriter, r *http.Request) {
 
 	switch path {
 	case types.PathAdmin:
-		http.NotFound(w, r)
+		utils.WriteAPIError(w, http.StatusNotFound, types.APIErrorCodeNotFound, "not found")
 		return
 	case types.PathAdminAuthLogin:
 		if !utils.RequireMethod(w, r, http.MethodPost) {
@@ -228,7 +226,7 @@ func (api *RelayAPI) serveAdmin(w http.ResponseWriter, r *http.Request) {
 		api.metrics.handler.ServeHTTP(w, r)
 		return
 	default:
-		http.NotFound(w, r)
+		utils.WriteAPIError(w, http.StatusNotFound, types.APIErrorCodeNotFound, "not found")
 	}
 }
 func decodePolicySettingsBody(w http.ResponseWriter, r *http.Request, invalidBody utils.APIErrorResponse) (types.PolicySettings, bool) {
@@ -299,7 +297,7 @@ func (api *RelayAPI) routePolicyRequest(w http.ResponseWriter, r *http.Request, 
 		}
 		return settings, req, true
 	default:
-		http.NotFound(w, r)
+		utils.WriteAPIError(w, http.StatusNotFound, types.APIErrorCodeNotFound, "not found")
 		return settings, update, false
 	}
 }
