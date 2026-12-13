@@ -415,23 +415,40 @@ Compile the application with `GOOS=js GOARCH=wasm`. The SDK detects the JS
 runtime and uses WebSocket plus yamux for reverse connections; callers do not
 select that transport through an option.
 
-A relay exposes the maintained connector and matching Go runtime glue at
-`/api/install/bin/js-wasm` and `/api/install/bin/wasm-exec`. Use the
+A relay exposes the maintained connector, standard socket runtime layer, and
+matching Go runtime glue at `/api/install/bin/js-wasm`,
+`/api/install/bin/js-sockets`, and `/api/install/bin/wasm-exec`. Use the
 `release_version` returned by `/sdk/domain` as their `version` query parameter
-so the relay rejects an incompatible cached artifact.
+so the relay rejects an incompatible cached artifact. Standard pages only need
+`wasm-exec` and `js-wasm` (the socket layer is embedded); strict-CSP contexts
+such as Isolated Web Apps (`script-src 'self' 'wasm-unsafe-eval'`) can load
+`js-sockets` directly via `<script src="...">` before starting the WASM binary.
 
 The maintained connector's `portalTunnel.start(options)` resolves to an object
-with `publicURL` (the identity-bound canonical URL, preserving the existing
-contract) and `aliasURL` (the granted short URL, or an empty string when no alias
-was granted). Consumers can explicitly choose `aliasURL || publicURL` for sharing.
-Consumers of older connector artifacts should treat a missing `aliasURL` the
-same as an empty value.
+with `publicURL` and `aliasURL`. Beyond static HTTP handler responses, the
+connector provides one unified Portal socket core (`portalTunnel.configure({ relayURL })`)
+with three standard server-socket compatibility surfaces:
+
+- **WASI Sockets (`portalTunnel.wasi` / `createWASISockets`):** `wasi:sockets@0.2.0`
+  and `wasi:io@0.2.0` component imports (`createTcpSocket`, `startBind`/`finishBind`,
+  `startListen`/`finishListen`, `accept`, `InputStream`, `OutputStream`, `Pollable`)
+  plus `createPreview1SocketHost` (`wasi_snapshot_preview1` `sock_accept`,
+  `sock_recv`, `sock_send`, `sock_shutdown`, `fd_read`, `fd_write`, `fd_close`).
+- **IWA Direct Sockets (`portalTunnel.directSockets` / `installDirectSockets`):**
+  `TCPServerSocket`, `TCPSocket`, and `UDPSocket` WebIDL-compatible classes.
+- **Node.js `net` (`portalTunnel.net` / `createNodeNet`):** `createServer`,
+  `Server`, `Socket`, `isIP`, `isIPv4`, and `isIPv6`.
+
+By default, listening sockets allocate a public raw TCP port on the relay
+(`sdk.WithTCP()`); passing `tls: true` accepts end-to-end Keyless TLS streams on
+the granted HTTPS alias instead. Use `portalTunnel.listeners()` or
+`portalTunnel.onListener(fn)` to observe allocated public endpoints.
 
 Browser runtime limits:
 
-- HTTPS handler exposure only
-- no raw TCP or UDP exposure
-- no overlay transport
+- Keyless HTTPS and raw TCP server exposure only (no outbound client TCP dialing)
+- no UDP exposure (requires native QUIC datagram backhaul)
+- no Local TLS (`WithAutomaticTLS` / `WithTLSCertificate`) or overlay transport
 - no native MITM self-probe or `WithMITMProtection(true)`
 - lifetime bound to the page and application context
 

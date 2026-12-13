@@ -1249,6 +1249,12 @@ func (l *listener) registerAndConfigure(ctx context.Context) error {
 			Message: "relay did not enable required udp support",
 		}
 	}
+	if l.tcpEnabled && (!resp.TCPEnabled || strings.TrimSpace(resp.TCPAddr) == "") {
+		return &types.APIRequestError{
+			Code:    types.APIErrorCodeFeatureUnavailable,
+			Message: "relay did not enable required tcp support",
+		}
+	}
 	if l.certificateMonitor != nil {
 		pending.certificateObserver, err = certmonitor.StartCertificateObserver(pending.hostname, *l.certificateMonitor)
 		if err != nil {

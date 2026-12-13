@@ -135,8 +135,11 @@ Each logical yamux stream is authorized with the current short-lived reverse
 capability before the relay can offer it to the lease. Keeping a WebSocket open
 does not extend an expired capability's authority to open new streams.
 
-Browser runtimes support HTTPS handler exposure only. Raw TCP, UDP, overlay,
-and the native MITM self-probe require socket capabilities that the browser
+Browser runtimes support Keyless HTTPS and raw TCP server exposure over the
+WebSocket/yamux reverse carrier. Raw TCP streams carry no tenant TLS layer, so
+the relay observes unencrypted application bytes just as on native raw TCP ports.
+UDP, Local TLS, overlay routing, outbound client TCP dialing, and the native
+MITM self-probe require socket or filesystem capabilities that the browser
 runtime does not provide.
 
 ## Keyless Signing

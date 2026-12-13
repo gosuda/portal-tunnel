@@ -664,3 +664,27 @@ func TestOverlayReportedIPSuppressionAndStrictValidation(t *testing.T) {
 		t.Fatalf("strict overlay rejected overlay transport: %v", err)
 	}
 }
+
+func TestBrowserRuntimeConfigValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cfg     options
+		wantErr error
+	}{
+		{"https", options{}, nil},
+		{"https replica", options{Replica: true}, nil},
+		{"raw tcp", options{TCPEnabled: true}, nil},
+		{"udp unsupported", options{UDPEnabled: true}, errPortalSDKUnsupportedBrowserTransport},
+		{"overlay unsupported", options{Overlay: true}, errPortalSDKUnsupportedBrowserTransport},
+		{"strict overlay unsupported", options{OverlayRequire: true}, errPortalSDKUnsupportedBrowserTransport},
+		{"mitm probe unsupported", options{BanMITM: true}, errPortalSDKUnsupportedBrowserTransport},
+		{"local tls unsupported", options{AutomaticTLS: true, TLSStateDir: "certs"}, errLocalTLSModeUnsupported},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := validateExposeConfigForOS(tc.cfg, "js")
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("validateExposeConfigForOS(%+v, \"js\") = %v, want %v", tc.cfg, err, tc.wantErr)
+			}
+		})
+	}
+}
