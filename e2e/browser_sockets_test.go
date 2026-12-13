@@ -19,7 +19,7 @@ import (
 )
 
 const browserSocketsPage = `<!doctype html>
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' wss: https:; script-src 'self' 'wasm-unsafe-eval'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' wss:; script-src 'self' 'wasm-unsafe-eval'">
 <script src="/portal-sockets.js"></script>
 <script src="/wasm_exec.js"></script>
 <script src="/browser-sockets-app.js"></script>`
@@ -273,9 +273,20 @@ async function runDirectSocketsMode() {
   assert(portInUseRejected, "duplicate localPort must reject with EADDRINUSE");
 
   const acceptReader = openInfo.readable.getReader();
-  const handleAccepted = async (clientSocket) => {
+  const handleAccepted = async (clientSocket, idx) => {
     const connInfo = await clientSocket.opened;
     const reader = connInfo.readable.getReader();
+    const writer = connInfo.writable.getWriter();
+    if (idx === 3) {
+      // Connection 4: cancel readable early while remote peer sends > 256 KiB,
+      // verifying read-window credits are still returned after shutdownRead().
+      const first = await reader.read();
+      assert(!first.done && first.value.byteLength > 0, "read first chunk before cancel");
+      await reader.cancel();
+      await writer.write(new TextEncoder().encode("iwa-cancelled-read-ok"));
+      await writer.close();
+      return;
+    }
     const decoder = new TextDecoder();
     let requestText = "";
     while (true) {
@@ -284,19 +295,19 @@ async function runDirectSocketsMode() {
       requestText += decoder.decode(value, { stream: true });
     }
     requestText += decoder.decode();
-    const writer = connInfo.writable.getWriter();
     await writer.write(new TextEncoder().encode("iwa-reply:" + requestText));
     await writer.close();
     await clientSocket.closed;
   };
 
   const serveDone = (async () => {
-    for (let i = 0; i < 3; i += 1) {
+    for (let i = 0; i < 4; i += 1) {
       const { value: clientSocket, done } = await acceptReader.read();
       assert(!done && clientSocket instanceof TCPSocket, "accepted TCPSocket instance");
-      await handleAccepted(clientSocket);
+      await handleAccepted(clientSocket, i);
     }
     acceptReader.releaseLock();
+    await fetch("/wait-client-done");
     await server.close();
     await server.closed;
   })();
@@ -331,8 +342,9 @@ async function runNodeNetMode() {
   });
 
   let connectionIndex = 0;
-  let resolveTwoDone;
-  const twoDone = new Promise((res) => { resolveTwoDone = res; });
+  let serverClosedEmitted = false;
+  let resolveServerClosed;
+  const serverClosedPromise = new Promise((res) => { resolveServerClosed = res; });
 
   const server = net.createServer({ allowHalfOpen: true }, (socket) => {
     connectionIndex += 1;
@@ -350,16 +362,39 @@ async function runNodeNetMode() {
         socket.end("node-reply-1:" + received);
       });
       setTimeout(() => socket.resume(), 15);
-    } else {
-      (async () => {
-        const decoder = new TextDecoder();
-        let received = "";
-        for await (const chunk of socket) {
-          received += decoder.decode(chunk, { stream: true });
+    } else if (idx === 2) {
+      // Streaming base64 across non-3-byte-aligned chunks + paused 'readable'/read() pull mode.
+      socket.setEncoding("base64");
+      let b64 = "";
+      socket.on("readable", () => {
+        let part;
+        while ((part = socket.read()) !== null) {
+          b64 += part;
         }
-        received += decoder.decode();
-        socket.end("node-reply-2:" + received, () => {
-          resolveTwoDone();
+      });
+      socket.on("end", () => {
+        socket.end("node-b64:" + b64);
+      });
+    } else {
+      // Connection 3: attach data listener AFTER a delay (verifying readableFlowing === null
+      // buffers incoming data without dropping it), call server.close() while connection 3 is
+      // still active (verifying server.close() drains active connections), and pipeline write+end.
+      (async () => {
+        assert(socket.readableFlowing === null, "initial readableFlowing must be null");
+        server.close(() => {
+          serverClosedEmitted = true;
+          resolveServerClosed();
+        });
+        assert(server.listening === false && !serverClosedEmitted, "server.close() must wait for active socket");
+        await new Promise((r) => setTimeout(r, 25));
+        socket.setEncoding("utf8");
+        let received = "";
+        socket.on("data", (chunk) => {
+          received += chunk;
+          if (received.includes("\n")) {
+            socket.write("node-reply-3a:");
+            socket.end("node-reply-3b:" + received.trim());
+          }
         });
       })().catch((err) => {
         fetch("/browser-error", { method: "POST", body: String(err?.stack ?? err) });
@@ -381,16 +416,29 @@ async function runNodeNetMode() {
     body: JSON.stringify({ mode: "node-net", tcpAddr: server.endpoints.tcpAddr }),
   });
 
-  await twoDone;
-  await new Promise((resolve) => server.close(resolve));
+  await serverClosedPromise;
   await fetch("/socket-done", { method: "POST", body: "ok" });
 }
 
 async function runWasiSocketsMode() {
   const wasi = window.portalTunnel.wasi;
-  const netHandle = wasi.imports["wasi:sockets/instance-network@0.2.0"].instanceNetwork();
-  const { createTcpSocket } = wasi.imports["wasi:sockets/tcp-create-socket@0.2.0"];
-  const { poll } = wasi.imports["wasi:io/poll@0.2.0"];
+  const netHandle = wasi.imports["wasi:sockets/instance-network@0.2.2"].instanceNetwork();
+  const { createTcpSocket } = wasi.imports["wasi:sockets/tcp-create-socket@0.2.2"];
+  const { poll } = wasi.imports["wasi:io/poll@0.2.2"];
+  const { resolveAddresses } = wasi.imports["wasi:sockets/ip-name-lookup@0.2.2"];
+  const udpMod = wasi.imports["wasi:sockets/udp@0.2.2"];
+  assert(
+    typeof udpMod.IncomingDatagramStream === "function" && typeof udpMod.OutgoingDatagramStream === "function",
+    "wasi:sockets/udp exports datagram stream resources"
+  );
+  const resolvedLocal = resolveAddresses(netHandle, "localhost");
+  const firstLocal = resolvedLocal.resolveNextAddress();
+  const secondLocal = resolvedLocal.resolveNextAddress();
+  assert(
+    firstLocal && firstLocal.tag === "ipv4" && secondLocal && secondLocal.tag === "ipv6" && resolvedLocal.resolveNextAddress() === undefined,
+    "wasi ip-name-lookup resolves localhost ipv4 + ipv6"
+  );
+  resolvedLocal[Symbol.dispose]();
 
   // Verify WASI IPv6 address bind/format/release round-trip.
   const v6Sock = createTcpSocket("ipv6");
@@ -487,7 +535,6 @@ async function runWasiSocketsMode() {
     output[Symbol.dispose]();
     input[Symbol.dispose]();
     client[Symbol.dispose]();
-    await sock.close();
   })();
 
   const p1Done = (async () => {
@@ -506,7 +553,6 @@ async function runWasiSocketsMode() {
       }
       if (rc < 0) throw new Error("wasi preview1 step_echo_upper failed with errno " + (-rc));
     }
-    await p1Host.close();
   })();
 
   await fetch("/socket-ready", {
@@ -519,6 +565,8 @@ async function runWasiSocketsMode() {
   });
 
   await Promise.all([p2Done, p1Done]);
+  await fetch("/wait-client-done");
+  await Promise.all([sock.close(), p1Host.close()]);
   await fetch("/socket-done", { method: "POST", body: "ok" });
 }
 
@@ -618,7 +666,7 @@ func TestBrowserWASMSocketAPIs(t *testing.T) {
 	browser := requireBrowser(t)
 
 	t.Run("iwa_direct_sockets", func(t *testing.T) {
-		runBrowserSocketSubtest(t, browser, wasmPath, socketsJSPath, wasmExecPath, "direct", true, func(t *testing.T, _ string, _ string, ready browserSocketReady, done <-chan error) {
+		runBrowserSocketSubtest(t, browser, wasmPath, socketsJSPath, wasmExecPath, "direct", true, func(t *testing.T, _ string, _ string, ready browserSocketReady, finish func()) {
 			largePayload := string(bytes.Repeat([]byte("0123456789abcdef"), (512*1024)/16)) // 512 KiB (> 256 KiB read window)
 			for i, msg := range []string{"direct-chunk-1|direct-chunk-2", largePayload, "final-after-512k-payload"} {
 				got := exchangeHalfClosedTCP(t, ready.TCPAddr, []string{msg[:12], msg[12:]})
@@ -627,12 +675,18 @@ func TestBrowserWASMSocketAPIs(t *testing.T) {
 					t.Fatalf("connection %d reply len=%d, want len=%d", i+1, len(got), len(want))
 				}
 			}
-			awaitBrowserSocketDone(t, done)
+			// Connection 4: stream 320 KiB (> 256 KiB read window) while server cancels readable early.
+			discardPayload := bytes.Repeat([]byte("x"), 320*1024)
+			got4 := exchangeCancelledReadTCP(t, ready.TCPAddr, discardPayload)
+			if got4 != "iwa-cancelled-read-ok" {
+				t.Fatalf("connection 4 reply = %q, want %q", got4, "iwa-cancelled-read-ok")
+			}
+			finish()
 		})
 	})
 
 	t.Run("nodejs_net", func(t *testing.T) {
-		runBrowserSocketSubtest(t, browser, wasmPath, socketsJSPath, wasmExecPath, "node-net", true, func(t *testing.T, _ string, _ string, ready browserSocketReady, done <-chan error) {
+		runBrowserSocketSubtest(t, browser, wasmPath, socketsJSPath, wasmExecPath, "node-net", true, func(t *testing.T, _ string, _ string, ready browserSocketReady, finish func()) {
 			utf8Msg := "hello-포털-🚀"
 			// Split inside multi-byte UTF-8 sequences to verify streaming TextDecoder behavior.
 			raw := []byte(utf8Msg)
@@ -641,16 +695,26 @@ func TestBrowserWASMSocketAPIs(t *testing.T) {
 				t.Fatalf("node connection 1 reply = %q, want %q", got1, want1)
 			}
 
-			got2 := exchangeHalfClosedTCP(t, ready.TCPAddr, []string{"async-", "iterator-stream"})
-			if want2 := "node-reply-2:async-iterator-stream"; got2 != want2 {
-				t.Fatalf("node connection 2 reply = %q, want %q", got2, want2)
+			// Connection 2: split 4-byte input ("a" + "bcd") across delayed writes so streaming
+			// base64 encoding exercises non-3-byte chunk remainder buffering + 'readable'/read().
+			got2 := exchangeDelayedChunksTCP(t, ready.TCPAddr, []string{"a", "bcd"}, 15*time.Millisecond)
+			if want2 := "node-b64:YWJjZA=="; got2 != want2 {
+				t.Fatalf("node connection 2 base64 reply = %q, want %q", got2, want2)
 			}
-			awaitBrowserSocketDone(t, done)
+
+			// Connection 3: full-duplex (keep client->server open until server reply + FIN are read)
+			// while server delays data listener attachment, calls server.close() mid-connection,
+			// and pipelines write() + end().
+			got3 := exchangeFullDuplexLineTCP(t, ready.TCPAddr, "ping-while-closing\n")
+			if want3 := "node-reply-3a:node-reply-3b:ping-while-closing"; got3 != want3 {
+				t.Fatalf("node connection 3 reply = %q, want %q", got3, want3)
+			}
+			finish()
 		})
 	})
 
 	t.Run("wasi_sockets_preview2_and_preview1_wasm_binary", func(t *testing.T) {
-		runBrowserSocketSubtest(t, browser, wasmPath, socketsJSPath, wasmExecPath, "wasi", true, func(t *testing.T, _ string, _ string, ready browserSocketReady, done <-chan error) {
+		runBrowserSocketSubtest(t, browser, wasmPath, socketsJSPath, wasmExecPath, "wasi", true, func(t *testing.T, _ string, _ string, ready browserSocketReady, finish func()) {
 			var wg sync.WaitGroup
 			var p2Reply, p1Reply string
 			wg.Add(2)
@@ -670,12 +734,12 @@ func TestBrowserWASMSocketAPIs(t *testing.T) {
 			if want := "WASM-BINARY-PING-123"; p1Reply != want {
 				t.Fatalf("wasi preview1 binary reply = %q, want %q", p1Reply, want)
 			}
-			awaitBrowserSocketDone(t, done)
+			finish()
 		})
 	})
 
 	t.Run("nodejs_net_over_keyless_tls", func(t *testing.T) {
-		runBrowserSocketSubtest(t, browser, wasmPath, socketsJSPath, wasmExecPath, "node-net-tls", false, func(t *testing.T, sniAddr, certPath string, ready browserSocketReady, _ <-chan error) {
+		runBrowserSocketSubtest(t, browser, wasmPath, socketsJSPath, wasmExecPath, "node-net-tls", false, func(t *testing.T, sniAddr, certPath string, ready browserSocketReady, _ func()) {
 			body, ok := tenantGet(sniAddr, certPath, ready.PublicURL)
 			if !ok || body != "portal-node-net-tls-ok" {
 				t.Fatalf("node net TLS response = %q, ok=%v, want %q", body, ok, "portal-node-net-tls-ok")
@@ -688,7 +752,7 @@ func runBrowserSocketSubtest(
 	t *testing.T,
 	browser, wasmPath, socketsJSPath, wasmExecPath, mode string,
 	enableRawTCP bool,
-	verify func(t *testing.T, sniAddr, certPath string, ready browserSocketReady, done <-chan error),
+	verify func(t *testing.T, sniAddr, certPath string, ready browserSocketReady, finish func()),
 ) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
@@ -703,7 +767,17 @@ func runBrowserSocketSubtest(
 
 	readyCh := make(chan browserSocketReady, 1)
 	doneCh := make(chan error, 2)
+	clientDone := make(chan struct{})
+	var closeClientDone sync.Once
+	defer closeClientDone.Do(func() { close(clientDone) })
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /wait-client-done", func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-clientDone:
+			w.WriteHeader(http.StatusNoContent)
+		case <-r.Context().Done():
+		}
+	})
 	mux.HandleFunc("GET /browser-sockets", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		_, _ = w.Write([]byte(browserSocketsPage))
@@ -807,10 +881,18 @@ waitReady:
 		t.Fatal(ready.err)
 	}
 
-	verify(t, sniAddr, filepath.Join(stateDir, "fullchain.pem"), ready, doneCh)
+	finish := func() {
+		closeClientDone.Do(func() { close(clientDone) })
+		awaitBrowserSocketDone(t, doneCh)
+	}
+	verify(t, sniAddr, filepath.Join(stateDir, "fullchain.pem"), ready, finish)
 }
 
 func exchangeHalfClosedTCP(t *testing.T, addr string, chunks []string) string {
+	return exchangeDelayedChunksTCP(t, addr, chunks, 0)
+}
+
+func exchangeDelayedChunksTCP(t *testing.T, addr string, chunks []string, delay time.Duration) string {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
 	if err != nil {
@@ -818,7 +900,10 @@ func exchangeHalfClosedTCP(t *testing.T, addr string, chunks []string) string {
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
-	for _, chunk := range chunks {
+	for i, chunk := range chunks {
+		if i > 0 && delay > 0 {
+			time.Sleep(delay)
+		}
 		if _, err := conn.Write([]byte(chunk)); err != nil {
 			t.Fatalf("write TCP chunk to %s: %v", addr, err)
 		}
@@ -834,6 +919,48 @@ func exchangeHalfClosedTCP(t *testing.T, addr string, chunks []string) string {
 	if err != nil {
 		t.Fatalf("read TCP reply from %s: %v", addr, err)
 	}
+	return string(reply)
+}
+
+func exchangeFullDuplexLineTCP(t *testing.T, addr, line string) string {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
+	if err != nil {
+		t.Fatalf("dial relay TCP %s: %v", addr, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	if _, err := conn.Write([]byte(line)); err != nil {
+		t.Fatalf("write full-duplex TCP line to %s: %v", addr, err)
+	}
+	reply, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read full-duplex TCP reply from %s: %v", addr, err)
+	}
+	return string(reply)
+}
+
+func exchangeCancelledReadTCP(t *testing.T, addr string, payload []byte) string {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
+	if err != nil {
+		t.Fatalf("dial relay TCP %s: %v", addr, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	writeDone := make(chan struct{})
+	go func() {
+		defer close(writeDone)
+		_, _ = conn.Write(payload)
+		if tcpConn, ok := conn.(*net.TCPConn); ok {
+			_ = tcpConn.CloseWrite()
+		}
+	}()
+	reply, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read cancelled-read TCP reply from %s: %v", addr, err)
+	}
+	<-writeDone
 	return string(reply)
 }
 

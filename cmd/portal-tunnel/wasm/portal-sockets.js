@@ -300,6 +300,8 @@
       this.eof = false;
       this.readShutDown = false;
       this.writeEnded = false;
+      this._writeClosed = false;
+      this._gracefulClosePromise = null;
       this.closed = false;
       this.error = null;
       this.pendingWriteBytes = 0;
@@ -323,16 +325,15 @@
     }
 
     _pushData(chunk) {
-      if (this.closed || this.eof) return;
+      if (this.closed) return;
       if (this.readShutDown) {
-        this._bridge.readCredit(this.id, chunk.byteLength);
+        if (chunk.byteLength > 0) this._bridge.readCredit(this.id, chunk.byteLength);
         return;
       }
-      if (chunk.byteLength === 0) return;
-      const copy = new Uint8Array(chunk.byteLength);
-      copy.set(chunk);
-      this._chunks.push(copy);
-      this.bufferedBytes += copy.byteLength;
+      if (this.eof || chunk.byteLength === 0) return;
+      const buf = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+      this._chunks.push(buf);
+      this.bufferedBytes += buf.byteLength;
       this._notify();
     }
 
@@ -355,11 +356,12 @@
       this.closed = true;
       this.eof = true;
       this.writeEnded = true;
+      this._writeClosed = true;
       this._notify();
     }
 
     _maybeAutoFinalize() {
-      if (!this.closed && this.eof && this.bufferedBytes === 0 && this.writeEnded && this.pendingWriteBytes === 0) {
+      if (!this.closed && this.eof && this.bufferedBytes === 0 && this._writeClosed && this.pendingWriteBytes === 0) {
         this.close();
       }
     }
@@ -462,6 +464,7 @@
       this.writeEnded = true;
       this._notify();
       this._closeWritePromise = Promise.resolve(this._bridge.closeWriteConn(this.id)).finally(() => {
+        this._writeClosed = true;
         this._notify();
         this._maybeAutoFinalize();
       });
@@ -470,10 +473,12 @@
 
     gracefulClose() {
       if (this.closed) return Promise.resolve();
+      if (this._gracefulClosePromise) return this._gracefulClosePromise;
       this.shutdownRead();
-      return this.closeWrite()
+      this._gracefulClosePromise = this.closeWrite()
         .catch(() => {})
         .finally(() => this.close());
+      return this._gracefulClosePromise;
     }
 
     close(err) {
@@ -484,6 +489,7 @@
       this.closed = true;
       this.eof = true;
       this.writeEnded = true;
+      this._writeClosed = true;
       if (this.bufferedBytes > 0) {
         this._chunks.length = 0;
         this._headOffset = 0;
@@ -544,7 +550,7 @@
 
       const callbacks = {
         onAccept: (connID, rawLocal, rawRemote) => {
-          if (this.state === "closed") {
+          if (this.state === "closed" || this.state === "closing") {
             this._bridge.closeConn(connID);
             return;
           }
@@ -575,7 +581,9 @@
             if (stream.closed) this._streams.delete(connID);
           });
           this.acceptQueue.push(stream);
-          this._notify();
+          if (this.state === "listening") {
+            this._notify();
+          }
         },
         onData: (connID, chunk) => {
           const stream = this._streams.get(connID);
@@ -618,7 +626,7 @@
           callbacks
         )
         .then((ready) => {
-          if (this.state === "closed") {
+          if (this.state === "closed" || this.state === "closing") {
             throw this.openError || new Error("Listener closed before becoming ready");
           }
           const parsedPublic = splitHostPort(ready.tcpAddr || "");
@@ -635,6 +643,9 @@
           }
           if (this.localPort === 0) {
             this.localPort = this._core._allocateEphemeralPort(this, publicPort);
+            for (const queued of this.acceptQueue) {
+              queued.localPort = this.localPort;
+            }
           }
           this.endpoints = Object.freeze({
             tcpAddr: ready.tcpAddr || "",
@@ -681,21 +692,42 @@
       };
     }
 
-    close() {
-      if (this._closePromise) return this._closePromise;
-      this.state = "closed";
+    stopAccepting() {
+      if (this.state === "closed" || this.state === "closing") return;
+      this.state = "closing";
       this._core._releasePort(this);
       this._core._unregisterListener(this);
       while (this.acceptQueue.length > 0) {
         const pending = this.acceptQueue.shift();
         pending.close();
       }
-      for (const stream of [...this._streams.values()]) {
-        stream.close();
-      }
-      this._streams.clear();
       this._notify();
-      this._closePromise = Promise.resolve(this._bridge.closeListener(this.id)).then(() => undefined);
+    }
+
+    close() {
+      if (this._closePromise) return this._closePromise;
+      this.stopAccepting();
+      this.state = "closed";
+      const flushing = [];
+      for (const stream of [...this._streams.values()]) {
+        if (stream._gracefulClosePromise) {
+          flushing.push(stream._gracefulClosePromise.catch(() => {}));
+        } else if (stream._closeWritePromise) {
+          flushing.push(stream._closeWritePromise.catch(() => {}).finally(() => stream.close()));
+        } else {
+          stream.close();
+        }
+      }
+      this._notify();
+      this._closePromise = Promise.all(flushing)
+        .then(() => {
+          for (const stream of [...this._streams.values()]) {
+            stream.close();
+          }
+          this._streams.clear();
+          return this._bridge.closeListener(this.id);
+        })
+        .then(() => undefined);
       return this._closePromise;
     }
   }
@@ -1165,12 +1197,16 @@
         this.bytesWritten = 0;
 
         this._stream = stream;
-        this._paused = Boolean(options && options.pauseOnConnect);
+        this._flowing = options && options.pauseOnConnect ? false : null;
+        this._readableNotified = false;
+        this._eofReadableNotified = false;
         this._encoding = null;
         this._decoder = null;
+        this._b64Remainder = null;
         this._needDrain = false;
         this._endedRead = false;
         this._endedWrite = false;
+        this._finishedWrite = false;
         this._closeEmitted = false;
         this._hadError = false;
         this._timeoutMs = 0;
@@ -1195,14 +1231,52 @@
         return "closed";
       }
 
+      get readableFlowing() {
+        return this._flowing;
+      }
+
+      get readableEnded() {
+        return this._endedRead;
+      }
+
+      get readableLength() {
+        return this._stream ? this._stream.bufferedBytes : 0;
+      }
+
+      get writableEnded() {
+        return this._endedWrite;
+      }
+
+      get writableFinished() {
+        return this._finishedWrite;
+      }
+
+      get writableLength() {
+        return this._stream ? this._stream.pendingWriteBytes : 0;
+      }
+
+      get errored() {
+        return this._stream ? this._stream.error : null;
+      }
+
+      on(event, listener) {
+        super.on(event, listener);
+        if (event === "data" && this._flowing === null) {
+          this._flowing = true;
+          queueMicrotask(() => this._pump());
+        } else if (event === "readable" && !this.destroyed) {
+          if (this._flowing === true) this._flowing = false;
+          queueMicrotask(() => this._pump());
+        }
+        return this;
+      }
+
       _bindStream(stream) {
         this._unsub = stream.subscribe(() => this._pump());
       }
 
       _startAcceptedFlow() {
-        if (!this._paused) {
-          this._pump();
-        }
+        this._pump();
       }
 
       _resetTimeout() {
@@ -1232,8 +1306,25 @@
           return hex;
         }
         if (this._encoding === "base64") {
+          let src = chunk;
+          if (this._b64Remainder && this._b64Remainder.byteLength > 0) {
+            const merged = new Uint8Array(this._b64Remainder.byteLength + chunk.byteLength);
+            merged.set(this._b64Remainder, 0);
+            merged.set(chunk, this._b64Remainder.byteLength);
+            src = merged;
+            this._b64Remainder = null;
+          }
+          if (src.byteLength === 0) return "";
+          if (!flush) {
+            const rem = src.byteLength % 3;
+            if (rem !== 0) {
+              this._b64Remainder = src.slice(src.byteLength - rem);
+              src = src.subarray(0, src.byteLength - rem);
+            }
+          }
+          if (src.byteLength === 0) return "";
           let bin = "";
-          for (let i = 0; i < chunk.byteLength; i += 1) bin += String.fromCharCode(chunk[i]);
+          for (let i = 0; i < src.byteLength; i += 1) bin += String.fromCharCode(src[i]);
           return btoa(bin);
         }
         let str = "";
@@ -1242,6 +1333,23 @@
           str += String.fromCharCode(chunk[i] & mask);
         }
         return str;
+      }
+
+      _completeEOF() {
+        if (this._endedRead || this.destroyed) return;
+        this._endedRead = true;
+        this.readable = false;
+        if (this._encoding === "utf8" && this._decoder) {
+          const tail = this._decoder.decode(new Uint8Array(0), { stream: false });
+          if (tail.length > 0) this.emit("data", tail);
+        } else if (this._encoding === "base64" && this._b64Remainder && this._b64Remainder.byteLength > 0) {
+          const tail = this._decodeChunk(new Uint8Array(0), true);
+          if (tail.length > 0) this.emit("data", tail);
+        }
+        this.emit("end");
+        if (!this.allowHalfOpen && !this._endedWrite) {
+          this.end();
+        }
       }
 
       _pump() {
@@ -1253,10 +1361,11 @@
           this.emit("drain");
         }
 
-        if (!this._paused && !this.destroyed) {
-          while (!this._paused && stream.bufferedBytes > 0 && !this.destroyed) {
+        if (this._flowing === true && !this.destroyed) {
+          while (this._flowing === true && stream.bufferedBytes > 0 && !this.destroyed) {
             const chunk = stream.readChunk();
             if (!chunk) break;
+            this._readableNotified = false;
             this.bytesRead += chunk.byteLength;
             this._resetTimeout();
             const payload = this._decodeChunk(chunk, false);
@@ -1264,18 +1373,17 @@
               this.emit("data", payload);
             }
           }
+        } else if (!this.destroyed && stream.bufferedBytes > 0 && this.listenerCount("readable") > 0 && !this._readableNotified) {
+          this._readableNotified = true;
+          this.emit("readable");
         }
 
         if (!this._endedRead && stream.eof && stream.bufferedBytes === 0 && !this.destroyed) {
-          this._endedRead = true;
-          this.readable = false;
-          if (this._encoding === "utf8" && this._decoder) {
-            const tail = this._decoder.decode(new Uint8Array(0), { stream: false });
-            if (tail.length > 0) this.emit("data", tail);
-          }
-          this.emit("end");
-          if (!this.allowHalfOpen && !this._endedWrite) {
-            this.end();
+          if (this._flowing === true) {
+            this._completeEOF();
+          } else if (this.listenerCount("readable") > 0 && !this._eofReadableNotified) {
+            this._eofReadableNotified = true;
+            this.emit("readable");
           }
         }
 
@@ -1308,6 +1416,7 @@
       }
 
       setEncoding(encoding) {
+        this._b64Remainder = null;
         if (!encoding) {
           this._encoding = null;
           this._decoder = null;
@@ -1329,14 +1438,71 @@
         return this;
       }
 
+      read(size) {
+        const stream = this._stream;
+        if (!stream || this.destroyed) return null;
+        if (size === 0) return this._encoding ? "" : new Uint8Array(0);
+        this._readableNotified = false;
+        while (stream.bufferedBytes > 0) {
+          const chunk =
+            size === undefined || size === null ? stream.readChunk() : stream.readUpTo(size);
+          if (!chunk || chunk.byteLength === 0) break;
+          this.bytesRead += chunk.byteLength;
+          this._resetTimeout();
+          const out = this._decodeChunk(chunk, false);
+          if (typeof out === "string" && out.length === 0) {
+            continue;
+          }
+          if (stream.bufferedBytes === 0 && stream.eof) {
+            queueMicrotask(() => this._completeEOF());
+          }
+          return out;
+        }
+        if (stream.eof && !this._endedRead) {
+          if (this._encoding === "utf8" && this._decoder) {
+            const tail = this._decoder.decode(new Uint8Array(0), { stream: false });
+            if (tail.length > 0) {
+              queueMicrotask(() => this._completeEOF());
+              return tail;
+            }
+          } else if (this._encoding === "base64" && this._b64Remainder && this._b64Remainder.byteLength > 0) {
+            const tail = this._decodeChunk(new Uint8Array(0), true);
+            if (tail.length > 0) {
+              queueMicrotask(() => this._completeEOF());
+              return tail;
+            }
+          }
+          queueMicrotask(() => this._completeEOF());
+        }
+        return null;
+      }
+
+      pipe(destination, options = {}) {
+        const endDest = options === undefined || options.end !== false;
+        const onData = (chunk) => {
+          if (destination.write(chunk) === false && typeof destination.once === "function") {
+            this.pause();
+            destination.once("drain", () => this.resume());
+          }
+        };
+        const onEnd = () => {
+          if (endDest && typeof destination.end === "function") {
+            destination.end();
+          }
+        };
+        this.on("data", onData);
+        this.once("end", onEnd);
+        return destination;
+      }
+
       pause() {
-        this._paused = true;
+        this._flowing = false;
         return this;
       }
 
       resume() {
-        if (this._paused) {
-          this._paused = false;
+        if (this._flowing !== true) {
+          this._flowing = true;
           queueMicrotask(() => this._pump());
         }
         return this;
@@ -1402,6 +1568,7 @@
         if (this._stream) {
           this._stream.closeWrite().then(
             () => {
+              this._finishedWrite = true;
               this.emit("finish");
               if (cb) cb();
             },
@@ -1589,6 +1756,7 @@
         this.listening = false;
         this.endpoints = null;
         this._opening = false;
+        this._closing = false;
         this._listener = null;
         this._connections = new Set();
         this._abortHandler = null;
@@ -1600,7 +1768,7 @@
       }
 
       listen(...args) {
-        if (this.listening || this._opening) {
+        if (this.listening || this._opening || this._closing) {
           const err = new Error("Server is already listening");
           err.code = "ERR_SERVER_ALREADY_LISTEN";
           throw err;
@@ -1685,7 +1853,12 @@
               pauseOnConnect: this._pauseOnConnect,
             });
             this._connections.add(socket);
-            socket.once("close", () => this._connections.delete(socket));
+            socket.once("close", () => {
+              this._connections.delete(socket);
+              if (this._closing && this._connections.size === 0) {
+                this._finalizeClose();
+              }
+            });
             this.emit("connection", socket);
             queueMicrotask(() => socket._startAcceptedFlow());
           }
@@ -1733,7 +1906,22 @@
         return this;
       }
 
+      _finalizeClose() {
+        const listener = this._listener;
+        this._listener = null;
+        Promise.resolve(listener ? listener.close() : undefined).finally(() => {
+          this._closing = false;
+          this.emit("close");
+        });
+      }
+
       close(callback) {
+        if (this._closing) {
+          if (typeof callback === "function") {
+            this.once("close", () => callback());
+          }
+          return this;
+        }
         if (typeof callback === "function") {
           if (!this.listening && !this._opening) {
             const err = new Error("Server is not running");
@@ -1755,13 +1943,15 @@
           this._unsubListener();
           this._unsubListener = null;
         }
-        const listener = this._listener;
-        this._listener = null;
         this._opening = false;
         this.listening = false;
-        Promise.resolve(listener ? listener.close() : undefined).finally(() => {
-          this.emit("close");
-        });
+        this._closing = true;
+        if (this._listener) {
+          this._listener.stopAccepting();
+        }
+        if (this._connections.size === 0) {
+          this._finalizeClose();
+        }
         return this;
       }
 
@@ -1932,7 +2122,7 @@
       read(len) {
         if (this._disposed) throw streamClosedError();
         const max = Number(len);
-        if (!Number.isFinite(max) || max < 0) throw socketError("invalid-argument", "negative read length");
+        if (!Number.isFinite(max) || max < 0) throw streamLastOpFailed(new Error("invalid read length"));
         if (max === 0) {
           if (this._stream.error) throw streamLastOpFailed(this._stream.error);
           if (this._stream.closed || (this._stream.eof && this._stream.bufferedBytes === 0)) {
@@ -2494,8 +2684,84 @@
       [Symbol.dispose]() {}
     }
 
+    class WasiIncomingDatagramStream {
+      receive() {
+        throw socketError("not-supported", "UDP sockets are not supported in browser WASM");
+      }
+      subscribe() {
+        return new WasiPollable(() => true, null);
+      }
+      [Symbol.dispose]() {}
+    }
+
+    class WasiOutgoingDatagramStream {
+      checkSend() {
+        throw socketError("not-supported", "UDP sockets are not supported in browser WASM");
+      }
+      send() {
+        throw socketError("not-supported", "UDP sockets are not supported in browser WASM");
+      }
+      subscribe() {
+        return new WasiPollable(() => true, null);
+      }
+      [Symbol.dispose]() {}
+    }
+
     function createUdpSocket(addressFamily) {
       return new WasiUdpSocket(addressFamily);
+    }
+
+    class WasiResolveAddressStream {
+      constructor(addresses, errCode = null) {
+        this._addresses = addresses;
+        this._index = 0;
+        this._errCode = errCode;
+        this._disposed = false;
+      }
+
+      resolveNextAddress() {
+        if (this._disposed) throw socketError("invalid-state");
+        if (this._errCode) {
+          const code = this._errCode;
+          this._errCode = null;
+          throw socketError(code);
+        }
+        if (this._index >= this._addresses.length) return undefined;
+        const next = this._addresses[this._index];
+        this._index += 1;
+        return next;
+      }
+
+      subscribe() {
+        return new WasiPollable(() => true, null);
+      }
+
+      [Symbol.dispose]() {
+        this._disposed = true;
+      }
+    }
+
+    function resolveAddresses(network, name) {
+      if (!(network instanceof WasiNetwork)) throw socketError("invalid-argument", "invalid network handle");
+      if (typeof name !== "string" || name.trim() === "") {
+        throw socketError("invalid-argument", "hostname must be non-empty");
+      }
+      const host = name.trim().toLowerCase().replace(/\.$/, "");
+      const v4 = parseIPv4(host);
+      if (v4) {
+        return new WasiResolveAddressStream([{ tag: "ipv4", val: [v4[0], v4[1], v4[2], v4[3]] }]);
+      }
+      const v6 = parseIPv6(host.startsWith("[") && host.endsWith("]") ? host.slice(1, -1) : host);
+      if (v6) {
+        return new WasiResolveAddressStream([{ tag: "ipv6", val: tuple8(v6) }]);
+      }
+      if (host === "localhost") {
+        return new WasiResolveAddressStream([
+          { tag: "ipv4", val: [127, 0, 0, 1] },
+          { tag: "ipv6", val: [0, 0, 0, 0, 0, 0, 0, 1] },
+        ]);
+      }
+      return new WasiResolveAddressStream([], "name-unresolvable");
     }
 
     // WASI Preview 1 (`wasi_snapshot_preview1`) pre-opened listening socket host
@@ -2521,6 +2787,7 @@
       const EBADF = 8;
       const EINVAL = 28;
       const ENOTCONN = 53;
+      const ECONNRESET = 54;
       const ENOTSOCK = 57;
 
       const fds = new Map();
@@ -2567,6 +2834,9 @@
             return ESUCCESS;
           }
           if (entry.stream.bufferedBytes === 0) {
+            if (entry.stream.error) {
+              return ECONNRESET;
+            }
             if (entry.stream.eof || entry.stream.closed) {
               dv.setUint32(nreadPtr >>> 0, 0, true);
               return ESUCCESS;
@@ -2705,31 +2975,54 @@
     const streamsMod = { InputStream: WasiInputStream, OutputStream: WasiOutputStream };
     const networkMod = { Network: WasiNetwork };
     const instanceNetworkMod = { instanceNetwork };
+    const ipNameLookupMod = { ResolveAddressStream: WasiResolveAddressStream, resolveAddresses };
     const tcpMod = { TcpSocket: WasiTcpSocket };
     const tcpCreateMod = { createTcpSocket };
-    const udpMod = { UdpSocket: WasiUdpSocket };
+    const udpMod = {
+      UdpSocket: WasiUdpSocket,
+      IncomingDatagramStream: WasiIncomingDatagramStream,
+      OutgoingDatagramStream: WasiOutgoingDatagramStream,
+    };
     const udpCreateMod = { createUdpSocket };
 
-    const imports = {
+    const baseImports = {
       "wasi:io/error": errorMod,
-      "wasi:io/error@0.2.0": errorMod,
       "wasi:io/poll": pollMod,
-      "wasi:io/poll@0.2.0": pollMod,
       "wasi:io/streams": streamsMod,
-      "wasi:io/streams@0.2.0": streamsMod,
       "wasi:sockets/network": networkMod,
-      "wasi:sockets/network@0.2.0": networkMod,
       "wasi:sockets/instance-network": instanceNetworkMod,
-      "wasi:sockets/instance-network@0.2.0": instanceNetworkMod,
+      "wasi:sockets/ip-name-lookup": ipNameLookupMod,
       "wasi:sockets/tcp": tcpMod,
-      "wasi:sockets/tcp@0.2.0": tcpMod,
       "wasi:sockets/tcp-create-socket": tcpCreateMod,
-      "wasi:sockets/tcp-create-socket@0.2.0": tcpCreateMod,
       "wasi:sockets/udp": udpMod,
-      "wasi:sockets/udp@0.2.0": udpMod,
       "wasi:sockets/udp-create-socket": udpCreateMod,
-      "wasi:sockets/udp-create-socket@0.2.0": udpCreateMod,
     };
+    const rawImports = {};
+    for (const [key, mod] of Object.entries(baseImports)) {
+      rawImports[key] = mod;
+      for (const ver of ["0.2.0", "0.2.1", "0.2.2", "0.2.3"]) {
+        rawImports[`${key}@${ver}`] = mod;
+      }
+    }
+    const imports = new Proxy(rawImports, {
+      get(target, prop, receiver) {
+        if (typeof prop === "string" && !(prop in target)) {
+          const atIdx = prop.indexOf("@0.2.");
+          if (atIdx !== -1) {
+            const unversioned = prop.slice(0, atIdx);
+            if (unversioned in baseImports) return baseImports[unversioned];
+          }
+        }
+        return Reflect.get(target, prop, receiver);
+      },
+      has(target, prop) {
+        if (typeof prop === "string" && !(prop in target)) {
+          const atIdx = prop.indexOf("@0.2.");
+          if (atIdx !== -1 && prop.slice(0, atIdx) in baseImports) return true;
+        }
+        return Reflect.has(target, prop);
+      },
+    });
 
     return {
       ComponentError,
@@ -2738,6 +3031,7 @@
       streams: streamsMod,
       network: networkMod,
       instanceNetwork: instanceNetworkMod,
+      ipNameLookup: ipNameLookupMod,
       tcp: tcpMod,
       tcpCreateSocket: tcpCreateMod,
       udp: udpMod,

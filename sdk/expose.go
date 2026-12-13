@@ -352,7 +352,7 @@ func Expose(ctx context.Context, identity types.Identity, relays []string, opts 
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if err := validateExposeConfig(cfg); err != nil {
+	if err := validateExposeConfig(cfg, runtime.GOOS); err != nil {
 		return nil, err
 	}
 	source, err := newRelayCache(cfg)
@@ -416,11 +416,7 @@ func Expose(ctx context.Context, identity types.Identity, relays []string, opts 
 	return exposure, nil
 }
 
-func validateExposeConfig(cfg options) error {
-	return validateExposeConfigForOS(cfg, runtime.GOOS)
-}
-
-func validateExposeConfigForOS(cfg options, goos string) error {
+func validateExposeConfig(cfg options, goos string) error {
 	if (cfg.TLSCertFile == "") != (cfg.TLSKeyFile == "") {
 		return errLocalTLSCertificatePairRequired
 	}

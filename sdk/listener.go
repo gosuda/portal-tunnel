@@ -1186,8 +1186,9 @@ func (l *listener) refreshTenantChain(ctx context.Context, tenantTLS tenantTLSCl
 }
 
 func (l *listener) reportedIP(ctx context.Context) string {
-	// Suppress public IP self-reporting in overlay mode to prevent origin IP leaks.
-	if l.overlay || l.overlayRequire {
+	// Suppress public IP self-reporting in overlay mode to prevent origin IP leaks,
+	// and in the browser runtime where cross-origin IP probes violate strict CSP/CORS.
+	if l.overlay || l.overlayRequire || runtime.GOOS == "js" {
 		return ""
 	}
 	return utils.ResolvePublicIP(ctx)

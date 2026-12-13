@@ -37,6 +37,7 @@ var (
 	errListenerOptionsAreRequired      = errors.New("listener options and callbacks are required")
 	errSocketClosed                    = errors.New("socket is closed")
 	errSocketWriteClosed               = errors.New("socket write side is closed")
+	errInvalidWriteBuffer              = errors.New("write payload must be a Uint8Array")
 )
 
 type browserConnector struct {
@@ -226,7 +227,10 @@ func (c *browserConnector) openListener(_ js.Value, args []js.Value) any {
 	if len(args) < 3 || args[1].Type() != js.TypeObject || args[2].Type() != js.TypeObject {
 		return rejectedPromise(errListenerOptionsAreRequired)
 	}
-	listenerID := uint64(args[0].Int())
+	listenerID, ok := jsUint64(args[0])
+	if !ok {
+		return rejectedPromise(errListenerOptionsAreRequired)
+	}
 	options := args[1]
 	callbacks := args[2]
 	name := strings.TrimSpace(jsString(options.Get("name")))
@@ -318,7 +322,10 @@ func (c *browserConnector) closeListener(_ js.Value, args []js.Value) any {
 	if len(args) < 1 {
 		return promise(func() (any, error) { return nil, nil })
 	}
-	listenerID := uint64(args[0].Int())
+	listenerID, ok := jsUint64(args[0])
+	if !ok {
+		return promise(func() (any, error) { return nil, nil })
+	}
 	c.mu.Lock()
 	listener := c.listeners[listenerID]
 	delete(c.listeners, listenerID)
@@ -335,7 +342,10 @@ func (c *browserConnector) acceptAck(_ js.Value, args []js.Value) any {
 	if len(args) < 1 {
 		return nil
 	}
-	listenerID := uint64(args[0].Int())
+	listenerID, ok := jsUint64(args[0])
+	if !ok {
+		return nil
+	}
 	c.mu.Lock()
 	listener := c.listeners[listenerID]
 	c.mu.Unlock()
@@ -353,8 +363,11 @@ func (c *browserConnector) readCredit(_ js.Value, args []js.Value) any {
 	if len(args) < 2 {
 		return nil
 	}
-	connID := uint64(args[0].Int())
-	delta := args[1].Int()
+	connID, ok := jsUint64(args[0])
+	if !ok {
+		return nil
+	}
+	delta := jsInt(args[1], 0)
 	if delta <= 0 {
 		return nil
 	}
@@ -372,7 +385,10 @@ func (c *browserConnector) writeConn(_ js.Value, args []js.Value) any {
 	if len(args) < 2 {
 		return rejectedPromise(errSocketClosed)
 	}
-	connID := uint64(args[0].Int())
+	connID, ok := jsUint64(args[0])
+	if !ok {
+		return rejectedPromise(errSocketClosed)
+	}
 	chunk := args[1]
 	c.mu.Lock()
 	sc := c.conns[connID]
@@ -380,10 +396,9 @@ func (c *browserConnector) writeConn(_ js.Value, args []js.Value) any {
 	if sc == nil {
 		return rejectedPromise(errSocketClosed)
 	}
-	length := chunk.Get("byteLength").Int()
-	data := make([]byte, length)
-	if length > 0 {
-		js.CopyBytesToGo(data, chunk)
+	data, err := copyJSBytes(chunk)
+	if err != nil {
+		return rejectedPromise(err)
 	}
 	p, resolve, reject := newDeferredPromise()
 	sc.enqueueWrite(writeRequest{
@@ -398,7 +413,10 @@ func (c *browserConnector) closeWriteConn(_ js.Value, args []js.Value) any {
 	if len(args) < 1 {
 		return rejectedPromise(errSocketClosed)
 	}
-	connID := uint64(args[0].Int())
+	connID, ok := jsUint64(args[0])
+	if !ok {
+		return rejectedPromise(errSocketClosed)
+	}
 	c.mu.Lock()
 	sc := c.conns[connID]
 	c.mu.Unlock()
@@ -420,7 +438,10 @@ func (c *browserConnector) closeConn(_ js.Value, args []js.Value) any {
 	if len(args) < 1 {
 		return nil
 	}
-	connID := uint64(args[0].Int())
+	connID, ok := jsUint64(args[0])
+	if !ok {
+		return nil
+	}
 	c.mu.Lock()
 	sc := c.conns[connID]
 	c.mu.Unlock()
@@ -827,4 +848,39 @@ func jsInt(v js.Value, fallback int) int {
 		return v.Int()
 	}
 	return fallback
+}
+
+func jsUint64(v js.Value) (uint64, bool) {
+	if v.Type() != js.TypeNumber {
+		return 0, false
+	}
+	f := v.Float()
+	if !(f >= 0 && f <= 9007199254740991) {
+		return 0, false
+	}
+	u := uint64(f)
+	if float64(u) != f {
+		return 0, false
+	}
+	return u, true
+}
+
+func copyJSBytes(chunk js.Value) ([]byte, error) {
+	if chunk.Type() != js.TypeObject {
+		return nil, errInvalidWriteBuffer
+	}
+	uint8ArrayCtor := js.Global().Get("Uint8Array")
+	clampedCtor := js.Global().Get("Uint8ClampedArray")
+	if !chunk.InstanceOf(uint8ArrayCtor) && (clampedCtor.Type() != js.TypeFunction || !chunk.InstanceOf(clampedCtor)) {
+		return nil, errInvalidWriteBuffer
+	}
+	length := jsInt(chunk.Get("byteLength"), -1)
+	if length < 0 {
+		return nil, errInvalidWriteBuffer
+	}
+	data := make([]byte, length)
+	if length > 0 {
+		js.CopyBytesToGo(data, chunk)
+	}
+	return data, nil
 }

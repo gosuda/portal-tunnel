@@ -429,11 +429,12 @@ with `publicURL` and `aliasURL`. Beyond static HTTP handler responses, the
 connector provides one unified Portal socket core (`portalTunnel.configure({ relayURL })`)
 with three standard server-socket compatibility surfaces:
 
-- **WASI Sockets (`portalTunnel.wasi` / `createWASISockets`):** `wasi:sockets@0.2.0`
-  and `wasi:io@0.2.0` component imports (`createTcpSocket`, `startBind`/`finishBind`,
-  `startListen`/`finishListen`, `accept`, `InputStream`, `OutputStream`, `Pollable`)
-  plus `createPreview1SocketHost` (`wasi_snapshot_preview1` `sock_accept`,
-  `sock_recv`, `sock_send`, `sock_shutdown`, `fd_read`, `fd_write`, `fd_close`).
+- **WASI Sockets (`portalTunnel.wasi` / `createWASISockets`):** `wasi:sockets@0.2.x`
+  and `wasi:io@0.2.x` component imports (`createTcpSocket`, `startBind`/`finishBind`,
+  `startListen`/`finishListen`, `accept`, `resolveAddresses`, `InputStream`,
+  `OutputStream`, `Pollable`) plus `createPreview1SocketHost`
+  (`wasi_snapshot_preview1` `sock_accept`, `sock_recv`, `sock_send`,
+  `sock_shutdown`, `fd_read`, `fd_write`, `fd_close`).
 - **IWA Direct Sockets (`portalTunnel.directSockets` / `installDirectSockets`):**
   `TCPServerSocket`, `TCPSocket`, and `UDPSocket` WebIDL-compatible classes.
 - **Node.js `net` (`portalTunnel.net` / `createNodeNet`):** `createServer`,
