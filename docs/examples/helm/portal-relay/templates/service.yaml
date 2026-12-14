@@ -1,3 +1,4 @@
+{{- if not .Values.hostNetwork }}
 {{- $httpsPort := include "portal-relay.httpsPort" . | int }}
 {{- $udp := eq (include "portal-relay.udp" .) "true" }}
 {{- $tcp := eq (include "portal-relay.tcp" .) "true" }}
@@ -68,3 +69,4 @@ spec:
     {{- end }}
     {{- end }}
     {{- end }}
+{{- end }}
