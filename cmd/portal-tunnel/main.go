@@ -35,7 +35,7 @@ import (
 
 var (
 	errCacheTTLRequiresCache               = errors.New("--cache-ttl requires --cache")
-	errStripRequestHeaderRequiresHTTPRoute = errors.New("--strip-request-header requires --http-route, --target, or --auth")
+	errStripRequestHeaderRequiresHTTPRoute = errors.New("--strip-request-header requires a positional HTTP target, --http-route, or --auth")
 	errAuthSubcommandMustBeIssue           = errors.New("auth subcommand must be issue")
 	errTunnelIsRequired                    = errors.New("tunnel is required")
 	errSubjectIsRequired                   = errors.New("--subject is required")
@@ -136,7 +136,7 @@ func registerPaymentTransportFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *
 	env.String(fs, &cfg.FacilitatorToken, "x402-facilitator-token", "", "Casper facilitator authorization token", "CSPR_CLOUD_API_KEY")
 	cli.RepeatedStringFlag(fs, &flags.x402Options, "x402-option", "Network-specific x402 option in KEY=VALUE form, passed to the facilitator unchanged, such as nano_claims_file=/var/lib/portal/claims.jsonl or nano_require_binding=true; repeatable; an option the network does not support is an error")
 	cli.RepeatedStringFlag(fs, &flags.httpRoutes, "http-route", "HTTP route mapping in PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT] form; repeat to aggregate multiple local HTTP services behind one public URL")
-	cli.RepeatedStringFlag(fs, &cfg.StripRequestHeaders, "strip-request-header", "Client request header removed before routed HTTP forwards it upstream; repeat for multiple headers; case-insensitive; applies to HTTP and WebSocket upgrades; Portal-owned headers (Host, X-Forwarded-*) are always rewritten by the tunnel; requires --http-route or --auth")
+	cli.RepeatedStringFlag(fs, &cfg.StripRequestHeaders, "strip-request-header", "Client request header removed before routed HTTP forwards it upstream; repeat for multiple headers; case-insensitive; applies to HTTP and WebSocket upgrades; Portal-owned headers (Host, X-Forwarded-*) are always rewritten by the tunnel; requires a positional HTTP target, --http-route, or --auth")
 	fs.StringVar(&cfg.Serve, "serve", "", "Serve a local static site: pass a directory (served with index.html) or an HTML file (its folder is served with that file as the SPA/CSR entry). Unknown paths fall back to the entry file")
 	fs.BoolVar(&flags.cache, "cache", false, "Allow selected relays to store --serve content and terminate browser TLS; cached responses lose end-to-end TLS to this client")
 	fs.DurationVar(&flags.cacheTTL, "cache-ttl", 0, "Requested offline cache lifetime, clamped by the relay; 0 uses relay policy (requires --cache)")
