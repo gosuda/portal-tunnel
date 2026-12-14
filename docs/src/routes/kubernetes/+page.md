@@ -38,8 +38,8 @@ run. From a checkout, install `docs/examples/helm/portal-relay` or
 - For the relay:
   - A `LoadBalancer` Service that can publish TCP and UDP on one address, or
     a node with a static public address for
-    [the node network](#run-the-relay-on-the-node-network). Raw TCP and UDP
-    leases need the node network. The embedded DNS needs `53/tcp` and `53/udp`
+    [the node network](#run-the-relay-on-the-node-network). A large TCP/UDP
+    lease range needs the node network. The embedded DNS needs `53/tcp` and `53/udp`
     on the address its NS delegation points at. Without either, set
     `service.type: NodePort` and route the public ports to the node ports
     yourself.
@@ -144,16 +144,21 @@ The Service publishes only what the relay serves, judged from `env`:
 |---|---|
 | `ACME_DNS_PROVIDER` empty or `embedded` | `53/tcp`, `53/udp` |
 | `HTTP_REDIRECT_ENABLED` | `80/tcp` |
+| `UDP_ENABLED` | the HTTPS port over UDP for the QUIC backhaul, and each UDP lease port |
+| `TCP_ENABLED` | each TCP lease port |
+
+Lease ports keep their numbers end to end, because the relay announces them to
+clients. A Service cannot declare a port range, so the chart lists each port
+from `MIN_PORT` to `MAX_PORT`. Keep the range small: many load balancers limit
+the ports one Service can publish. For a large range, run the relay on the node
+network. Turn UDP and raw TCP on in `env`, not in the admin dashboard, so that
+the Service publishes the ports.
 
 ### Run the relay on the node network
 
-Raw TCP and UDP leases need `hostNetwork: true`, and the chart fails without
-it. Lease ports keep their numbers end to end, because the relay announces
-them to clients. A Service cannot declare a port range, and many load
-balancers limit the ports that one Service can publish.
-
-With `hostNetwork`, the relay binds the HTTPS port, `53`, `80`, and each lease
-port on its node, and the chart creates no Service. The relay runs as root,
+For a large lease range, set `hostNetwork: true`. The relay then binds the
+HTTPS port, `53`, `80`, and each lease port on its node, and the chart creates
+no Service. The relay runs as root,
 because only root can bind ports below 1024 on the node network. Kubernetes
 rejects the unprivileged-port sysctl for such a pod, and capabilities do not
 reach a non-root process.
@@ -189,27 +194,29 @@ Prepare the node before you install:
 - Allow the HTTPS port, `53`, and the lease range through the node firewall.
 
 [TCP/UDP Tunneling](/tcp-udp-tunneling#run-the-relay-on-the-host-network) has
-the commands. Turn UDP and raw TCP on in `env`, not only in the admin
-dashboard, so that the chart checks for `hostNetwork`.
+the commands.
 
 ### Move a release to the node network
 
-A release that turns on UDP or raw TCP without `hostNetwork` fails
-`helm upgrade` with `UDP_ENABLED and TCP_ENABLED need hostNetwork: true`. Move
-it to the node network as follows.
+A release that publishes its lease range on the Service can move to the node
+network. A relay without `hostNetwork` runs as UID 65532 and writes state files
+that only this user can read. On the node network, the relay runs as root with
+only `NET_BIND_SERVICE`, so it cannot read these files.
 
-A relay without `hostNetwork` runs as UID 65532 and writes state files that
-only this user can read. On the node network, the relay runs as root with only
-`NET_BIND_SERVICE`, so it cannot read these files. Stop the relay and give the
-volume to root:
+Stop the relay, and wait until its pod is deleted. `kubectl scale` returns
+before the pod stops, and two pods on one node can mount the same
+`ReadWriteOnce` volume. If the old relay still runs, it can write state while
+the owner changes. Then give the volume to root:
 
 ```bash
 kubectl scale deployment/relay-portal-relay --replicas=0
+kubectl wait --for=delete pod -l app.kubernetes.io/name=portal-relay,app.kubernetes.io/instance=relay --timeout=120s
 kubectl run relay-state-owner --rm -i --restart=Never --image=busybox \
   --overrides='{"spec":{"containers":[{"name":"chown","image":"busybox","command":["chown","-R","0:0","/state"],"volumeMounts":[{"name":"state","mountPath":"/state"}]}],"volumes":[{"name":"state","persistentVolumeClaim":{"claimName":"relay-portal-relay"}}]}}'
 ```
 
-If you set `persistence.existingClaim`, use that claim name. Add
+If `kubectl wait` prints `no matching resources found`, the pod is already
+deleted. If you set `persistence.existingClaim`, use that claim name. Add
 `hostNetwork: true`, `nodeSelector`, and the node's public address in
 `PUBLIC_IPS` to the values file, then upgrade and start the relay:
 
@@ -403,9 +410,9 @@ cannot mix TCP and UDP on one Service, or need an annotation for it. Check
 `externalTrafficPolicy: Local`, and use a load balancer that passes source
 addresses through.
 
-**Lease ports are unreachable.** Make sure that the relay runs with
-`hostNetwork`, that UDP and TCP are on in `env`, and that the node firewall
-allows the range.
+**Lease ports are unreachable.** Make sure that UDP and TCP are on in `env`.
+Without `hostNetwork`, check that the load balancer accepted every port of the
+range. With `hostNetwork`, check that the node firewall allows the range.
 
 **The client runs but never logs `service ready at`.** The liveness probe
 checks only `/metrics`, so a client whose relays all refused it stays

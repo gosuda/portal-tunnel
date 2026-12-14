@@ -123,10 +123,14 @@ check-charts:
 		helm lint --strict --quiet "$$chart" -f "$$values"; \
 		helm template example "$$chart" -f "$$values" | kubeconform -strict -summary; \
 	done; \
-	echo "[charts] portal-relay with lease ports, HTTP redirect and PodMonitor"; \
+	echo "[charts] portal-relay on the node network with lease ports, HTTP redirect and PodMonitor"; \
 	helm template example $(HELM_CHARTS_DIR)/portal-relay -f $(K8S_EXAMPLES_DIR)/relay-embedded-dns.values.yaml \
 		--set env.TCP_ENABLED=true,env.UDP_ENABLED=true,env.HTTP_REDIRECT_ENABLED=true,env.MIN_PORT=40000,env.MAX_PORT=49000,podMonitor.enabled=true \
 		| kubeconform -strict -summary -skip PodMonitor; \
+	echo "[charts] portal-relay with lease ports on the Service"; \
+	helm template example $(HELM_CHARTS_DIR)/portal-relay -f $(K8S_EXAMPLES_DIR)/relay-embedded-dns.values.yaml \
+		--set hostNetwork=false,env.TCP_ENABLED=true,env.UDP_ENABLED=true,env.MIN_PORT=40000,env.MAX_PORT=40009 \
+		| kubeconform -strict -summary; \
 	echo "[charts] portal-tunnel with PodMonitor"; \
 	helm template example $(HELM_CHARTS_DIR)/portal-tunnel -f $(K8S_EXAMPLES_DIR)/tunnel.values.yaml \
 		--set metrics.podMonitor.enabled=true \
