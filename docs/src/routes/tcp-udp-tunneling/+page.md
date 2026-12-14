@@ -133,7 +133,7 @@ use the default range, the value is `40000-49000`:
 
 ```bash
 echo 'net.ipv4.ip_local_reserved_ports = 40000-49000' | sudo tee /etc/sysctl.d/90-portal-relay-lease-ports.conf
-sudo sysctl -p /etc/sysctl.d/90-portal-relay-lease-ports.conf
+sudo sysctl --system
 ```
 
 If the list already contains `8080`, for example, write `8080,40000-49000`. If
