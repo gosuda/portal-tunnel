@@ -25,7 +25,7 @@ protocol label does not establish lifecycle compatibility for every SDK that
 reports 10. Released v2.7.3 and v2.7.4 require a nonempty canonical field even
 when their caller intends to use only an alias.
 
-The source manifest carries release label `v2.8.0`. Pin the actual SDK module
+The source manifest carries release label `v2.9.0`. Pin the actual SDK module
 or binary used in a deployment; a release label alone does not establish its
 registration behavior. Current-source lifecycle behavior is covered by the
 existing registration, renewal, restart, TLS, cache, and replica tests and E2Es.

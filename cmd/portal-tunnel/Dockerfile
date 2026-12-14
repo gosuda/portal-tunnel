@@ -17,13 +17,14 @@ RUN --mount=type=cache,target=/go/pkg/mod \
     go build -trimpath -ldflags="-s -w" -o /out/portal ./cmd/portal-tunnel && \
     touch /out/identity/.keep
 
-FROM gcr.io/distroless/static-debian12 AS runtime
+FROM gcr.io/distroless/static-debian12:nonroot AS runtime
 
 COPY --from=builder /out/portal /usr/bin/portal
 COPY --from=builder --chown=nonroot:nonroot /out/identity/ /identity/
 
 WORKDIR /identity
 ENV IDENTITY_PATH=/identity/identity.json
+ENV TZ=UTC
 USER nonroot:nonroot
 
 ENTRYPOINT ["/usr/bin/portal"]

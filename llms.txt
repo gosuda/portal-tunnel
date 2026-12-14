@@ -16,7 +16,7 @@ portal expose 3000 --relays %s --discovery=false
 On Windows PowerShell:
 
 ~~~powershell
-irm %s/api/install.ps1 | iex;
+$ProgressPreference = 'SilentlyContinue'; irm %s/api/install.ps1 | iex;
 portal expose 3000 --relays %s --discovery=false
 ~~~
 
@@ -66,7 +66,7 @@ Nothing needs to be installed to use the skills: fetch the canonical SKILL.md fr
 
 If the user asks you to expose, publish, share, tunnel, connect an app to this relay, or create a public preview of a local application, read and follow:
 
-- [portal-expose skill](https://raw.githubusercontent.com/gosuda/portal-tunnel/main/plugins/portal-tunnel/skills/portal-expose/SKILL.md): Inspect the local app, verify it locally, run the same install-and-expose command this relay's page generates (built from the app settings), verify the public endpoint, and hand off lifecycle information. It also covers limiting who can open the URL with sign-in (credential link, wallet, or OpenID Connect) when the user asks for it.
+- [portal-expose skill](https://raw.githubusercontent.com/gosuda/portal-tunnel/main/plugins/portal-tunnel/skills/portal-expose/SKILL.md): Inspect the local app, verify it locally, run the same install-and-expose command this relay's page generates (built from the app settings), verify the public endpoint, and hand off lifecycle information. It also covers limiting who can open the URL with sign-in (credential link, wallet, OpenID Connect, SAML, or email) when the user asks for it.
 
 If the user asks you to reach, call, test, browse, or check a service that is already published through Portal, or asks what is available on this relay, read and follow:
 
