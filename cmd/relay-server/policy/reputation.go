@@ -67,9 +67,9 @@ var (
 // and admission budgets under one lock and in one state file.
 type ReputationStore struct {
 	path               string
-	limiter            *SourceLimiter
-	commentPostLimiter *SourceLimiter
-	commentVoteLimiter *SourceLimiter
+	limiter            *utils.SourceLimiter
+	commentPostLimiter *utils.SourceLimiter
+	commentVoteLimiter *utils.SourceLimiter
 
 	mu     sync.Mutex
 	state  persistedReputation
@@ -126,9 +126,9 @@ func NewReputationStore(path string) (*ReputationStore, error) {
 	}
 	store := &ReputationStore{
 		path:               path,
-		limiter:            NewSourceLimiter(10, 20, 120, 40),
-		commentPostLimiter: NewSourceLimiter(3, 3, 30, 10),
-		commentVoteLimiter: NewSourceLimiter(10, 20, 120, 40),
+		limiter:            utils.NewSourceLimiter(10, 20, 120, 40),
+		commentPostLimiter: utils.NewSourceLimiter(3, 3, 30, 10),
+		commentVoteLimiter: utils.NewSourceLimiter(10, 20, 120, 40),
 		state:              state,
 	}
 	if err := store.validateComments(); err != nil {

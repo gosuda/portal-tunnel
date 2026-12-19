@@ -10,33 +10,27 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
-var (
-	errIdentityPathIsRequired        = errors.New("identity path is required")
-	errRelayIdentityFileIsIncomplete = errors.New("relay identity file is incomplete")
-)
+var errIdentityPathIsRequired = errors.New("identity path is required")
 
 // LoadOrCreateRelayIdentity loads the relay identity from path or creates it
-// during relay startup. The file is written by the relay itself, so a
-// loaded identity is trusted as-is; only the relay hostname is applied.
-// The file is rewritten only when something changed.
+// during relay startup. It validates existing key material and persists
+// derived fields and hostname changes in the canonical file format.
 func LoadOrCreateRelayIdentity(path, rootHost string) (types.Identity, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
 		return types.Identity{}, errIdentityPathIsRequired
 	}
 	relay, err := loadRelayIdentityFile(path)
-	created := errors.Is(err, os.ErrNotExist)
+	changed := errors.Is(err, os.ErrNotExist)
 	switch {
 	case err == nil:
-		if relay.Mnemonic != "" && relay.PrivateKey == "" {
-			if err := applyMnemonicKeyMaterial(&relay); err != nil {
-				return types.Identity{}, fmt.Errorf("load identity: %w", err)
-			}
+		stored := storedIdentity(relay)
+		relay, err = resolveKeyMaterial(relay)
+		if err != nil {
+			return types.Identity{}, fmt.Errorf("load identity: %w", err)
 		}
-		if relay.Address == "" || relay.PublicKey == "" || relay.PrivateKey == "" {
-			return types.Identity{}, errRelayIdentityFileIsIncomplete
-		}
-	case created:
+		changed = storedIdentityFromIdentity(relay) != stored
+	case changed:
 		relay, err = Generate("relay")
 		if err != nil {
 			return types.Identity{}, fmt.Errorf("generate relay identity: %w", err)
@@ -49,13 +43,8 @@ func LoadOrCreateRelayIdentity(path, rootHost string) (types.Identity, error) {
 	if normalizedRootHost := utils.PortalRootHost(trimmedRootHost); normalizedRootHost != "" {
 		rootHostname = normalizedRootHost
 	}
-	return persistRelayIdentity(path, relay, rootHostname, created)
-}
-
-func persistRelayIdentity(path string, relay types.Identity, rootHost string, created bool) (types.Identity, error) {
-	changed := created
-	if rootHost != "" && relay.Name != rootHost {
-		relay.Name = rootHost
+	if rootHostname != "" && relay.Name != rootHostname {
+		relay.Name = rootHostname
 		changed = true
 	}
 	if changed {

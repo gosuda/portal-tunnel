@@ -34,7 +34,7 @@ func publishServiceAccess(s *portal.Server, access *Store, key types.ServiceIden
 	return false
 }
 
-func admitPreAuth(admission *SourceLimiter, ingress *Ingress, cost int, next sourceHandler) http.HandlerFunc {
+func admitPreAuth(admission *utils.SourceLimiter, ingress *Ingress, cost int, next sourceHandler) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		source := ingress.SourceAddr(r)
 		if admission != nil {
@@ -183,7 +183,7 @@ func handleMuxRelayRegister(s *portal.Server, access *Store) sourceHandler {
 	}
 }
 
-func Mux(s *portal.Server, fallback http.Handler, ingress *Ingress, admission *SourceLimiter, access *Store, preAuth PreAuthConfig) http.Handler {
+func Mux(s *portal.Server, fallback http.Handler, ingress *Ingress, admission *utils.SourceLimiter, access *Store, preAuth PreAuthConfig) http.Handler {
 	if ingress == nil {
 		ingress = &Ingress{}
 	}

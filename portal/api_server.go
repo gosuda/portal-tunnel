@@ -602,11 +602,6 @@ func (s *Server) serveReverseMux(lease *leaseRecord, session *transport.ReverseM
 	}
 }
 
-func (s *Server) hijackReverseConn(w http.ResponseWriter) (net.Conn, bool) {
-	conn, _, ok := transport.HijackRawUpgrade(w)
-	return conn, ok
-}
-
 func (s *Server) offerReverseLease(lease *leaseRecord, conn net.Conn, sourceAddr netip.Addr) {
 	remoteAddr := ""
 	if conn.RemoteAddr() != nil {
@@ -668,7 +663,7 @@ func (s *Server) HandleConnect(w http.ResponseWriter, r *http.Request, sourceAdd
 		return
 	}
 
-	conn, ok := s.hijackReverseConn(w)
+	conn, _, ok := transport.HijackRawUpgrade(w)
 	if !ok {
 		return
 	}

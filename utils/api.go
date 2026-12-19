@@ -208,7 +208,7 @@ func ParseRetryAfter(raw string, now time.Time, maxDelay time.Duration) (time.Du
 	}
 	if seconds, err := strconv.ParseUint(raw, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
 		maxSeconds := uint64(maxDelay / time.Second)
-		if errors.Is(err, strconv.ErrRange) || seconds >= maxSeconds {
+		if seconds > maxSeconds {
 			return maxDelay, true
 		}
 		return time.Duration(seconds) * time.Second, true

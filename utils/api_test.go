@@ -91,6 +91,15 @@ func TestDecodeJSONRequestRejectsOversizedBody(t *testing.T) {
 	}
 }
 
+func TestParseRetryAfterFractionalLimit(t *testing.T) {
+	const limit = 1500 * time.Millisecond
+	for raw, want := range map[string]time.Duration{"1": time.Second, "2": limit} {
+		if got, ok := ParseRetryAfter(raw, time.Time{}, limit); !ok || got != want {
+			t.Fatalf("ParseRetryAfter(%q) = %v, %v, want %v", raw, got, ok, want)
+		}
+	}
+}
+
 func TestDecodeAPIRequestErrorRetryAfter(t *testing.T) {
 	farFuture := time.Now().Add(48 * time.Hour).UTC().Format(http.TimeFormat)
 	for _, header := range []string{"7", time.Now().Add(7 * time.Second).UTC().Format(http.TimeFormat), farFuture, "", "bad", "-1", "99999999999999999999999999"} {

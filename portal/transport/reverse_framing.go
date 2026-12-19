@@ -3,6 +3,7 @@ package transport
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -142,6 +143,9 @@ func HijackRawUpgrade(w http.ResponseWriter) (net.Conn, *bufio.ReadWriter, bool)
 	}
 	conn, rw, err := hijacker.Hijack()
 	if err != nil {
+		if !errors.Is(err, http.ErrHijacked) {
+			utils.WriteAPIError(w, http.StatusInternalServerError, types.APIErrorCodeHijackFailed, err.Error())
+		}
 		return nil, nil, false
 	}
 	if _, err := rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: raw\r\nConnection: Upgrade\r\n\r\n"); err != nil {

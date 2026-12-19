@@ -5,9 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"github.com/go-acme/lego/v4/challenge"
@@ -33,8 +31,7 @@ const (
 type Provider struct {
 	apiKey string
 
-	zones        *utils.Snapshot[map[string]string]
-	accountZones atomic.Pointer[map[string]struct{}]
+	zones *utils.Snapshot[map[string]string]
 }
 
 func New(apiKey string) *Provider {
@@ -289,7 +286,9 @@ func (p *Provider) newClient(ctx context.Context) (*govultr.Client, error) {
 	if p.apiKey == "" {
 		return nil, errVultrAPIKeyIsRequired
 	}
-	ctx = context.WithValue(ctx, oauth2.HTTPClient, utils.NewHTTPClient(utils.WithHTTPTimeout(defaultTimeout)))
+	if ctx.Value(oauth2.HTTPClient) == nil {
+		ctx = context.WithValue(ctx, oauth2.HTTPClient, utils.NewHTTPClient(utils.WithHTTPTimeout(defaultTimeout)))
+	}
 	return govultr.NewClient(oauth2.NewClient(ctx, oauth2.StaticTokenSource(&oauth2.Token{AccessToken: p.apiKey}))), nil
 }
 
@@ -299,26 +298,19 @@ func (p *Provider) findZone(ctx context.Context, client *govultr.Client, domain 
 	}
 	domain = utils.NormalizeHostname(domain)
 	candidates := utils.DomainCandidates(domain)
-	if listed := p.accountZones.Load(); listed != nil {
+	match := func(zones map[string]string) string {
 		for _, candidate := range candidates {
-			if _, ok := (*listed)[candidate]; ok {
-				return candidate, nil
+			if zone := zones[candidate]; zone != "" {
+				return zone
 			}
 		}
-	} else if zone := p.zones.Load()[domain]; zone != "" {
+		return ""
+	}
+	if zone := match(p.zones.Load()); zone != "" {
 		return zone, nil
 	}
-	candidateSet := make(map[string]struct{}, len(candidates))
-	for _, candidate := range candidates {
-		candidateSet[candidate] = struct{}{}
-	}
-	return searchFindZonePages(ctx, p, client, candidateSet, domain)
-}
-
-func searchFindZonePages(ctx context.Context, p *Provider, client *govultr.Client, candidateSet map[string]struct{}, domain string) (string, error) {
 	listOptions := &govultr.ListOptions{PerPage: 100}
-	listed := make(map[string]struct{})
-	var best string
+	listed := make(map[string]string)
 	for {
 		domains, meta, _, err := client.Domain.List(ctx, listOptions)
 		if err != nil {
@@ -326,10 +318,7 @@ func searchFindZonePages(ctx context.Context, p *Provider, client *govultr.Clien
 		}
 		for _, item := range domains {
 			if zone := utils.NormalizeBaseDomain(item.Domain); zone != "" {
-				listed[zone] = struct{}{}
-				if _, ok := candidateSet[zone]; ok && len(zone) > len(best) {
-					best = zone
-				}
+				listed[zone] = zone
 			}
 		}
 		if meta == nil || meta.Links == nil || meta.Links.Next == "" {
@@ -337,21 +326,9 @@ func searchFindZonePages(ctx context.Context, p *Provider, client *govultr.Clien
 		}
 		listOptions.Cursor = meta.Links.Next
 	}
-	if len(listed) > 0 {
-		p.accountZones.Store(&listed)
-		p.zones.UpdateCopy(func(cached *map[string]string) {
-			next := make(map[string]string, len(listed))
-			if *cached != nil {
-				maps.Copy(next, *cached)
-			}
-			for zone := range listed {
-				next[zone] = zone
-			}
-			*cached = next
-		})
-	}
-	if best != "" {
-		return best, nil
+	p.zones.Store(listed)
+	if zone := match(listed); zone != "" {
+		return zone, nil
 	}
 	return "", fmt.Errorf("no vultr domain found for %s", domain)
 }
