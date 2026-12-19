@@ -44,8 +44,8 @@ func checkIngressUntrustedPeer(t *testing.T, ingress *Ingress, peer string) {
 		for _, claimed := range []string{"198.51.100.1", "198.51.100.2"} {
 			req.Header.Set("X-Forwarded-For", claimed)
 			req.Header.Set("X-Real-IP", claimed)
-			if got := ingress.ClientIP(req); got != peer {
-				t.Fatalf("claimed IP %q changed source key to %q, want socket peer %q", claimed, got, peer)
+			if got := ingress.SourceAddr(req); got != netip.MustParseAddr(peer) {
+				t.Fatalf("claimed IP %q changed source key to %v, want socket peer %q", claimed, got, peer)
 			}
 		}
 	})
@@ -81,8 +81,8 @@ func TestClientIPHonorsConfiguredProxyBoundary(t *testing.T) {
 			req.RemoteAddr = net.JoinHostPort(tc.peer, "12345")
 			req.Header.Set("X-Forwarded-For", tc.xff)
 			req.Header.Set("X-Real-IP", tc.xri)
-			if got := ingress.ClientIP(req); got != tc.want {
-				t.Fatalf("client IP = %q, want %q", got, tc.want)
+			if got := ingress.SourceAddr(req); got != netip.MustParseAddr(tc.want) {
+				t.Fatalf("source addr = %v, want %q", got, tc.want)
 			}
 		})
 	}
@@ -161,19 +161,19 @@ func TestClientIPRevokesRemovedProxy(t *testing.T) {
 	req := httptest.NewRequest("GET", "/api/connect", nil)
 	req.RemoteAddr = "172.31.240.2:12345"
 	req.Header.Set("X-Forwarded-For", "198.51.100.1")
-	if got := ingress.ClientIP(req); got != "198.51.100.1" {
-		t.Fatalf("client IP before removing proxy = %q, want forwarded address", got)
+	if got := ingress.SourceAddr(req); got != netip.MustParseAddr("198.51.100.1") {
+		t.Fatalf("source addr before removing proxy = %v, want forwarded address", got)
 	}
 	ingress, err = NewIngress(true, "", "")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := ingress.ClientIP(req); got != "172.31.240.2" {
-		t.Fatalf("client IP after removing proxy = %q, want socket peer", got)
+	if got := ingress.SourceAddr(req); got != netip.MustParseAddr("172.31.240.2") {
+		t.Fatalf("source addr after removing proxy = %v, want socket peer", got)
 	}
 }
 
-func TestClientIPRecognizesIPv4MappedTrustedProxyCIDR(t *testing.T) {
+func TestSourceAddrRecognizesIPv4MappedTrustedProxyCIDR(t *testing.T) {
 	ingress, err := NewIngress(true, "::ffff:192.0.2.0/120", "")
 	if err != nil {
 		t.Fatal(err)
@@ -181,7 +181,7 @@ func TestClientIPRecognizesIPv4MappedTrustedProxyCIDR(t *testing.T) {
 	req := httptest.NewRequest("GET", "/api/connect", nil)
 	req.RemoteAddr = "192.0.2.1:12345"
 	req.Header.Set("X-Forwarded-For", "198.51.100.7")
-	if got := ingress.ClientIP(req); got != "198.51.100.7" {
-		t.Fatalf("client IP = %q, want 198.51.100.7", got)
+	if got := ingress.SourceAddr(req); got != netip.MustParseAddr("198.51.100.7") {
+		t.Fatalf("source addr = %v, want 198.51.100.7", got)
 	}
 }

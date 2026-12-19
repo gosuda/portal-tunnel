@@ -3,6 +3,7 @@ package dnsrecord
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 
@@ -92,6 +93,39 @@ func TXTPrefixInputs(name, matchPrefix string) (string, string, error) {
 
 func ApexWildcard(baseDomain string) []string {
 	return []string{baseDomain, "*." + baseDomain}
+}
+
+func NewZoneCache() *utils.Snapshot[map[string]string] {
+	return utils.NewSnapshot(map[string]string{}, maps.Clone[map[string]string])
+}
+
+func CacheZone(zones *utils.Snapshot[map[string]string], key, value string) {
+	zones.UpdateCopy(func(cached *map[string]string) {
+		if *cached == nil {
+			*cached = make(map[string]string)
+		}
+		(*cached)[key] = value
+	})
+}
+
+func EnsureApexWildcardRecords(
+	baseDomain, publicIP string,
+	prepare func(normalizedBaseDomain string) (func(recordName, recordType, canonicalIP string) error, error),
+) error {
+	baseDomain, recordType, publicIP, err := AddressRecordsInputs(baseDomain, publicIP)
+	if err != nil {
+		return err
+	}
+	upsert, err := prepare(baseDomain)
+	if err != nil {
+		return err
+	}
+	for _, recordName := range ApexWildcard(baseDomain) {
+		if err := upsert(recordName, recordType, publicIP); err != nil {
+			return fmt.Errorf("ensure %s record %s: %w", recordType, recordName, err)
+		}
+	}
+	return nil
 }
 
 func required(raw, label string) (string, error) {

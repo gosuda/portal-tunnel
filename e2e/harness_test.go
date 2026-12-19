@@ -28,6 +28,50 @@ import (
 
 const marker = "portal-e2e-ok"
 
+var (
+	cachedBinDirOnce sync.Once
+	cachedBinDir     string
+	cachedBinDirErr  error
+
+	cachedPortalBin = sync.OnceValues(func() (string, error) {
+		return compileCachedBinary("portal", "./cmd/portal-tunnel")
+	})
+	cachedRelayBin = sync.OnceValues(func() (string, error) {
+		return compileCachedBinary("relay-server", "./cmd/relay-server")
+	})
+)
+
+func TestMain(m *testing.M) {
+	code := m.Run()
+	if cachedBinDir != "" {
+		_ = os.RemoveAll(cachedBinDir)
+	}
+	os.Exit(code)
+}
+
+func compileCachedBinary(name, pkg string) (string, error) {
+	cachedBinDirOnce.Do(func() {
+		cachedBinDir, cachedBinDirErr = os.MkdirTemp("", "portal-e2e-bin-*")
+	})
+	if cachedBinDirErr != nil {
+		return "", cachedBinDirErr
+	}
+	bin := filepath.Join(cachedBinDir, name)
+	if runtime.GOOS == "windows" {
+		bin += ".exe"
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", err
+	}
+	build := exec.Command("go", "build", "-o", bin, pkg)
+	build.Dir = filepath.Dir(wd)
+	if out, err := build.CombinedOutput(); err != nil {
+		return "", errors.New(string(out) + ": " + err.Error())
+	}
+	return bin, nil
+}
+
 func relayHandler(server *portal.Server, fallback http.Handler) http.Handler {
 	return policy.Mux(server, fallback, nil, nil, nil, policy.DefaultPreAuthConfig())
 }
@@ -131,16 +175,20 @@ func exposeHarnessService(t *testing.T, ctx context.Context, h *harness, relayUR
 
 func buildPortalTunnelBinary(t *testing.T) string {
 	t.Helper()
-	portalBin := filepath.Join(t.TempDir(), "portal")
-	if runtime.GOOS == "windows" {
-		portalBin += ".exe"
-	}
-	build := exec.Command("go", "build", "-o", portalBin, "./cmd/portal-tunnel")
-	build.Dir = repoRoot(t)
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build portal binary: %v\n%s", err, out)
+	portalBin, err := cachedPortalBin()
+	if err != nil {
+		t.Fatalf("build portal binary: %v", err)
 	}
 	return portalBin
+}
+
+func buildRelayBinary(t *testing.T) string {
+	t.Helper()
+	relayBin, err := cachedRelayBin()
+	if err != nil {
+		t.Fatalf("build relay binary: %v", err)
+	}
+	return relayBin
 }
 
 func newHarnessWithName(t *testing.T, name, host, attack string, opts ...sdk.Option) *harness {

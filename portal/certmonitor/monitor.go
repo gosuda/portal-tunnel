@@ -291,7 +291,7 @@ func (m *certificateMonitor) rememberLocalCertificate(cert *x509.Certificate) {
 		m.warn("local public certificate history limit reached; archive and review public state", err)
 		return
 	}
-	if err := writeMonitorFile(path, cert.Raw); err != nil {
+	if err := utils.WriteFileAtomic(path, cert.Raw, 0o600); err != nil {
 		m.warn("cannot retain local public certificate history", err)
 	}
 }
@@ -391,29 +391,7 @@ func (m *certificateMonitor) saveEvidence(evidence monitorEvidence) error {
 	if len(data) > 64<<20 || len(evidence.Certificates) > 10000 {
 		return errMonitorEvidenceWriteLimit
 	}
-	return writeMonitorFile(filepath.Join(m.dir, "evidence.json"), data)
-}
-
-// Unlike ordinary configuration writes, an evidence checkpoint flushes bytes
-// before rename so its cursor and the evidence it acknowledges move together.
-func writeMonitorFile(path string, data []byte) error {
-	f, err := os.CreateTemp(filepath.Dir(path), ".monitor-*")
-	if err != nil {
-		return err
-	}
-	name := f.Name()
-	defer os.Remove(name)
-	defer f.Close()
-	if _, err := f.Write(data); err != nil {
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(name, path)
+	return utils.WriteFileAtomic(filepath.Join(m.dir, "evidence.json"), data, 0o600)
 }
 
 func (m *certificateMonitor) knownKeys(baseline *monitorBaseline) (map[string]bool, error) {

@@ -93,8 +93,10 @@ func readConfigDocument(absPath string) (Config, os.FileMode, error) {
 			return Config{}, 0, fmt.Errorf("secure default agent config directory: %w", err)
 		}
 	}
-	if err := utils.EnsurePrivateFile(absPath); err != nil {
-		return Config{}, 0, fmt.Errorf("secure agent config: %w", err)
+	if runtime.GOOS == "windows" {
+		if err := utils.EnsurePrivateFile(absPath); err != nil {
+			return Config{}, 0, fmt.Errorf("secure agent config: %w", err)
+		}
 	}
 	info, err := os.Stat(absPath)
 	if err != nil {
@@ -132,13 +134,13 @@ func writeConfigDocument(path string, mode os.FileMode, cfg Config) error {
 		return err
 	}
 	mode = cmp.Or(mode, 0o644)
-	if err := utils.EnsurePrivateFile(path); err != nil {
-		return fmt.Errorf("secure agent config before update: %w", err)
-	}
-	if runtime.GOOS != "windows" && slices.ContainsFunc(cfg.Tunnels, TunnelConfig.holdsSecret) && mode&0o077 != 0 {
+	private := slices.ContainsFunc(cfg.Tunnels, TunnelConfig.holdsSecret)
+	if private {
 		mode &^= 0o077
-		if err := os.Chmod(path, mode); err != nil {
-			return fmt.Errorf("restrict agent config that holds a secret: %w", err)
+	}
+	if runtime.GOOS == "windows" || private {
+		if err := utils.EnsurePrivateFile(path); err != nil {
+			return fmt.Errorf("secure agent config before update: %w", err)
 		}
 	}
 	return os.WriteFile(path, data, mode)

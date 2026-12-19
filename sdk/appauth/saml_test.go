@@ -25,6 +25,7 @@ import (
 	"github.com/beevik/etree"
 
 	"github.com/gosuda/portal-tunnel/v2/types"
+	"github.com/gosuda/portal-tunnel/v2/utils"
 
 	dsig "github.com/russellhaering/goxmldsig"
 )
@@ -328,11 +329,11 @@ func assertSAMLRefusalExpiredStateSAML(t *testing.T) {
 	gate := newSAMLTestGate(t, idp, nil, nil)
 	login := startSAMLLogin(t, gate, types.PathApplicationAuthLogin)
 	var state samlStateClaims
-	if err := decodeSignedApplicationAuthJSON(gate.saml.stateKey, login.cookie.Value, &state); err != nil {
+	if err := utils.DecodeSignedJSON(gate.saml.stateKey, login.cookie.Value, &state); err != nil {
 		t.Fatal(err)
 	}
 	state.ExpiresAt = time.Now().Add(-time.Second).Unix()
-	expired, err := encodeSignedApplicationAuthJSON(gate.saml.stateKey, state)
+	expired, err := utils.EncodeSignedJSON(gate.saml.stateKey, state)
 	if err != nil {
 		t.Fatal(err)
 	}

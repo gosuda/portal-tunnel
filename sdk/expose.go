@@ -22,6 +22,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/portal/certmonitor"
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
 	"github.com/gosuda/portal-tunnel/v2/portal/localtls"
+	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
@@ -373,7 +374,7 @@ func Expose(ctx context.Context, identity types.Identity, relays []string, opts 
 		if cfg.Replica {
 			return nil, errReplicaServiceNameRequired
 		}
-		identity.Name = utils.RandomServiceName()
+		identity.Name = namespace.RandomServiceName()
 		nameDraws = 1
 	}
 	initialRelays, controller, err := resolveExposeMembership(relayURLs, cfg, identity)
@@ -1101,7 +1102,7 @@ func (e *Exposure) retryDefaultName(relayURL string, owner *listener) bool {
 		e.reconcileMu.Unlock()
 		return false
 	}
-	e.identity.Name = utils.RandomServiceName()
+	e.identity.Name = namespace.RandomServiceName()
 	e.nameDraws++
 	listeners := e.relayListeners
 	e.relayListeners = make(map[string]*listener)

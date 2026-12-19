@@ -5,8 +5,6 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -113,8 +111,10 @@ func (a *SIWEAuthenticator) ForBinding(binding string) *SIWEAuthenticator {
 	if a == nil || binding == "" {
 		return a
 	}
+	mac := hmac.New(sha256.New, a.key)
+	_, _ = mac.Write([]byte("siwe-challenge-binding:" + binding))
 	bound := *a
-	bound.key = a.sign([]byte("siwe-challenge-binding:" + binding))
+	bound.key = mac.Sum(nil)
 	return &bound
 }
 
@@ -169,7 +169,7 @@ func (a *SIWEAuthenticator) buildChallengeMessage(address, domain, uri string, n
 		IssuedAt:  now,
 		ExpiresAt: expiresAt,
 	}
-	raw, err := json.Marshal(payload)
+	token, err := utils.EncodeSignedJSON(a.key, payload)
 	if err != nil {
 		return SIWEChallenge{}, fmt.Errorf("encode wallet auth challenge: %w", err)
 	}
@@ -181,7 +181,6 @@ func (a *SIWEAuthenticator) buildChallengeMessage(address, domain, uri string, n
 	if err != nil {
 		return SIWEChallenge{}, fmt.Errorf("build wallet auth message: %w", err)
 	}
-	token := base64.RawURLEncoding.EncodeToString(raw) + "." + base64.RawURLEncoding.EncodeToString(a.sign(raw))
 	return SIWEChallenge{ID: token, Message: message, ExpiresAt: expiresAt}, nil
 }
 
@@ -229,20 +228,8 @@ func (a *SIWEAuthenticator) Verify(challengeToken, message, signature, domain st
 }
 
 func (a *SIWEAuthenticator) decodeChallengeToken(token string) (siweChallengePayload, error) {
-	encodedPayload, encodedMAC, ok := strings.Cut(token, ".")
-	if !ok {
-		return siweChallengePayload{}, ErrSIWEChallengeInvalid
-	}
-	raw, err := base64.RawURLEncoding.DecodeString(encodedPayload)
-	if err != nil {
-		return siweChallengePayload{}, ErrSIWEChallengeInvalid
-	}
-	mac, err := base64.RawURLEncoding.DecodeString(encodedMAC)
-	if err != nil || !hmac.Equal(mac, a.sign(raw)) {
-		return siweChallengePayload{}, ErrSIWEChallengeInvalid
-	}
 	var payload siweChallengePayload
-	if err := json.Unmarshal(raw, &payload); err != nil {
+	if err := utils.DecodeSignedJSON(a.key, token, &payload); err != nil {
 		return siweChallengePayload{}, ErrSIWEChallengeInvalid
 	}
 	if payload.ID == "" || payload.Address == "" || payload.Domain == "" || payload.Nonce == "" {
@@ -261,10 +248,4 @@ func (a *SIWEAuthenticator) AddressAllowed(address string) bool {
 	}
 	_, ok := a.allowed[strings.ToLower(strings.TrimSpace(address))]
 	return ok
-}
-
-func (a *SIWEAuthenticator) sign(payload []byte) []byte {
-	mac := hmac.New(sha256.New, a.key)
-	_, _ = mac.Write(payload)
-	return mac.Sum(nil)
 }

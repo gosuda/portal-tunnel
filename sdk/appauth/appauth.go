@@ -2,9 +2,6 @@ package appauth
 
 import (
 	"context"
-	"crypto/hmac"
-	"crypto/sha256"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,7 +37,6 @@ var (
 	errIncompleteOIDCDiscoveryDocument  = errors.New("incomplete oidc discovery document")
 	errOIDCDiscoveryIssuerMismatch      = errors.New("oidc discovery issuer mismatch")
 	errOIDCJwksContainsNoKeys           = errors.New("oidc jwks contains no keys")
-	errInvalidSignedValue               = errors.New("invalid signed value")
 	errInvalidJSONRequest               = errors.New("invalid JSON request")
 	errRequestMustContainOneJSONValue   = errors.New("request must contain one JSON value")
 )
@@ -494,10 +490,7 @@ func (a *applicationAuth) serveLogout(w http.ResponseWriter, r *http.Request) {
 
 func (a *applicationAuth) requireLogin(w http.ResponseWriter, r *http.Request) {
 	if r.Method == http.MethodGet || r.Method == http.MethodHead {
-		next := r.URL.RequestURI()
-		if !strings.HasPrefix(next, "/") || strings.HasPrefix(next, "//") || len(next) > applicationAuthNextLimit {
-			next = "/"
-		}
+		next := sanitizeApplicationAuthNext(r.URL.RequestURI())
 		http.Redirect(w, r, types.PathApplicationAuthLogin+"?next="+url.QueryEscape(next), http.StatusSeeOther)
 		return
 	}
@@ -625,7 +618,7 @@ func (c *providerCache[T]) fresh(maxAge time.Duration) (T, bool) {
 }
 
 func (a *applicationAuth) authorizeMutation(w http.ResponseWriter, r *http.Request, provider string) bool {
-	if a.provider != provider {
+	if a.provider != provider || (provider == ProviderEmail && a.email == nil) {
 		a.writeJSONError(w, http.StatusNotFound, "not found")
 		return false
 	}
@@ -728,7 +721,7 @@ func (a *applicationAuth) authenticateSession(r *http.Request) (Principal, bool)
 		return Principal{}, false
 	}
 	var claims applicationAuthClaims
-	if err := decodeSignedApplicationAuthJSON(a.signingKey, cookie.Value, &claims); err != nil || !sameApplicationHost(claims.Host, r.Host) || time.Now().UTC().Unix() >= claims.ExpiresAt {
+	if err := utils.DecodeSignedJSON(a.signingKey, cookie.Value, &claims); err != nil || !sameApplicationHost(claims.Host, r.Host) || time.Now().UTC().Unix() >= claims.ExpiresAt {
 		return Principal{}, false
 	}
 	provider := claims.Provider
@@ -772,7 +765,7 @@ func (a *applicationAuth) resolveAuthenticateSessionSubject(provider, subjectCla
 
 func (a *applicationAuth) issueSession(principal Principal, host string, issuedAt, expiresAt time.Time) (string, error) {
 	claims := applicationAuthClaims{Subject: principal.Subject, Provider: principal.Provider, Email: principal.Email, Host: host, HostEpoch: a.hostEpoch(host), IssuedAtMillis: issuedAt.UnixMilli(), ExpiresAt: expiresAt.Unix(), Binding: a.binding()}
-	return encodeSignedApplicationAuthJSON(a.signingKey, claims)
+	return utils.EncodeSignedJSON(a.signingKey, claims)
 }
 
 func (a *applicationAuth) binding() string {
@@ -797,47 +790,17 @@ func (a *applicationAuth) setSession(w http.ResponseWriter, principal Principal,
 	return nil
 }
 
-func encodeSignedApplicationAuthJSON(key []byte, value any) (string, error) {
-	payload, err := json.Marshal(value)
-	if err != nil {
-		return "", err
-	}
-	return base64.RawURLEncoding.EncodeToString(payload) + "." + base64.RawURLEncoding.EncodeToString(signApplicationAuthPayload(key, payload)), nil
-}
-
 func loginStateIssuedAt(expiresAt int64) time.Time {
 	return time.Unix(expiresAt, 0).Add(-applicationAuthLoginStateTTL)
 }
 
 func encodeApplicationAuthLoginState(key []byte, claims any, next *string) (string, error) {
-	token, err := encodeSignedApplicationAuthJSON(key, claims)
+	token, err := utils.EncodeSignedJSON(key, claims)
 	if err == nil && len(token) > applicationAuthStateTokenLimit {
 		*next = "/"
-		token, err = encodeSignedApplicationAuthJSON(key, claims)
+		token, err = utils.EncodeSignedJSON(key, claims)
 	}
 	return token, err
-}
-
-func decodeSignedApplicationAuthJSON(key []byte, token string, dst any) error {
-	parts := strings.Split(token, ".")
-	if len(parts) != 2 {
-		return errInvalidSignedValue
-	}
-	payload, err := base64.RawURLEncoding.DecodeString(parts[0])
-	if err != nil {
-		return errInvalidSignedValue
-	}
-	signature, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil || !hmac.Equal(signature, signApplicationAuthPayload(key, payload)) {
-		return errInvalidSignedValue
-	}
-	return json.Unmarshal(payload, dst)
-}
-
-func signApplicationAuthPayload(key, payload []byte) []byte {
-	mac := hmac.New(sha256.New, key)
-	_, _ = mac.Write(payload)
-	return mac.Sum(nil)
 }
 
 type principalContextKey struct{}
@@ -947,7 +910,7 @@ func providerClaimPrincipal(raw string) string {
 
 func sanitizeApplicationAuthNext(raw string) string {
 	raw = strings.TrimSpace(raw)
-	if !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") || strings.HasPrefix(raw, "/\\") || strings.ContainsFunc(raw, isUnsafeRedirectRune) {
+	if len(raw) > applicationAuthNextLimit || !strings.HasPrefix(raw, "/") || strings.HasPrefix(raw, "//") || strings.HasPrefix(raw, "/\\") || strings.ContainsFunc(raw, isUnsafeRedirectRune) {
 		return "/"
 	}
 	return raw

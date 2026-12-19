@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
@@ -205,15 +204,4 @@ func waitLifecycleRecord(t *testing.T, records <-chan map[string]any, match func
 			return nil
 		}
 	}
-}
-
-func repoRoot(t *testing.T) string {
-	t.Helper()
-	for _, candidate := range []string{"..", "."} {
-		if _, err := os.Stat(filepath.Join(candidate, "go.mod")); err == nil {
-			return candidate
-		}
-	}
-	t.Fatal("locate repository root")
-	return ""
 }

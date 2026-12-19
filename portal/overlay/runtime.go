@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -25,6 +24,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
+	"github.com/gosuda/portal-tunnel/v2/portal/transport"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
@@ -188,20 +188,6 @@ func transactHandleConnectHandshake(upstream net.Conn, capability string) ([1]by
 	return response, nil
 }
 
-func upgradeHandleConnectHijack(buffered *bufio.ReadWriter, downstream net.Conn) bool {
-	if _, err := fmt.Fprint(buffered, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: raw\r\nConnection: Upgrade\r\n\r\n"); err != nil {
-		log.Warn().Err(err).Str("component", "overlay").Msg("gateway bridge upgrade write failed")
-		_ = downstream.Close()
-		return false
-	}
-	if err := buffered.Flush(); err != nil {
-		log.Warn().Err(err).Str("component", "overlay").Msg("gateway bridge upgrade flush failed")
-		_ = downstream.Close()
-		return false
-	}
-	return true
-}
-
 type bufferedConn struct {
 	net.Conn
 	reader  *bufio.Reader
@@ -225,29 +211,12 @@ func (c *bufferedConn) Close() error {
 	return err
 }
 
-func acceptHandleConnectHijack(w http.ResponseWriter) (net.Conn, *bufio.ReadWriter, bool) {
-	hijacker, ok := w.(http.Hijacker)
-	if !ok {
-		utils.WriteAPIError(w, http.StatusInternalServerError, types.APIErrorCodeHijackUnsupported, "hijacking is not supported")
-		return nil, nil, false
-	}
-	downstream, buffered, err := hijacker.Hijack()
-	if err != nil {
-		log.Warn().Err(err).Str("component", "overlay").Msg("gateway bridge hijack failed")
-		return nil, nil, false
-	}
-	if !upgradeHandleConnectHijack(buffered, downstream) {
-		return nil, nil, false
-	}
-	return downstream, buffered, true
-}
-
 func (r *Runtime) openHandleConnectBridge(w http.ResponseWriter, request *http.Request, capability string, destination string) (net.Conn, *bufio.ReadWriter, net.Conn, bool) {
 	upstream, ok := r.exchangeHandleConnectUpstream(w, request, capability, destination)
 	if !ok {
 		return nil, nil, nil, false
 	}
-	downstream, buffered, ok := acceptHandleConnectHijack(w)
+	downstream, buffered, ok := transport.HijackRawUpgrade(w)
 	if !ok {
 		closeNow(upstream)
 		return nil, nil, nil, false
@@ -374,7 +343,7 @@ func (r *Runtime) checkIssueEndpointIngress(self types.RelayDescriptor) (types.R
 	if err != nil {
 		return types.RelayDescriptor{}, "", err
 	}
-	ingressDestination, err := normalizeIVNPDestination(ingress.IVNPDestination)
+	ingressDestination, err := utils.ParseIVNPDestination(ingress.IVNPDestination)
 	if err != nil || ingressDestination != r.Destination() {
 		return types.RelayDescriptor{}, "", errOverlayIngressDescriptorIsInvalid
 	}
@@ -425,7 +394,7 @@ func (r *Runtime) gatewayCandidatesVerify(candidate types.RelayDescriptor, now t
 	if err != nil || !verified.ExpiresAt.After(now.Add(minimumGatewayTTL)) || strings.EqualFold(verified.Address, ingressAddress) {
 		return types.RelayDescriptor{}, "", false
 	}
-	destination, err := normalizeIVNPDestination(verified.IVNPDestination)
+	destination, err := utils.ParseIVNPDestination(verified.IVNPDestination)
 	if err != nil || destination != verified.IVNPDestination || destination == ingressDestination {
 		return types.RelayDescriptor{}, "", false
 	}
@@ -503,33 +472,31 @@ func (r *Runtime) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	factory := r.config.CarrierFactory
-	if factory == nil {
-		factory = defaultCarrierFactory
-	}
-	carrier, err := factory(ctx, normalized)
+	node, err := ivnpnet.New(ctx, normalized)
 	if err != nil {
 		return err
 	}
 	r.lifecycleMu.Lock()
 	r.ctx, r.cancel = context.WithCancel(context.Background())
-	r.carrier = carrier
+	r.node = node
+	r.dest = node.Destination()
+	r.networks = node.Networks()
 	r.lifecycleMu.Unlock()
 	return nil
 }
 
 // Run waits for overlay convergence and serves multiplexed reverse streams
 // until ctx or Close stops it. Canceling ctx stops the listener without closing
-// the underlying carrier so callers can Drain transit tunnels before Close.
+// the underlying IVNP node so callers can Drain transit tunnels before Close.
 func (r *Runtime) Run(ctx context.Context) error {
 	if r == nil {
 		return errOverlayRuntimeIsNotStarted
 	}
 	r.lifecycleMu.Lock()
-	carrier := r.carrier
+	node := r.node
 	runCtx := r.ctx
 	r.lifecycleMu.Unlock()
-	if carrier == nil || runCtx == nil {
+	if node == nil || runCtx == nil {
 		return errOverlayRuntimeIsNotStarted
 	}
 	loopCtx, loopCancel := context.WithCancel(runCtx)
@@ -538,13 +505,13 @@ func (r *Runtime) Run(ctx context.Context) error {
 	defer stopRun()
 	defer r.ready.Store(false)
 
-	if err := carrier.WaitReady(loopCtx); err != nil {
+	if err := node.WaitReady(loopCtx); err != nil {
 		if r.stoppedBy(loopCtx, err) {
 			return nil
 		}
 		return err
 	}
-	muxListener, err := carrier.ListenStream(loopCtx, types.OverlayMuxPort)
+	muxListener, err := node.ListenStream(loopCtx, types.OverlayMuxPort)
 	if err != nil {
 		if r.stoppedBy(loopCtx, err) {
 			return nil
@@ -579,8 +546,8 @@ func (r *Runtime) Run(ctx context.Context) error {
 	}
 
 	log.Info().
-		Str("destination", carrier.Destination()).
-		Strs("networks", carrier.Networks()).
+		Str("destination", node.Destination()).
+		Strs("networks", node.Networks()).
 		Str("participation", string(r.config.IVNP.Participation)).
 		Msg("relay overlay ready")
 
@@ -597,7 +564,7 @@ func (r *Runtime) stoppedBy(loopCtx context.Context, err error) bool {
 func (r *Runtime) publishReady(loopCtx context.Context) bool {
 	r.lifecycleMu.Lock()
 	defer r.lifecycleMu.Unlock()
-	if r.draining || r.ctx == nil || r.ctx.Err() != nil || (loopCtx != nil && loopCtx.Err() != nil) || r.carrier == nil {
+	if r.draining || r.ctx == nil || r.ctx.Err() != nil || (loopCtx != nil && loopCtx.Err() != nil) || r.node == nil {
 		return false
 	}
 	r.ready.Store(true)
@@ -905,14 +872,18 @@ func (r *Runtime) evictMuxSession(destination string, session *yamux.Session) {
 }
 
 func (r *Runtime) dialMuxSession(ctx context.Context, destination string) (*yamux.Session, error) {
-	carrier := r.activeCarrier()
-	if carrier == nil {
+	node := r.activeNode()
+	if node == nil {
 		return nil, errOverlayEndpointIsUnavailable
 	}
-	conn, err := carrier.DialStream(ctx, destination, types.OverlayMuxPort)
+	conn, err := node.DialStream(ctx, destination, types.OverlayMuxPort)
 	if err != nil {
 		return nil, err
 	}
+	return verifyAndOpenMuxSession(conn, destination)
+}
+
+func verifyAndOpenMuxSession(conn net.Conn, destination string) (*yamux.Session, error) {
 	peer, err := peerDestination(conn)
 	if err != nil || peer != destination {
 		closeNow(conn)
@@ -951,11 +922,11 @@ func (r *Runtime) closeAllMuxSessions() {
 	}
 }
 
-func (r *Runtime) activeCarrier() Carrier {
+func (r *Runtime) activeNode() *ivnpnet.Node {
 	r.lifecycleMu.Lock()
-	carrier := r.carrier
+	node := r.node
 	r.lifecycleMu.Unlock()
-	return carrier
+	return node
 }
 
 func peerDestination(conn net.Conn) (string, error) {
@@ -1018,9 +989,8 @@ const (
 )
 
 type Config struct {
-	IVNP           ivnpnet.Config
-	Authority      identity.Authority
-	CarrierFactory CarrierFactory
+	IVNP      ivnpnet.Config
+	Authority identity.Authority
 }
 
 type muxDialAttempt struct {
@@ -1036,7 +1006,9 @@ type Runtime struct {
 
 	ctx           context.Context
 	cancel        context.CancelFunc
-	carrier       Carrier
+	node          *ivnpnet.Node
+	dest          string
+	networks      []string
 	lifecycleMu   sync.Mutex
 	draining      bool
 	muxListener   net.Listener
@@ -1044,7 +1016,7 @@ type Runtime struct {
 	close         sync.Once
 	inbound       chan struct{}
 	offers        chan ReverseOffer
-	sourceLimiter *sourceLimiter
+	sourceLimiter *utils.SourceLimiter
 	admissionMu   sync.Mutex
 	outbound      int
 	activeSources map[netip.Prefix]int
@@ -1081,7 +1053,7 @@ func New(config Config) (*Runtime, error) {
 		config:        config,
 		inbound:       make(chan struct{}, connectionLimit),
 		offers:        make(chan ReverseOffer),
-		sourceLimiter: newSourceLimiter(sourceRequestsPerMinute, sourceRequestBurst),
+		sourceLimiter: utils.NewSourceLimiter(sourceRequestsPerMinute, sourceRequestBurst, 0, 0),
 		activeSources: make(map[netip.Prefix]int),
 		assignments:   make(map[string]string),
 		failures:      make(map[string]map[string]time.Time),
@@ -1090,7 +1062,7 @@ func New(config Config) (*Runtime, error) {
 	}, nil
 }
 
-// Drain gracefully drains active transit tunnels on the underlying carrier and
+// Drain gracefully drains active transit tunnels on the underlying IVNP node and
 // closes pooled outbound mux sessions before Close.
 func (r *Runtime) Drain(ctx context.Context) error {
 	if r == nil {
@@ -1101,16 +1073,16 @@ func (r *Runtime) Drain(ctx context.Context) error {
 	r.ready.Store(false)
 	muxLn := r.muxListener
 	r.muxListener = nil
-	carrier := r.carrier
+	node := r.node
 	r.lifecycleMu.Unlock()
 	if muxLn != nil {
 		_ = muxLn.Close()
 	}
 	r.closeAllMuxSessions()
-	if carrier == nil {
+	if node == nil {
 		return nil
 	}
-	return carrier.Drain(ctx)
+	return node.Drain(ctx)
 }
 
 func (r *Runtime) Close() {
@@ -1121,12 +1093,14 @@ func (r *Runtime) Close() {
 		r.lifecycleMu.Lock()
 		r.draining = true
 		r.ready.Store(false)
+		r.dest = ""
+		r.networks = nil
 		muxLn := r.muxListener
 		r.muxListener = nil
 		if r.cancel != nil {
 			r.cancel()
 		}
-		carrier := r.carrier
+		node := r.node
 		r.lifecycleMu.Unlock()
 		if muxLn != nil {
 			_ = muxLn.Close()
@@ -1136,8 +1110,8 @@ func (r *Runtime) Close() {
 		clear(r.assignments)
 		clear(r.failures)
 		r.assignmentMu.Unlock()
-		if carrier != nil {
-			_ = carrier.Close()
+		if node != nil {
+			_ = node.Close()
 		}
 		r.inboundMuxMu.Lock()
 		r.inboundMuxClosed = true
@@ -1150,11 +1124,10 @@ func (r *Runtime) Destination() string {
 	if r == nil || !r.ready.Load() {
 		return ""
 	}
-	carrier := r.activeCarrier()
-	if carrier == nil {
-		return ""
-	}
-	return carrier.Destination()
+	r.lifecycleMu.Lock()
+	dest := r.dest
+	r.lifecycleMu.Unlock()
+	return dest
 }
 
 // Networks returns configured overlay network names in priority order.
@@ -1162,11 +1135,18 @@ func (r *Runtime) Networks() []string {
 	if r == nil {
 		return nil
 	}
-	carrier := r.activeCarrier()
-	if carrier == nil {
-		return nil
+	r.lifecycleMu.Lock()
+	nets := slices.Clone(r.networks)
+	r.lifecycleMu.Unlock()
+	return nets
+}
+
+// IVNPConfig returns the normalized IVNP configuration owned by the runtime.
+func (r *Runtime) IVNPConfig() ivnpnet.Config {
+	if r == nil {
+		return ivnpnet.Config{}
 	}
-	return carrier.Networks()
+	return r.config.IVNP
 }
 
 // Capabilities returns the advertised overlay capabilities for /sdk/domain, or
@@ -1191,11 +1171,11 @@ func (r *Runtime) Stats() ivnpnet.Stats {
 	if r == nil {
 		return ivnpnet.Stats{}
 	}
-	carrier := r.activeCarrier()
-	if carrier == nil {
+	node := r.activeNode()
+	if node == nil {
 		return ivnpnet.Stats{}
 	}
-	stats := carrier.Stats()
+	stats := node.Stats()
 	stats.Ready = r.ready.Load()
 	return stats
 }
