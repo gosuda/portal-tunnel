@@ -85,6 +85,13 @@ func evaluateRenewal(cert *x509.Certificate, domains []string, ari *certificate.
 	if !certificateUsable(cert, domains, now) {
 		return true, "", recheck
 	}
+	if certificateNeedsKeyUpgrade(cert) {
+		var certID string
+		if ari != nil && !ari.SuggestedWindow.Start.IsZero() && ari.SuggestedWindow.End.After(ari.SuggestedWindow.Start) {
+			certID, _ = certificate.MakeARICertID(cert)
+		}
+		return true, certID, recheck
+	}
 	remaining := cert.NotAfter.Sub(now)
 	if ari == nil || ari.SuggestedWindow.Start.IsZero() || !ari.SuggestedWindow.End.After(ari.SuggestedWindow.Start) {
 		return remaining < defaultRenewThreshold, "", recheck
@@ -138,6 +145,24 @@ func (m *Manager) reusableCertificate(now time.Time) (certFile, keyFile string, 
 
 func certificateUsable(cert *x509.Certificate, domains []string, now time.Time) bool {
 	return certificateCoversDomains(cert, domains) && now.Before(cert.NotAfter)
+}
+
+// certificateNeedsKeyUpgrade reports whether an existing live relay certificate
+// uses a legacy key strength below CNSA 1.0 / Chrome March 2027 guidance
+// (RSA < 3072-bit or ECDSA P-224/P-256) so background renewal upgrades it
+// smoothly to RSA-4096 without interrupting startup or live traffic.
+func certificateNeedsKeyUpgrade(cert *x509.Certificate) bool {
+	if cert == nil || cert.PublicKey == nil {
+		return false
+	}
+	switch pub := cert.PublicKey.(type) {
+	case *rsa.PublicKey:
+		return pub.N != nil && pub.N.BitLen() < 3072
+	case *ecdsa.PublicKey:
+		return pub.Curve == elliptic.P256() || pub.Curve == elliptic.P224()
+	default:
+		return false
+	}
 }
 
 func certificateCoversDomains(cert *x509.Certificate, domains []string) bool {
@@ -201,7 +226,7 @@ func (m *Manager) newClientLoadUser(email string, createKey bool) (*acmeUser, st
 func (m *Manager) newClientWithLoadedUser(ctx context.Context, user *acmeUser, registrationFile string) (*lego.Client, error) {
 	clientConfig := lego.NewConfig(user)
 	clientConfig.CADirURL = m.cfg.CADirURL
-	clientConfig.Certificate.KeyType = certcrypto.RSA2048
+	clientConfig.Certificate.KeyType = certcrypto.RSA4096
 	clientConfig.HTTPClient.Transport = acmeRequestTransport{ctx: ctx, transport: clientConfig.HTTPClient.Transport}
 	client, err := lego.NewClient(clientConfig)
 	if err != nil {
@@ -270,7 +295,7 @@ func loadOrCreateAccountKey(path string) (crypto.PrivateKey, error) {
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
-	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return nil, fmt.Errorf("generate account key: %w", err)
 	}
@@ -367,7 +392,7 @@ func ensureLocalDevelopmentCertificate(keyDir, baseHost string) error {
 	if err := utils.EnsureParentDir(keyFile); err != nil {
 		return err
 	}
-	privateKey, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	privateKey, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 	if err != nil {
 		return fmt.Errorf("generate local dev private key: %w", err)
 	}

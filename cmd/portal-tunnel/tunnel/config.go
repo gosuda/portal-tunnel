@@ -13,6 +13,8 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gateway"
 	"github.com/gosuda/portal-tunnel/v2/portal/certmonitor"
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
+	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
+	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
 	"github.com/gosuda/portal-tunnel/v2/sdk/appauth"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
@@ -54,7 +56,17 @@ type Config struct {
 	Discovery       *bool    `toml:"discovery,omitempty"`
 	MaxActiveRelays int      `toml:"max_active_relays,omitempty"`
 	Overlay         bool     `toml:"overlay,omitempty"`
+	OverlayRequire  bool     `toml:"overlay_require,omitempty"`
 	BanMITM         *bool    `toml:"ban_mitm,omitempty"`
+
+	// Direct Connect Stack (parallel IVNP transport alongside the HTTPS relay path).
+	Direct              bool   `toml:"direct,omitempty"`
+	DirectRelayedOnly   bool   `toml:"direct_relayed_only,omitempty"`
+	DirectLAN           *bool  `toml:"direct_lan,omitempty"`
+	DirectListen        string `toml:"direct_listen,omitempty"`
+	DirectStateDir      string `toml:"direct_state_dir,omitempty"`
+	DirectParticipation string `toml:"direct_participation,omitempty"`
+	DirectMeshConfig    string `toml:"direct_mesh_config,omitempty"`
 
 	types.LeaseMetadata
 	AuthConfig
@@ -125,6 +137,12 @@ func (c *Config) Normalize() error {
 		return err
 	}
 	c.RelayURLs = relays
+	c.Overlay = c.Overlay || c.OverlayRequire
+	c.Direct = c.Direct || c.DirectRelayedOnly
+	c.DirectListen = strings.TrimSpace(c.DirectListen)
+	c.DirectStateDir = strings.TrimSpace(c.DirectStateDir)
+	c.DirectParticipation = strings.TrimSpace(c.DirectParticipation)
+	c.DirectMeshConfig = strings.TrimSpace(c.DirectMeshConfig)
 	c.Description = strings.TrimSpace(c.Description)
 	c.Owner = strings.TrimSpace(c.Owner)
 	c.Thumbnail = strings.TrimSpace(c.Thumbnail)
@@ -154,9 +172,13 @@ func (c Config) Resolve() (Config, error) {
 // target is an HTTP upstream, as in a route; a bare endpoint, or any target
 // with explicit TCP or UDP, is proxied as raw bytes.
 func (c Config) usesHTTP() bool {
+	return c.httpFeatures() || (strings.Contains(c.TargetAddr, "://") && !c.TCPEnabled && !c.UDPEnabled)
+}
+
+// httpFeatures reports whether an HTTP-only setting asks for the HTTP gateway.
+func (c Config) httpFeatures() bool {
 	return c.Inspect || c.TLSAuto || c.TLSCert != "" || c.Replica || c.Serve != "" || len(c.HTTPRoutes) > 0 ||
-		!c.IsZero() || c.Cache != nil || len(c.StripRequestHeaders) > 0 ||
-		(strings.Contains(c.TargetAddr, "://") && !c.TCPEnabled && !c.UDPEnabled)
+		!c.IsZero() || c.Cache != nil || len(c.StripRequestHeaders) > 0
 }
 
 func (c Config) certificateMonitor() *certmonitor.MonitorConfig {
@@ -182,6 +204,37 @@ var (
 )
 
 func (c Config) validate() error {
+	if c.Name != "" {
+		if _, err := namespace.NormalizeServiceName(c.Name); err != nil {
+			return fmt.Errorf("tunnel name: %w", err)
+		}
+	}
+	if c.Direct {
+		var part ivnpnet.Participation
+		if c.DirectParticipation != "" {
+			normalizedPart, err := ivnpnet.NormalizeParticipation(c.DirectParticipation)
+			if err != nil {
+				return err
+			}
+			if normalizedPart == ivnpnet.ParticipationClient {
+				return fmt.Errorf("direct_participation cannot be client for an inbound direct connect listener")
+			}
+			part = normalizedPart
+		}
+		if _, err := (ivnpnet.Config{
+			Role:          ivnpnet.RoleAgent,
+			Listen:        c.DirectListen,
+			Participation: part,
+		}).Normalize(); err != nil {
+			return err
+		}
+	}
+	if c.Direct && c.Cache != nil {
+		return fmt.Errorf("direct connect cannot be combined with relay cache")
+	}
+	if c.UDPEnabled && c.OverlayRequire {
+		return fmt.Errorf("strict relay overlay cannot be combined with UDP transport")
+	}
 	if c.InspectBodies && !c.Inspect {
 		return fmt.Errorf("inspect_bodies requires inspect")
 	}
@@ -189,7 +242,7 @@ func (c Config) validate() error {
 		return fmt.Errorf("HTTP inspection cannot be combined with relay cache")
 	}
 	if c.Replica {
-		if c.Cache != nil || c.Overlay || c.TCPEnabled || c.UDPEnabled {
+		if c.Cache != nil || c.Overlay || c.OverlayRequire || c.TCPEnabled || c.UDPEnabled {
 			return errReplicaRequiresHTTP
 		}
 		if nanoscheme.IsNanoNetwork(c.Network) {
@@ -230,8 +283,10 @@ func (c Config) validate() error {
 	if (c.TLSCert != "" || c.TLSAuto) && c.TCPEnabled {
 		return fmt.Errorf("local TLS certificates cannot be combined with raw TCP")
 	}
-	if c.TargetAddr != "" {
-		// The error leaves out the target: a rejected URL may carry credentials.
+	if c.TargetAddr != "" && !c.httpFeatures() {
+		// A target alone is an endpoint (a URL only picks its scheme), so a
+		// path, query or credentials are refused. The error leaves out the
+		// target: a rejected URL may carry credentials.
 		if _, err := utils.NormalizeLoopbackTarget(c.TargetAddr); err != nil {
 			return fmt.Errorf("tunnel target: %w", err)
 		}
@@ -239,6 +294,12 @@ func (c Config) validate() error {
 	if !c.usesHTTP() {
 		if c.TargetAddr == "" {
 			return fmt.Errorf("tunnel target is required")
+		}
+		if _, err := utils.NormalizeLoopbackTarget(c.TargetAddr); err != nil {
+			return fmt.Errorf("target: %w", err)
+		}
+		if _, err := utils.NormalizeLoopbackTarget(c.UDPAddr); err != nil {
+			return fmt.Errorf("udp_addr: %w", err)
 		}
 		return nil
 	}
@@ -254,6 +315,11 @@ func (c Config) validate() error {
 	}
 	if c.TargetAddr != "" && len(c.HTTPRoutes) > 0 {
 		return fmt.Errorf("HTTP tunnel cannot combine a target and routes")
+	}
+	if c.TargetAddr != "" {
+		if _, err := utils.NormalizeHTTPUpstream(c.TargetAddr); err != nil {
+			return fmt.Errorf("target: %w", err)
+		}
 	}
 	if c.Cache != nil {
 		if c.Serve == "" {
@@ -302,3 +368,6 @@ func (c Config) validate() error {
 // DiscoveryEnabled and RelayLimit apply defaults without changing stored intent.
 func (c Config) DiscoveryEnabled() bool { return c.Discovery == nil || *c.Discovery }
 func (c Config) RelayLimit() int        { return cmp.Or(c.MaxActiveRelays, discovery.DefaultMaxActiveRelays) }
+func (c Config) DirectLANEnabled() bool {
+	return !c.DirectRelayedOnly && (c.DirectLAN == nil || *c.DirectLAN)
+}

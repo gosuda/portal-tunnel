@@ -420,9 +420,11 @@ instead of sending an unconditional renewal after registration.
 
 The local endpoint's automatic source owns persisted bundles, CSR issuance,
 renewal, and cancellation/join of its worker. Only that worker submits CSRs;
-lease chain checks reload persisted bundles without starting issuance. The
-persisted P-256 key is intentionally reused across retries, renewals, and
-restarts; automatic key rotation is not implemented. Failed issuance uses
+lease chain checks reload persisted bundles without starting issuance. Newly
+generated automatic tenant keys use ECDSA P-384 and are reused across normal
+retries, renewals, and restarts; legacy persisted P-256 bundles automatically
+upgrade to P-384 on renewal (or before initial issuance), with a one-shot
+transitional P-256 fallback if an older relay rejects P-384 CSRs. Failed issuance uses
 exponential backoff from one minute to one hour, honoring a relay's `Retry-After`
 seconds or HTTP date up to a one-hour cap. Shutdown interrupts requests and
 retry waits. Missing or expired local material fails closed on the new canonical

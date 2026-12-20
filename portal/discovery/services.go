@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
+	"github.com/gosuda/portal-tunnel/v2/portal/internal/directstatement"
 	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
@@ -169,6 +170,7 @@ func (s *ServiceLookup) lookup(ctx context.Context, self string, local []types.L
 	response.RelaysChecked = len(observations)
 	response.RelaysSkipped = len(eligible) - (len(observations) - 1)
 	indices := make(map[types.ServiceIdentityKey]int)
+	directStatementIssuedAt := make(map[types.ServiceIdentityKey]time.Time)
 	relayURLs := make([]string, 0, len(observations))
 	for relay := range observations {
 		relayURLs = append(relayURLs, relay)
@@ -204,6 +206,7 @@ func (s *ServiceLookup) lookup(ctx context.Context, self string, local []types.L
 				}
 			}
 			key := id.ServiceKey()
+			verifiedDirectStmt, verifiedDirectIssuedAt := verifyDiscoveredDirectStatement(lease.Metadata.DirectStatement, id, now)
 			index, exists := indices[key]
 			if !exists {
 				if len(response.Services) == serviceResultLimit {
@@ -214,7 +217,15 @@ func (s *ServiceLookup) lookup(ctx context.Context, self string, local []types.L
 				indices[key] = index
 				metadata := lease.Metadata.Copy()
 				metadata.Thumbnail = "" // Remote observations must not trigger browser image requests.
+				metadata.DirectStatement = verifiedDirectStmt
+				if verifiedDirectStmt != "" {
+					directStatementIssuedAt[key] = verifiedDirectIssuedAt
+				}
 				response.Services = append(response.Services, types.DiscoveredService{Name: id.Name, Address: id.Address, Metadata: metadata, Locations: []types.ServiceLocation{}})
+			} else if verifiedDirectStmt != "" &&
+				(response.Services[index].Metadata.DirectStatement == "" || verifiedDirectIssuedAt.After(directStatementIssuedAt[key])) {
+				response.Services[index].Metadata.DirectStatement = verifiedDirectStmt
+				directStatementIssuedAt[key] = verifiedDirectIssuedAt
 			}
 			locations := response.Services[index].Locations
 			relayIndex := slices.IndexFunc(locations, func(existing types.ServiceLocation) bool { return existing.RelayURL == relay })
@@ -497,4 +508,27 @@ func readServiceResponse(resp *http.Response, limit int) ([]byte, error) {
 		return nil, errServiceDirectoryResponseTooLarge
 	}
 	return body, nil
+}
+
+// verifyDiscoveredDirectStatement verifies that a lease's DirectStatement is
+// cryptographically signed by id.Address, bound to id.Name, and valid at now.
+// Unverified or mismatched statements are dropped so a malicious remote relay
+// cannot poison or shadow valid Direct Connect metadata for another service.
+func verifyDiscoveredDirectStatement(raw string, id types.Identity, now time.Time) (string, time.Time) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "", time.Time{}
+	}
+	stmt, err := directstatement.Decode(trimmed)
+	if err != nil {
+		return "", time.Time{}
+	}
+	verified, err := directstatement.Verify(stmt, now)
+	if err != nil {
+		return "", time.Time{}
+	}
+	if !strings.EqualFold(verified.Address, id.Address) || !strings.EqualFold(verified.Name, id.Name) {
+		return "", time.Time{}
+	}
+	return trimmed, verified.IssuedAt
 }

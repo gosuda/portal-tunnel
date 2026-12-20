@@ -5,6 +5,8 @@ import (
 	"net/netip"
 	"sync"
 	"time"
+
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 const (
@@ -15,7 +17,7 @@ const (
 
 type sourceLimiter struct {
 	mu                   sync.Mutex
-	buckets              map[netip.Addr]*sourceBucket
+	buckets              map[netip.Prefix]*sourceBucket
 	ratePerMinute, burst float64
 	lastPrune            time.Time
 }
@@ -28,13 +30,14 @@ type sourceBucket struct {
 
 func newSourceLimiter(ratePerMinute, burst int) *sourceLimiter {
 	return &sourceLimiter{
-		buckets:       make(map[netip.Addr]*sourceBucket),
+		buckets:       make(map[netip.Prefix]*sourceBucket),
 		ratePerMinute: float64(ratePerMinute),
 		burst:         float64(burst),
 	}
 }
 
 func (l *sourceLimiter) Allow(source netip.Addr, cost int) time.Duration {
+	prefix := utils.SourcePrefix(source)
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
@@ -46,13 +49,13 @@ func (l *sourceLimiter) Allow(source netip.Addr, cost int) time.Duration {
 			}
 		}
 	}
-	bucket := l.buckets[source]
+	bucket := l.buckets[prefix]
 	if bucket == nil {
 		if len(l.buckets) >= maxSourceBuckets {
 			return sourceLimiterPruneInterval
 		}
 		bucket = &sourceBucket{tokens: l.burst, updatedAt: now}
-		l.buckets[source] = bucket
+		l.buckets[prefix] = bucket
 	}
 	bucket.lastUsedAt = now
 	if retry := bucket.retry(now, l.ratePerMinute, l.burst, cost); retry > 0 {

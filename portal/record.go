@@ -32,6 +32,7 @@ type leaseRecord struct {
 	localTLSNotAfter  time.Time
 	Metadata          types.LeaseMetadata
 	Overlay           bool
+	OverlayRequire    bool
 	replica           bool
 	lastSelected      uint64
 	pinnedChain       []byte

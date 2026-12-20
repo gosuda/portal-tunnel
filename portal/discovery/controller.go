@@ -50,6 +50,7 @@ type Controller struct {
 	maxActiveRelays int
 	requireUDP      bool
 	requireTCP      bool
+	requireOverlay  bool
 	localAddress    string
 	selectionKey    []byte
 }
@@ -188,6 +189,18 @@ func (c *Controller) SetTransportRequirements(requireUDP, requireTCP bool) {
 	c.signal()
 }
 
+// SetOverlayRequirement filters auto-selected relays to those advertising an
+// active overlay destination when requireOverlay is true.
+func (c *Controller) SetOverlayRequirement(requireOverlay bool) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.requireOverlay = requireOverlay
+	c.mu.Unlock()
+	c.signal()
+}
+
 // SetLocalAddress sets the ingress identity address used by MOLS route
 // selection to derive a deterministic row index.
 func (c *Controller) SetLocalAddress(address string) {
@@ -291,6 +304,7 @@ func (c *Controller) buildRouteState() routeState {
 		MaxActiveRelays:   c.maxActiveRelays,
 		RequireUDP:        c.requireUDP,
 		RequireTCP:        c.requireTCP,
+		RequireOverlay:    c.requireOverlay,
 		LocalAddress:      c.localAddress,
 		SelectionKey:      append([]byte(nil), c.selectionKey...),
 	}

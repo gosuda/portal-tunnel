@@ -29,6 +29,7 @@ import (
 
 	"github.com/gosuda/portal-tunnel/v2/portal/acme"
 	"github.com/gosuda/portal-tunnel/v2/portal/cache"
+	"github.com/gosuda/portal-tunnel/v2/portal/direct"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
 	"github.com/gosuda/portal-tunnel/v2/portal/transport"
@@ -1937,6 +1938,14 @@ func signLeaseRequest(t *testing.T, token string) *http.Request {
 	return req
 }
 
+func (r *leaseRegistry) Register(req types.RegisterChallengeRequest, sourceAddr netip.Addr, reportedIP string, self types.RelayDescriptor, descriptors []types.RelayDescriptor, served *acme.TLSMaterial) (*leaseRecord, *leaseRecord, types.RegisterResponse, error) {
+	registration, err := r.prepareRegister(req, sourceAddr, reportedIP, self, descriptors, served)
+	if err != nil {
+		return nil, nil, types.RegisterResponse{}, err
+	}
+	return r.commitRegister(req, registration, false)
+}
+
 func newTestRegistry(t *testing.T, udpEnabled, tcpPortEnabled bool) *leaseRegistry {
 	t.Helper()
 	minPort, maxPort := 0, 0
@@ -2611,5 +2620,189 @@ func TestReplicaSelectionStaysInOneNamespace(t *testing.T) {
 				t.Fatalf("namespace %q traffic selected the %q replica", want.Namespace, got.Namespace)
 			}
 		}
+	}
+}
+
+func TestRegisterOverlayRequireFailsClosedWithoutOverlay(t *testing.T) {
+	registry := newTestRegistry(t, false, false)
+	id := newTestLeaseIdentity(t, "strict-overlay")
+
+	// Best-effort overlay still succeeds with direct fallback when overlay is disabled.
+	record, _, resp, err := registry.Register(types.RegisterChallengeRequest{
+		Identity: id,
+		Overlay:  true,
+	}, netip.MustParseAddr("203.0.113.10"), "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatalf("best-effort overlay register failed: %v", err)
+	}
+	t.Cleanup(record.Close)
+	if resp.ReverseEndpoint.Overlay {
+		t.Fatalf("best-effort fallback ReverseEndpoint.Overlay = true, want false")
+	}
+
+	// Strict overlay requirement must fail closed and leave no dangling lease.
+	strictID := newTestLeaseIdentity(t, "strict-overlay-fail")
+	_, _, _, err = registry.Register(types.RegisterChallengeRequest{
+		Identity:       strictID,
+		Overlay:        true,
+		OverlayRequire: true,
+	}, netip.MustParseAddr("203.0.113.11"), "", types.RelayDescriptor{}, nil, nil)
+	if !errors.Is(err, errOverlayUnavailable) {
+		t.Fatalf("strict overlay register error = %v, want %v", err, errOverlayUnavailable)
+	}
+	if existing := registry.recordByKey(strictID.ServiceKey(), time.Now()); existing != nil {
+		t.Fatalf("failed strict overlay registration left a lease record behind: %+v", existing)
+	}
+
+	// Public UDP still uses the direct relay backhaul in best-effort mode.
+	udpRegistry := newTestRegistry(t, true, false)
+	udpRecord, _, udpResp, err := udpRegistry.Register(types.RegisterChallengeRequest{
+		Identity:   strictID,
+		Overlay:    true,
+		UDPEnabled: true,
+	}, netip.MustParseAddr("203.0.113.11"), "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatalf("best-effort overlay + UDP register: %v", err)
+	}
+	t.Cleanup(udpRecord.Close)
+	if !udpResp.UDPEnabled || udpResp.UDPAddr == "" {
+		t.Fatalf("registration did not provide a public UDP address: %+v", udpResp)
+	}
+	if _, _, _, err := udpRegistry.Register(types.RegisterChallengeRequest{
+		Identity:       strictID,
+		OverlayRequire: true,
+		UDPEnabled:     true,
+	}, netip.MustParseAddr("203.0.113.11"), "", types.RelayDescriptor{}, nil, nil); !errors.Is(err, errOverlayUDPIncompatible) {
+		t.Fatalf("strict overlay + UDP register error = %v, want %v", err, errOverlayUDPIncompatible)
+	}
+
+	// Strict overlay failure must NOT tear down an existing live lease for the same identity.
+	liveRecord, _, _, err := registry.Register(types.RegisterChallengeRequest{
+		Identity: id,
+	}, netip.MustParseAddr("203.0.113.12"), "203.0.113.12", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatalf("live lease register: %v", err)
+	}
+	t.Cleanup(liveRecord.Close)
+	_, replaced, _, err := registry.Register(types.RegisterChallengeRequest{
+		Identity:       id,
+		Overlay:        true,
+		OverlayRequire: true,
+	}, netip.MustParseAddr("203.0.113.12"), "203.0.113.12", types.RelayDescriptor{}, nil, nil)
+	if !errors.Is(err, errOverlayUnavailable) {
+		t.Fatalf("strict overlay re-register error = %v, want %v", err, errOverlayUnavailable)
+	}
+	if replaced != nil {
+		t.Fatal("failed strict overlay re-register replaced existing live lease")
+	}
+	if cur := registry.recordByKey(id.ServiceKey(), time.Now()); cur != liveRecord {
+		t.Fatalf("failed strict overlay re-register destroyed existing live lease: got %v, want %v", cur, liveRecord)
+	}
+
+	// Overlay leases must scrub client ReportedIP server-side on Register and Renew.
+	overlayRec, _, overlayResp, err := registry.Register(types.RegisterChallengeRequest{
+		Identity: newTestLeaseIdentity(t, "overlay-ip-scrub"),
+		Overlay:  true,
+	}, netip.MustParseAddr("203.0.113.20"), "198.51.100.77", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatalf("overlay register: %v", err)
+	}
+	t.Cleanup(overlayRec.Close)
+	if overlayRec.ReportedIP != "" {
+		t.Fatalf("overlay Register ReportedIP = %q, want empty", overlayRec.ReportedIP)
+	}
+	if _, _, err := registry.Renew(types.RenewRequest{
+		AccessToken: overlayResp.AccessToken,
+		ReportedIP:  "198.51.100.88",
+	}, netip.MustParseAddr("203.0.113.20"), nil); err != nil {
+		t.Fatalf("overlay Renew: %v", err)
+	}
+	if overlayRec.ReportedIP != "" {
+		t.Fatalf("overlay Renew ReportedIP = %q, want empty", overlayRec.ReportedIP)
+	}
+}
+
+func TestRegisterAndRenewValidateDirectStatementMetadata(t *testing.T) {
+	registry := newTestRegistry(t, false, false)
+	serviceID := newTestLeaseIdentity(t, "direct-meta")
+	otherID := newTestLeaseIdentity(t, "attacker")
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	const destA = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.b32.i2p"
+	const destB = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba.b32.i2p"
+
+	signToken := func(id types.Identity, dest string, expiresAt time.Time) string {
+		t.Helper()
+		stmt, err := direct.SignStatement(direct.Statement{
+			Version:         direct.StatementVersion,
+			Address:         id.Address,
+			Name:            id.Name,
+			IVNPDestination: dest,
+			StreamPort:      types.DirectConnectStreamPort,
+			IssuedAt:        now.Add(-time.Minute),
+			ExpiresAt:       expiresAt,
+		}, identity.NewLocalAuthority(id))
+		if err != nil {
+			t.Fatalf("SignStatement(): %v", err)
+		}
+		tok, err := direct.EncodeStatement(stmt)
+		if err != nil {
+			t.Fatalf("EncodeStatement(): %v", err)
+		}
+		return tok
+	}
+
+	// Forged statement signed by another identity must be rejected on Register.
+	forgedToken := signToken(otherID, destA, now.Add(time.Hour))
+	if _, _, _, err := registry.Register(types.RegisterChallengeRequest{
+		Identity: serviceID,
+		Metadata: types.LeaseMetadata{DirectStatement: forgedToken},
+	}, netip.MustParseAddr("203.0.113.10"), "", types.RelayDescriptor{}, nil, nil); err == nil {
+		t.Fatal("Register accepted DirectStatement signed by a different identity")
+	}
+
+	// Expired statement must be rejected on Register.
+	expiredToken := signToken(serviceID, destA, now.Add(-time.Second))
+	if _, _, _, err := registry.Register(types.RegisterChallengeRequest{
+		Identity: serviceID,
+		Metadata: types.LeaseMetadata{DirectStatement: expiredToken},
+	}, netip.MustParseAddr("203.0.113.10"), "", types.RelayDescriptor{}, nil, nil); err == nil {
+		t.Fatal("Register accepted expired DirectStatement")
+	}
+
+	// Valid statement signed by the lease identity succeeds and is exposed via PublicLeases.
+	validToken := signToken(serviceID, destA, now.Add(time.Hour))
+	record, _, regResp, err := registry.Register(types.RegisterChallengeRequest{
+		Identity: serviceID,
+		Metadata: types.LeaseMetadata{DirectStatement: validToken},
+	}, netip.MustParseAddr("203.0.113.10"), "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatalf("Register with valid DirectStatement failed: %v", err)
+	}
+	t.Cleanup(record.Close)
+	registry.setIdentityAccess(serviceID.ServiceKey(), types.LeaseRoutable, 1)
+
+	public := registry.PublicLeases(time.Now())
+	if len(public) != 1 || public[0].Metadata.DirectStatement != validToken {
+		t.Fatalf("PublicLeases() = %+v, want DirectStatement %q", public, validToken)
+	}
+
+	// Renew rejects forged DirectStatement and accepts refreshed valid DirectStatement.
+	if _, _, err := registry.Renew(types.RenewRequest{
+		AccessToken: regResp.AccessToken,
+		Metadata:    types.LeaseMetadata{DirectStatement: forgedToken},
+	}, netip.MustParseAddr("203.0.113.10"), nil); err == nil {
+		t.Fatal("Renew accepted DirectStatement signed by a different identity")
+	}
+	refreshedToken := signToken(serviceID, destB, now.Add(2*time.Hour))
+	if _, _, err := registry.Renew(types.RenewRequest{
+		AccessToken: regResp.AccessToken,
+		Metadata:    types.LeaseMetadata{DirectStatement: refreshedToken},
+	}, netip.MustParseAddr("203.0.113.10"), nil); err != nil {
+		t.Fatalf("Renew with refreshed DirectStatement failed: %v", err)
+	}
+	public = registry.PublicLeases(time.Now())
+	if len(public) != 1 || public[0].Metadata.DirectStatement != refreshedToken {
+		t.Fatalf("PublicLeases() after renew = %+v, want DirectStatement %q", public, refreshedToken)
 	}
 }

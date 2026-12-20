@@ -81,7 +81,7 @@ func TestTenantCSRRestrictsEveryIdentity(t *testing.T) {
 	}
 }
 
-func TestTenantCSRRequiresP256Key(t *testing.T) {
+func TestTenantCSRPublicKeyPolicy(t *testing.T) {
 	p256, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -90,7 +90,15 @@ func TestTenantCSRRequiresP256Key(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	p521, err := ecdsa.GenerateKey(elliptic.P521(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsa2048, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rsa4096, err := rsa.GenerateKey(rand.Reader, 4096)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,9 +111,11 @@ func TestTenantCSRRequiresP256Key(t *testing.T) {
 		key   crypto.Signer
 		valid bool
 	}{
-		{"P-256", p256, true},
-		{"P-384", p384, false},
-		{"RSA", rsaKey, false},
+		{"P-384", p384, true},
+		{"P-256 transitional", p256, true},
+		{"RSA-4096", rsa4096, true},
+		{"P-521", p521, false},
+		{"RSA-2048", rsa2048, false},
 		{"Ed25519", ed25519Key, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

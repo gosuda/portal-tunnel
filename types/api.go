@@ -83,16 +83,17 @@ type RegisterChallengeRequest struct {
 	ProtocolVersion string `json:"protocol_version,omitempty"`
 	Namespace       string `json:"namespace,omitempty"`
 	// Replica joins concurrent HTTP leases of the same service identity.
-	Replica    bool          `json:"replica,omitempty"`
-	Cache      bool          `json:"cache,omitempty"`
-	CacheTTL   int           `json:"cache_ttl,omitempty"` // Requested offline seconds; clamped by the relay.
-	Identity   Identity      `json:"identity"`
-	Metadata   LeaseMetadata `json:"metadata"`
-	Overlay    bool          `json:"overlay,omitempty"`
-	TTL        int           `json:"ttl,omitempty"` // Non-positive values default to 120 seconds; maximum 600.
-	UDPEnabled bool          `json:"udp_enabled,omitempty"`
-	TCPEnabled bool          `json:"tcp_enabled,omitempty"`
-	StartedAt  time.Time     `json:"started_at,omitempty"`
+	Replica        bool          `json:"replica,omitempty"`
+	Cache          bool          `json:"cache,omitempty"`
+	CacheTTL       int           `json:"cache_ttl,omitempty"` // Requested offline seconds; clamped by the relay.
+	Identity       Identity      `json:"identity"`
+	Metadata       LeaseMetadata `json:"metadata"`
+	Overlay        bool          `json:"overlay,omitempty"`
+	OverlayRequire bool          `json:"overlay_require,omitempty"`
+	TTL            int           `json:"ttl,omitempty"` // Non-positive values default to 120 seconds; maximum 600.
+	UDPEnabled     bool          `json:"udp_enabled,omitempty"`
+	TCPEnabled     bool          `json:"tcp_enabled,omitempty"`
+	StartedAt      time.Time     `json:"started_at,omitempty"`
 }
 
 type RegisterChallengeResponse struct {
@@ -105,11 +106,12 @@ type RegisterChallengeResponse struct {
 // ReverseEndpoint authorizes one class of operation: opening reverse streams.
 // Capability is opaque to SDK callers and cannot mutate the owning lease.
 type ReverseEndpoint struct {
-	URL        string           `json:"url"`
-	Capability string           `json:"capability"`
-	ExpiresAt  time.Time        `json:"expires_at"`
-	Overlay    bool             `json:"overlay,omitempty"`
-	Gateway    *RelayDescriptor `json:"gateway,omitempty"`
+	URL            string           `json:"url"`
+	Capability     string           `json:"capability"`
+	ExpiresAt      time.Time        `json:"expires_at"`
+	Overlay        bool             `json:"overlay,omitempty"`
+	OverlayNetwork string           `json:"overlay_network,omitempty"`
+	Gateway        *RelayDescriptor `json:"gateway,omitempty"`
 }
 
 type RegisterResponse struct {
@@ -221,11 +223,19 @@ type DomainResponse struct {
 	Namespaces                []string `json:"namespaces,omitempty"`
 	// TenantCertificateIssuance is independent of manual Local TLS support.
 	// Nil means that the relay predates issuance capability reporting.
-	TenantCertificateIssuance *bool              `json:"tenant_certificate_issuance,omitempty"`
-	Cache                     *StaticCacheLimits `json:"cache,omitempty"`
-	ProtocolVersion           string             `json:"protocol_version"`
-	ReleaseVersion            string             `json:"release_version"`
-	ENS                       ENSStatus          `json:"ens"`
+	TenantCertificateIssuance *bool                `json:"tenant_certificate_issuance,omitempty"`
+	Cache                     *StaticCacheLimits   `json:"cache,omitempty"`
+	Overlay                   *OverlayCapabilities `json:"overlay,omitempty"`
+	ProtocolVersion           string               `json:"protocol_version"`
+	ReleaseVersion            string               `json:"release_version"`
+	ENS                       ENSStatus            `json:"ens"`
+}
+
+// OverlayCapabilities advertises the relay's active overlay carrier features.
+type OverlayCapabilities struct {
+	Networks   []string `json:"networks,omitempty"`
+	Mux        bool     `json:"mux,omitempty"`
+	FailClosed bool     `json:"fail_closed,omitempty"`
 }
 
 // SupportsProtocol separates SDK wire compatibility from release and feature

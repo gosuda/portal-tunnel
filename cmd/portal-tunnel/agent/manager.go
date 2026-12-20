@@ -233,7 +233,10 @@ func newTunnelConfig(req AgentTunnelRequest) (TunnelConfig, error) {
 		InspectBodies:       req.InspectBodies,
 		RelayURLs:           req.RelayURLs,
 		Discovery:           req.Discovery,
-		Overlay:             req.Overlay,
+		Overlay:             req.Overlay || req.OverlayRequire,
+		OverlayRequire:      req.OverlayRequire,
+		Direct:              req.Direct || req.DirectRelayedOnly,
+		DirectRelayedOnly:   req.DirectRelayedOnly,
 		Replica:             req.Replica,
 		MaxActiveRelays:     req.MaxActiveRelays,
 		AuthConfig:          req.AuthConfig,
@@ -482,6 +485,9 @@ func (t *managedTunnel) ConnectRelay(relayURL string) error {
 	if runtime == nil {
 		return errTunnelIsNotRunning
 	}
+	if runtime.Exposure == nil {
+		return errors.New("tunnel is running in direct-only mode without a relay exposure")
+	}
 	return runtime.Exposure.AddRelay(relayURL)
 }
 
@@ -491,6 +497,9 @@ func (t *managedTunnel) DisconnectRelay(relayURL string) error {
 	t.mu.RUnlock()
 	if runtime == nil {
 		return errTunnelIsNotRunning
+	}
+	if runtime.Exposure == nil {
+		return errors.New("tunnel is running in direct-only mode without a relay exposure")
 	}
 	return runtime.Exposure.RemoveRelay(relayURL)
 }
@@ -503,10 +512,12 @@ func (t *managedTunnel) updateSettings() error {
 	if runtime == nil {
 		return nil
 	}
-	return errors.Join(
-		runtime.Exposure.UpdateMetadata(cfg.LeaseMetadata),
-		runtime.Exposure.SetMaxActiveRelays(cfg.RelayLimit()),
-	)
+	var errs []error
+	errs = append(errs, runtime.UpdateMetadata(cfg.LeaseMetadata))
+	if runtime.Exposure != nil {
+		errs = append(errs, runtime.Exposure.SetMaxActiveRelays(cfg.RelayLimit()))
+	}
+	return errors.Join(errs...)
 }
 
 func (t *managedTunnel) Snapshot() AgentTunnelStatus {
@@ -553,6 +564,9 @@ func (cfg TunnelConfig) renderTunnelStatus(runtime *tunnel.Runtime, done chan st
 		InspectBodies:           cfg.InspectBodies,
 		Discovery:               cfg.DiscoveryEnabled(),
 		Overlay:                 cfg.Overlay,
+		OverlayRequire:          cfg.OverlayRequire,
+		Direct:                  cfg.Direct,
+		DirectRelayedOnly:       cfg.DirectRelayedOnly,
 		Replica:                 cfg.Replica,
 		MaxActiveRelays:         cfg.RelayLimit(),
 		Metadata:                cfg.Copy(),
@@ -582,7 +596,13 @@ func attachTunnelLiveStatus(status *AgentTunnelStatus, provider string, runtime 
 	}
 	if runtime != nil {
 		status.InspectorURL = runtime.InspectorURL
-		status.Relays = agentRelayStatuses(runtime.Exposure.Relays())
+		if runtime.Exposure != nil {
+			status.Relays = agentRelayStatuses(runtime.Exposure.Relays())
+		}
+		if runtime.Direct != nil {
+			status.DirectDestination = runtime.Direct.Destination()
+			status.DirectStatement = runtime.CurrentDirectStatement()
+		}
 	}
 }
 

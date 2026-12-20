@@ -14,6 +14,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gateway"
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
 	"github.com/gosuda/portal-tunnel/v2/sdk/appauth"
+	"github.com/gosuda/portal-tunnel/v2/types"
 )
 
 func TestStaticServeConfigRoundTrip(t *testing.T) {
@@ -55,6 +56,14 @@ strip_request_headers = ["X-Strip"]
 relays = ["https://relay.example.com"]
 discovery = false
 overlay = true
+overlay_require = true
+direct = true
+direct_relayed_only = true
+direct_lan = false
+direct_listen = "127.0.0.1:4244"
+direct_state_dir = "direct-state"
+direct_participation = "light"
+direct_mesh_config = "mesh.json"
 identity_path = "/absolute/identity.json"
 tls_cert = "cert.pem"
 tls_key = "key.pem"
@@ -178,6 +187,36 @@ func TestSavedConfigKeepsEveryTunnelKey(t *testing.T) {
 	}
 }
 
+func TestCapitalizedMetadataKeysLoadAndSaveLowerCase(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	writeConfigFixture(t, path, `
+[[tunnels]]
+id = "web"
+target = "127.0.0.1:3000"
+Description = "described"
+Owner = "owner"
+Thumbnail = "https://example.com/thumb.png"
+Tags = ["tag"]
+Hide = true
+`)
+	want := types.LeaseMetadata{Description: "described", Owner: "owner", Thumbnail: "https://example.com/thumb.png", Tags: []string{"tag"}, Hide: true}
+	cfg := loadConfigFixture(t, path)
+	if got := cfg.Tunnels[0].LeaseMetadata; !reflect.DeepEqual(got, want) {
+		t.Fatalf("metadata = %+v, want %+v", got, want)
+	}
+	saveConfigFixture(t, path, 0o600, cfg)
+	saved := string(readConfigFixture(t, path))
+	for _, key := range []string{"description", "owner", "thumbnail", "tags", "hide"} {
+		capitalized := strings.ToUpper(key[:1]) + key[1:]
+		if !strings.Contains(saved, "\n"+key+" =") || strings.Contains(saved, "\n"+capitalized+" =") {
+			t.Errorf("saved config does not write %q in lower case:\n%s", key, saved)
+		}
+	}
+	if got := loadConfigFixture(t, path).Tunnels[0].LeaseMetadata; !reflect.DeepEqual(got, want) {
+		t.Fatalf("reloaded metadata = %+v, want %+v", got, want)
+	}
+}
+
 func writeConfigFixture(t *testing.T, path, document string) {
 	t.Helper()
 	if err := os.WriteFile(path, []byte(document), 0o600); err != nil {
@@ -250,7 +289,7 @@ func TestExistingConfigKeysFillComponents(t *testing.T) {
 	if got := specs["paid"].X402Config; !reflect.DeepEqual(got, payment) {
 		t.Errorf("paid payment = %+v, want %+v", got, payment)
 	}
-	if got := specs["web"]; *got.Discovery || !*got.BanMITM || got.MaxActiveRelays != 5 || !got.Overlay {
+	if got := specs["web"]; *got.Discovery || !*got.BanMITM || got.MaxActiveRelays != 5 || !got.Overlay || !got.OverlayRequire || !got.Direct || !got.DirectRelayedOnly || got.DirectLANEnabled() || got.DirectListen != "127.0.0.1:4244" || got.DirectParticipation != "light" {
 		t.Errorf("web relays = %+v", got)
 	}
 }

@@ -47,6 +47,7 @@ type apiClient struct {
 	namespaces       []string
 	issuanceDisabled bool
 	replicas         bool
+	overlay          *types.OverlayCapabilities
 }
 
 func (c *apiClient) resetTransport() {
@@ -62,6 +63,7 @@ func (c *apiClient) resetTransport() {
 	c.namespaces = nil
 	c.issuanceDisabled = false
 	c.replicas = false
+	c.overlay = nil
 }
 
 func (c *apiClient) initHTTPTransport(ctx context.Context) error {
@@ -102,6 +104,7 @@ func (c *apiClient) initHTTPTransport(ctx context.Context) error {
 	c.replicas = domainResp.Replicas
 	c.namespaces = slices.Clone(domainResp.Namespaces)
 	c.issuanceDisabled = domainResp.TenantCertificateIssuance != nil && !*domainResp.TenantCertificateIssuance
+	c.overlay = domainResp.Overlay
 	c.http = httpClient
 	c.transport = httpTransport
 	c.tls = tlsConfig
@@ -151,9 +154,13 @@ func (c *apiClient) register(ctx context.Context, registerReq types.RegisterChal
 	c.mu.RLock()
 	supported := slices.Contains(c.namespaces, registerReq.Namespace)
 	replicas := c.replicas
+	hasOverlay := c.overlay != nil
 	c.mu.RUnlock()
 	if registerReq.Replica && !replicas {
 		return types.RegisterResponse{}, fmt.Errorf("%w: relay does not support HTTP replicas", errRelayIncompatible)
+	}
+	if registerReq.OverlayRequire && !hasOverlay {
+		return types.RegisterResponse{}, fmt.Errorf("%w: relay does not advertise overlay support", errRelayIncompatible)
 	}
 	if registerReq.Namespace != "" && !supported {
 		return types.RegisterResponse{}, fmt.Errorf("%w: relay does not support namespace %q; choose a relay advertising it or explicitly configure a supported TLS mode", errRelayIncompatible, registerReq.Namespace)

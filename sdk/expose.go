@@ -53,7 +53,7 @@ const (
 	RelayFailed     RelayState = "failed"
 )
 
-// RelayApproval reports that a relay refused this lease's reverse connection.
+// RelayApproval reports that a relay refused this lease.
 type RelayApproval string
 
 const (
@@ -61,7 +61,8 @@ const (
 	// relay reports a denied lease this way too.
 	RelayApprovalPending RelayApproval = "pending"
 	// RelayApprovalRefused means the relay denied or banned the lease:
-	// lease_denied on the wire, types.LeaseDenied in the relay.
+	// lease_denied on the wire, types.LeaseDenied in the relay. A relay that
+	// refuses the registration this way ends the listener.
 	RelayApprovalRefused RelayApproval = "refused"
 )
 
@@ -122,10 +123,12 @@ type RelayStatus struct {
 	// CertificateError describes an automatic issuance policy refusal. A live
 	// alias or an already valid local certificate can still work.
 	CertificateError error
-	// Approval is set while the relay refuses this lease's reverse connection.
-	// State stays RelayConnecting and no endpoint field is set, because nothing
-	// routes. Empty means no refusal was reported, and it never means approved:
-	// an old relay reports no revoke, and the browser SDK cannot read a refusal.
+	// Approval is set while the relay refuses this lease, and no endpoint field
+	// is set, because nothing routes. State stays RelayConnecting while the
+	// listener waits for approval. A refused registration is terminal: State is
+	// RelayFailed, and only a new listener registers again. Empty means no
+	// refusal was reported, and it never means approved: an old relay reports
+	// no revoke, and the browser SDK cannot read a refusal.
 	Approval RelayApproval
 	// Deselected marks a best-effort removal notification, never a stored
 	// snapshot: the relay left the desired membership set (discovery
@@ -197,6 +200,7 @@ type options struct {
 	TCPEnabled         bool
 	BanMITM            bool
 	Overlay            bool
+	OverlayRequire     bool
 	Metadata           types.LeaseMetadata
 
 	discoveryEnabled bool
@@ -285,9 +289,20 @@ func WithMITMProtection(enabled bool) Option {
 	return func(opts *options) { opts.BanMITM = enabled }
 }
 
-// WithOverlay enables relay overlay routing.
+// WithOverlay enables relay overlay routing (preferring an overlay gateway with
+// direct fallback when unavailable).
 func WithOverlay() Option {
 	return func(opts *options) { opts.Overlay = true }
+}
+
+// WithOverlayRequire enables fail-closed relay overlay routing. Relays without
+// an available overlay path are rejected rather than falling back to direct
+// reverse transport.
+func WithOverlayRequire() Option {
+	return func(opts *options) {
+		opts.Overlay = true
+		opts.OverlayRequire = true
+	}
 }
 
 // WithMetadata sets the initial lease metadata.
@@ -434,11 +449,14 @@ func validateExposeConfig(cfg options) error {
 	if err := cfg.Metadata.Validate(); err != nil {
 		return err
 	}
-	hasExclusiveTransport := cfg.UDPEnabled || cfg.TCPEnabled || cfg.Overlay || cfg.Cache != nil
+	hasExclusiveTransport := cfg.UDPEnabled || cfg.TCPEnabled || cfg.Overlay || cfg.OverlayRequire || cfg.Cache != nil
 	if cfg.Replica && hasExclusiveTransport {
 		return errReplicaRequiresDirectHTTP
 	}
-	requiresSocketTransport := cfg.Overlay || cfg.UDPEnabled || cfg.TCPEnabled || cfg.BanMITM
+	if cfg.UDPEnabled && cfg.OverlayRequire {
+		return errors.New("strict relay overlay cannot be combined with UDP transport")
+	}
+	requiresSocketTransport := cfg.Overlay || cfg.OverlayRequire || cfg.UDPEnabled || cfg.TCPEnabled || cfg.BanMITM
 	if runtime.GOOS == "js" && requiresSocketTransport {
 		return errPortalSDKThisRuntimeSupportsHTTPS
 	}
@@ -673,6 +691,7 @@ func resolveExposeMembership(relayURLs []string, cfg options, identity types.Ide
 	controller.SetExplicitRelays(relayURLs)
 	controller.SetMaxActiveRelays(cfg.maxActiveRelays)
 	controller.SetTransportRequirements(cfg.UDPEnabled, cfg.TCPEnabled)
+	controller.SetOverlayRequirement(cfg.OverlayRequire)
 	controller.SetLocalAddress(identity.Address)
 	controller.SetSelectionKey(deriveSelectionKey(identity))
 	return relayURLs, controller, nil
@@ -938,7 +957,8 @@ func (e *Exposure) publishRelayListenerLocked(relayURL string) (bool, error) {
 		CertificateMonitor: e.options.CertificateMonitor,
 		Cache:              e.cache,
 		Identity:           identity,
-		Overlay:            e.options.Overlay,
+		Overlay:            e.options.Overlay || e.options.OverlayRequire,
+		OverlayRequire:     e.options.OverlayRequire,
 		UDPEnabled:         e.options.UDPEnabled,
 		TCPEnabled:         e.options.TCPEnabled,
 		BanMITM:            e.options.BanMITM,

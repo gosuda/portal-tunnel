@@ -60,6 +60,8 @@ func TestLeaseMetadataValidate(t *testing.T) {
 		{"thumbnail too long", LeaseMetadata{Thumbnail: strings.Repeat("a", 2049)}, false},
 		{"too many tags", LeaseMetadata{Tags: make([]string, 33)}, false},
 		{"tag too long", LeaseMetadata{Tags: []string{strings.Repeat("a", 129)}}, false},
+		{"direct statement at limit", LeaseMetadata{DirectStatement: strings.Repeat("a", MaxDirectStatementBytes)}, true},
+		{"direct statement too long", LeaseMetadata{DirectStatement: strings.Repeat("a", MaxDirectStatementBytes+1)}, false},
 		{"aggregate at limit", LeaseMetadata{Description: strings.Repeat("a", 4096), Thumbnail: strings.Repeat("a", 2048), Tags: tags, Owner: strings.Repeat("a", 256)}, true},
 		{"aggregate too large", LeaseMetadata{Description: strings.Repeat("a", 4096), Thumbnail: strings.Repeat("a", 2048), Tags: append(append([]string(nil), tags...), "a"), Owner: strings.Repeat("a", 256)}, false},
 	}
