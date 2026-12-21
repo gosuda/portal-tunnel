@@ -73,6 +73,13 @@ On Windows amd64 use the publisher's `install.ps1`, set `$env:PORTAL_INSTALL_VER
 to the tag, `$env:BIN_URL` to the relay's `/api/install/bin/windows-amd64?version=<tag>`,
 and `$env:CHECKSUM_URL` to the publisher's tagged `portal-windows-amd64.exe.sha256`.
 
+Official `ghcr.io/gosuda/portal:2.8.0` container relays embedded binaries built
+without `.git`, whereas the `v2.8.0` GitHub Release binaries include Go VCS
+build info, so verification rejects that container's embedded binary with a
+checksum mismatch. It passes when a `v2.8.0` relay redirects to GitHub Releases
+or serves binaries built from the `v2.8.0` Git checkout, and matches container
+relays starting with the next tagged release.
+
 For current native installers, `PORTAL_RELEASE_BASE_URL` selects an explicitly
 trusted HTTPS publisher with the same `/download/<tag>/<asset>` layout.
 `BASE_URL` and `BIN_URL` select the file source. `CHECKSUM_URL` accepts the

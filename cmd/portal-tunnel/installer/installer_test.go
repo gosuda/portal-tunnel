@@ -57,6 +57,16 @@ func TestNativeInstallerChecksNamedPublisherChecksum(t *testing.T) {
 	} else if err := os.WriteFile(filepath.Join(work, "portal"), []byte("original"), 0700); err != nil {
 		t.Fatal(err)
 	}
+	run := func(t *testing.T) ([]byte, error) {
+		t.Helper()
+		var cmd *exec.Cmd
+		if windows {
+			cmd = exec.CommandContext(t.Context(), "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", installer)
+		} else {
+			cmd = exec.CommandContext(t.Context(), "/bin/sh", installer)
+		}
+		return cmd.CombinedOutput()
+	}
 	digest := fmt.Sprintf("%x", sha256.Sum256(payload))
 	for _, tc := range []struct {
 		name, checksum, rejection string
@@ -72,18 +82,12 @@ func TestNativeInstallerChecksNamedPublisherChecksum(t *testing.T) {
 			} else if err := os.WriteFile(sidecar, []byte(tc.checksum), 0600); err != nil {
 				t.Fatal(err)
 			}
-			var cmd *exec.Cmd
-			if windows {
-				cmd = exec.CommandContext(t.Context(), "powershell.exe", "-NoProfile", "-NonInteractive", "-File", installer)
-			} else {
-				cmd = exec.CommandContext(t.Context(), "/bin/sh", installer)
-			}
-			output, err := cmd.CombinedOutput()
+			output, err := run(t)
 			if err == nil {
 				t.Fatalf("installed with %s: %s", tc.name, output)
 			}
-			if windows && !strings.Contains(string(output), tc.rejection) {
-				t.Fatalf("Windows installer failed before checking %s: %s", tc.name, output)
+			if !strings.Contains(string(output), tc.rejection) {
+				t.Fatalf("installer failed before checking %s: %s", tc.name, output)
 			}
 			if !windows {
 				got, err := os.ReadFile(filepath.Join(work, "portal"))
@@ -93,4 +97,21 @@ func TestNativeInstallerChecksNamedPublisherChecksum(t *testing.T) {
 			}
 		})
 	}
+	t.Run("percent-encoded plus tag", func(t *testing.T) {
+		tag := types.ReleaseVersion + "+build.1"
+		dir := filepath.Join(work, tag)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		encoded := filepath.Join(dir, binary+".sha256")
+		if err := os.WriteFile(encoded, fmt.Appendf(nil, "%064x  %s\n", 0, binary), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PORTAL_INSTALL_VERSION", tag)
+		t.Setenv("CHECKSUM_URL", strings.ReplaceAll(fileURL(encoded), "+", "%2B"))
+		output, err := run(t)
+		if err == nil || !strings.Contains(string(output), "Checksum mismatch") {
+			t.Fatalf("expected checksum mismatch for percent-encoded plus tag, got err=%v: %s", err, output)
+		}
+	})
 }

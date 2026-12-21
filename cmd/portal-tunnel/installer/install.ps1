@@ -37,7 +37,7 @@ try {
     if ($ChecksumUrl -cne $PublishedChecksum) {
         $suffix = "/$Version/$Filename.sha256"
         if (!$ChecksumUrl.StartsWith('file:///') -or $ChecksumUri.IsUnc -or
-            !$ChecksumUri.AbsolutePath.EndsWith($suffix, [StringComparison]::Ordinal)) {
+            !($ChecksumUri.LocalPath -replace '\\', '/').EndsWith($suffix, [StringComparison]::Ordinal)) {
             throw "Use the tagged publisher checksum or a trusted local checksum ending in $suffix."
         }
     }

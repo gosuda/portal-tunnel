@@ -39,9 +39,9 @@ esac
 RELEASE_URL="${PUBLISHER%/}/download/$VERSION"
 BASE_URL="${BASE_URL:-$RELEASE_URL}"
 BIN_SUFFIX="portal-$PORTAL_OS-$PORTAL_ARCH"
+ENCODED_VERSION="$(printf '%s' "$VERSION" | sed 's/+/%2B/g')"
 if [ -n "${BIN_PATH_PREFIX:-}" ]; then
-  QUERY_VERSION="$(printf '%s' "$VERSION" | sed 's/+/%2B/g')"
-  BIN_URL="${BIN_URL:-${BASE_URL%/}/$BIN_PATH_PREFIX/$PORTAL_OS-$PORTAL_ARCH?version=$QUERY_VERSION}"
+  BIN_URL="${BIN_URL:-${BASE_URL%/}/$BIN_PATH_PREFIX/$PORTAL_OS-$PORTAL_ARCH?version=$ENCODED_VERSION}"
 else
   BIN_URL="${BIN_URL:-${BASE_URL%/}/$BIN_SUFFIX}"
 fi
@@ -51,7 +51,7 @@ case "$CHECKSUM_URL" in
   "$PUBLISHED_CHECKSUM") ;;
   file:///*)
     case "${CHECKSUM_URL#file://}" in
-      */"$VERSION/$BIN_SUFFIX.sha256") ;;
+      */"$VERSION/$BIN_SUFFIX.sha256"|*/"$ENCODED_VERSION/$BIN_SUFFIX.sha256") ;;
       *) echo "Expected a local checksum ending in /$VERSION/$BIN_SUFFIX.sha256." >&2; exit 1 ;;
     esac ;;
   *) echo "Use the tagged publisher checksum or a trusted local checksum file." >&2; exit 1 ;;

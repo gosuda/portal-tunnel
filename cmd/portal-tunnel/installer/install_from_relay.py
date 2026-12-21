@@ -99,7 +99,7 @@ def install(args):
             env["RELAY_URL"] = mirror
         if windows:
             powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
-            command = [str(powershell), "-NoProfile", "-NonInteractive", "-File"]
+            command = [str(powershell), "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]
         else:
             command = ["/bin/sh"]
         subprocess.run([*command, str(work / script)], cwd=work, env=env, check=True)
