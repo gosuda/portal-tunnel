@@ -23,6 +23,7 @@ import (
 const (
 	defaultDirectDialTimeout = 20 * time.Second
 	defaultTargetDialTimeout = 10 * time.Second
+	directDialRetryDelay     = 100 * time.Millisecond
 )
 
 // ListenerConfig configures a Portal Direct Connect server listener backed by IVNP.
@@ -478,7 +479,22 @@ func (d *Dialer) ServeTCPForward(ctx context.Context, ln net.Listener, target Ta
 			}()
 			defer client.Close()
 			dialCtx, cancel := context.WithTimeout(ctx, defaultDirectDialTimeout)
-			remote, err := d.node.DialStream(dialCtx, target.Destination, port)
+			var remote net.Conn
+			var err error
+			for {
+				remote, err = d.node.DialStream(dialCtx, target.Destination, port)
+				if err == nil || errors.Is(err, net.ErrClosed) || dialCtx.Err() != nil {
+					break
+				}
+				timer := time.NewTimer(directDialRetryDelay)
+				select {
+				case <-dialCtx.Done():
+					timer.Stop()
+				case <-timer.C:
+					continue
+				}
+				break
+			}
 			cancel()
 			if err != nil {
 				log.Warn().Err(err).Str("destination", target.Destination).Msg("direct connect stream dial failed")
