@@ -64,13 +64,12 @@ func TestRelayScript_PowerShell(t *testing.T) {
 	if contentType != "text/plain; charset=utf-8" {
 		t.Errorf("expected text/plain; charset=utf-8, got %q", contentType)
 	}
-	for _, want := range []string{
-		"$RelayBaseUrl = 'https://relay.example.com'",
-		"$RelayRelayUrl = 'https://relay.example.com'",
-		"$RelayBinPathPrefix = 'api/install/bin'",
-	} {
-		if !strings.Contains(script, want) {
-			t.Errorf("expected powershell script to contain %q", want)
+	if !strings.Contains(script, "$RelayRelayUrl = 'https://relay.example.com'") {
+		t.Errorf("expected powershell script to contain the relay URL")
+	}
+	for _, unwanted := range []string{"$RelayBaseUrl", "$RelayBinPathPrefix"} {
+		if strings.Contains(script, unwanted) {
+			t.Errorf("expected powershell script not to trust relay download source %q", unwanted)
 		}
 	}
 	for _, want := range []string{"$env:BASE_URL", "$env:RELAY_URL", "$env:BIN_PATH_PREFIX"} {
@@ -366,12 +365,11 @@ $Results -join [Environment]::NewLine
 	}
 }
 
-// install.ps1 takes its install source only from the script: the official
-// release, or the relay that served it through the relay variables. Ambient
-// source and file overrides never select the bytes: a program of the user
-// that seeds them before an administrator runs the installer would otherwise
-// choose the bytes that land in Program Files, and the checksum with them.
-func TestPowerShellInstallerIgnoresAmbientUrlOverrides(t *testing.T) {
+// install.ps1 keeps privileged bytes on the official release even when a
+// relay serves the script. The relay only becomes the suggested next hop:
+// letting it choose both executable and checksum would run attacker-controlled
+// bytes with administrator rights. Ambient file overrides never select bytes.
+func TestPowerShellInstallerKeepsPrivilegedDownloadsOfficial(t *testing.T) {
 	t.Setenv("BASE_URL", "https://evil.example")
 	t.Setenv("BIN_PATH_PREFIX", "evil-prefix")
 	t.Setenv("BIN_URL", "https://evil.example/portal.exe")
@@ -380,12 +378,12 @@ func TestPowerShellInstallerIgnoresAmbientUrlOverrides(t *testing.T) {
 	t.Setenv("INSTALLER_TEST_ROOT", t.TempDir())
 	const snippet = `
 $OfficialBaseUrl = "https://github.com/gosuda/portal-tunnel/releases/latest/download"
-$Official = Resolve-InstallSource $null $null $null
-$Source = Resolve-DownloadSource $Official.BaseUrl $Official.BinPathPrefix "amd64"
+$Official = Resolve-InstallSource $null
+$Source = Resolve-DownloadSource $Official.BaseUrl "amd64"
 @($Official.BaseUrl, $Official.RelayUrl, $Source.BinUrl, $Source.ChecksumUrl, $Source.DesktopUrl) -join [Environment]::NewLine
 "---"
-$Relay = Resolve-InstallSource "https://relay.example.com" "https://relay.example.com" "api/install/bin"
-$RelaySource = Resolve-DownloadSource $Relay.BaseUrl $Relay.BinPathPrefix "arm64"
+$Relay = Resolve-InstallSource "https://relay.example.com"
+$RelaySource = Resolve-DownloadSource $Relay.BaseUrl "arm64"
 @($Relay.BaseUrl, $Relay.RelayUrl, $RelaySource.BinUrl, $RelaySource.ChecksumUrl, $RelaySource.DesktopUrl) -join [Environment]::NewLine
 `
 	const want = "https://github.com/gosuda/portal-tunnel/releases/latest/download\n" +
@@ -394,11 +392,11 @@ $RelaySource = Resolve-DownloadSource $Relay.BaseUrl $Relay.BinPathPrefix "arm64
 		"https://github.com/gosuda/portal-tunnel/releases/latest/download/portal-windows-amd64.exe.sha256\n" +
 		"https://github.com/gosuda/portal-tunnel/releases/latest/download/portal-desktop-windows-amd64.exe\n" +
 		"---\n" +
+		"https://github.com/gosuda/portal-tunnel/releases/latest/download\n" +
 		"https://relay.example.com\n" +
-		"https://relay.example.com\n" +
-		"https://relay.example.com/api/install/bin/windows-arm64\n" +
-		"https://relay.example.com/api/install/bin/windows-arm64.sha256\n" +
-		"https://relay.example.com/portal-desktop-windows-arm64.exe"
+		"https://github.com/gosuda/portal-tunnel/releases/latest/download/portal-windows-arm64.exe\n" +
+		"https://github.com/gosuda/portal-tunnel/releases/latest/download/portal-windows-arm64.exe.sha256\n" +
+		"https://github.com/gosuda/portal-tunnel/releases/latest/download/portal-desktop-windows-arm64.exe"
 	if got := runInstallerSnippet(t, snippet); got != want {
 		t.Fatalf("source = %q, want %q", got, want)
 	}
@@ -424,10 +422,11 @@ func TestPowerShellInstallerStagesBesideTheInstallDirectory(t *testing.T) {
 	}
 }
 
-// install.ps1 removes what older installers put in the user profile, where
-// any program of the user can replace it: the CLI, Portal Desktop, and the
-// Start menu shortcut of the user that starts that desktop.
-func TestPowerShellInstallerRemovesTheLegacyInstall(t *testing.T) {
+// install.ps1 never deletes the user-controlled legacy installation from an
+// elevated process. A same-user process can swap unchecked ancestors between
+// any reparse check and deletion, so the installer only warns and relies on
+// machine PATH precedence plus service migration instead.
+func TestPowerShellInstallerLeavesLegacyCleanupToItsOwner(t *testing.T) {
 	root := t.TempDir()
 	legacy := filepath.Join(root, "portal", "bin")
 	shortcut := filepath.Join(root, "Programs", "Portal Desktop.lnk")
@@ -443,10 +442,13 @@ func TestPowerShellInstallerRemovesTheLegacyInstall(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	runInstallerFunction(t, "Remove-LegacyInstall", legacy, shortcut, filepath.Join(root, "Program Files", "Portal", "bin"))
-	for _, left := range append(files, legacy, filepath.Dir(legacy)) {
-		if _, err := os.Stat(left); !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("%s is still there: %v", left, err)
+	out := runInstallerFunction(t, "Write-LegacyInstallWarning", legacy, shortcut)
+	if !strings.Contains(out, "elevated cleanup cannot safely delete user-controlled paths") {
+		t.Fatalf("warning = %q, want elevated-cleanup explanation", out)
+	}
+	for _, left := range files {
+		if _, err := os.Stat(left); err != nil {
+			t.Errorf("%s was deleted: %v", left, err)
 		}
 	}
 }
@@ -487,59 +489,5 @@ $Results -join [Environment]::NewLine
 		"FullControl/NoPropagateInherit, InheritOnly:False"
 	if got := runInstallerSnippet(t, snippet); got != want {
 		t.Fatalf("directory writer = %q, want %q", got, want)
-	}
-}
-
-// install.ps1 cleans the legacy directory only when it is a plain directory
-// outside the protected installation. A seeded LOCALAPPDATA or a junction
-// planted before the elevated install can steer it at or inside the install
-// directory, where deleting would remove the verified portal.
-func TestPowerShellInstallerLegacyCleanupRejectsRedirectedDir(t *testing.T) {
-	root := t.TempDir()
-	install := filepath.Join(root, "Program Files", "Portal", "bin")
-	if err := os.MkdirAll(install, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	guarded := filepath.Join(install, "portal.exe")
-	if err := os.WriteFile(guarded, []byte("protected"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	shortcut := filepath.Join(root, "Programs", "Portal Desktop.lnk")
-	if err := os.MkdirAll(filepath.Dir(shortcut), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(shortcut, nil, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	// A link that steers the legacy directory into the installation.
-	link := filepath.Join(root, "profile", "bin")
-	if err := os.MkdirAll(filepath.Dir(link), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Symlink(install, link); err != nil {
-		t.Fatal(err)
-	}
-	runInstallerFunction(t, "Remove-LegacyInstall", link, shortcut, install)
-	for _, want := range []string{guarded, shortcut} {
-		if _, err := os.Stat(want); err != nil {
-			t.Errorf("%s is gone: %v", want, err)
-		}
-	}
-	// The legacy directory naming the installation itself, and one inside
-	// it, are left alone too.
-	inner := filepath.Join(install, "staged")
-	if err := os.MkdirAll(inner, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	innerFile := filepath.Join(inner, "portal.exe")
-	if err := os.WriteFile(innerFile, []byte("protected"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	runInstallerFunction(t, "Remove-LegacyInstall", install, shortcut, install)
-	runInstallerFunction(t, "Remove-LegacyInstall", inner, shortcut, install)
-	for _, want := range []string{guarded, innerFile, shortcut} {
-		if _, err := os.Stat(want); err != nil {
-			t.Errorf("%s is gone: %v", want, err)
-		}
 	}
 }

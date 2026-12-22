@@ -63,18 +63,11 @@ func relayShellScript(portalURL, script string) string {
 	return insertAfterShebang(script, overrides)
 }
 
-// relayPowerShellScript names the relay through script variables, never the
-// environment: a program of the user that seeds BASE_URL or BIN_PATH_PREFIX
-// before an administrator runs the served installer would otherwise choose
-// the bytes that land in Program Files.
+// relayPowerShellScript names only the relay to suggest after installation.
+// Privileged bytes always come from the official release; neither the serving
+// relay nor ambient user environment may choose what lands in Program Files.
 func relayPowerShellScript(portalURL, script string) string {
-	overrides := strings.Join([]string{
-		"$RelayBaseUrl = " + quotePowerShellValue(portalURL),
-		"$RelayRelayUrl = " + quotePowerShellValue(portalURL),
-		"$RelayBinPathPrefix = " + quotePowerShellValue(strings.Trim(types.PathInstallBinPrefix, "/")),
-		"",
-	}, "\n")
-	return overrides + script
+	return "$RelayRelayUrl = " + quotePowerShellValue(portalURL) + "\n\n" + script
 }
 
 func insertAfterShebang(script, prefix string) string {

@@ -53,9 +53,9 @@ On Windows, only administrators can change the files in
 [Windows install](/cli-reference#windows-powershell). If an older installer put
 Portal Desktop in `%LOCALAPPDATA%\portal\bin`, the official installer installs
 Portal Desktop in `%ProgramFiles%\Portal\bin`, also when `PORTAL_WITH_GUI` is
-not set. Then it removes the old Portal Desktop and the Start menu shortcut of
-the user for it. The install script of a relay removes them too and shows the
-official command.
+not set. For safety, the elevated installer does not delete user-controlled
+legacy files itself; it warns so their owner can remove the old Portal Desktop
+and Start menu shortcut after nothing runs from them.
 
 If the release does not have Portal Desktop yet, the installer stops and
 changes nothing. A release publishes Portal Desktop shortly after the CLI.

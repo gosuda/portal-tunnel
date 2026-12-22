@@ -42,43 +42,28 @@ function Assert-Checksum($Path, $ChecksumUrl, $Label) {
     }
 }
 
-# Resolve-InstallSource selects the install source: the relay that served
-# this script when it names one through the relay variables above, else the
-# official release. The environment never selects the source: a program of
-# the user that seeds BASE_URL or BIN_PATH_PREFIX before an administrator
-# runs the installer would otherwise choose the bytes that land in Program
-# Files, and the checksum with them. A served script sets the relay variables
-# above; nothing else can.
-function Resolve-InstallSource($RelayBaseUrl, $RelayRelayUrl, $RelayBinPathPrefix) {
-    if ($RelayBaseUrl) {
-        [pscustomobject]@{
-            BaseUrl = $RelayBaseUrl
-            RelayUrl = $RelayRelayUrl
-            BinPathPrefix = $RelayBinPathPrefix
-        }
-    } else {
-        [pscustomobject]@{
-            BaseUrl = $OfficialBaseUrl
-            RelayUrl = "https://your-relay.example.com"
-            BinPathPrefix = ""
-        }
+# Resolve-InstallSource keeps privileged bytes on the official release even
+# when a relay serves this script. The relay still becomes the suggested next
+# hop, but never chooses the executable or checksum that lands in Program
+# Files: a malicious or compromised relay could otherwise run its own bytes
+# with administrator rights. The environment never selects the source either.
+function Resolve-InstallSource($RelayRelayUrl) {
+    $RelayUrl = if ($RelayRelayUrl) { $RelayRelayUrl } else { "https://your-relay.example.com" }
+    [pscustomobject]@{
+        BaseUrl = $OfficialBaseUrl
+        RelayUrl = $RelayUrl
     }
 }
 
-# Resolve-DownloadSource derives every download URL from the install source.
-# The file names never come from the environment: a program of the user that
-# seeds BIN_URL, CHECKSUM_URL, or DESKTOP_URL before an administrator runs
-# the installer would otherwise choose the bytes that land in Program Files,
-# and the checksum with them.
-function Resolve-DownloadSource($BaseUrl, $BinPathPrefix, $PortalArch) {
-    if ([string]::IsNullOrWhiteSpace($BinPathPrefix)) {
-        $BinUrl = "$BaseUrl/portal-windows-$PortalArch.exe"
-    } else {
-        $BinUrl = "$BaseUrl/$BinPathPrefix/windows-$PortalArch"
-    }
+# Resolve-DownloadSource derives every download URL from the official release
+# source. The file names never come from the environment: a program of the
+# user that seeds BIN_URL, CHECKSUM_URL, or DESKTOP_URL before an
+# administrator runs the installer would otherwise choose the bytes that land
+# in Program Files, and the checksum with them.
+function Resolve-DownloadSource($BaseUrl, $PortalArch) {
     [pscustomobject]@{
-        BinUrl = $BinUrl
-        ChecksumUrl = "$BinUrl.sha256"
+        BinUrl = "$BaseUrl/portal-windows-$PortalArch.exe"
+        ChecksumUrl = "$BaseUrl/portal-windows-$PortalArch.exe.sha256"
         DesktopUrl = "$BaseUrl/portal-desktop-windows-$PortalArch.exe"
     }
 }
@@ -267,79 +252,22 @@ function Assert-StagedFile($Path) {
     }
 }
 
-# Test-LegacyLink reports whether $Path or its parent is a link, which can
-# point anywhere. The legacy directory lives in the user profile, so a link
-# there steers the elevated cleanup wherever it points.
-function Test-LegacyLink($Path) {
-    foreach ($Check in @($Path, (Split-Path -Parent $Path))) {
-        if ([string]::IsNullOrWhiteSpace($Check)) { continue }
-        $Link = Get-Item -LiteralPath $Check -Force -ErrorAction SilentlyContinue
-        if ($Link -and ($Link.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $true }
-    }
-    return $false
-}
-
-# Remove-LegacyInstall removes what older installers put in $Dir, in the user
-# profile, where any program of the user can replace it, and $Shortcut, the
-# Start menu shortcut of the user that started Portal Desktop there.
-# $InstallDir names the protected installation: $Dir is cleaned only when it
-# is a plain directory outside of it. A seeded LOCALAPPDATA or a junction
-# planted before the elevated install can steer $Dir at or inside $InstallDir,
-# where deleting would remove the verified portal, so such a $Dir is left in
-# place with a warning instead.
-function Remove-LegacyInstall($Dir, $Shortcut, $InstallDir) {
-    if (-not [string]::IsNullOrWhiteSpace($Dir)) {
-        if (-not [string]::IsNullOrWhiteSpace($InstallDir)) {
-            $FullDir = [IO.Path]::GetFullPath($Dir)
-            $FullInstall = [IO.Path]::GetFullPath($InstallDir).TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar)
-            if ($FullDir.Equals($FullInstall, [StringComparison]::OrdinalIgnoreCase) -or $FullDir.StartsWith($FullInstall + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
-                Write-Warning "Not removing ${Dir}: it is the protected installation or inside it. Remove it by hand when no program runs from it."
-                return
-            }
-        }
-        if (Test-LegacyLink $Dir) {
-            Write-Warning "Not removing ${Dir}: it is a link. Remove it by hand when no program runs from it, then run the installer again."
-            return
-        }
-        # $Dir lives in the user profile, where any program of the user can
-        # replace it with a link after the check above and steer the deletes
-        # below into the protected installation. Move it aside to a name only
-        # this run knows before deleting anything: a moved link is still a
-        # link, and the check below refuses it, while a moved directory can
-        # only be swapped back by winning a blind race for the new name. The
-        # containment check above still holds: the new name only extends the
-        # checked one, so it cannot name the installation or anything in it.
-        if (Test-Path -LiteralPath $Dir) {
-            $Staged = "$Dir-$([Guid]::NewGuid().ToString("N"))"
-            try {
-                Move-Item -LiteralPath $Dir -Destination $Staged
-            } catch {
-                Write-Warning "Not removing ${Dir}: it changed while the installer ran. Remove it by hand when no program runs from it."
-                return
-            }
-            $Dir = $Staged
-            if (Test-LegacyLink $Dir) {
-                Write-Warning "Not removing ${Dir}: it is a link. Remove it by hand when no program runs from it, then run the installer again."
-                return
-            }
+# Write-LegacyInstallWarning warns about what older installers put in the
+# user profile without deleting it from the elevated installer. The directory
+# and shortcut are user-writable, so no check made here can hold their identity
+# stable until a later delete; a same-user process could swap a parent for a
+# reparse point and steer an administrator delete into the protected install.
+# The machine PATH and migrated services no longer use those files, and their
+# unprivileged owner can remove them without elevation.
+function Write-LegacyInstallWarning($Dir, $Shortcut) {
+    $Left = @()
+    foreach ($Path in @($Dir, $Shortcut)) {
+        if (-not [string]::IsNullOrWhiteSpace($Path) -and (Test-Path -LiteralPath $Path)) {
+            $Left += $Path
         }
     }
-    foreach ($Name in @("portal.exe", "portal.exe.old", "portal-desktop.exe", "portal-desktop.exe.old")) {
-        $Legacy = Join-Path $Dir $Name
-        if (Test-Path $Legacy) {
-            try {
-                Remove-Item -Force $Legacy
-                Write-Host "Removed $Legacy, which other programs of your user could replace."
-            } catch {
-                Write-Warning "Could not remove $Legacy, which other programs of your user can replace. Quit the program that runs from it, then run the installer again."
-            }
-        }
-    }
-    Remove-Item -Force -ErrorAction SilentlyContinue $Shortcut
-    foreach ($Empty in @($Dir, (Split-Path -Parent $Dir))) {
-        if ((Test-Path $Empty) -and -not (Get-ChildItem -Force $Empty)) {
-            Remove-Item -Force $Empty
-        }
+    if ($Left.Count -ne 0) {
+        Write-Warning "Left the user-level installation in place because elevated cleanup cannot safely delete user-controlled paths: $($Left -join ', '). Remove those files as their owner when no program runs from them."
     }
 }
 
@@ -358,19 +286,18 @@ try {
         throw "Unsupported architecture: $Arch"
     }
 
-    $InstallSource = Resolve-InstallSource $RelayBaseUrl $RelayRelayUrl $RelayBinPathPrefix
+    $InstallSource = Resolve-InstallSource $RelayRelayUrl
     $BaseUrl = $InstallSource.BaseUrl
     $RelayUrl = $InstallSource.RelayUrl
-    $BinPathPrefix = $InstallSource.BinPathPrefix
     $HadLegacyDesktop = Test-Path (Join-Path $LegacyDir "portal-desktop.exe")
+    $RelayServed = -not [string]::IsNullOrWhiteSpace($RelayRelayUrl)
     if ($GuiChoice) {
         $WithGui = @("0", "false") -notcontains $GuiChoice
     } else {
-        # Only the official release has Portal Desktop.
-        $WithGui = $HadLegacyDesktop -and [string]::IsNullOrWhiteSpace($BinPathPrefix)
+        $WithGui = $HadLegacyDesktop -and -not $RelayServed
     }
-    if ($WithGui -and -not [string]::IsNullOrWhiteSpace($BinPathPrefix)) {
-        throw "This relay serves the portal CLI only, not Portal Desktop. Install both from the official release: `$env:PORTAL_WITH_GUI = '1'; irm $OfficialBaseUrl/install.ps1 | iex"
+    if ($WithGui -and $RelayServed) {
+        throw "This relay installer installs the portal CLI only. Install Portal Desktop from the official release: `$env:PORTAL_WITH_GUI = '1'; irm $OfficialBaseUrl/install.ps1 | iex"
     }
     # The CLI and the desktop must come from one release. Pin "latest" once,
     # so a release published between the two downloads cannot split the pair.
@@ -389,7 +316,7 @@ try {
         $Release = $BaseUrl.Substring($BaseUrl.LastIndexOf('/') + 1)
     }
 
-    $Source = Resolve-DownloadSource $BaseUrl $BinPathPrefix $PortalArch
+    $Source = Resolve-DownloadSource $BaseUrl $PortalArch
     $BinUrl = $Source.BinUrl
     $ChecksumUrl = $Source.ChecksumUrl
     $DesktopUrl = $Source.DesktopUrl
@@ -518,8 +445,9 @@ try {
     }
 
     # The services of an older installation run the CLI here now, and the
-    # PATH of the user no longer names its directory.
-    Remove-LegacyInstall $LegacyDir (Join-Path ([Environment]::GetFolderPath("Programs")) "Portal Desktop.lnk") $InstallDir
+    # PATH of the user no longer names its directory. Elevated cleanup must
+    # not delete the remaining user-controlled paths, so warn about them.
+    Write-LegacyInstallWarning $LegacyDir (Join-Path ([Environment]::GetFolderPath("Programs")) "Portal Desktop.lnk")
     if ($HadLegacyDesktop -and -not $WithGui) {
         Write-Host "Portal Desktop of the older installation is not in $InstallDir. To install it there: `$env:PORTAL_WITH_GUI = '1'; irm $OfficialBaseUrl/install.ps1 | iex"
     }
