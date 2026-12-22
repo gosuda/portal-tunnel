@@ -42,6 +42,9 @@ var (
 	errInvalidWriteBuffer              = errors.New("write payload must be a Uint8Array")
 	errWritePayloadTooLarge            = errors.New("write payload exceeds socket write window")
 	errWriteBufferFull                 = errors.New("socket write buffer full")
+	errExactlyOneRelayRequired         = errors.New("browser socket listeners require exactly one relay URL")
+	errTLSHalfCloseUnsupported         = errors.New("half-close is unsupported on Keyless TLS browser sockets; close the connection instead")
+	errSocketAPIUnavailable            = errors.New("strict CSP blocked the socket API installer; load /api/install/bin/js-sockets before the WASM module")
 )
 
 type browserConnector struct {
@@ -56,6 +59,7 @@ type browserConnector struct {
 
 type socketListener struct {
 	id          uint64
+	useTLS      bool
 	ctx         context.Context
 	cancel      context.CancelFunc
 	callbacks   js.Value
@@ -114,14 +118,57 @@ func main() {
 		"closeConn":      js.FuncOf(connector.closeConn),
 	}
 
+	installPortalSockets(bridge)
+	select {}
+}
+
+func installPortalSockets(bridge map[string]any) {
 	installFn := js.Global().Get("__portalInstallSockets")
+	dynamic := false
 	if installFn.Type() != js.TypeFunction {
-		js.Global().Get("Function").New("globalThis", portalSocketsJS).Invoke(js.Global())
-		installFn = js.Global().Get("__portalInstallSockets")
+		installFn = evaluatePortalSockets()
+		dynamic = installFn.Type() == js.TypeFunction
+	}
+	if installFn.Type() != js.TypeFunction {
+		installStrictCSPFallback(bridge)
+		return
 	}
 	installFn.Invoke(js.ValueOf(bridge))
-	js.Global().Delete("__portalInstallSockets")
-	select {}
+	if dynamic {
+		js.Global().Delete("__portalInstallSockets")
+	}
+}
+
+func evaluatePortalSockets() (installFn js.Value) {
+	defer func() {
+		if recovered := recover(); recovered != nil {
+			if _, ok := recovered.(*js.Error); !ok {
+				panic(recovered)
+			}
+			installFn = js.Undefined()
+		}
+	}()
+	js.Global().Get("Function").New("globalThis", portalSocketsJS).Invoke(js.Global())
+	return js.Global().Get("__portalInstallSockets")
+}
+
+func installStrictCSPFallback(bridge map[string]any) {
+	noop := js.FuncOf(func(_ js.Value, _ []js.Value) any { return nil })
+	js.Global().Set("portalTunnel", map[string]any{
+		"start":     bridge["start"],
+		"stop":      bridge["stop"],
+		"configure": noop,
+		"listen": js.FuncOf(func(_ js.Value, _ []js.Value) any {
+			return rejectedPromise(errSocketAPIUnavailable)
+		}),
+		"listeners": js.FuncOf(func(_ js.Value, _ []js.Value) any {
+			return js.Global().Get("Array").New()
+		}),
+		"onListener": js.FuncOf(func(_ js.Value, _ []js.Value) any {
+			return noop
+		}),
+		"socketAPIError": errSocketAPIUnavailable.Error(),
+	})
 }
 
 func (c *browserConnector) start(_ js.Value, args []js.Value) any {
@@ -247,6 +294,7 @@ func (c *browserConnector) openListener(_ js.Value, args []js.Value) any {
 	ctx, cancel := context.WithCancel(context.Background())
 	listener := &socketListener{
 		id:          listenerID,
+		useTLS:      useTLS,
 		ctx:         ctx,
 		cancel:      cancel,
 		callbacks:   callbacks,
@@ -259,13 +307,17 @@ func (c *browserConnector) openListener(_ js.Value, args []js.Value) any {
 	c.listeners[listenerID] = listener
 	c.mu.Unlock()
 	if previous != nil {
-		go func() { _ = c.shutdownListener(previous, "") }()
+		go c.shutdownListener(previous, "")
 	}
 
 	return promise(func() (any, error) {
 		if len(relays) == 0 {
 			c.removeListener(listener)
 			return nil, errRelayURLIsRequired
+		}
+		if len(relays) != 1 {
+			c.removeListener(listener)
+			return nil, errExactlyOneRelayRequired
 		}
 		id, err := identity.Generate(name)
 		if err != nil {
@@ -293,7 +345,7 @@ func (c *browserConnector) openListener(_ js.Value, args []js.Value) any {
 			ready, err = exposure.WaitTCPReady(ctx)
 		}
 		if err != nil {
-			_ = c.shutdownListener(listener, err.Error())
+			c.shutdownListener(listener, err.Error())
 			return nil, err
 		}
 		if len(ready) == 0 {
@@ -301,19 +353,21 @@ func (c *browserConnector) openListener(_ js.Value, args []js.Value) any {
 			if useTLS {
 				openErr = errRelayDidNotReturnPublicURL
 			}
-			_ = c.shutdownListener(listener, openErr.Error())
+			c.shutdownListener(listener, openErr.Error())
 			return nil, openErr
 		}
 		first := ready[0]
 		if useTLS && first.PublicURL == "" {
-			_ = c.shutdownListener(listener, errRelayDidNotReturnPublicURL.Error())
+			c.shutdownListener(listener, errRelayDidNotReturnPublicURL.Error())
 			return nil, errRelayDidNotReturnPublicURL
 		}
 		if !useTLS && first.TCPAddr == "" {
-			_ = c.shutdownListener(listener, errRelayDidNotReturnTCPAddress.Error())
+			c.shutdownListener(listener, errRelayDidNotReturnTCPAddress.Error())
 			return nil, errRelayDidNotReturnTCPAddress
 		}
 
+		emitListenerEndpoint(listener, first)
+		go c.runEndpointUpdates(listener, exposure, first.RelayURL, useTLS)
 		go c.runAcceptLoop(listener, exposure)
 		return map[string]any{
 			"tcpAddr":   first.TCPAddr,
@@ -322,6 +376,50 @@ func (c *browserConnector) openListener(_ js.Value, args []js.Value) any {
 			"relayURL":  first.RelayURL,
 		}, nil
 	})
+}
+
+func emitListenerEndpoint(listener *socketListener, status sdk.RelayStatus) {
+	listener.callbacks.Call("onEndpoint", status.TCPAddr, status.PublicURL, status.AliasURL, status.RelayURL)
+}
+
+func (c *browserConnector) runEndpointUpdates(listener *socketListener, exposure *sdk.Exposure, relayURL string, useTLS bool) {
+	updates := exposure.Updates()
+	for {
+		select {
+		case <-listener.ctx.Done():
+			return
+		case status, ok := <-updates:
+			if !ok {
+				return
+			}
+			if status.RelayURL != relayURL {
+				continue
+			}
+			if status.Deselected || status.State == sdk.RelayFailed {
+				reason := "relay listener failed"
+				if status.Err != nil {
+					reason = status.Err.Error()
+				}
+				go c.shutdownListener(listener, reason)
+				return
+			}
+			if endpointStatusValid(status, useTLS) {
+				emitListenerEndpoint(listener, status)
+			} else {
+				listener.callbacks.Call("onEndpoint", "", "", "", relayURL)
+			}
+		}
+	}
+}
+
+func endpointStatusValid(status sdk.RelayStatus, useTLS bool) bool {
+	if status.Deselected || status.State == sdk.RelayFailed {
+		return false
+	}
+	if useTLS {
+		return status.PublicURL != ""
+	}
+	return status.TCPAddr != ""
 }
 
 func (c *browserConnector) closeListener(_ js.Value, args []js.Value) any {
@@ -340,7 +438,8 @@ func (c *browserConnector) closeListener(_ js.Value, args []js.Value) any {
 		if listener == nil {
 			return nil, nil
 		}
-		return nil, c.shutdownListener(listener, "")
+		c.shutdownListener(listener, "")
+		return nil, nil
 	})
 }
 
@@ -476,7 +575,7 @@ func (c *browserConnector) removeListener(listener *socketListener) {
 	c.mu.Unlock()
 }
 
-func (c *browserConnector) shutdownListener(listener *socketListener, reason string) error {
+func (c *browserConnector) shutdownListener(listener *socketListener, reason string) {
 	c.removeListener(listener)
 	exposure, conns := listener.detach()
 	listener.emitClose(reason)
@@ -484,9 +583,8 @@ func (c *browserConnector) shutdownListener(listener *socketListener, reason str
 		c.closeSocketConn(sc, true)
 	}
 	if exposure != nil {
-		return exposure.Close()
+		_ = exposure.Close()
 	}
-	return nil
 }
 
 func (c *browserConnector) runAcceptLoop(listener *socketListener, exposure *sdk.Exposure) {
@@ -503,7 +601,7 @@ func (c *browserConnector) runAcceptLoop(listener *socketListener, exposure *sdk
 			if listener.ctx.Err() == nil && !errors.Is(err, net.ErrClosed) {
 				reason = err.Error()
 			}
-			_ = c.shutdownListener(listener, reason)
+			c.shutdownListener(listener, reason)
 			return
 		}
 
@@ -549,7 +647,7 @@ func (c *browserConnector) registerSocketConn(listener *socketListener, sc *sock
 func (c *browserConnector) closeSocketConn(sc *socketConn, notifyJS bool) {
 	sc.closeOnce.Do(func() {
 		sc.cancel()
-		_ = sc.conn.Close()
+		go func() { _ = sc.conn.Close() }()
 
 		sc.creditMu.Lock()
 		sc.buffered = 0
@@ -601,7 +699,22 @@ func (c *browserConnector) runConnReadLoop(sc *socketConn) {
 				return
 			}
 			if errors.Is(err, io.EOF) {
+				var transportDone <-chan struct{}
+				if carrier, ok := sc.conn.(interface{ TransportDone() <-chan struct{} }); ok {
+					transportDone = carrier.TransportDone()
+				}
+				if transportDone != nil {
+					select {
+					case <-transportDone:
+						c.closeSocketConn(sc, true)
+						return
+					default:
+					}
+				}
 				sc.listener.callbacks.Call("onEnd", float64(sc.id))
+				if transportDone != nil {
+					go c.closeConnWhenTransportDone(sc, transportDone)
+				}
 				return
 			}
 			if errors.Is(err, net.ErrClosed) {
@@ -612,6 +725,14 @@ func (c *browserConnector) runConnReadLoop(sc *socketConn) {
 			c.closeSocketConn(sc, true)
 			return
 		}
+	}
+}
+
+func (c *browserConnector) closeConnWhenTransportDone(sc *socketConn, transportDone <-chan struct{}) {
+	select {
+	case <-transportDone:
+		c.closeSocketConn(sc, true)
+	case <-sc.ctx.Done():
 	}
 }
 
@@ -636,6 +757,10 @@ func (c *browserConnector) executeWriteRequest(sc *socketConn, req writeRequest)
 		return
 	}
 	if req.closeWrite {
+		if sc.listener.useTLS {
+			rejectError(req.reject, errTLSHalfCloseUnsupported)
+			return
+		}
 		var err error
 		if half, ok := sc.conn.(interface{ CloseWrite() error }); ok {
 			err = half.CloseWrite()
@@ -872,16 +997,21 @@ func addrString(addr net.Addr) string {
 
 func jsRelayList(options js.Value) []string {
 	var relays []string
-	if single := strings.TrimSpace(jsString(options.Get("relayURL"))); single != "" {
-		relays = append(relays, single)
+	seen := make(map[string]bool)
+	add := func(value string) {
+		trimmed := strings.TrimSpace(value)
+		if trimmed == "" || seen[trimmed] {
+			return
+		}
+		seen[trimmed] = true
+		relays = append(relays, trimmed)
 	}
+	add(jsString(options.Get("relayURL")))
 	rawList := options.Get("relays")
 	if rawList.Type() == js.TypeObject && js.Global().Get("Array").Call("isArray", rawList).Bool() {
 		n := rawList.Length()
 		for i := range n {
-			if item := strings.TrimSpace(jsString(rawList.Index(i))); item != "" {
-				relays = append(relays, item)
-			}
+			add(jsString(rawList.Index(i)))
 		}
 	}
 	return relays

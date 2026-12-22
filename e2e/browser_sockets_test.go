@@ -40,6 +40,10 @@ function assert(cond, msg) {
   if (!cond) throw new Error("Assertion failed: " + msg);
 }
 
+function progress(stage) {
+  fetch("/progress", { method: "POST", body: stage }).catch(() => {});
+}
+
 async function bootPortalWasm(relayURL) {
   const go = new Go();
   const result = await WebAssembly.instantiateStreaming(fetch("/portal-js-wasm.wasm"), go.importObject);
@@ -84,6 +88,14 @@ async function runCoreTCPMode() {
     assert(rejected, "local-only bind option must reject with TypeError: " + JSON.stringify(forbidden));
   }
 
+  let multiRelayRejected = false;
+  try {
+    await window.portalTunnel.listen({ relayURL: new URLSearchParams(window.location.search).get("relay") || window.location.origin, relays: [new URLSearchParams(window.location.search).get("relay") || window.location.origin, (new URLSearchParams(window.location.search).get("relay") || window.location.origin) + "/other"] });
+  } catch (err) {
+    multiRelayRejected = /exactly one relay/.test(String(err && err.message ? err.message : err));
+  }
+  assert(multiRelayRejected, "multi-relay socket listener must reject because endpoint metadata would be ambiguous");
+
   const events = [];
   const unsub = window.portalTunnel.onListener((type, meta) => {
     events.push({ type, tcpAddr: meta.tcpAddr, tls: meta.tls });
@@ -106,10 +118,7 @@ async function runCoreTCPMode() {
     assert(conn.endpoint.tcpAddr === listener.tcpAddr, "connection endpoint must match listener tcpAddr");
     assert(conn.remoteAddress === null || typeof conn.remoteAddress === "string", "remoteAddress must be string or null");
     assert(conn.remotePort === null || (Number.isInteger(conn.remotePort) && conn.remotePort >= 1 && conn.remotePort <= 65535), "remotePort must be valid port or null");
-    // Never synthesize loopback when raw remote address is absent.
-    if (conn.rawRemoteAddress === null) {
-      assert(conn.remoteAddress === null && conn.remotePort === null, "must not fabricate peer address when unavailable");
-    }
+    assert(conn.remoteAddress === null && conn.remotePort === null, "must not fabricate peer address when unavailable");
 
     const received = await readAll(conn.readable);
     const prefix = new TextEncoder().encode("echo:");
@@ -238,11 +247,17 @@ async function runLeaseLossMode() {
 
   // Part B: Tell Go harness to abruptly shut down the relay server; active2's pending read must settle.
   await fetch("/armed", { method: "POST" });
+  progress("armed");
   const read2Outcome = await pendingRead2;
+  progress("read-settled");
   assert(read2Outcome === "settled", "active stream read must settle when relay shuts down");
+  await active2.closed;
+  progress("active-closed");
+  assert(active2.isClosed === true, "active2 must transition to closed before listener close");
   await listener2.close();
-  await Promise.all([active2.closed, listener2.closed]);
-  assert(active2.isClosed === true, "active2 must transition to closed");
+  progress("listener-close-returned");
+  await listener2.closed;
+  progress("listener-closed");
 
   await fetch("/socket-done", { method: "POST" });
 }
@@ -280,7 +295,6 @@ async function runKeylessTLSMode() {
     body;
   const writer = conn.writable.getWriter();
   await writer.write(new TextEncoder().encode(response));
-  await writer.close();
   writer.releaseLock();
   await conn.close();
 
@@ -495,6 +509,7 @@ func startBrowserSocketHarness(
 	readyCh := make(chan browserSocketReady, 1)
 	doneCh := make(chan error, 2)
 	armedCh := make(chan struct{}, 1)
+	progressCh := make(chan string, 32)
 	clientDone := make(chan struct{})
 	var closeClientDone sync.Once
 	t.Cleanup(func() { closeClientDone.Do(func() { close(clientDone) }) })
@@ -538,6 +553,15 @@ func startBrowserSocketHarness(
 	controlMux.HandleFunc("POST /armed", func(w http.ResponseWriter, _ *http.Request) {
 		select {
 		case armedCh <- struct{}{}:
+		default:
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+	controlMux.HandleFunc("POST /progress", func(w http.ResponseWriter, r *http.Request) {
+		var message bytes.Buffer
+		_, _ = message.ReadFrom(http.MaxBytesReader(w, r.Body, 4096))
+		select {
+		case progressCh <- message.String():
 		default:
 		}
 		w.WriteHeader(http.StatusNoContent)
@@ -638,10 +662,10 @@ waitReady:
 
 	h.ready = ready
 	h.browserLog = func() string { return readBrowserLog(logFile.Name()) }
-	h.awaitDone = func() { awaitBrowserSocketDone(t, doneCh) }
+	h.awaitDone = func() { awaitBrowserSocketDone(t, doneCh, progressCh) }
 	h.finish = func() {
 		closeClientDone.Do(func() { close(clientDone) })
-		awaitBrowserSocketDone(t, doneCh)
+		awaitBrowserSocketDone(t, doneCh, progressCh)
 	}
 	return h
 }
@@ -697,7 +721,7 @@ func exchangeCancelledReadTCP(t *testing.T, addr string, payload []byte) string 
 	return string(reply)
 }
 
-func awaitBrowserSocketDone(t *testing.T, done <-chan error) {
+func awaitBrowserSocketDone(t *testing.T, done <-chan error, progress <-chan string) {
 	t.Helper()
 	select {
 	case err := <-done:
@@ -705,6 +729,14 @@ func awaitBrowserSocketDone(t *testing.T, done <-chan error) {
 			t.Fatal(err)
 		}
 	case <-time.After(15 * time.Second):
-		t.Fatal("timed out waiting for browser socket server clean shutdown")
+		var stages []string
+		for {
+			select {
+			case stage := <-progress:
+				stages = append(stages, stage)
+			default:
+				t.Fatalf("timed out waiting for browser socket server clean shutdown; progress=%q", stages)
+			}
+		}
 	}
 }

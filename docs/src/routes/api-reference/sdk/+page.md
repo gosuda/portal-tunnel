@@ -434,20 +434,25 @@ handler responses, the connector provides a Portal-native browser socket API:
 - `await portalTunnel.listen({ relayURL, relays, name, tls, backlog })` opens a
   public relay listener and resolves to a `PortalListener` with granted endpoint
   metadata (`tcpAddr`, `publicURL`, `aliasURL`, `relayURL`, `tls`), a
-  `connections` `ReadableStream`, `accept()`, `closed`, and `close()`. Local-only
+  `connections` `ReadableStream`, `accept()`, `closed`, and `close()`. A socket
+  listener resolves exactly one relay URL so accepted-connection endpoint
+  metadata remains attributable; use separate listeners when exposing through
+  multiple relays. Local-only
   bind options (`host`, `hostname`, `localAddress`) are rejected rather than
   silently exposed publicly.
 - Each accepted `PortalConnection` provides browser-native `readable`
   (`ReadableStream<Uint8Array>`) and `writable` (`WritableStream`) streams with
-  bounded read/write flow control, explicit `closeWrite()` (TCP half-close) and
-  `close()`, `closed`, `endpoint`, and transport-reported `remoteAddress` /
-  `remotePort` (`null` when unavailable).
+  bounded read/write flow control, `writable.close()` (raw TCP half-close),
+  `close()`, `closed`, `endpoint`, and `remoteAddress` / `remotePort` (currently
+  `null` because reverse framing does not carry verified peer metadata).
 - `portalTunnel.listeners()` and `portalTunnel.onListener(fn)` observe active
   public listeners.
 
 By default, `portalTunnel.listen()` allocates a public raw TCP port on the relay
 (`sdk.WithTCP()`); passing `tls: true` accepts end-to-end Keyless TLS streams on
-the granted HTTPS endpoint instead.
+the granted HTTPS endpoint instead. Keyless TLS does not currently implement a
+transport half-close, so `writable.close()` rejects there; finish the response
+and use `connection.close()` instead.
 
 Browser runtime limits:
 

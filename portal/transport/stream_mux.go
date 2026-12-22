@@ -73,6 +73,10 @@ func (c *reverseMuxConn) CloseWrite() error {
 	return c.Stream.Close()
 }
 
+func (c *reverseMuxConn) TransportDone() <-chan struct{} {
+	return c.Stream.Session().CloseChan()
+}
+
 func (c *reverseMuxConn) Close() error {
 	c.mu.Lock()
 	if c.closed {

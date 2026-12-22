@@ -14,33 +14,6 @@
     throw new TypeError("Write chunk must be a Uint8Array, ArrayBufferView, or ArrayBuffer");
   }
 
-  function parseHostPort(raw) {
-    if (typeof raw !== "string") return { address: null, port: null };
-    const value = raw.trim();
-    if (value === "") return { address: null, port: null };
-    if (value.startsWith("[")) {
-      const closeIdx = value.indexOf("]");
-      if (closeIdx <= 1) return { address: null, port: null };
-      const host = value.slice(1, closeIdx);
-      const rest = value.slice(closeIdx + 1);
-      if (!rest.startsWith(":")) return { address: host, port: null };
-      const port = Number(rest.slice(1));
-      return {
-        address: host,
-        port: Number.isInteger(port) && port >= 1 && port <= 65535 ? port : null,
-      };
-    }
-    const lastColon = value.lastIndexOf(":");
-    if (lastColon > 0 && value.indexOf(":") === lastColon) {
-      const host = value.slice(0, lastColon);
-      const port = Number(value.slice(lastColon + 1));
-      if (Number.isInteger(port) && port >= 1 && port <= 65535) {
-        return { address: host, port };
-      }
-    }
-    return { address: null, port: null };
-  }
-
   function normalizeRelays(options, defaults) {
     const out = [];
     const seen = new Set();
@@ -65,14 +38,12 @@
   }
 
   class PortalConnection {
-    constructor(bridge, listener, id, rawRemote) {
+    constructor(bridge, listener, id) {
       this._bridge = bridge;
       this._listener = listener;
       this.id = id;
-      this.rawRemoteAddress = typeof rawRemote === "string" && rawRemote.trim() !== "" ? rawRemote.trim() : null;
-      const parsed = parseHostPort(this.rawRemoteAddress);
-      this.remoteAddress = parsed.address;
-      this.remotePort = parsed.port;
+      this.remoteAddress = null;
+      this.remotePort = null;
       this.endpoint = Object.freeze({
         tcpAddr: listener.tcpAddr,
         publicURL: listener.publicURL,
@@ -89,6 +60,7 @@
       this._readSettled = false;
       this._writeController = null;
       this._writeEnded = false;
+      this._writeCloseSettled = false;
       this._closed = false;
       this._error = null;
 
@@ -123,6 +95,7 @@
             this._readSettled = true;
             this._pullPending = false;
             this._drainReadQueue(true);
+            this._maybeTerminateWhenDrained();
           },
         },
         new CountQueuingStrategy({ highWaterMark: 0 })
@@ -138,14 +111,21 @@
             if (this._writeEnded) throw new Error("Socket write side is closed");
             const bytes = toUint8Array(chunk);
             if (bytes.byteLength === 0) return;
-            for (let offset = 0; offset < bytes.byteLength; offset += MAX_WRITE_CHUNK) {
-              const end = Math.min(offset + MAX_WRITE_CHUNK, bytes.byteLength);
-              const slice = offset === 0 && end === bytes.byteLength ? bytes : bytes.subarray(offset, end);
-              await this._bridge.writeConn(this.id, slice);
+            try {
+              for (let offset = 0; offset < bytes.byteLength; offset += MAX_WRITE_CHUNK) {
+                const end = Math.min(offset + MAX_WRITE_CHUNK, bytes.byteLength);
+                const slice = offset === 0 && end === bytes.byteLength ? bytes : bytes.subarray(offset, end);
+                await this._bridge.writeConn(this.id, slice);
+              }
+            } catch (err) {
+              if (this._readEnded || this._readSettled) {
+                this._terminate(err, true);
+              }
+              throw err;
             }
           },
           close: async () => {
-            await this.closeWrite();
+            await this._closeWrite();
           },
           abort: async () => {
             await this.close();
@@ -182,6 +162,7 @@
           this._readController.close();
         }
       } catch (_) {}
+      this._maybeTerminateWhenDrained();
     }
 
     _pushData(chunk) {
@@ -204,6 +185,7 @@
       if (this._readQueue.length === 0) {
         this._settleRead(null);
       }
+      this._maybeTerminateWhenDrained();
     }
 
     _pushError(message) {
@@ -224,7 +206,9 @@
 
       this._listener._deleteConnection(this.id);
       this._drainReadQueue(false);
-      this._settleRead(this._error);
+      if (!this._readSettled) {
+        this._settleRead(this._error || new Error("Socket is closed"));
+      }
 
       if (this._writeController) {
         try {
@@ -238,10 +222,25 @@
       this._resolveClosed();
     }
 
-    async closeWrite() {
+    _maybeTerminateWhenDrained() {
+      if (!this._closed && this._readSettled && this._writeCloseSettled) {
+        this._terminate(null, true);
+      }
+    }
+
+    async _closeWrite() {
       if (this._closed || this._writeEnded) return;
       this._writeEnded = true;
-      await this._bridge.closeWriteConn(this.id);
+      try {
+        await this._bridge.closeWriteConn(this.id);
+        this._writeCloseSettled = true;
+        this._maybeTerminateWhenDrained();
+      } catch (err) {
+        if (this._readEnded || this._readSettled) {
+          this._terminate(err, true);
+        }
+        throw err;
+      }
     }
 
     async close() {
@@ -357,13 +356,19 @@
 
     async _open() {
       const callbacks = {
-        onAccept: (connID, _rawLocal, rawRemote) => {
+        onEndpoint: (tcpAddr, publicURL, aliasURL, relayURL) => {
+          this.tcpAddr = typeof tcpAddr === "string" ? tcpAddr : "";
+          this.publicURL = typeof publicURL === "string" ? publicURL : "";
+          this.aliasURL = typeof aliasURL === "string" ? aliasURL : "";
+          this.relayURL = typeof relayURL === "string" ? relayURL : this._options.relays[0] || "";
+        },
+        onAccept: (connID, _rawLocal, _rawRemote) => {
           if (this.state === "closed" || this.state === "closing") {
             this._bridge.closeConn(connID);
             this._bridge.acceptAck(this.id);
             return;
           }
-          const conn = new PortalConnection(this._bridge, this, connID, rawRemote);
+          const conn = new PortalConnection(this._bridge, this, connID);
           this._conns.set(connID, conn);
           if (this._acceptSettled) {
             conn._terminate(null, true);
@@ -520,6 +525,9 @@
       const relays = normalizeRelays(opts, this._defaults);
       if (relays.length === 0) {
         throw new Error("relay URL is required");
+      }
+      if (relays.length !== 1) {
+        throw new Error("Portal socket listeners require exactly one relay URL so accepted connection endpoint metadata is unambiguous");
       }
       const name = typeof opts.name === "string" ? opts.name.trim() : this._defaults.name;
       const backlog = Number.isInteger(opts.backlog) && opts.backlog > 0 ? opts.backlog : 128;

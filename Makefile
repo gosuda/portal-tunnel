@@ -43,9 +43,11 @@ fmt:
 
 vet:
 	go vet $(GO_PACKAGES)
+	GOOS=js GOARCH=wasm go vet ./cmd/portal-tunnel/wasm
 
 lint:
 	golangci-lint run $(GO_PACKAGES)
+	GOOS=js GOARCH=wasm golangci-lint run ./cmd/portal-tunnel/wasm
 
 lint-auto:
 	gofmt -w .

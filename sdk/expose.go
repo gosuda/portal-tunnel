@@ -724,6 +724,14 @@ func (c *exposureConn) CloseWrite() error {
 	return nil
 }
 
+func (c *exposureConn) TransportDone() <-chan struct{} {
+	carrier, ok := c.Conn.(interface{ TransportDone() <-chan struct{} })
+	if !ok {
+		return nil
+	}
+	return carrier.TransportDone()
+}
+
 func (c *exposureConn) Close() error {
 	var closeErr error
 	c.closeOnce.Do(func() {
