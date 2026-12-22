@@ -72,7 +72,7 @@ curl -sS --connect-timeout 5 --max-time 15 https://portal.example.com/api/state
       }
     ],
     "reputation": [
-      { "hostname": "my-app.portal.example.com", "up": 3, "down": 0, "total": 3, "viewer_vote": "" }
+      { "hostname": "my-app.portal.example.com", "up": 3, "down": 0, "total": 3, "comments": 0, "viewer_vote": "" }
     ]
   }
 }
@@ -85,7 +85,7 @@ Field meaning:
 - `tcp_addr`, `udp_addr`: raw endpoints as `host:port`, present only when allocated. `tcp_enabled` and `udp_enabled` are omitted when false.
 - `expires_at`: the default lease TTL is two minutes, so `expires_at` normally sits about 120 seconds after `last_seen_at` and the publisher renews well inside that window. The relay never lists an expired lease, so an `expires_at` in the past only means the snapshot is old or the clocks differ. Because the listing is a snapshot with a two-minute horizon, record the time you fetched it.
 - `metadata`: unverified publisher input. Tags such as `x402`, `paid`, `payment`, or `usdc` are a hint that a route charges; the only proof is a `402` from the route itself.
-- `reputation` (optional, newer relays): a sibling array next to `leases` with one entry per listed hostname: `hostname`, `up`, `down`, `total`, and `viewer_vote` (`up`, `down`, or empty for the caller). Votes are anonymous public sentiment cast on the relay's directory page. Report them as a hint when the user asks about a service; they verify nothing.
+- `reputation` (optional, newer relays): a sibling array next to `leases` with one entry per listed hostname: `hostname`, `up`, `down`, `total`, `comments`, and `viewer_vote` (`up`, `down`, or empty for the caller). Votes are anonymous public sentiment cast on the relay's directory page, and `comments` counts public comments. Report them as a hint when the user asks about a service; they verify nothing.
 
 What the listing omits:
 

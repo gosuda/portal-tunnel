@@ -164,7 +164,7 @@ accepted in the same command; advanced flags do not require a configuration file
 | `--x402-endpoint` | string | | Optional Sui RPC, Casper facilitator, or Nano RPC endpoint; repeatable |
 | `--x402-facilitator-token` | string | `CSPR_CLOUD_API_KEY` | Casper facilitator authorization token; prefer the environment variable so the secret is not exposed in the process arguments |
 | `--x402-option` | string | | Network-specific option in `KEY=VALUE` form passed to the x402-facilitator paywall, such as `nano_claims_file=/var/lib/portal/claims.jsonl` or `nano_require_binding=true`; repeatable; an unsupported option is an error |
-| `--strip-request-header` | string | | Client request header removed before routed HTTP forwards it upstream; repeatable; case-insensitive; applies to HTTP and WebSocket upgrades; Portal-owned headers (`Host`, `X-Forwarded-*`) are always rewritten after stripping; requires `--http-route` or `--auth` |
+| `--strip-request-header` | string | | Client request header removed before routed HTTP forwards it upstream; repeatable; case-insensitive; applies to HTTP and WebSocket upgrades; Portal-owned headers (`Host`, `X-Forwarded-*`) are always rewritten after stripping; requires a positional HTTP target or `--http-route` |
 | `--cache` | bool | `false` | Opt in to relay storage and browser TLS termination for `--serve` |
 | `--cache-ttl` | duration | `0` | Requested offline cache lifetime; `0` uses relay policy; requires `--cache` |
 | `--log-format` | string | `text` | Log output format; `json` sends application log records as one structured JSON record per line on stdout for machine integration; top-level command errors stay on stderr (see [Machine-Readable Relay Lifecycle](#machine-readable-relay-lifecycle)) |
@@ -375,7 +375,7 @@ exporter verification; see the [security model](/security-model#local-tls-servic
 - `--cache-ttl` requires `--cache`; a nonzero value must be between `1s` and
   `8760h` and is clamped by the relay.
 - `--http-route` cannot be combined with `--tcp` or `--udp`.
-- `--strip-request-header` requires `--http-route` or `--auth`; it applies to
+- `--strip-request-header` requires a positional HTTP target or `--http-route`; it applies to
   every routed HTTP upstream, including WebSocket upgrades, and Portal-owned
   headers (`Host`, `X-Forwarded-*`) cannot be removed by it.
 - `--tcp` and `--udp` require matching transport support on the relay.

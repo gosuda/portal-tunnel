@@ -106,7 +106,7 @@ The CLI enforces the following contractual invariants at startup:
    - `--http-route` cannot be combined with `--tcp` or `--udp`.
    - `--auth` cannot be combined with `--cache`, `--tcp`, or `--udp`.
 4. **Header Manipulation**:
-   - `--strip-request-header` requires a positional HTTP target, `--http-route`, or `--auth`. For example, `portal expose --strip-request-header X-Foo 3000`.
+   - `--strip-request-header` requires a positional HTTP target or `--http-route`. For example, `portal expose --strip-request-header X-Foo 3000`.
    - `Host` and `X-Forwarded-Proto` are rejected by `--strip-request-header`.
 5. **x402 Requirements**:
    - Route payment amounts defined in `--http-route` require `--x402-pay-to`.
