@@ -568,7 +568,6 @@ func printExposeUsage(w io.Writer) {
 		},
 		[]string{
 			"portal expose 3000",
-			"portal connect https://my-app.gosunuts.xyz --listen 127.0.0.1:8080",
 			"portal expose 3000 --auth siwe",
 			"portal expose localhost:8080 --name my-app",
 			"portal expose --serve ./dist",

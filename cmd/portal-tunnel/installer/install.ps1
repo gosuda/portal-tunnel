@@ -16,11 +16,71 @@ function Test-LocalHttpsUrl([string]$RawUrl) {
     }
 }
 
+function Invoke-PortalDownloadCore([string]$Uri, [string]$OutFile) {
+    $WebRequestParameters = (Get-Command Invoke-WebRequest).Parameters
+    $CurrentUri = $Uri
+    for ($RedirectCount = 0; ; $RedirectCount++) {
+        $RequestArgs = @{
+            Uri = $CurrentUri
+            UseBasicParsing = $true
+            MaximumRedirection = 0
+        }
+        if ($WebRequestParameters.ContainsKey("SkipHttpErrorCheck")) {
+            $RequestArgs.SkipHttpErrorCheck = $true
+        }
+        if (Test-LocalHttpsUrl $CurrentUri) {
+            if (-not $WebRequestParameters.ContainsKey("SkipCertificateCheck")) {
+                throw "Downloading a self-signed loopback relay requires PowerShell 7 or later."
+            }
+            $RequestArgs.SkipCertificateCheck = $true
+        }
+        $RequestArgs.ErrorAction = "SilentlyContinue"
+        $Response = Invoke-WebRequest @RequestArgs
+        if ($null -eq $Response) {
+            throw "Download failed for $CurrentUri."
+        }
+
+        $StatusCode = [int]$Response.StatusCode
+        $Location = $Response.Headers.Location
+        if ($StatusCode -ge 300 -and $StatusCode -lt 400) {
+            if (-not $Location) {
+                throw "Download redirect from $CurrentUri did not include a Location header."
+            }
+            if ($RedirectCount -ge 5) {
+                throw "Too many redirects downloading $Uri."
+            }
+            $CurrentUri = [System.Uri]::new([Uri]$CurrentUri, [string]$Location).AbsoluteUri
+            continue
+        }
+        if ($StatusCode -lt 200 -or $StatusCode -ge 300) {
+            throw "Download failed for $CurrentUri with HTTP status $StatusCode."
+        }
+        if ($OutFile) {
+            if ($Response.Content -is [byte[]]) {
+                $Bytes = $Response.Content
+            } else {
+                $Bytes = [System.Text.Encoding]::UTF8.GetBytes([string]$Response.Content)
+            }
+            [System.IO.File]::WriteAllBytes($OutFile, $Bytes)
+            return
+        }
+        return $Response
+    }
+}
+
 function Invoke-PortalDownload([string]$Uri, [string]$OutFile) {
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        return Invoke-PortalDownloadCore -Uri $Uri -OutFile $OutFile
+    }
+
     $PrevCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
     try {
         if (Test-LocalHttpsUrl $Uri) {
-            [System.Net.ServicePointManager]::ServerCertificateValidationCallback = { $true }
+            [System.Net.ServicePointManager]::ServerCertificateValidationCallback = {
+                param($Sender, $Certificate, $Chain, $Errors)
+                if ($Errors -eq [System.Net.Security.SslPolicyErrors]::None) { return $true }
+                return ($Sender -is [System.Net.HttpWebRequest] -and (Test-LocalHttpsUrl $Sender.Address.AbsoluteUri))
+            }
         }
         if ($OutFile) {
             Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $OutFile

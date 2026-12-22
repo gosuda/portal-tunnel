@@ -1,13 +1,19 @@
 package agent
 
 import (
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gateway"
 	"github.com/gosuda/portal-tunnel/v2/sdk/appauth"
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
@@ -55,6 +61,36 @@ func checkUntrustedHostAndOrigin(t *testing.T, handler *controlHandler, host str
 	handler.ServeHTTP(rec, req)
 	if rec.Code != want {
 		t.Fatalf("status = %d, want %d; body = %s", rec.Code, want, rec.Body.String())
+	}
+}
+
+func TestAddTunnelPromotesEmbeddedFacilitatorToken(t *testing.T) {
+	var got AgentTunnelRequest
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != types.PathAgentTunnels {
+			http.NotFound(w, r)
+			return
+		}
+		if err := json.NewDecoder(r.Body).Decode(&got); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprint(w, `{"ok":true,"data":{}}`)
+	}))
+	defer server.Close()
+
+	stateDir := t.TempDir()
+	endpointJSON := fmt.Sprintf(`{"control_addr":%q,"token":"control-token"}`, strings.TrimPrefix(server.URL, "http://"))
+	if err := os.WriteFile(filepath.Join(stateDir, endpointFilename), []byte(endpointJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	req := AgentTunnelRequest{X402Config: gateway.X402Config{FacilitatorToken: " facilitator-token "}}
+	if err := AddTunnel(context.Background(), stateDir, req); err != nil {
+		t.Fatal(err)
+	}
+	if got.X402FacilitatorToken != "facilitator-token" {
+		t.Fatalf("X402FacilitatorToken = %q, want promoted trimmed embedded token", got.X402FacilitatorToken)
 	}
 }
 

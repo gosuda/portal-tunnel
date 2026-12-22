@@ -2,7 +2,6 @@ package main
 
 import (
 	"cmp"
-	"context"
 	"embed"
 	"encoding/json"
 	"errors"
@@ -122,59 +121,8 @@ func resolvePaymentRequirements(cfg paymentHandlerConfig) (facilitatortypes.Paym
 	return requirements, handler, nil
 }
 
-type suiFacilitatorPool []*suifacilitator.SuiFacilitator
-
-func newSuiFacilitatorPool(network string, endpoints []string, opts suifacilitator.SuiFacilitatorOptions) (suiFacilitatorPool, error) {
-	endpoints = utils.CompactStrings(endpoints)
-	if len(endpoints) == 0 {
-		endpoints = []string{""}
-	}
-	pool := make(suiFacilitatorPool, 0, len(endpoints))
-	for _, endpoint := range endpoints {
-		fac, err := suifacilitator.NewSuiFacilitatorWithOptions(network, endpoint, "", opts)
-		if err != nil {
-			_ = pool.Close()
-			return nil, err
-		}
-		pool = append(pool, fac)
-	}
-	return pool, nil
-}
-
-func (p suiFacilitatorPool) Verify(ctx context.Context, payload *facilitatortypes.PaymentPayload, req *facilitatortypes.PaymentRequirements) (*facilitatortypes.PaymentVerifyResponse, error) {
-	var lastErr error
-	for _, fac := range p {
-		resp, err := fac.Verify(ctx, payload, req)
-		if err == nil {
-			return resp, nil
-		}
-		lastErr = err
-	}
-	return nil, lastErr
-}
-
-func (p suiFacilitatorPool) Settle(ctx context.Context, payload *facilitatortypes.PaymentPayload, req *facilitatortypes.PaymentRequirements) (*facilitatortypes.PaymentSettleResponse, error) {
-	var lastErr error
-	for _, fac := range p {
-		resp, err := fac.Settle(ctx, payload, req)
-		if err == nil {
-			return resp, nil
-		}
-		lastErr = err
-	}
-	return nil, lastErr
-}
-
-func (p suiFacilitatorPool) Close() error {
-	var errs []error
-	for _, fac := range p {
-		errs = append(errs, fac.Close())
-	}
-	return errors.Join(errs...)
-}
-
 func newPaidPhotoGate(requirements facilitatortypes.PaymentRequirements, cfg paymentHandlerConfig) (*x402http.Gate, http.Handler, func() error, error) {
-	facilitators, err := newSuiFacilitatorPool(requirements.Network, cfg.Endpoints, suifacilitator.SuiFacilitatorOptions{
+	facilitator, err := suifacilitator.NewSuiFacilitatorWithEndpoints(requirements.Network, utils.CompactStrings(cfg.Endpoints), "", suifacilitator.SuiFacilitatorOptions{
 		GaslessStablecoinTypes: []string{requirements.Asset},
 	})
 	if err != nil {
@@ -182,7 +130,7 @@ func newPaidPhotoGate(requirements facilitatortypes.PaymentRequirements, cfg pay
 	}
 	gate, err := x402http.New(x402http.Config{
 		Requirements: requirements,
-		Facilitator:  facilitators,
+		Facilitator:  facilitator,
 		Resource: &facilitatortypes.ResourceInfo{
 			URL:         paidPhotoPath,
 			Description: cfg.Metadata.Description,
@@ -191,7 +139,7 @@ func newPaidPhotoGate(requirements facilitatortypes.PaymentRequirements, cfg pay
 		RequestTimeout: cfg.RequestTimeout,
 	})
 	if err != nil {
-		_ = facilitators.Close()
+		_ = facilitator.Close()
 		return nil, nil, nil, err
 	}
 	prepareHandler, err := suihttp.NewPrepareHandler(suihttp.Config{
@@ -203,10 +151,10 @@ func newPaidPhotoGate(requirements facilitatortypes.PaymentRequirements, cfg pay
 		RequestTimeout:      cfg.RequestTimeout,
 	})
 	if err != nil {
-		_ = facilitators.Close()
+		_ = facilitator.Close()
 		return nil, nil, nil, err
 	}
-	return gate, prepareHandler, facilitators.Close, nil
+	return gate, prepareHandler, facilitator.Close, nil
 }
 
 func newHandler(cfg paymentHandlerConfig) (http.Handler, func() error, error) {

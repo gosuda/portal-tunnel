@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"cmp"
 	"context"
 	"crypto/subtle"
 	"errors"
@@ -185,6 +186,7 @@ func Shutdown(ctx context.Context, stateDir string) error {
 }
 
 func AddTunnel(ctx context.Context, stateDir string, req AgentTunnelRequest) error {
+	req.X402FacilitatorToken = cmp.Or(strings.TrimSpace(req.X402FacilitatorToken), strings.TrimSpace(req.FacilitatorToken))
 	return controlRequest(ctx, stateDir, http.MethodPost, types.PathAgentTunnels, req, nil)
 }
 

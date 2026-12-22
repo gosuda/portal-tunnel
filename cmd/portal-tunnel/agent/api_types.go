@@ -113,8 +113,8 @@ type AgentRelayRequest struct {
 // and they are decoded over the stored auth settings, so a setting added to
 // appauth.Config can be updated without a field of its own here.
 // An empty auth turns application sign-in off and clears the other auth
-// settings. The OIDC client secret and the SMTP password are write-only: an
-// empty value clears one.
+// settings. The OIDC client secret, SMTP password, and x402 facilitator token
+// are write-only: an empty value clears one.
 type AgentTunnelUpdateRequest struct {
 	MaxActiveRelays      *int                       `json:"max_active_relays,omitempty"`
 	Metadata             *AgentMetadataRequest      `json:"metadata,omitempty"`
