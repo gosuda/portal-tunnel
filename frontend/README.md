@@ -147,7 +147,6 @@ connection.
 
 Comments are limited to 2,000 characters, 100 per app, and 1,000 per relay.
 Posting uses a per-source budget of three comments per minute (burst three),
-with a shared relay budget of 30 per minute (burst ten). Comment authors and
-signed-in relay administrators can delete a comment through
-`POST /api/comments/delete` with `{ hostname, id }`. Reading and posting require
-an app to remain in the public directory.
+with a shared relay budget of 30 per minute (burst ten). Comment authors can
+delete a comment through `POST /api/comments/delete` with `{ hostname, id }`.
+Reading, posting, and deleting require an app to remain in the public directory.

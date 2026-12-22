@@ -19,6 +19,17 @@ export interface FlatNavItem extends NavItem {
 	section: string;
 }
 
+// resolve is overload-generic for one concrete route at a time and rejects a union
+// even when every member is valid. Navigation values are already constrained by
+// NavHref, so this boundary performs the single widening needed to call it.
+export function resolveNavHref(href: NavHref): string {
+	return resolve(href as '/');
+}
+
+export function resolveGeneratedPath(path: string): string {
+	return resolveNavHref(path as NavHref);
+}
+
 export function flattenNavigation(): FlatNavItem[] {
 	return navigation.flatMap((s) => s.items.map((item) => ({ ...item, section: s.title })));
 }
@@ -26,7 +37,7 @@ export function flattenNavigation(): FlatNavItem[] {
 export function getPrevNext(pathname: string): { prev: FlatNavItem | null; next: FlatNavItem | null } {
 	const items = flattenNavigation();
 	const index = items.findIndex((item) => {
-		const target = resolve(item.href as '/');
+		const target = resolveNavHref(item.href);
 		return pathname === `${target}/` || pathname === target;
 	});
 	if (index === -1) return { prev: null, next: null };
@@ -94,6 +105,6 @@ export const navigation: NavSection[] = [...guidesNavigation, ...referencesNavig
 export function isReferencePage(pathname: string): boolean {
 	const normalized = pathname.length > 1 ? pathname.replace(/\/$/, '') : pathname;
 	return referencesNavigation.some((section) =>
-		section.items.some((item) => resolve(item.href as '/') === normalized)
+		section.items.some((item) => resolveNavHref(item.href) === normalized)
 	);
 }

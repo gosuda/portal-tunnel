@@ -70,6 +70,22 @@ describe("tunnelCommand", () => {
     );
   });
 
+  it("quotes an option-like serve path as one shell token", () => {
+    const command = buildTunnelCommand({
+      currentOrigin: "https://localhost",
+      target: "",
+      name: "my-app",
+      relayUrls: ["https://localhost"],
+      discovery: false,
+      thumbnailURL: "",
+      os: "unix",
+      shareKind: "file",
+      servePath: "-my site",
+    });
+    expect(command).toContain("portal expose '--serve=-my site' --name my-app");
+    expect(command).not.toContain("--serve='-my site'");
+  });
+
   it("quotes serve paths that contain spaces per OS", () => {
     const base = {
       currentOrigin: "https://relay.example.com",

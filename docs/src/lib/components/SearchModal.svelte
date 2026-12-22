@@ -1,7 +1,10 @@
 <script lang="ts">
 	import { goto } from '$app/navigation';
-	import { resolve, asset } from '$app/paths';
+	import { asset } from '$app/paths';
 	import { tick } from 'svelte';
+	import { resolveGeneratedPath } from '#lib/nav';
+
+	type GeneratedAsset = Parameters<typeof asset>[0];
 
 	let { open = $bindable(false) }: { open: boolean } = $props();
 
@@ -34,7 +37,7 @@
 	async function initPagefind() {
 		if (pagefind) return;
 		try {
-			const path = asset('pagefind/pagefind.js');
+			const path = asset('pagefind/pagefind.js' as GeneratedAsset);
 			pagefind = await import(/* @vite-ignore */ path);
 		} catch {
 			searchUnavailable = true;
@@ -97,7 +100,7 @@
 
 	function navigate(url: string) {
 		const path = url.replace(/\.html$/, '').replace(/index$/, '');
-		goto(resolve(path));
+		goto(resolveGeneratedPath(path));
 		close();
 	}
 
@@ -203,7 +206,7 @@
 									{@const flatIdx = flatResults.indexOf(sub.url)}
 									{@const subPath = sub.url.replace(/\.html$/, '').replace(/index$/, '')}
 									<a
-										href={resolve(subPath)}
+										href={resolveGeneratedPath(subPath)}
 										class="block px-4 py-2.5 no-underline transition-colors {flatIdx === activeIndex
 											? 'bg-primary/10'
 											: 'hover:bg-secondary/60'}"

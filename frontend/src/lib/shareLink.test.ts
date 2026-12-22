@@ -2,7 +2,7 @@ import { describe, expect, it } from "vitest";
 
 import { classifyShareInput } from "@/lib/shareLink";
 import { formatToken } from "@/lib/tunnelShell";
-import vectors from "@/lib/tunnelInputVectors.json";
+import vectors from "../../../shared/tunnel/vectors.json";
 
 describe("classifyShareInput", () => {
   it("matches shared shareInput and shellToken vectors", () => {
@@ -30,18 +30,18 @@ describe("classifyShareInput", () => {
     });
   });
 
-  it("extracts targets from http(s) URLs while preserving https scheme and port 443", () => {
+  it("preserves http(s) URL schemes, paths, and queries", () => {
     expect(classifyShareInput("http://localhost:3000/x")).toMatchObject({
       kind: "url",
-      target: "localhost:3000",
+      target: "http://localhost:3000/x",
     });
     expect(classifyShareInput("https://example.com")).toMatchObject({
       kind: "url",
-      target: "https://example.com:443",
+      target: "https://example.com/",
     });
     expect(classifyShareInput("https://localhost:8443/app")).toMatchObject({
       kind: "url",
-      target: "https://localhost:8443",
+      target: "https://localhost:8443/app",
     });
   });
 

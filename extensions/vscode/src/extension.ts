@@ -5,6 +5,7 @@ import {
   defaultRelayRegistryURL,
   validateName,
   validateRelayUrl,
+  normalizeRelayURL,
   validateThumbnailUrl,
   validateHost,
 } from "./command";
@@ -125,10 +126,10 @@ async function resolveRelaySelection(interactive: boolean): Promise<string[] | u
   const saved = config.get<string[]>("relayUrls") ?? [];
   if (saved.length > 0) {
     if (saved.some((url) => validateRelayUrl(url) !== undefined)) {
-      vscode.window.showErrorMessage("portal.relayUrls must contain only valid https:// relay URLs.");
+      vscode.window.showErrorMessage("portal.relayUrls must contain only relay URLs accepted by portal expose.");
       return undefined;
     }
-    return saved.map((url) => url.trim());
+    return saved.map((url) => normalizeRelayURL(url));
   }
 
   if (!interactive) {
@@ -164,7 +165,7 @@ async function resolveRelaySelection(interactive: boolean): Promise<string[] | u
   if (!input) {
     return undefined;
   }
-  return [input.trim()];
+  return [normalizeRelayURL(input)];
 }
 
 async function promptThumbnail(): Promise<string | undefined> {

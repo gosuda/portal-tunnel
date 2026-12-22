@@ -77,7 +77,7 @@ function buildTunnelCommandParts({
   const leadingArgs = isFile
     ? [
         servePath.startsWith("-")
-          ? `--serve=${formatToken(servePath, os)}`
+          ? formatToken(`--serve=${servePath}`, os)
           : `--serve ${formatToken(servePath, os)}`,
       ]
     : isOptionLikeTarget

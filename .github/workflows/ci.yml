@@ -30,7 +30,7 @@ jobs:
       go: >-
         ${{ github.event_name != 'pull_request' ||
         steps.filter.outputs.backend == 'true' ||
-        steps.filter.outputs.appauth == 'true' }}
+        steps.filter.outputs.shared == 'true' }}
       frontend: ${{ github.event_name != 'pull_request' || steps.filter.outputs.frontend == 'true' }}
       charts: ${{ github.event_name != 'pull_request' || steps.filter.outputs.charts == 'true' }}
     steps:
@@ -47,12 +47,14 @@ jobs:
               - '!frontend/**'
               - '!docs/**'
               - '!extensions/**'
+              - '!shared/**'
               - '!*.md'
-            # Shared JSON fixtures are also inputs to sdk/appauth's Go tests.
-            appauth:
-              - 'frontend/src/lib/*.json'
+            # Shared command-contract files are inputs to the Go and TypeScript tests.
+            shared:
+              - 'shared/**'
             frontend:
               - 'frontend/**'
+              - 'shared/**'
               - 'Makefile'
               - '.github/workflows/ci.yml'
             charts:

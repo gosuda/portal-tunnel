@@ -22,6 +22,7 @@ import {
 } from "@/hooks/useTunnelCommand";
 import { readCurrentOrigin } from "@/lib/origin";
 import type { ShareKind } from "@/lib/shareLink";
+import { normalizeRelayURL } from "../../../shared/tunnel/relay-url";
 
 const TARGET_KIND_LABEL: Record<ShareKind, string> = {
   url: "URL",
@@ -38,12 +39,12 @@ function validateThumbnailURL(thumbnailURL: string, normalizedThumbnailURL: stri
 }
 
 function validatedRelayURL(url: string, relayUrls: string[]): string | null {
-  const normalized = normalizeAbsoluteHTTPURL(url);
-  if (normalized === "") {
+  try {
+    const normalized = normalizeRelayURL(url);
+    return relayUrls.includes(normalized) ? null : normalized;
+  } catch {
     return null;
   }
-  const trimmed = url.trim();
-  return relayUrls.includes(trimmed) ? null : trimmed;
 }
 
 function buildOSButtonClass(selected: boolean): string {
@@ -308,7 +309,7 @@ export function TunnelCommandForm(): JSX.Element {
         <div className="flex flex-wrap gap-1.5" aria-label="Accepted targets">
           {[
             ["Port", "3000"],
-            ["URL", "localhost:3000"],
+            ["URL", "http://localhost:3000"],
             ["File", "index.html"],
           ].map(([kind, example]) => (
             <button

@@ -5,12 +5,14 @@ on:
     branches: [main]
     paths:
       - "extensions/vscode/**"
+      - "shared/**"
       - ".github/workflows/vscode-extension.yml"
   push:
     branches: [main]
     tags: ["extension-v*"]
     paths:
       - "extensions/vscode/**"
+      - "shared/**"
       - ".github/workflows/vscode-extension.yml"
   workflow_dispatch:
 

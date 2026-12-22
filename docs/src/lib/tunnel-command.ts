@@ -1,14 +1,9 @@
 import { normalizeExposeName } from './expose-name';
+import { formatToken, type TunnelCommandOS } from '../../../shared/tunnel/shell';
 import type { ShareInput } from './share-link';
 
-export type TunnelCommandOS = 'unix' | 'windows';
-
-export function formatToken(value: string, os: TunnelCommandOS): string {
-	if (/^[A-Za-z0-9:/.=_-]+$/.test(value)) return value;
-	return os === 'windows'
-		? `'${value.replace(/['\u2018-\u201b]/g, '$&$&')}'`
-		: "'" + value.replace(/'/g, `'"'"'`) + "'";
-}
+export { formatToken };
+export type { TunnelCommandOS };
 
 export function buildTunnelCommand(
 	share: ShareInput,
@@ -24,7 +19,7 @@ export function buildTunnelCommand(
 	let runParts: string[];
 	if (share.kind === 'file') {
 		const serveArg = target.startsWith('-')
-			? `--serve=${formatToken(target, os)}`
+			? formatToken(`--serve=${target}`, os)
 			: `--serve ${formatToken(target, os)}`;
 		runParts = [serveArg, ...flagArgs];
 	} else if (target.startsWith('-')) {

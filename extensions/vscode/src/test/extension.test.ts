@@ -7,6 +7,7 @@ import {
   buildCommand,
   formatToken,
   normalizeExposeName,
+  normalizeRelayURL,
   resolveTunnelInstallerURL,
   validateName,
   validateRelayUrl,
@@ -17,20 +18,27 @@ import {
 interface TunnelInputVectors {
   exposeName: { input: string; expected: string }[];
   shellToken: { value: string; unix: string; windows: string }[];
+  relayURL: { input: string; expected: string; valid: boolean }[];
 }
 
 const sharedVectors = JSON.parse(
   fs.readFileSync(
-    path.resolve(__dirname, "../../../../frontend/src/lib/tunnelInputVectors.json"),
+    path.resolve(process.cwd(), "../../shared/tunnel/vectors.json"),
     "utf8"
   )
 ) as TunnelInputVectors;
 
 describe("Portal commands", () => {
-  it("validateRelayUrl accepts only https URLs", () => {
-    assert.strictEqual(validateRelayUrl("https://relay.example.com"), undefined);
-    assert.strictEqual(validateRelayUrl("http://relay.example.com"), "Portal relay URLs must use https://");
-    assert.strictEqual(validateRelayUrl("not-a-url"), "Enter a valid https:// URL");
+  it("validateRelayUrl follows the shared relay normalization vectors", () => {
+    for (const row of sharedVectors.relayURL) {
+      const actual = validateRelayUrl(row.input);
+      if (row.valid) {
+        assert.strictEqual(actual, undefined, row.input);
+        assert.strictEqual(normalizeRelayURL(row.input), row.expected, row.input);
+      } else {
+        assert.notStrictEqual(actual, undefined, row.input);
+      }
+    }
   });
 
   it("validateHost accepts supported local targets", () => {
@@ -161,6 +169,33 @@ describe("Portal commands", () => {
       assert.strictEqual(formatToken(row.value, "unix"), row.unix, row.value);
       assert.strictEqual(formatToken(row.value, "windows"), row.windows, row.value);
     }
+  });
+
+  it("buildCommand validates and canonicalizes relay lists", () => {
+    for (const relayList of [
+      "http://relay.example.com",
+      "https://user:pass@relay.example.com",
+      "https://relay.example.com:0",
+    ]) {
+      assert.throws(
+        () => buildCommand({
+          host: "localhost:3000",
+          name: "",
+          relayList,
+          thumbnail: "",
+        }, { platform: "linux", arch: "x64" }),
+        /Invalid relay URL list/,
+        relayList
+      );
+    }
+
+    const command = buildCommand({
+      host: "localhost:3000",
+      name: "",
+      relayList: "https://relay.example.com/,relay.example.com/relay",
+      thumbnail: "",
+    }, { platform: "linux", arch: "x64" });
+    assert.match(command, /--relays https:\/\/relay\.example\.com --/);
   });
 
   it("quotes comma-separated relay lists on Windows PowerShell", () => {

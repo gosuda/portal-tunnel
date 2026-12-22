@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { normalizeExposeName } from "@/lib/exposeName";
-import vectors from "@/lib/tunnelInputVectors.json";
+import vectors from "../../../shared/tunnel/vectors.json";
 
 describe("normalizeExposeName", () => {
   it("matches shared exposeName vectors", () => {

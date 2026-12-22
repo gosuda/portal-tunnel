@@ -1,8 +1,12 @@
-export type ShellTarget = "unix" | "windows";
+import { normalizeExposeName } from "../../../shared/tunnel/expose-name";
+import {
+  normalizeRelayURL,
+  normalizeRelayURLList,
+} from "../../../shared/tunnel/relay-url";
+import { formatToken, type TunnelCommandOS } from "../../../shared/tunnel/shell";
 
-const LEASE_NAME_MAX_LENGTH = 63;
-const DNS_LABEL_PATTERN = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
-const CANONICAL_SHAPE_PATTERN = /(^|-)[0-9a-f]{40}$/;
+export type ShellTarget = TunnelCommandOS;
+export { formatToken, normalizeExposeName, normalizeRelayURL };
 
 export const defaultRelayRegistryURL = "https://raw.githubusercontent.com/gosuda/portal-tunnel/main/registry.json";
 export const defaultTunnelDownloadBaseURL = "https://github.com/gosuda/portal-tunnel/releases/latest/download";
@@ -17,63 +21,6 @@ export interface TunnelCommandOptions {
 export interface TunnelCommandRuntime {
   readonly platform: NodeJS.Platform;
   readonly arch: string;
-}
-
-export function normalizeExposeName(value: string): string {
-  const name = normalizeLabel(value);
-  return CANONICAL_SHAPE_PATTERN.test(name) ? "" : name;
-}
-
-function normalizeLabel(value: string): string {
-  const cleaned = sanitizeExposeNameInput(value);
-  if (cleaned === "") {
-    return "";
-  }
-  if (/^[a-z0-9-]+$/.test(cleaned)) {
-    if (cleaned.startsWith("xn--") && cleaned.length > LEASE_NAME_MAX_LENGTH) {
-      return "";
-    }
-    return cleaned.slice(0, LEASE_NAME_MAX_LENGTH).replace(/-+$/, "");
-  }
-  const ascii = toASCIILabel(cleaned);
-  if (ascii.length > LEASE_NAME_MAX_LENGTH || !DNS_LABEL_PATTERN.test(ascii)) {
-    return "";
-  }
-  return ascii;
-}
-
-function sanitizeExposeNameInput(value: string): string {
-  const input = value.trim().toLowerCase().normalize("NFC");
-  if (input === "") {
-    return "";
-  }
-  let output = "";
-  let previousHyphen = false;
-  for (const char of input) {
-    if (char === "-" || /[\p{L}\p{N}]/u.test(char)) {
-      output += char;
-      previousHyphen = false;
-      continue;
-    }
-    if (!previousHyphen) {
-      output += "-";
-      previousHyphen = true;
-    }
-  }
-  return output.replace(/^-+|-+$/g, "");
-}
-
-function toASCIILabel(label: string): string {
-  const suffix = ".example.test";
-  try {
-    const hostname = new URL(`https://${label}${suffix}`).hostname;
-    if (!hostname.endsWith(suffix)) {
-      return "";
-    }
-    return hostname.slice(0, -suffix.length);
-  } catch {
-    return "";
-  }
 }
 
 export function validateName(value: string): string | undefined {
@@ -117,14 +64,10 @@ export function validateRelayUrl(value: string): string | undefined {
   if (!trimmed) {
     return "Required";
   }
-  let parsed: URL;
   try {
-    parsed = new URL(trimmed);
+    normalizeRelayURL(trimmed);
   } catch {
-    return "Enter a valid https:// URL";
-  }
-  if (parsed.protocol !== "https:") {
-    return "Portal relay URLs must use https://";
+    return "Enter a valid relay URL accepted by portal expose";
   }
   return undefined;
 }
@@ -176,7 +119,15 @@ export function buildCommand(
     exposeArgs.push(`--name ${formatToken(normalizedName, target)}`);
   }
   if (relayList.trim()) {
-    exposeArgs.push(`--relays ${formatToken(relayList.trim(), target)}`);
+    let normalizedRelayList: string;
+    try {
+      normalizedRelayList = normalizeRelayURLList(relayList);
+    } catch {
+      throw new Error("Invalid relay URL list");
+    }
+    if (normalizedRelayList !== "") {
+      exposeArgs.push(`--relays ${formatToken(normalizedRelayList, target)}`);
+    }
   }
   if (thumbnail.trim()) {
     exposeArgs.push(`--thumbnail ${formatToken(thumbnail.trim(), target)}`);
@@ -206,19 +157,4 @@ export function buildCommand(
     `if [ -z "$PORTAL_BIN" ]; then echo "Portal install failed: portal executable not found." >&2; exit 1; fi`,
     `"$PORTAL_BIN" ${exposeCommand}`,
   ].join("\n");
-}
-
-function quoteShellValue(value: string): string {
-  return "'" + value.replace(/'/g, `'\"'\"'`) + "'";
-}
-
-function quotePowerShellValue(value: string): string {
-  return `'${value.replace(/['\u2018-\u201b]/g, "$&$&")}'`;
-}
-
-export function formatToken(value: string, target: ShellTarget): string {
-  if (/^[A-Za-z0-9:/.=_-]+$/.test(value)) {
-    return value;
-  }
-  return target === "windows" ? quotePowerShellValue(value) : quoteShellValue(value);
 }
