@@ -17,7 +17,7 @@ import (
 	"strings"
 
 	"github.com/ironpark/ggui"
-	gguiruntime "github.com/ironpark/ggui/runtime"
+	"github.com/ironpark/ggui/platform"
 	"github.com/ironpark/ggui/ui"
 	"github.com/ironpark/ggui/ui/icons"
 	uitheme "github.com/ironpark/ggui/ui/theme"
@@ -125,29 +125,31 @@ func run(o options) error {
 		cli, _ = installer.CLI(exe)
 	}
 	m := newModel(stateDir, configPath, cli)
-	// Without its state directory the desktop cannot find the agent, so it
-	// does not poll; it reads the config again only when it is reopened.
-	if configErr != nil {
-		m.Connection.Set(unreachable)
-		m.AgentError.Set(fmt.Sprintf("Could not read the agent config: %s. Quit and reopen Portal Desktop after you fix this.",
-			strings.TrimSuffix(agentErrorText(configErr), ".")))
-	}
-	app := ggui.New(ggui.Config{
-		Title:     "Portal",
-		Width:     920,
-		Height:    680,
-		MinWidth:  minWidth,
-		MinHeight: minHeight,
-		Resizable: true,
-		Remember:  "main",
-	}, func() ggui.Widget { return build(m) })
-	err = app.SingleInstance(appID, func(l gguiruntime.Launch) {
+	app := ggui.NewApp(ggui.AppConfig{
+		ID:           appID,
+		Title:        "Portal",
+		Width:        920,
+		Height:       680,
+		MinWidth:     minWidth,
+		MinHeight:    minHeight,
+		Resizable:    true,
+		PlacementKey: "main",
+	}, func(b ggui.Build) ggui.Widget {
+		theme := ggui.Map(ggui.SystemDark(), func(isDark bool) *uitheme.Theme {
+			if isDark {
+				return dark
+			}
+			return light
+		})
+		return uitheme.Provide(theme, build(b, m))
+	})
+	err = app.SingleInstance(appID, func(l platform.Launch) {
 		app.ShowFromTray()
 		if other := otherAgent(l, configPath, stateDir); other != "" {
-			m.OtherConfig.Set(other)
+			ggui.RunAction(ggui.SetTo(m.OtherConfig, other))
 		}
 	})
-	if errors.Is(err, gguiruntime.ErrRunning) {
+	if errors.Is(err, platform.ErrRunning) {
 		return nil
 	}
 	if err != nil {
@@ -158,9 +160,17 @@ func run(o options) error {
 		addTray(app)
 	}
 	app.Setup(func() {
-		uitheme.Bind(ggui.SystemDark(), dark, light)
+		// Without its state directory the desktop cannot find the agent, so
+		// it does not poll; it reads the config again only when it is
+		// reopened.
 		if configErr == nil {
-			m.start(app)
+			go m.poll(app.Port())
+		} else {
+			ggui.RunAction(func(u ggui.UI) {
+				u.Set(m.Connection, unreachable)
+				u.Set(m.AgentError, fmt.Sprintf("Could not read the agent config: %s. Quit and reopen Portal Desktop after you fix this.",
+					strings.TrimSuffix(agentErrorText(configErr), ".")))
+			})
 		}
 		if o.hidden && tray {
 			app.HideToTray()
@@ -172,7 +182,7 @@ func run(o options) error {
 // otherAgent is the config or the state directory that a later launch l
 // names, when this window shows another one. It is "" when l names neither,
 // or names those of this window.
-func otherAgent(l gguiruntime.Launch, configPath, stateDir string) string {
+func otherAgent(l platform.Launch, configPath, stateDir string) string {
 	o, err := parseOptions(l.Args, io.Discard, flag.ContinueOnError)
 	if err != nil {
 		return ""
@@ -209,7 +219,7 @@ func addTray(app *ggui.App) {
 		cfg.Icon = icon.Image(64)
 	}
 	app.AddTray(cfg)
-	app.OnCloseRequest(func() bool {
+	app.MainWindow().OnCloseRequest(func() bool {
 		app.HideToTray()
 		return false
 	})

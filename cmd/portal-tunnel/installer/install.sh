@@ -318,8 +318,8 @@ if [ -n "$WITH_GUI" ]; then
   if [ -n "$DESKTOP_BACKUP" ]; then
     echo "Reopen Portal Desktop if it is running." >&2
   fi
-  if [ "$PORTAL_OS" = "linux" ] && [ -z "${DISPLAY:-}" ]; then
-    echo "Note: DISPLAY is not set. Portal Desktop needs an X11 or XWayland session to run." >&2
+  if [ "$PORTAL_OS" = "linux" ] && [ -z "${DISPLAY:-}" ] && [ -z "${WAYLAND_DISPLAY:-}" ]; then
+    echo "Note: neither DISPLAY nor WAYLAND_DISPLAY is set. Portal Desktop needs an X11 or Wayland session to run." >&2
   fi
 fi
 

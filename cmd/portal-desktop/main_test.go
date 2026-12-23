@@ -12,7 +12,7 @@ import (
 	"time"
 
 	"github.com/ironpark/ggui"
-	gguiruntime "github.com/ironpark/ggui/runtime"
+	"github.com/ironpark/ggui/platform"
 	uitheme "github.com/ironpark/ggui/ui/theme"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/agent"
@@ -23,9 +23,19 @@ const probeWidth = 920
 
 func newProbe(t *testing.T, m *model) *ggui.Probe {
 	t.Helper()
-	p := ggui.ProbeBuilder(func() ggui.Widget { return build(m) }, ggui.Sz(probeWidth, 1400))
+	p := ggui.NewProbe(window(m), ggui.Sz(probeWidth, 1400))
 	t.Cleanup(p.Close)
 	return p
+}
+
+// window is what the app shows for m.
+func window(m *model) ggui.Widget {
+	return ggui.Component(func(b ggui.Build) ggui.Widget { return build(b, m) })
+}
+
+// answer hands m an answer of the agent, as a poll does.
+func answer(p *ggui.Probe, m *model, status agent.AgentStatusResponse, err error) {
+	p.Do(func(u ggui.UI) { m.apply(u, status, err) })
 }
 
 func sampleStatus() agent.AgentStatusResponse {
@@ -56,7 +66,7 @@ func TestDesktopShowsEndpointsByTransport(t *testing.T) {
 	t.Parallel()
 	m := newModel(t.TempDir(), "", "")
 	p := newProbe(t, m)
-	m.apply(p, sampleStatus(), nil)
+	answer(p, m, sampleStatus(), nil)
 
 	for _, label := range []string{"Copy https://web.relay-one.example.com/", "Open https://web.relay-one.example.com/", "Copy relay-one.example.com:40001", "Copy https://game.relay-one.example.com/"} {
 		if _, ok := p.Find(label); !ok {
@@ -82,7 +92,7 @@ func TestDesktopShowsTunnelAndRelayErrors(t *testing.T) {
 	t.Parallel()
 	m := newModel(t.TempDir(), "", "")
 	p := newProbe(t, m)
-	m.apply(p, agent.AgentStatusResponse{Tunnels: []agent.AgentTunnelStatus{{
+	answer(p, m, agent.AgentStatusResponse{Tunnels: []agent.AgentTunnelStatus{{
 		ID: "web", State: "error", LastError: "dial tcp 127.0.0.1:3000: connection refused",
 		Relays: []agent.AgentRelayStatus{{RelayURL: "https://relay.example.com", State: sdk.RelayFailed, Failure: sdk.RelayFailureMITM, CertificateError: "issuance refused"}},
 	}}}, nil)
@@ -100,7 +110,7 @@ func TestDesktopOffersConnectForADisconnectedRelay(t *testing.T) {
 	t.Parallel()
 	m := newModel(t.TempDir(), "", "")
 	p := newProbe(t, m)
-	m.apply(p, agent.AgentStatusResponse{Tunnels: []agent.AgentTunnelStatus{{
+	answer(p, m, agent.AgentStatusResponse{Tunnels: []agent.AgentTunnelStatus{{
 		ID: "web", State: "running",
 		Relays: []agent.AgentRelayStatus{{RelayURL: "https://relay.example.com", State: agent.RelayDisconnected}},
 	}}}, nil)
@@ -124,12 +134,12 @@ func TestDesktopFormsKeepTheirActionsInTheSmallestWindow(t *testing.T) {
 	}
 	dir := t.TempDir()
 	m := newModel(dir, filepath.Join(dir, "agent", "config.toml"), filepath.Join(dir, "portal"))
-	p := ggui.ProbeBuilder(func() ggui.Widget { return uitheme.With(light, build(m)) }, ggui.Sz(minWidth, minHeight))
+	p := ggui.NewProbe(uitheme.With(light, window(m)), ggui.Sz(minWidth, minHeight))
 	t.Cleanup(p.Close)
-	m.apply(p, sampleStatus(), nil)
+	answer(p, m, sampleStatus(), nil)
 	inWindow := func(form, label string) {
 		t.Helper()
-		m.FormError.Set(strings.Repeat("the agent refused the request. ", 10))
+		p.Set(m.FormError, strings.Repeat("the agent refused the request. ", 10))
 		p.Advance(time.Second)
 		button, ok := p.Find(label)
 		if r := button.Rect; !ok || r.Size.H <= 0 || r.Origin.Y+r.Size.H > minHeight || r.Origin.X+r.Size.W > minWidth {
@@ -150,7 +160,7 @@ func TestDesktopFormsKeepTheirActionsInTheSmallestWindow(t *testing.T) {
 	p.Tap("Cancel")
 	p.Advance(time.Second)
 
-	m.apply(p, agent.AgentStatusResponse{}, agent.ErrNotRunning)
+	answer(p, m, agent.AgentStatusResponse{}, agent.ErrNotRunning)
 	actions := []string{"Set up and start", "Copy command", "Agent guide"}
 	widths := map[string]float64{}
 	p.Resize(ggui.Sz(probeWidth, minHeight))
@@ -191,8 +201,8 @@ func TestDesktopNotifiesStateChanges(t *testing.T) {
 		ID: "web", State: "running",
 		Relays: []agent.AgentRelayStatus{{RelayURL: "https://relay.example.com", State: sdk.RelayReady}},
 	}}}
-	m.apply(p, quiet, nil)
-	m.apply(p, quiet, nil)
+	answer(p, m, quiet, nil)
+	answer(p, m, quiet, nil)
 	if ids := notificationIDs(p); len(ids) != 0 {
 		t.Fatalf("notifications without a change: %v", ids)
 	}
@@ -201,17 +211,17 @@ func TestDesktopNotifiesStateChanges(t *testing.T) {
 		ID: "web", State: "error", LastError: "boom",
 		Relays: []agent.AgentRelayStatus{{RelayURL: "https://relay.example.com", State: sdk.RelayConnecting, Approval: sdk.RelayApprovalPending}},
 	}}}
-	m.apply(p, failing, nil)
+	answer(p, m, failing, nil)
 	want := []string{"relay/web/https://relay.example.com", "tunnel/web"}
 	if ids := notificationIDs(p); !slices.Equal(ids, want) {
 		t.Fatalf("notifications = %v, want %v", ids, want)
 	}
 
-	m.apply(p, agent.AgentStatusResponse{}, agent.ErrNotRunning)
+	answer(p, m, agent.AgentStatusResponse{}, agent.ErrNotRunning)
 	if ids := notificationIDs(p); !slices.Contains(ids, "agent") {
 		t.Fatalf("losing the agent was not notified: %v", ids)
 	}
-	m.apply(p, quiet, nil)
+	answer(p, m, quiet, nil)
 	if ids := notificationIDs(p); slices.Contains(ids, "agent") {
 		t.Fatalf("the outage notification outlived the agent's return: %v", ids)
 	}
@@ -224,14 +234,14 @@ func TestDesktopKeepsContextWhileTheAgentIsAway(t *testing.T) {
 	dir := t.TempDir()
 	m := newModel(dir, filepath.Join(dir, "config.toml"), "")
 	p := newProbe(t, m)
-	m.apply(p, sampleStatus(), nil)
+	answer(p, m, sampleStatus(), nil)
 	p.Tap("Expose a service")
 	p.Advance(time.Second)
 	draft := tunnelDraft{Name: "docs", Target: "8080", Discovery: true}
-	m.Draft.Set(draft)
+	p.Set(m.Draft, draft)
 
-	m.apply(p, agent.AgentStatusResponse{}, agent.ErrNotRunning)
-	if !ggui.Peek(m.Adding) || ggui.Peek(m.Draft) != draft {
+	answer(p, m, agent.AgentStatusResponse{}, agent.ErrNotRunning)
+	if !p.Read(m.Adding) || p.Read(m.Draft) != draft {
 		t.Fatal("the add form or its draft was lost while the agent was away")
 	}
 	if !hasText(p, startCommand) {
@@ -263,7 +273,7 @@ func TestDesktopAsksBeforeItSetsUpTheAgent(t *testing.T) {
 	configPath := filepath.Join(dir, "agent", "config.toml")
 	m := newModel(dir, configPath, filepath.Join(dir, "missing", "portal"))
 	p := newProbe(t, m)
-	m.apply(p, agent.AgentStatusResponse{}, agent.ErrNotRunning)
+	answer(p, m, agent.AgentStatusResponse{}, agent.ErrNotRunning)
 
 	p.Tap("Set up and start")
 	p.Advance(time.Second)
@@ -276,17 +286,17 @@ func TestDesktopAsksBeforeItSetsUpTheAgent(t *testing.T) {
 	p.Tap("Set up and start")
 	p.Advance(time.Second)
 	p.Tap("Install and start")
-	waitFor(t, p, "the failure of portal agent run", func() bool { return ggui.Peek(m.FormError) != "" })
+	waitFor(t, p, "the failure of portal agent run", func() bool { return p.Read(m.FormError) != "" })
 	if _, err := agent.LoadExistingConfig(configPath); err != nil {
 		t.Fatalf("the agreed config was not created: %v", err)
 	}
-	if !ggui.Peek(m.SettingUp) {
+	if !p.Read(m.SettingUp) {
 		t.Fatal("the setup sheet closed though the agent did not start")
 	}
 
 	without := newModel(dir, configPath, "")
 	q := newProbe(t, without)
-	without.apply(q, agent.AgentStatusResponse{}, agent.ErrNotRunning)
+	answer(q, without, agent.AgentStatusResponse{}, agent.ErrNotRunning)
 	if _, ok := q.Find("Set up and start"); ok {
 		t.Fatal("setup was offered without a portal CLI to run")
 	}
@@ -294,7 +304,7 @@ func TestDesktopAsksBeforeItSetsUpTheAgent(t *testing.T) {
 	// --state-dir named an agent that the config does not describe.
 	elsewhere := newModel(dir, "", filepath.Join(dir, "missing", "portal"))
 	r := newProbe(t, elsewhere)
-	elsewhere.apply(r, agent.AgentStatusResponse{}, agent.ErrNotRunning)
+	answer(r, elsewhere, agent.AgentStatusResponse{}, agent.ErrNotRunning)
 	if _, ok := r.Find("Set up and start"); ok {
 		t.Fatal("setup was offered for an agent that the config does not describe")
 	}
@@ -380,7 +390,7 @@ func TestOtherAgentOfALaterLaunch(t *testing.T) {
 		{args: []string{"--state-dir", filepath.Join(dir, "other")}, want: filepath.Join(dir, "other")},
 		{args: []string{"--unknown"}},
 	} {
-		if got := otherAgent(gguiruntime.Launch{Args: tc.args, Dir: dir}, configPath, stateDir); got != tc.want {
+		if got := otherAgent(platform.Launch{Args: tc.args, Dir: dir}, configPath, stateDir); got != tc.want {
 			t.Errorf("otherAgent(%q) = %q, want %q", tc.args, got, tc.want)
 		}
 	}
@@ -462,13 +472,8 @@ func startAgent(t *testing.T) string {
 // waitFor runs frames until cond holds: the agent's answers land in frames.
 func waitFor(t *testing.T, p *ggui.Probe, what string, cond func() bool) {
 	t.Helper()
-	deadline := time.Now().Add(20 * time.Second)
-	for !cond() {
-		if time.Now().After(deadline) {
-			t.Fatalf("timed out waiting for %s", what)
-		}
-		time.Sleep(20 * time.Millisecond)
-		p.Frame()
+	if !p.WaitFor(cond, 20*time.Second) {
+		t.Fatalf("timed out waiting for %s", what)
 	}
 }
 
@@ -477,35 +482,35 @@ func waitFor(t *testing.T, p *ggui.Probe, what string, cond func() bool) {
 func TestDesktopManagesTunnelsThroughTheAgent(t *testing.T) {
 	stateDir := startAgent(t)
 	m := newModel(stateDir, "", "")
-	p := ggui.ProbeBuilder(func() ggui.Widget { return build(m) }, ggui.Sz(probeWidth, 1400))
-	p.Setup(func() { m.start(p) })
-	waitFor(t, p, "the agent", func() bool { return ggui.Peek(m.Connection) == connected })
+	p := ggui.NewProbe(window(m), ggui.Sz(probeWidth, 1400))
+	go m.poll(p.Port())
+	waitFor(t, p, "the agent", func() bool { return p.Read(m.Connection) == connected })
 
 	p.Tap("Expose a service")
 	p.Advance(time.Second)
-	m.Draft.Set(tunnelDraft{Name: "web", Target: "127.0.0.1:1", Relays: "https://127.0.0.1:9", Discovery: false})
+	p.Set(m.Draft, tunnelDraft{Name: "web", Target: "127.0.0.1:1", Relays: "https://127.0.0.1:9", Discovery: false})
 	p.Tap("Expose")
 	waitFor(t, p, "the new tunnel", func() bool {
-		_, ok := findTunnel(ggui.Peek(m.Status), "web")
-		return ok && !ggui.Peek(m.Adding)
+		_, ok := findTunnel(p.Read(m.Status), "web")
+		return ok && !p.Read(m.Adding)
 	})
 	p.Advance(time.Second)
-	if msg := ggui.Peek(m.FormError); msg != "" {
+	if msg := p.Read(m.FormError); msg != "" {
 		t.Fatalf("form error %q", msg)
 	}
 
 	p.Tap("Expose a service")
 	p.Advance(time.Second)
-	m.Draft.Set(tunnelDraft{Name: "web", Target: "3000"})
+	p.Set(m.Draft, tunnelDraft{Name: "web", Target: "3000"})
 	p.Tap("Expose")
-	waitFor(t, p, "the refusal of a duplicate", func() bool { return ggui.Peek(m.FormError) != "" })
+	waitFor(t, p, "the refusal of a duplicate", func() bool { return p.Read(m.FormError) != "" })
 	p.Tap("Cancel")
 	p.Advance(time.Second)
 
 	p.Tap("Delete web")
 	p.Advance(time.Second)
 	p.Tap("Delete")
-	waitFor(t, p, "the deletion", func() bool { return len(ggui.Peek(m.Status).Tunnels) == 0 })
+	waitFor(t, p, "the deletion", func() bool { return len(p.Read(m.Status).Tunnels) == 0 })
 
 	p.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

@@ -833,7 +833,7 @@ portal gui --config ./agent.toml
 `portal gui` opens the Portal Desktop installed with this CLI and returns. It
 does not install anything, and it does not start or stop the agent. If Portal
 Desktop is not installed, it shows the install command. On Linux, it stops with
-an error if `DISPLAY` is not set.
+an error if neither `DISPLAY` nor `WAYLAND_DISPLAY` is set.
 
 ## `portal update`
 

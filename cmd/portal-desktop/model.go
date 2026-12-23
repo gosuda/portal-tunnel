@@ -74,7 +74,6 @@ type model struct {
 
 	Editing  *ggui.StateValue[string]
 	Settings *ggui.StateValue[settingsDraft]
-	Deleting *ggui.StateValue[string]
 }
 
 func newModel(stateDir, configPath, cli string) *model {
@@ -95,69 +94,59 @@ func newModel(stateDir, configPath, cli string) *model {
 		FormError:   ggui.State(""),
 		Editing:     ggui.State(""),
 		Settings:    ggui.State(settingsDraft{}),
-		Deleting:    ggui.State(""),
 	}
 }
 
 func sameStatus(a, b agent.AgentStatusResponse) bool { return reflect.DeepEqual(a, b) }
 
-// start polls the agent until the host's owner is cleaned up. The agent may
-// stop, start or restart at any time; each answer, or its absence, replaces
-// what the window shows.
-func (m *model) start(h ggui.Host) {
-	ctx, cancel := context.WithCancel(context.Background())
-	ggui.OnCleanup(cancel)
-	go func() {
-		ticker := time.NewTicker(pollInterval)
-		defer ticker.Stop()
-		for {
-			status, err := agent.Status(ctx, m.stateDir)
-			if ctx.Err() != nil {
-				return
-			}
-			h.Post(func() { m.apply(h, status, err) })
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-			}
+// poll asks the agent for its status until port closes with the app. The
+// agent may stop, start or restart at any time; each answer, or its absence,
+// replaces what the window shows.
+func (m *model) poll(port ggui.Port) {
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	for {
+		status, err := agent.Status(context.Background(), m.stateDir)
+		if !port.Post(func(u ggui.UI) { m.apply(u, status, err) }) {
+			return
 		}
-	}()
+		<-ticker.C
+	}
 }
 
 // apply takes an answer of the agent, or the error of asking it. Without an
 // answer the last status stays on screen, marked as out of date, so the user
 // keeps their place and drafts until the agent is back.
-func (m *model) apply(h ggui.Host, status agent.AgentStatusResponse, err error) {
-	previous := ggui.Peek(m.Connection)
+func (m *model) apply(u ggui.UI, status agent.AgentStatusResponse, err error) {
+	previous := u.Peek(m.Connection)
 	if err != nil {
-		m.Connection.Set(unreachable)
-		m.AgentError.Set(agentErrorText(err))
+		u.Set(m.Connection, unreachable)
+		u.Set(m.AgentError, agentErrorText(err))
 		if previous == connected {
-			notify(h, ggui.Notification{ID: "agent", Title: "Portal agent unavailable", Body: agentErrorText(err)})
+			notify(ggui.Notification{ID: "agent", Title: "Portal agent unavailable", Body: agentErrorText(err)})
 		}
 		return
 	}
-	last := ggui.Peek(m.Status)
+	last := u.Peek(m.Status)
 	m.answered = true
-	m.Connection.Set(connected)
-	m.AgentError.Set("")
-	m.Status.Set(status)
+	u.Set(m.Connection, connected)
+	u.Set(m.AgentError, "")
+	u.Set(m.Status, status)
 	if previous == connecting {
 		return
 	}
 	if previous == unreachable {
-		h.RemoveNotification("agent")
+		ggui.CurrentHost().RemoveNotification("agent")
 	}
 	for _, n := range statusNotifications(last, status) {
-		notify(h, n)
+		notify(n)
 	}
 }
 
 // notify shows n where the platform has notifications; elsewhere the window
 // already shows the same state.
-func notify(h ggui.Host, n ggui.Notification) {
-	if err := h.Notify(n); err != nil && !errors.Is(err, ggui.ErrNotificationsUnavailable) && !errors.Is(err, ggui.ErrNotificationsDenied) {
+func notify(n ggui.Notification) {
+	if err := ggui.CurrentHost().Notify(n); err != nil && !errors.Is(err, ggui.ErrNotificationsUnavailable) && !errors.Is(err, ggui.ErrNotificationsDenied) {
 		log.Printf("notification %q: %v", n.ID, err)
 	}
 }
@@ -225,12 +214,14 @@ func findRelay(tunnel agent.AgentTunnelStatus, relayURL string) (agent.AgentRela
 // request runs call against the agent off the UI thread and then reads the
 // status again, so the window shows what the call changed, all within
 // timeout. A refused call goes to failed; done runs once the agent accepted
-// it.
-func (m *model) request(h ggui.Host, timeout time.Duration, call func(context.Context) error, failed func(error), done func()) {
-	if ggui.Peek(m.Busy) {
+// it. The answer comes back through port, which lives as long as the window:
+// u.Async would drop it when a poll rebuilds the card of the button that
+// asked, or when the dialog that asked closes.
+func (m *model) request(u ggui.UI, port ggui.Port, timeout time.Duration, call func(context.Context) error, failed func(ggui.UI, error), done ggui.Action) {
+	if u.Peek(m.Busy) {
 		return
 	}
-	m.Busy.Set(true)
+	u.Set(m.Busy, true)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
@@ -240,29 +231,29 @@ func (m *model) request(h ggui.Host, timeout time.Duration, call func(context.Co
 		if err == nil {
 			status, statusErr = agent.Status(ctx, m.stateDir)
 		}
-		h.Post(func() {
-			m.Busy.Set(false)
+		port.Post(func(u ggui.UI) {
+			u.Set(m.Busy, false)
 			if err != nil {
-				failed(err)
+				failed(u, err)
 				return
 			}
-			m.apply(h, status, statusErr)
+			m.apply(u, status, statusErr)
 			if done != nil {
-				done()
+				done(u)
 			}
 		})
 	}()
 }
 
-func (m *model) fail(action string) func(error) {
-	return func(err error) { m.Problem.Set(action + ": " + agentErrorText(err)) }
+func (m *model) fail(action string) func(ggui.UI, error) {
+	return func(u ggui.UI, err error) { u.Set(m.Problem, action+": "+agentErrorText(err)) }
 }
 
-func (m *model) failForm(err error) { m.FormError.Set(agentErrorText(err)) }
+func (m *model) failForm(u ggui.UI, err error) { u.Set(m.FormError, agentErrorText(err)) }
 
-func (m *model) openSetup() {
-	m.FormError.Set("")
-	m.SettingUp.Set(true)
+func (m *model) openSetup(u ggui.UI) {
+	u.Set(m.FormError, "")
+	u.Set(m.SettingUp, true)
 }
 
 // startAgent sets up and starts the agent after the user agreed to it in the
@@ -270,9 +261,9 @@ func (m *model) openSetup() {
 // portal agent run, which installs the agent as a service of the OS and waits
 // until it answers. The service runs the agent, so the agent and its tunnels
 // outlive the desktop.
-func (m *model) startAgent(h ggui.Host) {
-	m.FormError.Set("")
-	m.request(h, setupTimeout, func(ctx context.Context) error {
+func (m *model) startAgent(u ggui.UI, port ggui.Port) {
+	u.Set(m.FormError, "")
+	m.request(u, port, setupTimeout, func(ctx context.Context) error {
 		if err := agent.CreateConfig(m.configPath); err != nil {
 			return fmt.Errorf("create the agent config: %w", err)
 		}
@@ -287,7 +278,7 @@ func (m *model) startAgent(h ggui.Host) {
 		}
 		return fmt.Errorf("%s failed: %s. The agent config stays at %s. If %s wrote a service file before it failed, that file stays too. The next try uses both",
 			startCommand, strings.TrimSuffix(cmp.Or(cliError(string(out)), err.Error()), "."), m.configPath, startCommand)
-	}, m.failForm, func() { m.SettingUp.Set(false) })
+	}, m.failForm, ggui.SetTo(m.SettingUp, false))
 }
 
 // cliError is the error that the portal CLI logged last in out, without the
@@ -306,53 +297,51 @@ func cliError(out string) string {
 	return value
 }
 
-func (m *model) openAdd() {
-	m.FormError.Set("")
-	m.Adding.Set(true)
+func (m *model) openAdd(u ggui.UI) {
+	u.Set(m.FormError, "")
+	u.Set(m.Adding, true)
 }
 
-func (m *model) addTunnel(h ggui.Host) {
-	req, err := ggui.Peek(m.Draft).request()
+func (m *model) addTunnel(u ggui.UI, port ggui.Port) {
+	req, err := u.Peek(m.Draft).request()
 	if err != nil {
-		m.FormError.Set(err.Error())
+		u.Set(m.FormError, err.Error())
 		return
 	}
-	m.FormError.Set("")
-	m.request(h, requestTimeout, func(ctx context.Context) error { return agent.AddTunnel(ctx, m.stateDir, req) }, m.failForm, func() {
-		m.Adding.Set(false)
-		m.Draft.Set(newTunnelDraft())
+	u.Set(m.FormError, "")
+	m.request(u, port, requestTimeout, func(ctx context.Context) error { return agent.AddTunnel(ctx, m.stateDir, req) }, m.failForm, func(u ggui.UI) {
+		u.Set(m.Adding, false)
+		u.Set(m.Draft, newTunnelDraft())
 	})
 }
 
-func (m *model) openSettings(tunnel agent.AgentTunnelStatus) {
-	m.FormError.Set("")
-	m.Settings.Set(settingsOf(tunnel))
-	m.Editing.Set(tunnel.ID)
+func (m *model) openSettings(u ggui.UI, tunnel agent.AgentTunnelStatus) {
+	u.Set(m.FormError, "")
+	u.Set(m.Settings, settingsOf(tunnel))
+	u.Set(m.Editing, tunnel.ID)
 }
 
-func (m *model) saveSettings(h ggui.Host) {
-	id := ggui.Peek(m.Editing)
-	req, err := ggui.Peek(m.Settings).request()
+func (m *model) saveSettings(u ggui.UI, port ggui.Port) {
+	id := u.Peek(m.Editing)
+	req, err := u.Peek(m.Settings).request()
 	if err != nil {
-		m.FormError.Set(err.Error())
+		u.Set(m.FormError, err.Error())
 		return
 	}
-	m.FormError.Set("")
-	m.request(h, requestTimeout, func(ctx context.Context) error { return agent.UpdateTunnel(ctx, m.stateDir, id, req) }, m.failForm, func() {
-		m.Editing.Set("")
-	})
+	u.Set(m.FormError, "")
+	m.request(u, port, requestTimeout, func(ctx context.Context) error { return agent.UpdateTunnel(ctx, m.stateDir, id, req) }, m.failForm, ggui.SetTo(m.Editing, ""))
 }
 
-func (m *model) deleteTunnel(h ggui.Host, tunnel agent.AgentTunnelStatus) {
-	m.request(h, requestTimeout, func(ctx context.Context) error { return agent.DeleteTunnel(ctx, m.stateDir, tunnel.ID) }, m.fail("Could not delete "+tunnel.Label()), nil)
+func (m *model) deleteTunnel(u ggui.UI, port ggui.Port, tunnel agent.AgentTunnelStatus) {
+	m.request(u, port, requestTimeout, func(ctx context.Context) error { return agent.DeleteTunnel(ctx, m.stateDir, tunnel.ID) }, m.fail("Could not delete "+tunnel.Label()), nil)
 }
 
-func (m *model) connectRelay(h ggui.Host, id, relayURL string) {
-	m.request(h, requestTimeout, func(ctx context.Context) error { return agent.ConnectRelay(ctx, m.stateDir, id, relayURL) }, m.fail("Could not connect "+relayURL), nil)
+func (m *model) connectRelay(u ggui.UI, port ggui.Port, id, relayURL string) {
+	m.request(u, port, requestTimeout, func(ctx context.Context) error { return agent.ConnectRelay(ctx, m.stateDir, id, relayURL) }, m.fail("Could not connect "+relayURL), nil)
 }
 
-func (m *model) disconnectRelay(h ggui.Host, id, relayURL string) {
-	m.request(h, requestTimeout, func(ctx context.Context) error { return agent.DisconnectRelay(ctx, m.stateDir, id, relayURL) }, m.fail("Could not disconnect "+relayURL), nil)
+func (m *model) disconnectRelay(u ggui.UI, port ggui.Port, id, relayURL string) {
+	m.request(u, port, requestTimeout, func(ctx context.Context) error { return agent.DisconnectRelay(ctx, m.stateDir, id, relayURL) }, m.fail("Could not disconnect "+relayURL), nil)
 }
 
 // tunnelDraft is the form that exposes a local service.

@@ -8,7 +8,7 @@ import (
 	"runtime"
 
 	"github.com/ironpark/ggui"
-	gguiruntime "github.com/ironpark/ggui/runtime"
+	"github.com/ironpark/ggui/platform"
 	"github.com/ironpark/ggui/ui"
 	uitheme "github.com/ironpark/ggui/ui/theme"
 	"github.com/ironpark/ggui/widget"
@@ -31,18 +31,20 @@ const (
 // window and scrolls its form above its actions, so the actions stay in
 // view at the smallest window size.
 type view struct {
-	m       *model
-	h       ggui.Host
-	toaster *ui.ToasterWidget
+	m *model
+	// port brings the answers of the agent back to the UI thread.
+	port ggui.Port
 	// blocked holds back what asks the agent for something while it is out
 	// of reach or still answering an earlier request.
 	blocked ggui.Readable[bool]
 }
 
-func build(m *model) ggui.Widget {
-	v := &view{m: m, h: ggui.UseHost(), toaster: ui.NewToaster()}
-	ggui.OnCleanup(v.toaster.Close)
-	v.blocked = ggui.Derived(func() bool { return m.Connection.Get() != connected || m.Busy.Get() })
+func build(b ggui.Build, m *model) ggui.Widget {
+	v := &view{m: m, port: b.Port()}
+	v.blocked = ggui.Derived(func(r ggui.Read) bool { return r.Get(m.Connection) != connected || r.Get(m.Busy) })
+	v.presentSetup(b)
+	v.presentAdd(b)
+	v.presentSettings(b)
 	page := widget.Column(
 		v.header(),
 		ggui.View(m.AgentError, v.agentNotice),
@@ -50,14 +52,7 @@ func build(m *model) ggui.Widget {
 		ggui.View(m.Problem, v.problemNotice),
 		widget.Expanded(scroll(ggui.View(m.Status, v.tunnels))),
 	).Space(1.5).Stretch()
-	return widget.Stack(
-		widget.Box(page).Pad(24),
-		ggui.View(m.SettingUp, v.setupSheet),
-		v.addSheet(),
-		v.settingsSheet(),
-		ggui.View(m.Deleting, v.deleteDialog),
-		v.toaster,
-	).Expand()
+	return widget.Box(page).Pad(24)
 }
 
 func (v *view) header() ggui.Widget {
@@ -82,7 +77,7 @@ func connectionBadge(c connection) ggui.Widget {
 
 func (v *view) agentNotice(msg string) ggui.Widget {
 	if msg == "" {
-		return widget.Box()
+		return widget.EmptyBox()
 	}
 	text := msg
 	if v.m.answered {
@@ -107,8 +102,8 @@ func (v *view) agentNotice(msg string) ggui.Widget {
 	actions = append(actions,
 		ui.Caption(hint),
 		ui.Mono(command),
-		ui.Button("Copy command", func() { v.copy(command) }).Outline().Size(ui.ButtonSmall),
-		ui.Button("Agent guide", func() { v.open(agentGuideURL) }).Ghost().Size(ui.ButtonSmall),
+		ui.Button("Copy command", copyText(command)).Outline().Size(ui.ButtonSmall),
+		ui.Button("Agent guide", openURL(agentGuideURL)).Ghost().Size(ui.ButtonSmall),
 	)
 	// The actions flow onto more lines in a narrow window instead of
 	// squeezing a button narrower than its label.
@@ -128,29 +123,34 @@ func scroll(content ggui.Widget) *widget.ScrollWidget {
 	return widget.Scroll(widget.Box(content).Pad(0, barGutter, 0, 0))
 }
 
-// setupSheet asks before the desktop creates the agent config or installs
-// the agent as a service of the OS, and says what each step does.
-func (v *view) setupSheet(open bool) ggui.Widget {
+// presentSetup asks before the desktop creates the agent config or installs
+// the agent as a service of the OS.
+func (v *view) presentSetup(b ggui.Build) {
+	b.Present(v.m.SettingUp, ui.Sheet(ui.SheetRight, scroll(ggui.View(v.m.SettingUp, v.setupSteps))).
+		Title("Set up the Portal agent").
+		Footer(
+			ui.Button("Install and start", func(u ggui.UI) { v.m.startAgent(u, v.port) }).BindDisabled(v.m.Busy),
+			ui.Button("Cancel", ggui.SetTo(v.m.SettingUp, false)).Outline(),
+		).
+		Extent(sheetSize))
+}
+
+// setupSteps says what each step of the setup does. It looks for the config
+// each time the sheet opens.
+func (v *view) setupSteps(open bool) ggui.Widget {
 	if !open {
-		return widget.Box()
+		return widget.EmptyBox()
 	}
 	config := "Portal Desktop uses the agent config at " + v.m.configPath + "."
 	if _, err := os.Stat(v.m.configPath); errors.Is(err, os.ErrNotExist) {
 		config = "Portal Desktop creates an agent config without tunnels at " + v.m.configPath + ". The agent keeps the tunnels that you add there."
 	}
-	body := widget.Column(
+	return widget.Column(
 		widget.Text(config),
 		widget.Text("Then Portal Desktop runs "+startCommand+". "+serviceScope()),
 		widget.Text("The agent and its tunnels keep running after you quit Portal Desktop. To stop the agent and keep it from starting again, run portal agent stop."),
 		ggui.View(v.m.FormError, formError),
 	).Space(1).Stretch()
-	return ui.Sheet(v.m.SettingUp, scroll(body)).
-		Title("Set up the Portal agent").
-		Footer(
-			ui.Button("Install and start", func() { v.m.startAgent(v.h) }).BindDisabled(v.m.Busy),
-			ui.Button("Cancel", func() { v.m.SettingUp.Set(false) }).Outline(),
-		).
-		Size(sheetSize)
 }
 
 // serviceScope is what portal agent run installs on this OS, and the rights
@@ -170,24 +170,24 @@ func serviceScope() string {
 // window does not show, because only one Portal Desktop runs at a time.
 func (v *view) otherConfigNotice(path string) ggui.Widget {
 	if path == "" {
-		return widget.Box()
+		return widget.EmptyBox()
 	}
-	dismiss := ui.Button("Dismiss", func() { v.m.OtherConfig.Set("") }).Outline().Size(ui.ButtonSmall)
+	dismiss := ui.Button("Dismiss", ggui.SetTo(v.m.OtherConfig, "")).Outline().Size(ui.ButtonSmall)
 	text := "This window shows the agent of " + cmp.Or(v.m.configPath, v.m.stateDir) + ". To open " + path + ", quit Portal Desktop and open it again."
 	return ui.Alert("Portal Desktop is already open", text).Action(dismiss)
 }
 
 func (v *view) problemNotice(msg string) ggui.Widget {
 	if msg == "" {
-		return widget.Box()
+		return widget.EmptyBox()
 	}
-	dismiss := ui.Button("Dismiss", func() { v.m.Problem.Set("") }).Outline().Size(ui.ButtonSmall)
+	dismiss := ui.Button("Dismiss", ggui.SetTo(v.m.Problem, "")).Outline().Size(ui.ButtonSmall)
 	return ui.Alert("The agent refused a request", msg).Destructive().Action(dismiss)
 }
 
 func (v *view) tunnels(status agent.AgentStatusResponse) ggui.Widget {
 	if len(status.Tunnels) == 0 {
-		return ui.Empty("No tunnels", "Expose a local service to publish it through Portal relays.")
+		return ui.EmptyState("No tunnels", "Expose a local service to publish it through Portal relays.")
 	}
 	cards := make([]ggui.Widget, 0, len(status.Tunnels))
 	for _, tunnel := range status.Tunnels {
@@ -198,8 +198,8 @@ func (v *view) tunnels(status agent.AgentStatusResponse) ggui.Widget {
 
 func (v *view) tunnelCard(tunnel agent.AgentTunnelStatus) ggui.Widget {
 	label := tunnel.Label()
-	settings := ui.Button("Settings", func() { v.m.openSettings(tunnel) }).Outline().Size(ui.ButtonSmall).Name("Settings for " + label).BindDisabled(v.blocked)
-	remove := ui.Button("Delete", func() { v.m.Deleting.Set(tunnel.ID) }).Outline().Size(ui.ButtonSmall).Name("Delete " + label).BindDisabled(v.blocked)
+	settings := ui.Button("Settings", func(u ggui.UI) { v.m.openSettings(u, tunnel) }).Outline().Size(ui.ButtonSmall).Name("Settings for " + label).BindDisabled(v.blocked)
+	remove := ui.Button("Delete", func(u ggui.UI) { v.confirmDelete(u, tunnel) }).Outline().Size(ui.ButtonSmall).Name("Delete " + label).BindDisabled(v.blocked)
 	rows := []ggui.Widget{
 		widget.Row(
 			// The name gives way to the buttons: a long one is cut to one
@@ -269,10 +269,10 @@ func modeBadge(relay agent.AgentRelayStatus) ggui.Widget {
 // can be opened in a browser; a TCP one is an address to connect to.
 func (v *view) relayRow(tunnel agent.AgentTunnelStatus, relay agent.AgentRelayStatus) ggui.Widget {
 	running := tunnel.State == "running"
-	connect := ui.Button("Connect", func() { v.m.connectRelay(v.h, tunnel.ID, relay.RelayURL) }).
+	connect := ui.Button("Connect", func(u ggui.UI) { v.m.connectRelay(u, v.port, tunnel.ID, relay.RelayURL) }).
 		Outline().Size(ui.ButtonSmall).Name("Connect " + relay.RelayURL)
 	v.allowWhen(connect, running && relay.State != sdk.RelayReady && relay.State != sdk.RelayConnecting)
-	disconnect := ui.Button("Disconnect", func() { v.m.disconnectRelay(v.h, tunnel.ID, relay.RelayURL) }).
+	disconnect := ui.Button("Disconnect", func(u ggui.UI) { v.m.disconnectRelay(u, v.port, tunnel.ID, relay.RelayURL) }).
 		Outline().Size(ui.ButtonSmall).Name("Disconnect " + relay.RelayURL)
 	v.allowWhen(disconnect, running && relay.State != agent.RelayDisconnected)
 	rows := []ggui.Widget{
@@ -282,15 +282,15 @@ func (v *view) relayRow(tunnel agent.AgentTunnelStatus, relay agent.AgentRelaySt
 		if publicURL := relay.URL(); publicURL != "" {
 			rows = append(rows, widget.Row(
 				widget.Expanded(ui.Mono(publicURL).Selectable()),
-				ui.Button("Copy", func() { v.copy(publicURL) }).Ghost().Size(ui.ButtonSmall).Name("Copy "+publicURL),
-				ui.Button("Open", func() { v.open(publicURL) }).Ghost().Size(ui.ButtonSmall).Name("Open "+publicURL),
+				ui.Button("Copy", copyText(publicURL)).Ghost().Size(ui.ButtonSmall).Name("Copy "+publicURL),
+				ui.Button("Open", openURL(publicURL)).Ghost().Size(ui.ButtonSmall).Name("Open "+publicURL),
 			).Space(1).Align(widget.AlignCenter))
 		}
 		if relay.TCPAddr != "" {
 			rows = append(rows, widget.Row(
 				ui.Caption("TCP"),
 				widget.Expanded(ui.Mono(relay.TCPAddr).Selectable()),
-				ui.Button("Copy", func() { v.copy(relay.TCPAddr) }).Ghost().Size(ui.ButtonSmall).Name("Copy "+relay.TCPAddr),
+				ui.Button("Copy", copyText(relay.TCPAddr)).Ghost().Size(ui.ButtonSmall).Name("Copy "+relay.TCPAddr),
 			).Space(1).Align(widget.AlignCenter))
 		}
 	}
@@ -330,20 +330,24 @@ func (v *view) allowWhen(button *ui.ButtonWidget, allowed bool) {
 	}
 }
 
-func (v *view) copy(text string) {
-	v.h.Clipboard().Write(text)
-	v.toaster.Push(ui.Toast("Copied", text).Success())
-}
-
-// open hands an http or https URL, as AgentRelayStatus.URL gives it, to the
-// system browser.
-func (v *view) open(publicURL string) {
-	if err := gguiruntime.OpenURL(publicURL); err != nil {
-		v.toaster.Push(ui.Toast("Could not open the browser", err.Error()).Error())
+func copyText(text string) ggui.Action {
+	return func(u ggui.UI) {
+		ggui.CurrentHost().Clipboard().Write(text)
+		ui.Toast("Copied", text).Success().Show(u)
 	}
 }
 
-func (v *view) addSheet() ggui.Widget {
+// openURL hands an http or https URL, as AgentRelayStatus.URL gives it, to
+// the system browser.
+func openURL(publicURL string) ggui.Action {
+	return func(u ggui.UI) {
+		if err := platform.OpenURL(publicURL); err != nil {
+			ui.Toast("Could not open the browser", err.Error()).Error().Show(u)
+		}
+	}
+}
+
+func (v *view) presentAdd(b ggui.Build) {
 	d := v.m.Draft
 	target := d.Field(func(t *tunnelDraft) *string { return &t.Target })
 	name := d.Field(func(t *tunnelDraft) *string { return &t.Name })
@@ -362,25 +366,25 @@ func (v *view) addSheet() ggui.Widget {
 			Help("How many relays carry the tunnel at once."),
 		ggui.View(v.m.FormError, formError),
 	).Space(1.25).Stretch()
-	return ui.Sheet(v.m.Adding, scroll(form)).
+	b.Present(v.m.Adding, ui.Sheet(ui.SheetRight, scroll(form)).
 		Title("Expose a local service").
 		Description("The agent keeps the tunnel running after this window closes.").
 		Footer(
-			ui.Button("Expose", func() { v.m.addTunnel(v.h) }).BindDisabled(v.blocked),
-			ui.Button("Cancel", func() { v.m.Adding.Set(false) }).Outline(),
+			ui.Button("Expose", func(u ggui.UI) { v.m.addTunnel(u, v.port) }).BindDisabled(v.blocked),
+			ui.Button("Cancel", ggui.SetTo(v.m.Adding, false)).Outline(),
 		).
-		Size(sheetSize)
+		Extent(sheetSize))
 }
 
-func (v *view) settingsSheet() ggui.Widget {
+func (v *view) presentSettings(b ggui.Build) {
 	s := v.m.Settings
 	maxRelays := s.Field(func(d *settingsDraft) *string { return &d.MaxRelays })
 	description := s.Field(func(d *settingsDraft) *string { return &d.Description })
 	tags := s.Field(func(d *settingsDraft) *string { return &d.Tags })
 	hide := s.Field(func(d *settingsDraft) *bool { return &d.Hide })
-	open := ggui.Bind(func() bool { return v.m.Editing.Get() != "" }, func(open bool) {
+	open := ggui.Bind(func(r ggui.Read) bool { return r.Get(v.m.Editing) != "" }, func(u ggui.UI, open bool) {
 		if !open {
-			v.m.Editing.Set("")
+			u.Set(v.m.Editing, "")
 		}
 	})
 	form := widget.Column(
@@ -393,37 +397,25 @@ func (v *view) settingsSheet() ggui.Widget {
 		ui.Switch(hide, "Hide from relay service lists"),
 		ggui.View(v.m.FormError, formError),
 	).Space(1.25).Stretch()
-	return ui.Sheet(open, scroll(form)).
+	b.Present(open, ui.Sheet(ui.SheetRight, scroll(form)).
 		Title("Tunnel settings").
 		Description("The agent applies these to the running tunnel and keeps them in its config.").
 		Footer(
-			ui.Button("Save", func() { v.m.saveSettings(v.h) }).BindDisabled(v.blocked),
-			ui.Button("Cancel", func() { v.m.Editing.Set("") }).Outline(),
+			ui.Button("Save", func(u ggui.UI) { v.m.saveSettings(u, v.port) }).BindDisabled(v.blocked),
+			ui.Button("Cancel", ggui.SetTo(v.m.Editing, "")).Outline(),
 		).
-		Size(sheetSize)
+		Extent(sheetSize))
 }
 
 func formError(msg string) ggui.Widget {
 	if msg == "" {
-		return widget.Box()
+		return widget.EmptyBox()
 	}
 	return ui.Alert("Not done", msg).Destructive()
 }
 
-func (v *view) deleteDialog(id string) ggui.Widget {
-	if id == "" {
-		return widget.Box()
-	}
-	tunnel, ok := findTunnel(ggui.Peek(v.m.Status), id)
-	if !ok {
-		tunnel = agent.AgentTunnelStatus{ID: id}
-	}
-	open := ggui.Bind(func() bool { return v.m.Deleting.Get() != "" }, func(open bool) {
-		if !open {
-			v.m.Deleting.Set("")
-		}
-	})
-	return ui.AlertDialog(open, "Delete "+tunnel.Label()+"?", "The agent stops the tunnel and removes it from its config. Its public address stops answering.").
-		Confirm("Delete", func() { v.m.deleteTunnel(v.h, tunnel) }).
-		Destructive()
+func (v *view) confirmDelete(u ggui.UI, tunnel agent.AgentTunnelStatus) {
+	u.Present(ui.AlertDialog("Delete "+tunnel.Label()+"?", "The agent stops the tunnel and removes it from its config. Its public address stops answering.").
+		Confirm("Delete", func(u ggui.UI) { v.m.deleteTunnel(u, v.port, tunnel) }).
+		Destructive())
 }

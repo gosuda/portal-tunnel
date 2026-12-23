@@ -15,7 +15,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/installer"
 )
 
-var errDesktopNeedsDisplay = errors.New("portal desktop needs an X11 or XWayland display, and DISPLAY is not set; run portal gui in a desktop session")
+var errDesktopNeedsDisplay = errors.New("portal desktop needs an X11 or Wayland display, and neither DISPLAY nor WAYLAND_DISPLAY is set; run portal gui in a desktop session")
 
 // runGUICommand opens Portal Desktop, installed with this CLI. It installs
 // nothing and does not touch the agent: the desktop finds the running agent
@@ -45,7 +45,7 @@ func runGUICommand(args []string) error {
 	if !ok {
 		return fmt.Errorf("portal desktop is not installed with this CLI; install both with: %s", installer.DesktopInstallCommand())
 	}
-	if runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" {
+	if runtime.GOOS == "linux" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
 		return errDesktopNeedsDisplay
 	}
 	var desktopArgs []string

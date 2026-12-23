@@ -78,7 +78,7 @@ portal gui
 `portal gui` opens the installed Portal Desktop and returns. It does not install
 anything, and it does not start, stop, or change the agent. If Portal Desktop is
 not installed, `portal gui` shows the install command. On Linux, `portal gui`
-stops with an error if `DISPLAY` is not set.
+stops with an error if neither `DISPLAY` nor `WAYLAND_DISPLAY` is set.
 
 You can also open Portal Desktop from Launchpad, the Start menu, or the
 application menu of your Linux desktop. Only one Portal Desktop runs for each
@@ -222,7 +222,7 @@ release.
 
 | Feature | macOS | Windows | Linux |
 |---------|-------|---------|-------|
-| System requirement | macOS 13 or later | Direct3D 11 or OpenGL 3.3 | X11 or XWayland, OpenGL 3.3 or OpenGL ES 3.0, glibc |
+| System requirement | macOS 13 or later | Direct3D 11 or OpenGL 3.3 | X11 or Wayland, OpenGL 3.3 or OpenGL ES 3.0, glibc |
 | Tray icon and close to tray | Yes | Yes | No. Closing the window quits Portal Desktop. |
 | Notifications | Yes | Yes, as toasts | Yes, through the freedesktop notification service |
 | Screen readers | VoiceOver | UI Automation, not yet tested on hardware | No |
@@ -239,9 +239,9 @@ Know these limits before you install:
   When the agent runs as a Windows service, only administrators can read its
   control endpoint. Run Portal Desktop as an administrator to control that
   agent.
-- Linux: Portal Desktop has no tray icon and no screen reader support. It runs
-  under X11, or under XWayland in a Wayland session. On musl distributions,
-  install `gcompat`.
+- Linux: Portal Desktop has no tray icon and no screen reader support. In a
+  Wayland session, it runs under XWayland if `DISPLAY` is set, and as a native
+  Wayland window if it is not. On musl distributions, install `gcompat`.
 
 ## Build From Source
 

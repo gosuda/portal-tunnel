@@ -13,7 +13,7 @@ GOIMPORTS_LOCAL := github.com/gosuda/portal-tunnel/v2
 # the module the CLI, SDK and relay build from. The Go targets cover it too.
 DESKTOP_DIR := cmd/portal-desktop
 DESKTOP_OUT := bin/desktop
-GGUI_COMMAND_VERSION := v0.7.5
+GGUI_COMMAND_VERSION := v0.26.0
 
 export GOTOOLCHAIN := $(GO_TOOLCHAIN_VERSION)
 
