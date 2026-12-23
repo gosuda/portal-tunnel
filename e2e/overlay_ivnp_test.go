@@ -87,9 +87,11 @@ func waitOverlayReady(t *testing.T, relay *portal.Server) {
 }
 
 func TestRelayOverlayCapabilitiesAndDirectPathPreservation(t *testing.T) {
-	origBootstraps := types.BootstrapRelays
+	// A public gateway could let the strict registration replace the live
+	// lease before its overlay connection fails. Discover only the local peer.
+	bootstraps := types.BootstrapRelays
 	types.BootstrapRelays = nil
-	t.Cleanup(func() { types.BootstrapRelays = origBootstraps })
+	t.Cleanup(func() { types.BootstrapRelays = bootstraps })
 
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
