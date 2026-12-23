@@ -113,13 +113,17 @@ func runAgentRestartCommand(args []string) error {
 		}
 		return err
 	}
+	resolvedConfigPath, executable, err := resolveStartAgentServicePaths(configPath)
+	if err != nil {
+		return err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 	stopRunAgentRestartCommandService(ctx, cfg)
 	if err := waitAgentStopped(ctx, cfg.Agent.StateDir); err != nil {
 		return err
 	}
-	status, err := startAgentService(ctx, configPath, cfg)
+	status, err := startResolvedAgentService(ctx, resolvedConfigPath, executable, cfg)
 	if err != nil {
 		return err
 	}
@@ -164,6 +168,10 @@ func startAgentService(ctx context.Context, configPath string, cfg agent.Config)
 	if err != nil {
 		return agent.AgentStatusResponse{}, err
 	}
+	return startResolvedAgentService(ctx, resolvedConfigPath, executable, cfg)
+}
+
+func startResolvedAgentService(ctx context.Context, resolvedConfigPath, executable string, cfg agent.Config) (agent.AgentStatusResponse, error) {
 	def := service.Definition{
 		Name:        strings.TrimSpace(cfg.Agent.ServiceName),
 		DisplayName: "Portal Agent",

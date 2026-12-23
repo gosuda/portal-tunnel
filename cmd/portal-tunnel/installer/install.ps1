@@ -88,7 +88,7 @@ function Get-PortalService($Paths) {
 # be read, so a service that cannot be verified never counts as verified.
 function Get-ServiceProgram($Name) {
     try {
-        $Service = Get-CimInstance -ClassName Win32_Service -Filter "Name = '$Name'" -ErrorAction Stop
+        $Service = Get-CimInstance -ClassName Win32_Service -ErrorAction Stop | Where-Object { $_.Name -eq $Name } | Select-Object -First 1
     } catch {
         return $null
     }
@@ -109,7 +109,7 @@ function Get-RestartableService($Running, $Programs, $InstallPath) {
     foreach ($Entry in $Running) {
         $Current = $Programs[$Entry.Service.Name]
         if ($Current -and $Current -eq $InstallPath -and (Test-Path -LiteralPath $InstallPath)) {
-            $Entry.Service.Name
+            $Entry
         }
     }
 }
@@ -123,6 +123,76 @@ function New-StageDir($InstallDir) {
     $Dir = Join-Path (Split-Path -Parent $InstallDir) ("install-" + [Guid]::NewGuid().ToString())
     New-Item -ItemType Directory -Force -Path $Dir | Out-Null
     $Dir
+}
+
+# Persistent PATH values can be expandable registry strings. Edit their raw
+# text so unrelated entries such as %JAVA_HOME%\bin remain variable references.
+function Get-EnvironmentPathValue($Target) {
+    $Hive = if ($Target -eq "Machine") { [Microsoft.Win32.RegistryHive]::LocalMachine } else { [Microsoft.Win32.RegistryHive]::CurrentUser }
+    $KeyPath = if ($Target -eq "Machine") { "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" } else { "Environment" }
+    $Base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($Hive, [Microsoft.Win32.RegistryView]::Default)
+    try {
+        $Key = $Base.OpenSubKey($KeyPath, $false)
+        if ($null -eq $Key) {
+            return [pscustomobject]@{ Value = ""; Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString }
+        }
+        try {
+            $Kind = [Microsoft.Win32.RegistryValueKind]::ExpandString
+            try { $Kind = $Key.GetValueKind("Path") } catch { }
+            [pscustomobject]@{
+                Value = [string]$Key.GetValue("Path", "", [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames)
+                Kind = $Kind
+            }
+        } finally {
+            $Key.Close()
+        }
+    } finally {
+        $Base.Close()
+    }
+}
+
+function Publish-EnvironmentChange {
+    if ([Environment]::OSVersion.Platform -ne "Win32NT") { return }
+    if (-not ("PortalEnvironmentBroadcast" -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class PortalEnvironmentBroadcast {
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, IntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out IntPtr lpdwResult);
+}
+'@
+    }
+    $Result = [IntPtr]::Zero
+    [void][PortalEnvironmentBroadcast]::SendMessageTimeout([IntPtr]::new(0xffff), 0x1a, [IntPtr]::Zero, "Environment", 2, 5000, [ref]$Result)
+}
+
+function Set-EnvironmentPathValue($Target, $Value, $Kind) {
+    $Hive = if ($Target -eq "Machine") { [Microsoft.Win32.RegistryHive]::LocalMachine } else { [Microsoft.Win32.RegistryHive]::CurrentUser }
+    $KeyPath = if ($Target -eq "Machine") { "SYSTEM\CurrentControlSet\Control\Session Manager\Environment" } else { "Environment" }
+    $Base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($Hive, [Microsoft.Win32.RegistryView]::Default)
+    try {
+        $Key = $Base.OpenSubKey($KeyPath, $true)
+        if ($null -eq $Key) {
+            $Key = $Base.CreateSubKey($KeyPath)
+        }
+        if ($null -eq $Key) { throw "Could not open the $Target environment registry key." }
+        try {
+            $Key.SetValue("Path", $Value, $Kind)
+        } finally {
+            $Key.Close()
+        }
+    } finally {
+        $Base.Close()
+    }
+    Publish-EnvironmentChange
+}
+
+function Test-ExpandedPathEntry($Entries, $Path) {
+    foreach ($Entry in $Entries) {
+        if ([Environment]::ExpandEnvironmentVariables($Entry) -eq $Path) { return $true }
+    }
+    return $false
 }
 # Test-WritableAccess reports whether the file-system rights let their holder
 # change the directory. It tests only the rights that change files, never the
@@ -359,7 +429,10 @@ try {
     $Running = @($Services | Where-Object { $_.Service.State -eq "Running" })
     try {
         foreach ($Entry in $Running) {
-            Stop-Service -Name $Entry.Service.Name
+            $Result = Invoke-CimMethod -InputObject $Entry.Service -MethodName StopService
+            if ($Result.ReturnValue -ne 0) {
+                throw "Could not stop the service $($Entry.Service.Name). Win32_Service.StopService returned $($Result.ReturnValue)."
+            }
         }
         # The desktop goes in first, beside the CLI; the one it replaces,
         # which may be running, is moved aside until the CLI is installed too.
@@ -421,11 +494,14 @@ try {
         foreach ($Entry in $Running) {
             $Programs[$Entry.Service.Name] = Get-ServiceProgram $Entry.Service.Name
         }
-        foreach ($Name in Get-RestartableService $Running $Programs $InstallPath) {
+        foreach ($Entry in Get-RestartableService $Running $Programs $InstallPath) {
             try {
-                Start-Service -Name $Name
+                $Result = Invoke-CimMethod -InputObject $Entry.Service -MethodName StartService
+                if ($Result.ReturnValue -ne 0) {
+                    throw "Win32_Service.StartService returned $($Result.ReturnValue)"
+                }
             } catch {
-                Write-Warning "Could not start the service ${Name} again: $_"
+                Write-Warning "Could not start the service $($Entry.Service.Name) again: $_"
             }
         }
         foreach ($Entry in $Running) {
@@ -454,13 +530,21 @@ try {
 
     # The PATH of the machine comes before the PATH of the user, so a program
     # of the user cannot put another portal first.
-    $MachineEntries = @([Environment]::GetEnvironmentVariable("Path", "Machine") -split ';' | Where-Object { $_ -ne "" })
-    if (-not ($MachineEntries -contains $InstallDir)) {
-        [Environment]::SetEnvironmentVariable("Path", (($MachineEntries + $InstallDir) -join ';'), "Machine")
+    $MachinePath = Get-EnvironmentPathValue "Machine"
+    $MachineEntries = @($MachinePath.Value -split ';' | Where-Object { $_ -ne "" })
+    if (-not (Test-ExpandedPathEntry $MachineEntries $InstallDir)) {
+        Set-EnvironmentPathValue "Machine" (($MachineEntries + $InstallDir) -join ';') $MachinePath.Kind
     }
-    $UserEntries = @([Environment]::GetEnvironmentVariable("Path", "User") -split ';' | Where-Object { $_ -ne "" })
-    if ($UserEntries -contains $LegacyDir) {
-        [Environment]::SetEnvironmentVariable("Path", ((@($UserEntries | Where-Object { $_ -ne $LegacyDir })) -join ';'), "User")
+    $UserPath = Get-EnvironmentPathValue "User"
+    $UserEntries = @($UserPath.Value -split ';' | Where-Object { $_ -ne "" })
+    $KeptUserEntries = @()
+    foreach ($Entry in $UserEntries) {
+        if ([Environment]::ExpandEnvironmentVariables($Entry) -ne $LegacyDir) {
+            $KeptUserEntries += $Entry
+        }
+    }
+    if ($KeptUserEntries.Count -ne $UserEntries.Count) {
+        Set-EnvironmentPathValue "User" ($KeptUserEntries -join ';') $UserPath.Kind
     }
     $SessionEntries = @($env:Path -split ';' | Where-Object { $_ -ne "" -and $_ -ne $InstallDir -and $_ -ne $LegacyDir })
     $env:Path = (@($InstallDir) + $SessionEntries) -join ';'

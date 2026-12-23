@@ -80,10 +80,8 @@ function buildTunnelCommandParts({
     RELAY_API_PATHS.install.shell,
     currentOrigin
   ).toString();
-  const installPowerShellURL = new URL(
-    RELAY_API_PATHS.install.powershell,
-    currentOrigin
-  ).toString();
+  const installPowerShellURL =
+    "https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1";
 
   const exposeArgs: string[] = [];
 
