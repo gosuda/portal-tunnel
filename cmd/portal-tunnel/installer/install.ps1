@@ -82,13 +82,39 @@ function Get-PortalService($Paths) {
     }
 }
 
+# Get-ServiceByName reads one exact service name. PowerShell comparison does
+# not use wildcards with -eq, so brackets in a service name stay literal.
+function Get-ServiceByName($Name) {
+    Get-CimInstance -ClassName Win32_Service -ErrorAction Stop | Where-Object { $_.Name -eq $Name } | Select-Object -First 1
+}
+
+# Wait-ServiceState polls one exact service until it reaches State or the
+# bounded deadline passes. StopService and StartService are requests to the
+# service control manager, not proof that the service finished transitioning.
+function Wait-ServiceState($Name, $State, $TimeoutSeconds) {
+    $Deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ($true) {
+        $Service = Get-ServiceByName $Name
+        if ($null -eq $Service) {
+            return $false
+        }
+        if ($Service.State -eq $State) {
+            return $true
+        }
+        if ([DateTime]::UtcNow -ge $Deadline) {
+            return $false
+        }
+        Start-Sleep -Milliseconds 250
+    }
+}
+
 # Get-ServiceProgram returns the program the service control manager stores
 # for the service Name: the first word of its command line, in quotes when
 # it holds a space. It returns nothing when the service is gone or cannot
 # be read, so a service that cannot be verified never counts as verified.
 function Get-ServiceProgram($Name) {
     try {
-        $Service = Get-CimInstance -ClassName Win32_Service -ErrorAction Stop | Where-Object { $_.Name -eq $Name } | Select-Object -First 1
+        $Service = Get-ServiceByName $Name
     } catch {
         return $null
     }
@@ -433,6 +459,9 @@ try {
             if ($Result.ReturnValue -ne 0) {
                 throw "Could not stop the service $($Entry.Service.Name). Win32_Service.StopService returned $($Result.ReturnValue)."
             }
+            if (-not (Wait-ServiceState $Entry.Service.Name "Stopped" 45)) {
+                throw "The service $($Entry.Service.Name) did not stop within 45 seconds."
+            }
         }
         # The desktop goes in first, beside the CLI; the one it replaces,
         # which may be running, is moved aside until the CLI is installed too.
@@ -499,6 +528,9 @@ try {
                 $Result = Invoke-CimMethod -InputObject $Entry.Service -MethodName StartService
                 if ($Result.ReturnValue -ne 0) {
                     throw "Win32_Service.StartService returned $($Result.ReturnValue)"
+                }
+                if (-not (Wait-ServiceState $Entry.Service.Name "Running" 45)) {
+                    throw "the service did not reach Running within 45 seconds"
                 }
             } catch {
                 Write-Warning "Could not start the service $($Entry.Service.Name) again: $_"

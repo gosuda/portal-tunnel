@@ -491,3 +491,36 @@ $Results -join [Environment]::NewLine
 		t.Fatalf("directory writer = %q, want %q", got, want)
 	}
 }
+
+func TestPowerShellInstallerWaitsForServiceTransitions(t *testing.T) {
+	const snippet = `
+$script:States = @("StopPending", "StopPending", "Stopped")
+$script:Reads = 0
+function Get-CimInstance {
+    param($ClassName)
+    $State = $script:States[[Math]::Min($script:Reads, $script:States.Count - 1)]
+    $script:Reads++
+    [pscustomobject]@{ Name = "portal"; State = $State; PathName = '"C:/Program Files/Portal/bin/portal.exe"' }
+}
+$Results = @()
+$Results += "wait:$((Wait-ServiceState "portal" "Stopped" 2))"
+$Results += "reads:$script:Reads"
+$script:States = @("StopPending")
+$script:Reads = 0
+$Results += "timeout:$((Wait-ServiceState "portal" "Stopped" 0.3))"
+$Results -join [Environment]::NewLine
+`
+	if got, want := runInstallerSnippet(t, snippet), "wait:True\nreads:3\ntimeout:False"; got != want {
+		t.Fatalf("service waits = %q, want %q", got, want)
+	}
+}
+
+func TestPowerShellInstallerRestartWaitsAreOrdered(t *testing.T) {
+	stop := strings.Index(installPowerShellScript, "MethodName StopService")
+	stopped := strings.Index(installPowerShellScript, `Wait-ServiceState $Entry.Service.Name "Stopped" 45`)
+	start := strings.Index(installPowerShellScript, "MethodName StartService")
+	running := strings.Index(installPowerShellScript, `Wait-ServiceState $Entry.Service.Name "Running" 45`)
+	if stop < 0 || stopped < 0 || start < 0 || running < 0 || stop >= stopped || stopped >= start || start >= running {
+		t.Fatalf("restart waits are not ordered: stop=%d stopped=%d start=%d running=%d", stop, stopped, start, running)
+	}
+}
