@@ -178,10 +178,10 @@ $Migrated = [pscustomobject]@{ Service = [pscustomobject]@{ Name = "portal-migra
 $Legacy = [pscustomobject]@{ Service = [pscustomobject]@{ Name = "portal-legacy" } }
 $Running = @($Migrated, $Legacy)
 $Programs = @{ "portal-migrated" = $InstallPath; "portal-legacy" = $LegacyPath }
-Get-RestartableService $Running $Programs $InstallPath
+Get-RestartableService $Running $Programs $InstallPath | ForEach-Object { $_.Service.Name }
 $Programs["portal-migrated"] = $LegacyPath
 "---"
-Get-RestartableService $Running $Programs $InstallPath
+Get-RestartableService $Running $Programs $InstallPath | ForEach-Object { $_.Service.Name }
 `
 	if got, want := runInstallerSnippet(t, snippet), "portal-migrated\n---"; got != want {
 		t.Fatalf("restartable = %q, want %q", got, want)
