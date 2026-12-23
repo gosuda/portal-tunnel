@@ -189,20 +189,20 @@ func TestDesktopIsFoundWhereTheInstallersPutIt(t *testing.T) {
 }
 
 // Portal Desktop starts the agent with the CLI that the installers put
-// beside it, or on macOS where the shell installer puts the CLI.
+// beside it, or on macOS where the shell installer puts the CLI. Windows
+// takes only the CLI in Program Files; see TestCLIIsOnlyTheOneInProgramFiles.
 func TestCLIIsFoundWhereTheInstallersPutIt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("on Windows only the CLI in Program Files counts")
+	}
 	dir := t.TempDir()
 	t.Setenv("HOME", dir)
 	t.Setenv("PATH", t.TempDir())
 	desktop := filepath.Join(dir, "bin", "portal-desktop")
 	cli := filepath.Join(dir, "bin", "portal")
-	switch runtime.GOOS {
-	case "darwin":
+	if runtime.GOOS == "darwin" {
 		desktop = filepath.Join(dir, "Applications", desktopApp, "Contents", "MacOS", "portal-desktop")
 		cli = filepath.Join(dir, ".local", "bin", "portal")
-	case "windows":
-		desktop += ".exe"
-		cli += ".exe"
 	}
 	if _, ok := CLI(desktop); ok {
 		t.Fatal("a CLI was found where there is none")

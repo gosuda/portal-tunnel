@@ -24,6 +24,26 @@ $ProgressPreference = 'SilentlyContinue';
 irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 | iex;
 ```
 
+Run the command in PowerShell run as administrator. The installer puts
+`portal.exe` in `%ProgramFiles%\Portal\bin` and adds that directory to the
+`PATH` of the machine. Only administrators can change the files in that
+directory. The agent service and Portal Desktop run the CLI with administrator
+rights, so they use only the CLI there, and `portal agent run` installs the
+service only from that CLI.
+
+The installer downloads and checks the programs in a new directory in
+`%ProgramFiles%\Portal`, which only administrators can change, and moves them
+into `%ProgramFiles%\Portal\bin` from there.
+
+Older installers put `portal.exe`, and `portal-desktop.exe` when you opted in,
+in `%LOCALAPPDATA%\portal\bin`, where any program of the user can replace
+them. The installer moves such an installation. It points the agent service at
+the new CLI. If the old installation has Portal Desktop and `PORTAL_WITH_GUI`
+is not set, it installs Portal Desktop in `%ProgramFiles%\Portal\bin` too. It
+removes the old programs, the Start menu shortcut of the user for the old
+Portal Desktop, and the old directory in the `PATH` of the user. If you run the
+installer again, it does the same steps.
+
 ### From A Relay
 
 If your relay publishes its own installer:
@@ -831,6 +851,10 @@ If Portal Desktop is installed with the CLI, the updater updates it to the same
 release. It verifies both downloads before it replaces either, and it puts the
 old Portal Desktop back if it cannot replace the CLI. An installation without
 Portal Desktop stays CLI-only.
+
+On Windows, run the updater in a terminal that runs as administrator. It
+updates only the CLI in `%ProgramFiles%\Portal\bin`. For a CLI in another
+directory, it stops and shows the install command.
 
 | Flag | Default | Description |
 |------|---------|-------------|

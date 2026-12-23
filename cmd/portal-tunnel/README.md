@@ -15,7 +15,7 @@ For full architectural concepts, security models, and end-to-end tutorials, visi
 curl -fsSL https://github.com/gosuda/portal-tunnel/releases/latest/download/install.sh | bash
 ```
 
-**Windows (PowerShell):**
+**Windows (PowerShell run as administrator, installs to `%ProgramFiles%\Portal\bin`):**
 ```powershell
 $ProgressPreference = 'SilentlyContinue';
 irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 | iex;

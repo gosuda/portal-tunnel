@@ -21,6 +21,27 @@ when offline and never fall back to cached content.
 
 ## Unreleased
 
+### Windows installs portal where only administrators can change it
+
+`install.ps1` now puts `portal.exe`, and `portal-desktop.exe` when you opt in,
+in `%ProgramFiles%\Portal\bin` and adds that directory to the `PATH` of the
+machine. Run it in PowerShell run as administrator. It downloads and checks the
+programs in a directory that only administrators can change, not in the
+temporary directory of the user. Older installers put `portal.exe` in
+`%LOCALAPPDATA%\portal\bin`, where any program of the user can replace it, and
+`portal agent run` from an elevated terminal registered that file as a
+LocalSystem service. The installer moves such an installation: it points its
+agent service at the new CLI, installs Portal Desktop in Program Files when the
+old installation has it, removes the old directory from the `PATH` of the user,
+and warns about the remaining user-controlled programs and Start menu shortcut
+for their owner to remove. The elevated installer never deletes those
+user-controlled paths itself.
+
+On Windows, `portal agent run` installs the service only from the CLI in
+`%ProgramFiles%\Portal\bin`, Portal Desktop uses only that CLI, and
+`portal update` updates only that CLI from a terminal that runs as
+administrator.
+
 ### Portal Desktop: a desktop window for the agent
 
 Portal Desktop shows the tunnels that the Portal agent runs. It adds, changes,
