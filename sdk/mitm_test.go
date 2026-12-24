@@ -360,7 +360,7 @@ func (fx *stalledAdmissionFixture) admitStalledClient(t *testing.T, first []byte
 		go func() { _, _ = clientRaw.Write(first) }()
 	}
 	fx.listener.admitting <- struct{}{}
-	go fx.listener.admit(t.Context(), &testExporterConn{Conn: serverRaw, exported: fx.exporter}, false)
+	go fx.listener.admit(t.Context(), &testExporterConn{Conn: serverRaw, exported: fx.exporter}, nil, nil, false)
 	return clientRaw
 }
 
@@ -412,7 +412,7 @@ func (fx *stalledAdmissionFixture) claimRawSession(t *testing.T) net.Conn {
 	t.Helper()
 	relay, tunnel := net.Pipe()
 	go func() {
-		if _, err := fx.listener.claimReverseSession(t.Context(), &testExporterConn{Conn: tunnel, exported: fx.exporter}, nil); err != nil {
+		if err := fx.listener.claimReverseSession(t.Context(), &testExporterConn{Conn: tunnel, exported: fx.exporter}, nil); err != nil {
 			t.Errorf("claimReverseSession() error = %v", err)
 		}
 	}()

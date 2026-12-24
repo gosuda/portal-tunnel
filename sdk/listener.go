@@ -63,7 +63,9 @@ const (
 
 	defaultChainCheckInterval = time.Hour
 
-	maxAdmitting = 64
+	// Matches the relay's bridge limit per lease, so handshakes in progress
+	// never hold back a reverse session.
+	maxAdmitting = 128
 )
 
 type listenerConfig struct {
@@ -541,11 +543,30 @@ func (l *listener) Accept() (net.Conn, error) {
 	}
 }
 
-func (l *listener) admit(ctx context.Context, conn net.Conn, rawTCP bool) {
+// admit completes the tenant handshake outside the reverse session loop: a
+// visitor that stalls its handshake must not occupy one of the few sessions.
+func (l *listener) admit(ctx context.Context, conn net.Conn, tenantTLS tenantTLSClient, binding []byte, rawTCP bool) {
 	defer func() { <-l.admitting }()
 
+	if len(binding) != 0 {
+		handshakeCtx, cancel := context.WithTimeout(ctx, defaultHandshakeTimeout)
+		tenantConn, err := tenantTLS.TerminateConn(handshakeCtx, conn, binding)
+		cancel()
+		if err != nil {
+			log.Debug().Err(err).
+				Str("relay_url", l.api.relayURL.String()).
+				Str("address", l.identity.Address).
+				Msg("tenant tls handshake failed")
+			return
+		}
+		conn = tenantConn
+	}
+
+	nextConn := conn
 	if !rawTCP {
-		nextConn, handled, err := l.mitmManager.maybeHandleConn(conn)
+		var handled bool
+		var err error
+		nextConn, handled, err = l.mitmManager.maybeHandleConn(conn)
 		if err != nil {
 			log.Debug().
 				Err(err).
@@ -556,17 +577,16 @@ func (l *listener) admit(ctx context.Context, conn net.Conn, rawTCP bool) {
 		if handled {
 			return
 		}
-		conn = nextConn
 	}
 
 	if ctx.Err() != nil {
-		_ = conn.Close()
+		_ = nextConn.Close()
 		return
 	}
 	select {
 	case <-ctx.Done():
-		_ = conn.Close()
-	case l.accepted <- conn:
+		_ = nextConn.Close()
+	case l.accepted <- nextConn:
 	}
 }
 
@@ -793,23 +813,13 @@ func (l *listener) runReverseSessionLoop(ctx context.Context, tenantTLS tenantTL
 			case probeReady <- struct{}{}:
 			default:
 			}
-			var claimed bool
-			claimed, err = l.claimReverseSession(ctx, conn, tenantTLS)
+			err = l.claimReverseSession(ctx, conn, tenantTLS)
 			if err == nil {
 				retries = 0
 				continue
 			}
 			if errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) {
 				return nil
-			}
-			if claimed {
-				log.Debug().Err(err).
-					Str("relay_url", l.api.relayURL.String()).
-					Str("address", l.identity.Address).
-					Int("reverse_session_slot", sessionSlot).
-					Msg("tenant tls handshake failed")
-				retries = 0
-				continue
 			}
 			operation = "reverse endpoint session"
 		}
@@ -829,31 +839,21 @@ func (l *listener) runReverseSessionLoop(ctx context.Context, tenantTLS tenantTL
 	}
 }
 
-func (l *listener) claimReverseSession(ctx context.Context, conn net.Conn, tenantTLS tenantTLSClient) (bool, error) {
+func (l *listener) claimReverseSession(ctx context.Context, conn net.Conn, tenantTLS tenantTLSClient) error {
 	defer l.reportStreamClosed()
 	binding, err := transport.ReadStart(ctx, conn, defaultHandshakeTimeout)
 	if err != nil {
-		return false, err
-	}
-
-	acceptedConn := conn
-	if len(binding) != 0 {
-		handshakeCtx, cancel := context.WithTimeout(ctx, defaultHandshakeTimeout)
-		defer cancel()
-		acceptedConn, err = tenantTLS.TerminateConn(handshakeCtx, conn, binding)
-		if err != nil {
-			return true, err
-		}
+		return err
 	}
 
 	select {
 	case <-ctx.Done():
-		_ = acceptedConn.Close()
-		return true, ctx.Err()
+		_ = conn.Close()
+		return ctx.Err()
 	case l.admitting <- struct{}{}:
 	}
-	go l.admit(ctx, acceptedConn, l.tcpEnabled && len(binding) == 0)
-	return true, nil
+	go l.admit(ctx, conn, tenantTLS, binding, l.tcpEnabled && len(binding) == 0)
+	return nil
 }
 
 func (l *listener) isAlternateReverseEndpoint(rawURL string) bool {

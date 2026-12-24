@@ -50,6 +50,7 @@ type leaseRecord struct {
 	closeDone  chan struct{}
 	reverseMux *transport.ReverseMux
 	bridges    map[*leaseBridge]struct{}
+	sourceWarn time.Time
 }
 
 func (r *leaseRecord) cacheLeaseLocked() cache.Lease {
@@ -146,8 +147,28 @@ func (r *leaseRecord) Close() {
 type leaseBridge struct {
 	ctx     context.Context
 	cancel  context.CancelFunc
+	source  netip.Prefix
 	inbound net.Conn
 	reverse net.Conn
+}
+
+// sourceAtLimitLocked bounds what one visitor source holds, and what it has
+// waiting for a reverse session, where it competes with every other visitor.
+func (r *leaseRecord) sourceAtLimitLocked(source netip.Prefix) bool {
+	if !source.IsValid() {
+		return false
+	}
+	held, waiting := 0, 0
+	for bridge := range r.bridges {
+		if bridge.source != source {
+			continue
+		}
+		held++
+		if bridge.reverse == nil {
+			waiting++
+		}
+	}
+	return held >= defaultLeaseBridgesPerSource || waiting >= defaultLeaseWaitersPerSource
 }
 
 func (r *leaseRecord) releaseBridge(bridge *leaseBridge) {

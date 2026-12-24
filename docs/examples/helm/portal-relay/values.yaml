@@ -34,7 +34,8 @@ existingSecret: ""
 
 service:
   type: LoadBalancer
-  # Keeps visitor and tunnel source addresses, which pre-auth limits and
+  # Keeps visitor and tunnel source addresses, which pre-auth limits,
+  # INSPECTIONS_PER_SOURCE, the share of a tunnel that one visitor can hold, and
   # TUNNEL_SOURCE_CIDRS depend on. The relay does not read the PROXY protocol.
   externalTrafficPolicy: Local
   # A static address for the NS delegation of the relay domain.
