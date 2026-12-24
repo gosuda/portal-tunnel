@@ -182,6 +182,7 @@ func TestQUICPendingAuthenticationBoundAndShutdown(t *testing.T) {
 }
 
 func TestQUICPendingAuthPerSourceBoundAndTimeoutRelease(t *testing.T) {
+	t.Parallel()
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	_, addr := startQUICRelay(t, ctx)

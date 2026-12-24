@@ -31,6 +31,11 @@ services:
       - "${EMBEDDED_DNS_PORT:-53}:${EMBEDDED_DNS_PORT:-53}/udp"
       # - "443:443/udp"
       # - "${PPROF_PORT:-6060}:${PPROF_PORT:-6060}"
+    environment:
+      # Portal sees every visitor at nginx's address, so its limits per source
+      # address would count them as one. Limit clients in nginx instead, and in a
+      # firewall for raw TCP lease ports, which do not pass through nginx.
+      INSPECTIONS_PER_SOURCE: 0
     networks: [edge]
 
 volumes:

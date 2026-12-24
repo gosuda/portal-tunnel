@@ -277,6 +277,10 @@ Both ports are drawn from the same `MIN_PORT` to `MAX_PORT` range on the relay.
 - **Port range capacity**: the relay can serve at most
   `MAX_PORT - MIN_PORT + 1` concurrent TCP leases and the same number of UDP
   leases. Plan the range accordingly.
+- **TCP connections**: a tunnel carries at most 128 connections at a time, of
+  which one visitor address can hold 96, with 32 of them waiting to be
+  connected. The limits per address do not apply when the relay sets
+  [`INSPECTIONS_PER_SOURCE=0`](/configuration).
 - **No TLS on raw TCP**: raw TCP mode does not add TLS. Use application-level
   encryption when the service requires confidentiality.
 - **UDP max packet size**: payloads are capped at 1238 bytes in either

@@ -117,6 +117,7 @@ func TestLocalTenantCertificateWrongHostnameFailsReady(t *testing.T) {
 }
 
 func TestLocalCertificateExpiryWithdrawsCanonical(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	h.waitForPublicURL()
 	id, err := identity.Generate("expiry")

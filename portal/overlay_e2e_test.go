@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"sync"
 	"testing"
@@ -282,6 +283,11 @@ func TestTwoRelayOverlayEndToEndHTTPAndStrictMode(t *testing.T) {
 	selfDesc, peerDescs, err := ingress.overlayIssueDescriptors(time.Now().UTC())
 	if err != nil {
 		t.Fatalf("overlayIssueDescriptors(): %v", err)
+	}
+	// Discovery also finds real public relays, which must not become the gateway.
+	peerDescs = slices.DeleteFunc(peerDescs, func(peer types.RelayDescriptor) bool { return peer.APIHTTPSAddr != gatewayURL })
+	if len(peerDescs) != 1 {
+		t.Fatalf("overlay peers include %d descriptors of the gateway, want 1", len(peerDescs))
 	}
 	record, _, regResp, err := ingress.registry.Register(types.RegisterChallengeRequest{
 		Identity:       clientID,
