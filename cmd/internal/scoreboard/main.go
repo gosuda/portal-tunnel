@@ -103,7 +103,7 @@ func run(ctx context.Context, since string, ids []string) error {
 		}
 		selected = c.dependents(ids)
 	}
-	b := &board{features: selected, entry: c.entry}
+	b := &board{features: selected, entry: c.entry, benchmarked: c.benchmarked}
 	check := since != "" || len(ids) > 0
 	tailscale := "" // a check compares with the earlier board, not with Tailscale
 	if !check {
@@ -267,6 +267,9 @@ type measurement struct {
 	ns, mbps float64
 }
 
+// Go names no CPU on some systems, such as Linux on arm64.
+const unknownCPU = "unknown CPU"
+
 // Benchmarks are named BenchmarkFeature/<feature>/<scenario>/<variant>-<cpus>.
 var (
 	benchLine    = regexp.MustCompile(`(?m)^BenchmarkFeature/([\w/-]+?)(?:-\d+)?\s+\d+\s+([\d.]+) ns/op(?:\s+([\d.]+) MB/s)?`)
@@ -279,11 +282,11 @@ var (
 func (b *board) runBenchmarks(ctx context.Context, tailscale string) error {
 	var ids []string
 	for _, f := range b.features {
-		if f.Speed == "" {
+		if b.benchmarked[f.ID] {
 			ids = append(ids, f.ID)
 		}
 	}
-	b.speeds, b.machine = map[string]measurement{}, "unknown CPU"
+	b.speeds, b.machine = map[string]measurement{}, unknownCPU
 	if len(ids) == 0 {
 		return nil
 	}
@@ -302,34 +305,58 @@ func (b *board) runBenchmarks(ctx context.Context, tailscale string) error {
 		command := exec.CommandContext(ctx, "go", "test", "-run", "^$", "-bench", pattern, "-benchtime", benchTime, "-timeout", "10m", "./"+testsDir)
 		command.Env = append(os.Environ(), "PORTAL_SCOREBOARD_TAILSCALE="+tailscale)
 		out, err := command.CombinedOutput()
-		if err != nil {
-			if tailscaleFailure.Match(out) {
-				return fmt.Errorf("the comparison with Tailscale failed, so there is no new board:\n%s", tail(out))
-			}
-			failures := benchFailure.FindAllStringSubmatch(string(out), -1)
-			if len(failures) == 0 {
-				return fmt.Errorf("benchmarks: %w\n%s", err, tail(out))
-			}
-			fmt.Fprintln(os.Stderr, tail(out))
-			for _, m := range failures {
-				// A failure is repeated for every parent, after the benchmark itself.
-				if !slices.ContainsFunc(b.broken, func(name string) bool { return strings.HasPrefix(name+"/", m[1]+"/") }) {
-					b.broken = append(b.broken, m[1])
-				}
-			}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
-		for _, m := range benchLine.FindAllStringSubmatch(string(out), -1) {
-			ns, err := strconv.ParseFloat(m[2], 64)
-			if err != nil {
-				return err
-			}
-			mbps, _ := strconv.ParseFloat(m[3], 64)
-			if seen, ok := b.speeds[m[1]]; !ok || ns < seen.ns {
-				b.speeds[m[1]] = measurement{ns: ns, mbps: mbps}
-			}
+		if err := b.readBenchmarks(string(out), err); err != nil {
+			return err
 		}
 		if _, cpu, ok := strings.Cut(string(out), "\ncpu: "); ok {
 			b.machine, _, _ = strings.Cut(cpu, "\n")
+		}
+	}
+	return nil
+}
+
+// readBenchmarks adds the results of one pass. A pass that did not run to its
+// end is an error, or what it left out would look as if nobody measured it.
+func (b *board) readBenchmarks(out string, runErr error) error {
+	if runErr != nil {
+		if tailscaleFailure.MatchString(out) {
+			return fmt.Errorf("the comparison with Tailscale failed, so there is no new board:\n%s", tail([]byte(out)))
+		}
+		failures := benchFailure.FindAllStringSubmatch(out, -1)
+		if len(failures) == 0 || strings.Contains(out, "\npanic: ") {
+			return fmt.Errorf("benchmarks: %w\n%s", runErr, tail([]byte(out)))
+		}
+		fmt.Fprintln(os.Stderr, tail([]byte(out)))
+		for _, m := range failures {
+			// A failure is repeated for every parent, after the benchmark itself.
+			if !slices.ContainsFunc(b.broken, func(name string) bool { return strings.HasPrefix(name+"/", m[1]+"/") }) {
+				b.broken = append(b.broken, m[1])
+			}
+		}
+	}
+	reported := map[string]bool{}
+	for _, name := range b.broken {
+		id, _, _ := strings.Cut(name, "/")
+		reported[id] = true
+	}
+	for _, m := range benchLine.FindAllStringSubmatch(out, -1) {
+		ns, err := strconv.ParseFloat(m[2], 64)
+		if err != nil {
+			return err
+		}
+		mbps, _ := strconv.ParseFloat(m[3], 64)
+		if seen, ok := b.speeds[m[1]]; !ok || ns < seen.ns {
+			b.speeds[m[1]] = measurement{ns: ns, mbps: mbps}
+		}
+		id, _, _ := strings.Cut(m[1], "/")
+		reported[id] = true
+	}
+	for _, f := range b.features {
+		if b.benchmarked[f.ID] && !reported[f.ID] {
+			return fmt.Errorf("BenchmarkFeature/%s reported no result:\n%s", f.ID, tail([]byte(out)))
 		}
 	}
 	return nil

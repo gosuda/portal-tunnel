@@ -16,13 +16,14 @@ import (
 )
 
 type board struct {
-	features []*feature
-	entry    map[string]string
-	tests    map[string]testResult
-	speeds   map[string]measurement
-	broken   []string // benchmarks that failed
-	machine  string
-	commit   string
+	features    []*feature
+	entry       map[string]string
+	benchmarked map[string]bool
+	tests       map[string]testResult
+	speeds      map[string]measurement
+	broken      []string // benchmarks that failed
+	machine     string
+	commit      string
 
 	tailscale string // its version, when it was measured too
 }
@@ -183,10 +184,11 @@ Every capability in the [Feature Inventory](https://gosuda.github.io/portal-tunn
 scored from real runs through a real relay and tunnel.
 
 - **Works** is the share of the interfaces the inventory lists that an
-  end-to-end test proves. 0 means nothing proves it yet, not that it is broken.
-  Unit tests are not counted. One proof is enough for an interface, so a limit
-  that the inventory row names can still be untested. CLI means the tunnel that
-  ` + "`portal expose`" + ` runs; most of its tests start it without the command line.
+  end-to-end test proves. 0 means that nothing proves it, not that it is broken:
+  a feature with a failing test says so under Tests. Unit tests are not counted.
+  One proof is enough for an interface, so a limit that the inventory row names
+  can still be untested. CLI means the tunnel that ` + "`portal expose`" + ` runs; most
+  of its tests start it without the command line.
 - **Speed** is how much performance is left compared with the same work without
   the feature: 100 means no cost, 50 means half as fast, 200 means twice as
   fast. It is the geometric mean of the scenarios in the last column that have a
@@ -199,8 +201,10 @@ scored from real runs through a real relay and tunnel.
 
 The last column names what each result is compared with: "direct" is the same
 work without Portal, "plain tunnel" a tunnel that does not use the feature, and
-"uncached" the same site without the relay cache. Everything runs on one
-machine, so real network latency would hide part of these costs. The bandwidth
+"uncached" the same site without the relay cache. Each result is the fastest of
+three passes, because other work on the machine only makes one slower. Everything
+runs on one machine, so real network latency would hide part of these costs. The
+bandwidth
 and registration limits of the relay are off, or they would be what is measured:
 a default relay gives each identity 1 MiB/s. It signs with its development key,
 P-384; the RSA key that a public relay gets costs more for every connection.
@@ -230,8 +234,9 @@ const adding = `## Evaluating a change
    ` + "`origin/main`" + ` touches and everything that needs them, runs their tests and
    benchmarks, and compares them with this board as it was before the change. It
    fails when a test or a benchmark fails, when less is proven, when a scenario
-   keeps a third less speed or is no longer measured, when a duration without a
-   comparison doubles, or when a new feature comes without proof or speed. A
+   is slower and keeps a third less speed, when one that is not compared with
+   "direct" takes twice as long, when one is no longer measured, or when a new
+   feature comes without proof or speed. A
    skipped test proves nothing, so install what its message names, such as
    Chrome, or leave that part to CI. Give the reason in the pull
    request when that is intended. CI does not run this check, because shared
@@ -376,10 +381,15 @@ The same work through Tailscale %s, on the same machine with the same client, ap
 and key. Slowest first. A number in brackets is the Speed of that scenario, for
 both against no tunnel at all.
 
-- Public HTTPS is compared with Tailscale Funnel and Direct Connect with a TCP
-  service between two Tailscale devices, each set up as its usual command does.
-  For a plain tunnel ` + "`portal expose`" + ` passes bytes on and ` + "`tailscale funnel`" + ` is
-  an HTTP proxy.
+- Public HTTPS is compared with Tailscale Funnel, each set up as its usual command
+  does. For a plain tunnel ` + "`portal expose`" + ` passes bytes on and ` + "`tailscale funnel`" + `
+  is an HTTP proxy.
+- Direct Connect is compared with a TCP service between two Tailscale devices. Its
+  nodes get each other's address from the benchmark and both accept connections.
+  ` + "`portal connect`" + ` looks the address up on the public network and by default only
+  opens connections.
+- Tailscale runs in a process of its own and Portal in that of the visitor. That
+  changed small requests by about a tenth and downloads not at all.
 - Tailscale's node software runs unchanged on two nodes that reach each other
   directly. Its public Funnel servers are not open source, so the second node
   stands in for them. They limit bandwidth and so does a default relay; neither
@@ -521,13 +531,24 @@ func parseMeasurement(text string) measurement {
 	return measurement{ns: float64(d)}
 }
 
-// slowerThan leaves room for noise. A duration without a comparison gets more,
-// because nothing measured beside it cancels out the speed of the machine.
+// slowerThan leaves room for noise. The share that is kept also falls when only
+// the comparison got faster, so the scenario itself must be slower too. Without
+// "direct" beside it, nothing shows a cost that every tunnel pays; then only a
+// large change counts, because it can also be the machine that is slow.
 func (s scenario) slowerThan(old scenario) bool {
-	if s.without.ns == 0 || old.without.ns == 0 {
-		return s.with.ns > 2*old.with.ns
+	times := s.with.cost() / old.with.cost()
+	if s.baseline != "direct" && times > 2 {
+		return true
 	}
-	return s.score() < old.score()*2/3
+	return s.baseline != "" && times > 1.25 && s.score() < old.score()*2/3
+}
+
+// cost is comparable between a measurement and one that was read from a board.
+func (m measurement) cost() float64 {
+	if m.mbps > 0 {
+		return 1e9 / m.mbps
+	}
+	return m.ns
 }
 
 // compare prints the selected features next to an earlier board and returns
@@ -539,9 +560,9 @@ func (b *board) compare(out io.Writer, earlier string, changed []string) error {
 	}
 	// A wait takes as long on every machine and work does not, so the share that
 	// is left differs between machines.
-	judgeSpeed := strings.Contains(earlier, b.platform())
+	judgeSpeed := b.machine != unknownCPU && strings.Contains(earlier, b.platform())
 	if len(before) > 0 && len(b.speeds) > 0 && !judgeSpeed {
-		fmt.Fprint(out, "The board was measured on another machine, so speed is shown but not judged.\n\n")
+		fmt.Fprint(out, "The board was not measured on this machine, so speed is shown but not judged.\n\n")
 	}
 	var problems []error
 	fmt.Fprint(out, "| Feature | Why | Works | Speed | Measured |\n| :--- | :--- | ---: | ---: | :--- |\n")

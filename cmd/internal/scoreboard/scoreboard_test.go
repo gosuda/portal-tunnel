@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"io"
 	"math"
 	"os"
@@ -181,6 +182,33 @@ feature = [{id = "tcp", name = "Raw TCP", proof = ["TestTCP"]}, {id = "udp", nam
 	}
 }
 
+func TestUnfinishedBenchmarksMakeNoBoard(t *testing.T) {
+	const tcp = "BenchmarkFeature/tcp/connect/with-16 \t 100\t 3000 ns/op\n"
+	const udp = "BenchmarkFeature/udp/connect/with-16 \t 100\t 3000 ns/op\n"
+	const failure = "--- FAIL: BenchmarkFeature/udp/connect/with-16\n--- FAIL: BenchmarkFeature/udp\n"
+	failed := errors.New("exit status 1")
+	for _, tc := range []struct {
+		name string
+		out  string
+		err  error
+		ok   bool
+	}{
+		{"everything measured", tcp + udp, nil, true},
+		{"one failed", tcp + failure, failed, true},
+		{"timed out after one failed", tcp + failure + "panic: test timed out after 10m0s\n", failed, false},
+		{"stopped before the last one", tcp, failed, false},
+		{"one reported nothing", tcp, nil, false},
+	} {
+		b := &board{
+			features:    []*feature{{ID: "tcp"}, {ID: "udp"}, {ID: "docs"}},
+			benchmarked: map[string]bool{"tcp": true, "udp": true}, speeds: map[string]measurement{},
+		}
+		if err := b.readBenchmarks(tc.out, tc.err); (err == nil) != tc.ok {
+			t.Errorf("%s: err = %v, want accepted %v", tc.name, err, tc.ok)
+		}
+	}
+}
+
 func TestCompareRefusesRegressions(t *testing.T) {
 	run := func(id, status string, speeds map[string]measurement) *board {
 		f := &feature{ID: id, Name: "Raw TCP", area: "Transport", interfaces: []string{"SDK", "Relay"}, Proof: []string{"TestTCP"}}
@@ -202,6 +230,10 @@ func TestCompareRefusesRegressions(t *testing.T) {
 	broken := run("tcp", "pass", speeds(3e6, 32e3, 100, 1.5e9))
 	delete(broken.speeds, "tcp/connect/with")
 	broken.broken = []string{"tcp/connect/with"}
+	fasterTunnel := run("tcp", "pass", speeds(3e6, 32e3, 100, 1.5e9))
+	fasterTunnel.speeds["tcp/cached/plain-tunnel"] = measurement{ns: 32e3}
+	slowerTunnels := run("tcp", "pass", speeds(3e6, 96e3, 100, 1.5e9))
+	slowerTunnels.speeds["tcp/cached/plain-tunnel"] = measurement{ns: 192e3}
 	unmeasured := speeds(3e6, 32e3, 100, 1.5e9)
 	delete(unmeasured, "tcp/outage/with")
 	for _, tc := range []struct {
@@ -216,6 +248,8 @@ func TestCompareRefusesRegressions(t *testing.T) {
 		{"slower although the score was near 0 before", run("tcp", "pass", speeds(6e6, 32e3, 100, 1.5e9)), "slower: connect"},
 		{"a lower rate", run("tcp", "pass", speeds(3e6, 32e3, 50, 1.5e9)), "slower: transfer"},
 		{"a gain that is lost", run("tcp", "pass", speeds(3e6, 64e3, 100, 1.5e9)), "slower: cached"},
+		{"only the tunnel it is compared with got faster", fasterTunnel, ""},
+		{"every tunnel got slower", slowerTunnels, "slower: cached"},
 		{"a longer outage", run("tcp", "pass", speeds(3e6, 32e3, 100, 30e9)), "slower: outage"},
 		{"a benchmark that failed", broken, "BenchmarkFeature/tcp/connect/with"},
 		{"a benchmark that is gone", run("tcp", "pass", unmeasured), "outage is no longer measured"},

@@ -329,6 +329,8 @@ func startTailscale(b *testing.B, args ...string) string {
 	}
 	command := exec.Command(program, args...)
 	command.Stderr = os.Stderr
+	// Such as the key of the developer's own Tailscale network.
+	command.Env = slices.DeleteFunc(os.Environ(), func(variable string) bool { return strings.HasPrefix(variable, "TS_") })
 	stdin, err := command.StdinPipe()
 	if err != nil {
 		b.Fatal(err)

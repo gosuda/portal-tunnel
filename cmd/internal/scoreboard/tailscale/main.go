@@ -1,7 +1,3 @@
-// Tailscale only serves a certificate that the system trusts. This makes it
-// trust the one that serveFunnel gives it instead.
-//go:debug x509usefallbackroots=1
-
 // Command tailscale does the work of a Portal tunnel through Tailscale, so that
 // the scoreboard can compare the two on one machine. It is a module of its own
 // to keep Tailscale out of Portal's dependencies.
@@ -15,7 +11,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/x509"
 	"errors"
 	"flag"
 	"fmt"
@@ -65,6 +60,7 @@ func run(app, certs, forward string) error {
 	if err != nil {
 		return err
 	}
+	defer os.RemoveAll(state)
 	go func() {
 		_, _ = io.Copy(io.Discard, os.Stdin)
 		_ = os.RemoveAll(state)
@@ -100,8 +96,9 @@ func run(app, certs, forward string) error {
 // DERP relay and STUN, which tells a node its address.
 func startControl() (*testcontrol.Server, error) {
 	// Without these a node opens a port on the router, asks Let's Encrypt when
-	// to renew, uploads its logs, and avoids loopback. Tailscale has read its
-	// environment by now, so os.Setenv would come too late.
+	// to renew, uploads its logs, and avoids loopback. With another server than
+	// Let's Encrypt it also accepts the certificate that serveFunnel gives it.
+	// Tailscale has read its environment by now, so os.Setenv would come too late.
 	envknob.Setenv("TS_DISABLE_PORTMAPPER", "true")
 	envknob.Setenv("TS_DEBUG_ACME_DIRECTORY_URL", "http://127.0.0.1:1/")
 	envknob.SetNoLogsNoSupport()
@@ -203,10 +200,6 @@ func serveFunnel(ctx context.Context, server, visitor *tsnet.Server, app, certs 
 	); err != nil {
 		return nil, err
 	}
-	roots := x509.NewCertPool()
-	roots.AppendCertsFromPEM(chain)
-	x509.SetFallbackRoots(roots)
-
 	client, err := server.LocalClient()
 	if err != nil {
 		return nil, err

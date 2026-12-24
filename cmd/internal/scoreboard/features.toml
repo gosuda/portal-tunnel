@@ -127,7 +127,7 @@ proof = ["TestPackagedBrowserWASM"]
 id = "relay-cache"
 name = "Opt-in relay static cache"
 needs = ["static-serving", "keyless-tls"]
-code = ["portal/cache", "types/cache.go"]
+code = ["types/cache.go"]
 proof = ["TestStaticCacheOffloadAndOfflineTLS"]
 guard = ["TestManualModeRevokesOfflineCache", "TestNamespaceCanonicalNeverUsesAliasCache", "TestStalledMultipartUploadReleasesAdmission"]
 

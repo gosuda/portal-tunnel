@@ -36,8 +36,9 @@ type catalog struct {
 	Tests    map[string][]string `toml:"tests"`
 	Features []*feature          `toml:"feature"`
 
-	entry     map[string]string // test name to its key in Tests
-	inventory map[string]inventoryRow
+	entry       map[string]string // test name to its key in Tests
+	benchmarked map[string]bool   // ids of the features that BenchmarkFeature runs
+	inventory   map[string]inventoryRow
 }
 
 // entryProves lists the interfaces that a test entering through each layer
@@ -51,7 +52,7 @@ var entryProves = map[string][]string{
 }
 
 func parseCatalog(features, inventory []byte) (*catalog, error) {
-	c := &catalog{entry: map[string]string{}, inventory: parseInventory(string(inventory))}
+	c := &catalog{entry: map[string]string{}, benchmarked: map[string]bool{}, inventory: parseInventory(string(inventory))}
 	if err := toml.Unmarshal(features, c); err != nil {
 		return nil, fmt.Errorf("%s: %w", featuresPath, err)
 	}
@@ -147,6 +148,7 @@ func loadCatalog(root string) (*catalog, error) {
 		if f := byID[string(m[1])]; f == nil || f.Speed != "" {
 			problem("BenchmarkFeature/%s measures no feature, or one whose speed says it has none", m[1])
 		}
+		c.benchmarked[string(m[1])] = true
 	}
 	for _, test := range existing {
 		if c.entry[test] == "" {
