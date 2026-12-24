@@ -240,9 +240,8 @@ type HTTPRoutes struct {
 	routes []*httpRoute
 }
 
-// NewHTTPRoutes creates routed HTTP handling for the given route configs. The
-// upstream connections take their settings from http.DefaultTransport as it is
-// at the time of the call.
+// NewHTTPRoutes creates routed HTTP handling for the given route configs. Each
+// upstream gets a copy of http.DefaultTransport as it is at the time of the call.
 func NewHTTPRoutes(routeConfigs []HTTPRouteConfig) (*HTTPRoutes, error) {
 	if len(routeConfigs) == 0 {
 		return nil, errLeastOneHTTPRouteRequired
@@ -372,8 +371,12 @@ func newUpstreamTransport() http.RoundTripper {
 		return http.DefaultTransport
 	}
 	transport := base.Clone()
-	transport.MaxIdleConnsPerHost = max(transport.MaxIdleConnsPerHost, upstreamIdleConnections)
-	transport.IdleConnTimeout = upstreamIdleTimeout
+	if transport.MaxIdleConnsPerHost == 0 {
+		transport.MaxIdleConnsPerHost = upstreamIdleConnections
+	}
+	if transport.IdleConnTimeout == 0 || transport.IdleConnTimeout > upstreamIdleTimeout {
+		transport.IdleConnTimeout = upstreamIdleTimeout
+	}
 	return transport
 }
 
