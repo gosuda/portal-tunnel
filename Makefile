@@ -131,6 +131,9 @@ check-charts:
 	helm template example $(HELM_CHARTS_DIR)/portal-tunnel -f $(K8S_EXAMPLES_DIR)/tunnel.values.yaml \
 		--set metrics.podMonitor.enabled=true \
 		| kubeconform -strict -summary -skip PodMonitor; \
+	echo "[charts] portal-relay with an unquoted integer setting"; \
+	helm template example $(HELM_CHARTS_DIR)/portal-relay -f $(K8S_EXAMPLES_DIR)/relay-embedded-dns.values.yaml \
+		--set-json env.CACHE_MAX_BYTES=2147483648 | grep -F 'value: "2147483648"'; \
 	echo "[charts] plain manifests"; \
 	kubeconform -strict -summary $$(ls $(K8S_EXAMPLES_DIR)/*.yaml | grep -v '\.values\.yaml$$')
 
