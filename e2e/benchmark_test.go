@@ -59,9 +59,7 @@ func BenchmarkFeature(b *testing.B) {
 	b.Run("https-tunnel", benchHTTPSTunnel)
 	b.Run("keyless-tls", func(b *testing.B) {
 		r := startBenchRelay(b)
-		direct, tenant := r.direct(b), r.plainTunnel(b, "with")
-		benchHTTP(b, "connect", newConnection, 0, direct, tenant, r.funnel(b, ""))
-		benchBurst(b, direct, tenant)
+		benchHTTP(b, "connect", newConnection, 0, r.direct(b), r.plainTunnel(b, "with"), r.funnel(b, ""))
 	})
 	b.Run("local-tls", func(b *testing.B) {
 		r := startBenchRelay(b)
@@ -112,9 +110,7 @@ func BenchmarkFeature(b *testing.B) {
 		for range 2 {
 			status, _ = r.expose(b, tunnel.Config{IdentityJSON: string(key), TargetAddr: startBenchOrigin(b), Replica: true})
 		}
-		plain, tenant := r.plainTunnel(b, "plain-tunnel"), r.endpoint("with", status.AliasURL)
-		benchHTTP(b, "connect", newConnection, 0, plain, tenant)
-		benchBurst(b, plain, tenant)
+		benchHTTP(b, "connect", newConnection, 0, r.plainTunnel(b, "plain-tunnel"), r.endpoint("with", status.AliasURL))
 	})
 	b.Run("raw-tcp", func(b *testing.B) {
 		echo, stop := startTCPEcho(b, "127.0.0.1")
@@ -453,10 +449,10 @@ func benchHTTP(b *testing.B, scenario string, use connectionUse, size int64, end
 	}
 }
 
-// benchConnect reports the median time for one new connection. A tunnel accepts
-// 40 at once and then 20 a second, so 30 fit and the pause after them makes room
-// again. The first 10 warm up and are not counted. A pause before each one would
-// measure an idle processor waking up.
+// benchConnect reports the median time for one new connection. The pause after
+// every 30 keeps a run short of the few hundred after which the Tailscale program
+// leaves new ones unanswered. The first 10 warm up and are not counted. A pause
+// before each one would measure an idle processor waking up.
 func benchConnect(b *testing.B, endpoint benchEndpoint, client *http.Client) {
 	b.Helper()
 	var times []time.Duration
@@ -474,33 +470,6 @@ func benchConnect(b *testing.B, endpoint benchEndpoint, client *http.Client) {
 	}
 	slices.Sort(times)
 	b.ReportMetric(float64(times[len(times)/2]), "ns/op")
-}
-
-// benchBurst measures the time to the next answered connection when a visitor
-// opens them back to back. A refused connection is part of that time, so a
-// connection rate limit shows up as the interval it allows. The attempts before
-// the measurement use up the allowance for a burst, 40 for each replica.
-func benchBurst(b *testing.B, endpoints ...benchEndpoint) {
-	b.Helper()
-	for _, endpoint := range endpoints {
-		b.Run("burst/"+endpoint.variant, func(b *testing.B) {
-			client := endpoint.client(newConnection)
-			for range 200 {
-				_ = endpoint.get(client, 0)
-			}
-			for b.Loop() {
-				for deadline := time.Now().Add(5 * time.Second); ; {
-					err := endpoint.get(client, 0)
-					if err == nil {
-						break
-					}
-					if time.Now().After(deadline) {
-						b.Fatal(err)
-					}
-				}
-			}
-		})
-	}
 }
 
 func serveBenchPage(w http.ResponseWriter, r *http.Request) {

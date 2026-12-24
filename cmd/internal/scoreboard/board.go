@@ -204,8 +204,8 @@ work without Portal, "plain tunnel" a tunnel that does not use the feature, and
 "uncached" the same site without the relay cache. Each result is the fastest of
 three passes, because other work on the machine only makes one slower. Everything
 runs on one machine, so real network latency would hide part of these costs. The
-bandwidth and registration limits of the relay are off, or they would be what is
-measured: a default relay gives each identity 1 MiB/s. It signs with its
+bandwidth, registration and visitor limits of the relay are off, or they would be
+what is measured: a default relay gives each identity 1 MiB/s. It signs with its
 development key, P-384; the RSA key that a public relay gets costs more for every
 connection.
 
@@ -214,7 +214,6 @@ connection.
 | request | A 1 KiB page on an open connection |
 | parallel | The same, with many requests at once on one connection |
 | connect | A new connection and its first answer |
-| burst | The same once the allowance for a burst is used up, with refused attempts in the time |
 | greeting | A new connection to a server that speaks first, as SSH or MySQL does |
 | round-trip | 64 bytes there and back on an open connection |
 | download, transfer | 8 MiB on an open connection; transfer sends it both ways |
@@ -401,7 +400,7 @@ both against no tunnel at all.
 Not compared: raw TCP and UDP ports, because Funnel only takes TLS from public
 visitors; the relay cache, sign-in, the inspector and replicas, which its
 documentation does not describe for Funnel; static files, which it only serves as
-root; burst, ready and outage, which depend on Tailscale's own servers.
+root; ready and outage, which depend on Tailscale's own servers.
 
 `
 
