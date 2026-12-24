@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"path/filepath"
 	"strconv"
@@ -13,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
 	"github.com/gosuda/portal-tunnel/v2/portal"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/sdk"
@@ -105,6 +107,53 @@ func TestRelayMembershipRemoveAndAdd(t *testing.T) {
 	relayB := startMembershipRelay(t, ctx)
 	exposure, publicA, publicB := establishDualRelay(t, ctx, target.Host, relayA, relayB)
 	cycleRelayA(t, exposure, observedRelay{relay: relayA, publicURL: publicA}, observedRelay{relay: relayB, publicURL: publicB})
+}
+
+func TestRelayFailover(t *testing.T) {
+	t.Parallel()
+	testRelayFailover(t, exposeTunnel)
+}
+
+func TestAgentRelayFailover(t *testing.T) {
+	t.Parallel()
+	testRelayFailover(t, exposeAgentTunnel)
+}
+
+func testRelayFailover(t *testing.T, start startTunnel) {
+	t.Helper()
+	service, target := listenOriginService(t, "127.0.0.1")
+	t.Cleanup(service.Close)
+	failing, server := startMembershipRelayServer(t, context.Background())
+	surviving := startMembershipRelay(t, context.Background())
+	started := start(t, tunnel.Config{Name: "web", TargetAddr: target.Host, RelayURLs: []string{failing.relayURL, surviving.relayURL}})
+	visitors := map[string]*http.Client{failing.relayURL: newVisitor(t, failing), surviving.relayURL: newVisitor(t, surviving)}
+	for relayURL, visitor := range visitors {
+		if _, body := visitPath(t, visitor, started.urls[relayURL]); body != marker {
+			t.Fatalf("%s served %q before the failure", relayURL, body)
+		}
+	}
+
+	if err := server.Shutdown(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := tenantGet(failing.sniAddr, failing.certPath, started.urls[failing.relayURL]); ok {
+		t.Fatal("the failed relay still serves the tunnel")
+	}
+	reused := false
+	trace := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused }})
+	// The tunnel tries the failed relay again in the meantime.
+	for end := time.Now().Add(3 * time.Second); time.Now().Before(end); <-time.After(100 * time.Millisecond) {
+		req, err := http.NewRequestWithContext(trace, http.MethodGet, started.urls[surviving.relayURL], nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, body := visit(t, visitors[surviving.relayURL], req); body != marker || !reused {
+			t.Fatalf("open connection on the surviving relay: body %q, still open %v", body, reused)
+		}
+		if body, ok := tenantGet(surviving.sniAddr, surviving.certPath, started.urls[surviving.relayURL]); !ok || body != marker {
+			t.Fatalf("new connection on the surviving relay: served %v, body %q", ok, body)
+		}
+	}
 }
 
 type membershipRelay struct {

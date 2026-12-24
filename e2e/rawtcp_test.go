@@ -103,7 +103,8 @@ func bootRawTCPServer(t *testing.T, ctx context.Context, host string) string {
 	return relayURL
 }
 
-func proxyRawTCPTunnel(t *testing.T, ctx context.Context, runtime *tunnel.Runtime) func() {
+// runTunnel serves runtime until the test ends or the returned function stops it.
+func runTunnel(t *testing.T, ctx context.Context, runtime *tunnel.Runtime) func() {
 	t.Helper()
 	proxyCtx, proxyCancel := context.WithCancel(ctx)
 	proxyDone := make(chan error, 1)
@@ -116,10 +117,10 @@ func proxyRawTCPTunnel(t *testing.T, ctx context.Context, runtime *tunnel.Runtim
 			select {
 			case err := <-proxyDone:
 				if err != nil && !errors.Is(err, context.Canceled) && !errors.Is(err, net.ErrClosed) {
-					t.Errorf("proxy raw TCP: %v", err)
+					t.Errorf("run tunnel: %v", err)
 				}
 			case <-time.After(10 * time.Second):
-				t.Error("raw TCP proxy did not stop")
+				t.Error("the tunnel did not stop")
 			}
 		})
 	}
@@ -162,7 +163,7 @@ func startRawTCPTestTunnel(t *testing.T, host, target string) (string, *tunnel.R
 	if err != nil {
 		t.Fatalf("start raw TCP tunnel: %v", err)
 	}
-	stop := proxyRawTCPTunnel(t, ctx, runtime)
+	stop := runTunnel(t, ctx, runtime)
 
 	wctx, wcancel := context.WithTimeout(ctx, 60*time.Second)
 	t.Cleanup(wcancel)

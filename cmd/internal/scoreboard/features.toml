@@ -26,13 +26,17 @@
 cli = [
   "TestEmailSignInInARealBrowser",
   "TestEmailSignInLegacyAliasAuthority",
+  "TestLocalInspector",
   "TestManualProtocol10Compatibility",
   "TestPortalExposeJSONRelayLifecycleLogs",
   "TestPortalExposeStdinLifetime",
   "TestPortalExposeWaitsForRelayApproval",
   "TestPortalStdinOwnerProcess",
   "TestRawTCPPortRelay",
+  "TestRelayFailover",
+  "TestRoutedHTTP",
   "TestSessionsFollowTheHostsATunnelHolds",
+  "TestStaticServing",
   "TestTCPProxyOriginEOFOnShutdownOrPublicReset",
   "TestTCPProxyRequestHalfClose",
   "TestTCPProxyResponseHalfClosePreservesRequestUpload",
@@ -42,7 +46,13 @@ cli = [
   "TestUDPRelayAddressFallback",
   "TestUDPRelayRestartIsolatesSenderSockets",
 ]
-agent = ["TestAgentSettingsPreserveRuntimeRelayMembership"]
+agent = [
+  "TestAgentLocalInspector",
+  "TestAgentRelayFailover",
+  "TestAgentRoutedHTTP",
+  "TestAgentSettingsPreserveRuntimeRelayMembership",
+  "TestAgentStaticServing",
+]
 sdk = [
   "TestAliasURLOnlyForAliasOwner",
   "TestAutomaticTenantCertificate",
@@ -256,23 +266,27 @@ id = "routed-http"
 name = "Multi-upstream routed HTTP"
 needs = ["https-tunnel"]
 code = ["cmd/portal-tunnel/gateway"]
+proof = ["TestAgentRoutedHTTP", "TestRoutedHTTP"]
 
 [[feature]]
 id = "inspector"
 name = "Local traffic inspector"
 needs = ["routed-http"]
 code = ["cmd/portal-tunnel/gateway/inspector.go"]
+proof = ["TestAgentLocalInspector", "TestLocalInspector"]
 
 [[feature]]
 id = "static-serving"
 name = "Local static serving"
 needs = ["routed-http"]
 code = ["sdk/staticsite"]
+proof = ["TestAgentStaticServing", "TestStaticServing"]
 
 [[feature]]
 id = "failover"
 name = "Multi-relay failover"
 needs = ["https-tunnel", "explicit-relays"]
+proof = ["TestAgentRelayFailover", "TestRelayFailover"]
 guard = ["TestPublishedDefaultNameSurvivesLateConflict", "TestRelayMembershipRemoveAndAdd"]
 
 [[feature]]
