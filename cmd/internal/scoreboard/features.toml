@@ -1,0 +1,443 @@
+# What the scoreboard knows about each capability in the Feature Inventory
+# (docs/src/routes/features/+page.md). The inventory owns the area and the
+# supported interfaces; this file owns the evidence and the links.
+#
+# Adding a feature: add its inventory row, then a [[feature]] here, an e2e test
+# and, when traffic passes through it, a benchmark in e2e/benchmark_test.go.
+# "make scoreboard" then gives it its row on the board.
+#
+#   id     benchmark name and link target
+#   needs  features whose failure breaks this one; a change there re-checks this
+#   code   files or directories that this feature runs through and the features
+#          it needs do not list. Leave out code that every connection or
+#          registration runs, such as sdk/proxy.go: a Go file that no feature
+#          lists counts as shared, and a change there re-checks all
+#   proof  e2e tests that show it delivering what the inventory promises
+#   guard  e2e tests that protect it without showing that, such as limits,
+#          refusals, and state that is stored but not seen to take effect
+#   speed  why it has no speed; leave it out when a benchmark is only missing
+
+# How each e2e test enters Portal. An entry proves its own interface and the
+# ones below it, because the CLI and the agent run on the SDK and all of them
+# go through a real relay. A test with several parts is listed by the part that
+# serves as a proof.
+[tests]
+# The portal binary, or tunnel.Start, which portal expose runs.
+cli = [
+  "TestEmailSignInInARealBrowser",
+  "TestEmailSignInLegacyAliasAuthority",
+  "TestManualProtocol10Compatibility",
+  "TestPortalExposeJSONRelayLifecycleLogs",
+  "TestPortalExposeStdinLifetime",
+  "TestPortalExposeWaitsForRelayApproval",
+  "TestPortalStdinOwnerProcess",
+  "TestRawTCPPortRelay",
+  "TestSessionsFollowTheHostsATunnelHolds",
+  "TestTCPProxyOriginEOFOnShutdownOrPublicReset",
+  "TestTCPProxyRequestHalfClose",
+  "TestTCPProxyResponseHalfClosePreservesRequestUpload",
+  "TestUDPOversizedPacketsDropWhole",
+  "TestUDPPortRelay",
+  "TestUDPProxyCloseReleasesOriginSocket",
+  "TestUDPRelayAddressFallback",
+  "TestUDPRelayRestartIsolatesSenderSockets",
+]
+agent = ["TestAgentSettingsPreserveRuntimeRelayMembership"]
+sdk = [
+  "TestAliasURLOnlyForAliasOwner",
+  "TestAutomaticTenantCertificate",
+  "TestCanonicalTunnel",
+  "TestChosenRandomShapedName",
+  "TestDirectConnectParallelWithUntouchedHTTPSPath",
+  "TestDirectConnectUDPDatagram2ViaPortalMetadata",
+  "TestDirectConnectViaPortalAddressMetadataAndIVNPNet",
+  "TestEmbeddedApplicationAuth",
+  "TestExposureReRegistersAfterAuthorityRotation",
+  "TestExposureReRegistersAfterRelayRestart",
+  "TestHTTPReplicaAliasSessionSurvivesJoiningAndRestarting",
+  "TestHTTPReplicasShareURLAndSurviveOneClientStopping",
+  "TestLocalCertificateExpiryWithdrawsCanonical",
+  "TestLocalTenantCertificate",
+  "TestLocalTenantCertificateWrongHostnameFailsReady",
+  "TestMITMProbeFailureBudget",
+  "TestMITMSelfProbeRunsWithoutTenantTraffic",
+  "TestMITMTerminationExcludesRelay",
+  "TestManualModeRevokesOfflineCache",
+  "TestManualRelayApprovalLifecycle",
+  "TestNamespaceCanonicalNeverUsesAliasCache",
+  "TestPublishedDefaultNameSurvivesLateConflict",
+  "TestRelayIdentityBandwidthDefaultsAndOverrides",
+  "TestRelayMembershipRemoveAndAdd",
+  "TestServiceDiscoveryListsNetworkAndIdentityPublicServices",
+  "TestServiceNamespaceHTTPAndSiblingIsolation",
+  "TestStaticCacheOffloadAndOfflineTLS",
+  "TestTLSChannelBindingThroughRelays",
+  "TestTunnelRemainsUsableAfterFailedTenantHandshake",
+  "TestUnnamedAliasCollisionRetry",
+  "TestUnnamedAliasSurvivesRelayRestart",
+  "TestUnnamedCanonicalTunnel",
+  "TestUnnamedKeylessDefault",
+  "TestUnnamedNamespaceReservesDefaultService",
+]
+browser = ["TestPackagedBrowserWASM"]
+# Requests to the relay that no Portal client sends.
+relay = [
+  "TestAutoBlockingReleasesRegisteredResources",
+  "TestAutoRefusesDeniedPublishersBeforeAllocatingResources",
+  "TestConnectRejectsRoutingBannedIdentity",
+  "TestManualModeSwitchReleasesOnlyUnapprovedResources",
+  "TestManualReleaseInvalidatesLease",
+  "TestPublicIngressPreservesRegistrationPeer",
+  "TestQUICPendingAuthPerSourceBoundAndTimeoutRelease",
+  "TestQUICPendingAuthenticationBoundAndShutdown",
+  "TestRelayAccessPolicyTransaction",
+  "TestRelayClosesUnreadControlBodies",
+  "TestRelayDomainCompatibilityAndDiscovery",
+  "TestRelayInitialApprovalMode",
+  "TestRelayOverlayCapabilitiesAndDirectPathPreservation",
+  "TestRelayServeRoutesAndCancellation",
+  "TestSNIInspectionPerSourceBudget",
+  "TestSNIInspectionSharedProxySource",
+  "TestSNIPendingAdmissionAndShutdown",
+  "TestStalledMultipartUploadReleasesAdmission",
+  "TestTCPLeaseBoundsReverseWaitersAndRecovers",
+  "TestTCPLeaseBridgeLifecycle",
+  "TestTCPLeaseBridgeResponseAfterHalfClose",
+  "TestTenantSaturationPreservesControlPlane",
+  "TestUDPRuntimeToggle",
+]
+
+# Tunnel and relay together
+
+[[feature]]
+id = "https-tunnel"
+name = "Public HTTPS localhost tunnel"
+needs = ["keyless-tls"]
+proof = ["TestAgentSettingsPreserveRuntimeRelayMembership", "TestCanonicalTunnel", "TestSessionsFollowTheHostsATunnelHolds", "TestUnnamedKeylessDefault"]
+guard = ["TestTunnelRemainsUsableAfterFailedTenantHandshake"]
+
+[[feature]]
+id = "browser-tunnel"
+name = "Browser (WASM) tunnel"
+needs = ["keyless-tls"]
+code = ["cmd/portal-tunnel/wasm"]
+proof = ["TestPackagedBrowserWASM"]
+
+[[feature]]
+id = "relay-cache"
+name = "Opt-in relay static cache"
+needs = ["static-serving", "keyless-tls"]
+code = ["portal/cache", "types/cache.go"]
+proof = ["TestStaticCacheOffloadAndOfflineTLS"]
+guard = ["TestManualModeRevokesOfflineCache", "TestNamespaceCanonicalNeverUsesAliasCache", "TestStalledMultipartUploadReleasesAdmission"]
+
+[[feature]]
+id = "raw-tcp"
+name = "Dedicated raw TCP"
+needs = ["keyless-tls"]
+proof = ["TestRawTCPPortRelay"]
+guard = [
+  "TestTCPLeaseBoundsReverseWaitersAndRecovers",
+  "TestTCPLeaseBridgeLifecycle",
+  "TestTCPLeaseBridgeResponseAfterHalfClose",
+  "TestTCPProxyOriginEOFOnShutdownOrPublicReset",
+  "TestTCPProxyRequestHalfClose",
+  "TestTCPProxyResponseHalfClosePreservesRequestUpload",
+]
+
+[[feature]]
+id = "udp"
+name = "UDP relay"
+needs = ["keyless-tls"]
+code = ["portal/transport/datagram_relay.go", "portal/transport/datagram_session.go", "portal/transport/quic_backhaul.go"]
+proof = ["TestUDPPortRelay"]
+guard = ["TestUDPOversizedPacketsDropWhole", "TestUDPProxyCloseReleasesOriginSocket", "TestUDPRelayRestartIsolatesSenderSockets", "TestUDPRuntimeToggle"]
+
+[[feature]]
+id = "ipv6"
+name = "IPv6-only and dual-stack connectivity"
+needs = ["https-tunnel", "raw-tcp", "udp"]
+proof = ["TestCanonicalTunnel/::1", "TestRawTCPPortRelay/::1", "TestUDPRelayAddressFallback"]
+speed = "uses the same paths as IPv4"
+
+[[feature]]
+id = "direct-connect"
+name = "Direct Connect"
+needs = ["https-tunnel"]
+code = ["portal/direct", "portal/internal/directstatement", "portal/ivnpnet", "cmd/portal-tunnel/connect.go", "types/services.go"]
+proof = ["TestDirectConnectParallelWithUntouchedHTTPSPath", "TestDirectConnectUDPDatagram2ViaPortalMetadata", "TestDirectConnectViaPortalAddressMetadataAndIVNPNet"]
+
+[[feature]]
+id = "relay-discovery"
+name = "Public relay discovery"
+needs = ["explicit-relays"]
+code = ["portal/discovery", "registry.json"]
+proof = ["TestRelayOverlayCapabilitiesAndDirectPathPreservation"]
+guard = ["TestRelayDomainCompatibilityAndDiscovery"]
+speed = "runs before and beside traffic"
+
+[[feature]]
+id = "explicit-relays"
+name = "Explicit and self-hosted relays"
+needs = ["identity", "hostnames", "lease-approval", "access-rules", "source-networks", "registration-budget", "connection-limits"]
+code = ["portal/discovery"]
+proof = ["TestAgentSettingsPreserveRuntimeRelayMembership", "TestRelayMembershipRemoveAndAdd", "TestSessionsFollowTheHostsATunnelHolds"]
+guard = ["TestRelayServeRoutesAndCancellation"]
+speed = "a setting; its traffic is measured per transport"
+
+[[feature]]
+id = "replicas"
+name = "HTTP replicas"
+needs = ["https-tunnel"]
+code = ["cmd/portal-tunnel/gateway"]
+proof = ["TestHTTPReplicaAliasSessionSurvivesJoiningAndRestarting", "TestHTTPReplicasShareURLAndSurviveOneClientStopping"]
+
+[[feature]]
+id = "restart-recovery"
+name = "Relay restart recovery"
+needs = ["https-tunnel"]
+proof = [
+  "TestExposureReRegistersAfterAuthorityRotation",
+  "TestExposureReRegistersAfterRelayRestart",
+  "TestPortalExposeJSONRelayLifecycleLogs",
+  "TestUnnamedAliasSurvivesRelayRestart",
+]
+
+[[feature]]
+id = "overlay"
+name = "IVNP-backed overlay networking"
+needs = ["https-tunnel", "relay-discovery"]
+code = ["portal/overlay", "portal/ivnpnet"]
+guard = ["TestRelayOverlayCapabilitiesAndDirectPathPreservation"]
+
+[[feature]]
+id = "keyless-tls"
+name = "Keyless certificate signing"
+needs = ["tenant-tls", "relay-dns"]
+code = ["portal/keyless"]
+proof = ["TestAgentSettingsPreserveRuntimeRelayMembership", "TestSessionsFollowTheHostsATunnelHolds", "TestUnnamedKeylessDefault"]
+guard = ["TestTunnelRemainsUsableAfterFailedTenantHandshake"]
+
+[[feature]]
+id = "local-tls"
+name = "Local TLS service namespace"
+needs = ["tenant-tls", "relay-dns"]
+code = ["portal/localtls", "portal/acme/tenant.go", "cmd/portal-tunnel/gateway"]
+proof = ["TestAutomaticTenantCertificate", "TestCanonicalTunnel", "TestLocalTenantCertificate", "TestSessionsFollowTheHostsATunnelHolds", "TestUnnamedCanonicalTunnel"]
+guard = [
+  "TestLocalCertificateExpiryWithdrawsCanonical",
+  "TestLocalTenantCertificateWrongHostnameFailsReady",
+  "TestServiceNamespaceHTTPAndSiblingIsolation",
+  "TestUnnamedNamespaceReservesDefaultService",
+]
+
+[[feature]]
+id = "hostnames"
+name = "Custom hostnames"
+needs = ["identity"]
+code = ["portal/namespace", "utils/service_name.go"]
+proof = ["TestChosenRandomShapedName"]
+guard = ["TestAliasURLOnlyForAliasOwner", "TestPublishedDefaultNameSurvivesLateConflict", "TestUnnamedAliasCollisionRetry"]
+speed = "decided once per registration"
+
+[[feature]]
+id = "ens"
+name = "ENS names"
+needs = ["hostnames", "relay-dns"]
+code = ["portal/acme/ens.go"]
+speed = "decided once per registration"
+
+# Tunnel only
+
+[[feature]]
+id = "routed-http"
+name = "Multi-upstream routed HTTP"
+needs = ["https-tunnel"]
+code = ["cmd/portal-tunnel/gateway"]
+
+[[feature]]
+id = "inspector"
+name = "Local traffic inspector"
+needs = ["routed-http"]
+code = ["cmd/portal-tunnel/gateway/inspector.go"]
+
+[[feature]]
+id = "static-serving"
+name = "Local static serving"
+needs = ["routed-http"]
+code = ["sdk/staticsite"]
+
+[[feature]]
+id = "failover"
+name = "Multi-relay failover"
+needs = ["https-tunnel", "explicit-relays"]
+guard = ["TestPublishedDefaultNameSurvivesLateConflict", "TestRelayMembershipRemoveAndAdd"]
+
+[[feature]]
+id = "tenant-tls"
+name = "Endpoint tenant TLS"
+needs = ["explicit-relays"]
+code = ["portal/keyless"]
+proof = ["TestCanonicalTunnel", "TestTLSChannelBindingThroughRelays"]
+speed = "measured as keyless-tls and local-tls"
+
+[[feature]]
+id = "http2"
+name = "Canonical HTTP/2"
+needs = ["local-tls"]
+proof = ["TestServiceNamespaceHTTPAndSiblingIsolation", "TestUnnamedNamespaceReservesDefaultService"]
+
+[[feature]]
+id = "certificate-monitoring"
+name = "CT/CAA observations"
+needs = ["local-tls"]
+code = ["portal/certmonitor"]
+speed = "runs beside traffic"
+
+[[feature]]
+id = "mitm-probe"
+name = "MITM self-probe"
+needs = ["tenant-tls"]
+proof = ["TestMITMSelfProbeRunsWithoutTenantTraffic", "TestMITMTerminationExcludesRelay"]
+guard = ["TestMITMProbeFailureBudget"]
+speed = "runs beside traffic"
+
+[[feature]]
+id = "identity"
+name = "Local secp256k1 identity"
+code = ["portal/identity"]
+proof = ["TestSessionsFollowTheHostsATunnelHolds"]
+speed = "used once per registration"
+
+[[feature]]
+id = "app-auth"
+name = "Application authentication"
+needs = ["routed-http"]
+code = ["sdk/appauth"]
+proof = ["TestEmailSignInInARealBrowser", "TestEmailSignInLegacyAliasAuthority", "TestEmbeddedApplicationAuth", "TestSessionsFollowTheHostsATunnelHolds"]
+
+[[feature]]
+id = "x402-sui"
+name = "x402 Sui payments"
+needs = ["routed-http"]
+code = ["cmd/portal-tunnel/gateway/gateway_payment_methods.go"]
+
+[[feature]]
+id = "x402-casper"
+name = "x402 Casper payments"
+needs = ["routed-http"]
+code = ["cmd/portal-tunnel/gateway/gateway_payment_methods.go"]
+
+[[feature]]
+id = "x402-nano"
+name = "x402 Nano payments"
+needs = ["routed-http"]
+code = ["cmd/portal-tunnel/gateway/gateway_payment_methods.go"]
+
+[[feature]]
+id = "agent"
+name = "Portal Agent"
+needs = ["https-tunnel", "raw-tcp", "udp"]
+code = ["cmd/portal-tunnel/agent", "cmd/portal-tunnel/agent.go"]
+proof = ["TestAgentSettingsPreserveRuntimeRelayMembership"]
+speed = "runs the same tunnels as the CLI"
+
+[[feature]]
+id = "cli-lifecycle"
+name = "Scriptable CLI lifecycle"
+needs = ["restart-recovery"]
+proof = ["TestPortalExposeJSONRelayLifecycleLogs", "TestPortalExposeStdinLifetime"]
+guard = ["TestPortalStdinOwnerProcess"]
+speed = "reports traffic, does not carry it"
+
+[[feature]]
+id = "plugins"
+name = "AI coding assistant plugins"
+needs = ["https-tunnel"]
+code = ["plugins"]
+speed = "instructions for the CLI"
+
+# Relay only
+
+[[feature]]
+id = "service-directory"
+name = "Public service directory"
+needs = ["https-tunnel", "relay-discovery"]
+code = [
+  "portal/discovery/services.go",
+  "portal/discovery/service_comments.go",
+  "portal/internal/directstatement",
+  "types/services.go",
+  "cmd/relay-server/policy/comments.go",
+  "cmd/relay-server/policy/reputation.go",
+  "cmd/relay-server/policy/reputation_voter.go",
+]
+proof = ["TestServiceDiscoveryListsNetworkAndIdentityPublicServices"]
+
+[[feature]]
+id = "relay-dns"
+name = "Relay DNS and certificates"
+code = [
+  "portal/acme/cloudflare",
+  "portal/acme/embedded",
+  "portal/acme/gcloud",
+  "portal/acme/hetzner",
+  "portal/acme/internal",
+  "portal/acme/njalla",
+  "portal/acme/provider.go",
+  "portal/acme/public_ips.go",
+  "portal/acme/route53",
+  "portal/acme/vultr",
+]
+speed = "renews in the background"
+
+[[feature]]
+id = "lease-approval"
+name = "Lease approval"
+needs = ["identity"]
+code = ["cmd/relay-server/policy"]
+proof = ["TestManualRelayApprovalLifecycle", "TestPortalExposeWaitsForRelayApproval", "TestRelayInitialApprovalMode"]
+guard = ["TestManualModeRevokesOfflineCache", "TestManualModeSwitchReleasesOnlyUnapprovedResources", "TestManualProtocol10Compatibility", "TestManualReleaseInvalidatesLease"]
+speed = "decided once per registration"
+
+[[feature]]
+id = "access-rules"
+name = "Publisher access rules"
+needs = ["identity"]
+code = ["cmd/relay-server/policy"]
+proof = ["TestAutoBlockingReleasesRegisteredResources", "TestRelayAccessPolicyTransaction"]
+guard = ["TestAutoRefusesDeniedPublishersBeforeAllocatingResources", "TestConnectRejectsRoutingBannedIdentity"]
+speed = "checked per registration and renewal, not per request"
+
+[[feature]]
+id = "source-networks"
+name = "Tunnel source networks"
+code = ["cmd/relay-server/policy"]
+speed = "checked per registration and renewal, not per request"
+
+[[feature]]
+id = "bandwidth-limits"
+name = "Identity bandwidth limits"
+needs = ["https-tunnel", "raw-tcp"]
+code = ["cmd/relay-server/policy"]
+guard = ["TestRelayIdentityBandwidthDefaultsAndOverrides"]
+
+[[feature]]
+id = "registration-budget"
+name = "Registration budget"
+code = ["cmd/relay-server/policy"]
+speed = "a cost only for refused traffic"
+
+[[feature]]
+id = "connection-limits"
+name = "Connection limits"
+code = ["cmd/relay-server/policy", "portal/transport/quic_backhaul.go"]
+proof = ["TestSNIInspectionPerSourceBudget", "TestSNIPendingAdmissionAndShutdown", "TestTenantSaturationPreservesControlPlane"]
+guard = [
+  "TestPublicIngressPreservesRegistrationPeer",
+  "TestQUICPendingAuthPerSourceBoundAndTimeoutRelease",
+  "TestQUICPendingAuthenticationBoundAndShutdown",
+  "TestRelayClosesUnreadControlBodies",
+  "TestSNIInspectionSharedProxySource",
+]
+speed = "a cost only for refused traffic"

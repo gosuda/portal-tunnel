@@ -30,7 +30,8 @@ jobs:
       go: >-
         ${{ github.event_name != 'pull_request' ||
         steps.filter.outputs.backend == 'true' ||
-        steps.filter.outputs.appauth == 'true' }}
+        steps.filter.outputs.appauth == 'true' ||
+        steps.filter.outputs.inventory == 'true' }}
       frontend: ${{ github.event_name != 'pull_request' || steps.filter.outputs.frontend == 'true' }}
       charts: ${{ github.event_name != 'pull_request' || steps.filter.outputs.charts == 'true' }}
     steps:
@@ -51,6 +52,10 @@ jobs:
             # Shared JSON fixtures are also inputs to sdk/appauth's Go tests.
             appauth:
               - 'frontend/src/lib/*.json'
+            # cmd/internal/scoreboard's Go tests match these to features.toml.
+            inventory:
+              - 'docs/src/routes/features/+page.md'
+              - 'docs/maintainer/scoreboard.md'
             frontend:
               - 'frontend/**'
               - 'Makefile'
