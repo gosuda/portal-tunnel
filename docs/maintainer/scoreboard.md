@@ -6,10 +6,11 @@ Every capability in the [Feature Inventory](https://gosuda.github.io/portal-tunn
 scored from real runs through a real relay and tunnel.
 
 - **Works** is the share of the interfaces the inventory lists that an
-  end-to-end test proves. 0 means nothing proves it yet, not that it is broken.
-  Unit tests are not counted. One proof is enough for an interface, so a limit
-  that the inventory row names can still be untested. CLI means the tunnel that
-  `portal expose` runs; most of its tests start it without the command line.
+  end-to-end test proves. 0 means that nothing proves it, not that it is broken:
+  a feature with a failing test says so under Tests. Unit tests are not counted.
+  One proof is enough for an interface, so a limit that the inventory row names
+  can still be untested. CLI means the tunnel that `portal expose` runs; most
+  of its tests start it without the command line.
 - **Speed** is how much performance is left compared with the same work without
   the feature: 100 means no cost, 50 means half as fast, 200 means twice as
   fast. It is the geometric mean of the scenarios in the last column that have a
@@ -22,8 +23,10 @@ scored from real runs through a real relay and tunnel.
 
 The last column names what each result is compared with: "direct" is the same
 work without Portal, "plain tunnel" a tunnel that does not use the feature, and
-"uncached" the same site without the relay cache. Everything runs on one
-machine, so real network latency would hide part of these costs. The bandwidth
+"uncached" the same site without the relay cache. Each result is the fastest of
+three passes, because other work on the machine only makes one slower. Everything
+runs on one machine, so real network latency would hide part of these costs. The
+bandwidth
 and registration limits of the relay are off, or they would be what is measured:
 a default relay gives each identity 1 MiB/s. It signs with its development key,
 P-384; the RSA key that a public relay gets costs more for every connection.
@@ -40,12 +43,12 @@ P-384; the RSA key that a public relay gets costs more for every connection.
 | ready | From starting a tunnel to its public URL |
 | outage | From stopping a relay and starting it again to the next answer |
 
-Measured on 2026-12-24, commit `08e9c379-dirty`, Apple M3 Max, darwin/arm64, go1.27.4.
+Measured on 2026-12-24, commit `ebc6f441`, Apple M3 Max, darwin/arm64, go1.27.4.
 
 | Side | Features | Works | Fully proven | Nothing proven | Speed | Not measured |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Tunnel and relay | 16 | 61 | 4 | 2 | 44 | 2 |
-| Tunnel | 16 | 23 | 1 | 9 | 67 | 4 |
+| Tunnel and relay | 16 | 61 | 4 | 2 | 46 | 2 |
+| Tunnel | 16 | 23 | 1 | 9 | 66 | 4 |
 | Relay | 8 | 50 | 4 | 4 | n/a | 2 |
 | All | 40 | 44 | 9 | 15 | 53 | 8 |
 
@@ -53,12 +56,12 @@ Measured on 2026-12-24, commit `08e9c379-dirty`, Apple M3 Max, darwin/arm64, go1
 
 **Slowest measurements**
 
-- `raw-tcp` greeting 101.4 ms, direct 67 µs (0)
-- `direct-connect` transfer 100 MB/s, direct 4613 MB/s (2)
-- `keyless-tls` burst 48.1 ms, direct 1.1 ms (2)
-- `direct-connect` connect 1.8 ms, direct 80 µs (4)
-- `direct-connect` round-trip 112 µs, direct 21 µs (18)
-- `udp` round-trip 104 µs, direct 20 µs (19)
+- `keyless-tls` burst 48.2 ms, direct 1.0 ms (2)
+- `direct-connect` transfer 110 MB/s, direct 4523 MB/s (2)
+- `direct-connect` connect 1.8 ms, direct 73 µs (4)
+- `direct-connect` round-trip 115 µs, direct 19 µs (17)
+- `udp` round-trip 116 µs, direct 20 µs (17)
+- `raw-tcp` transfer 936 MB/s, direct 4910 MB/s (19)
 
 **Nothing proven end to end**
 
@@ -95,10 +98,15 @@ The same work through Tailscale v1.106.6, on the same machine with the same clie
 and key. Slowest first. A number in brackets is the Speed of that scenario, for
 both against no tunnel at all.
 
-- Public HTTPS is compared with Tailscale Funnel and Direct Connect with a TCP
-  service between two Tailscale devices, each set up as its usual command does.
-  For a plain tunnel `portal expose` passes bytes on and `tailscale funnel` is
-  an HTTP proxy.
+- Public HTTPS is compared with Tailscale Funnel, each set up as its usual command
+  does. For a plain tunnel `portal expose` passes bytes on and `tailscale funnel`
+  is an HTTP proxy.
+- Direct Connect is compared with a TCP service between two Tailscale devices. Its
+  nodes get each other's address from the benchmark and both accept connections.
+  `portal connect` looks the address up on the public network and by default only
+  opens connections.
+- Tailscale runs in a process of its own and Portal in that of the visitor. That
+  changed small requests by about a tenth and downloads not at all.
 - Tailscale's node software runs unchanged on two nodes that reach each other
   directly. Its public Funnel servers are not open source, so the second node
   stands in for them. They limit bandwidth and so does a default relay; neither
@@ -117,34 +125,34 @@ Portal is faster in 6 of 9, slower in 2, and within a quarter in the rest.
 
 | Feature | Scenario | vs Tailscale | Portal | Tailscale | No tunnel |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| `direct-connect` | connect | 21 | 1.8 ms (4) | 380 µs (21) | 80 µs |
-| `keyless-tls` | connect | 72 | 2.9 ms (36) | 2.1 ms (50) | 1.1 ms |
-| `direct-connect` | round-trip | 120 | 112 µs (18) | 134 µs (15) | 21 µs |
-| `http2` | parallel | 131 | 46 µs (35) | 60 µs (27) | 16 µs |
-| `local-tls` | connect | 132 | 1.6 ms (66) | 2.2 ms (50) | 1.1 ms |
-| `direct-connect` | transfer | 158 | 100 MB/s (2) | 63 MB/s (1) | 4613 MB/s |
-| `routed-http` | request | 172 | 112 µs | 194 µs |  |
-| `https-tunnel` | request | 246 | 80 µs (53) | 196 µs (21) | 42 µs |
-| `https-tunnel` | download | 1045 | 973 MB/s (38) | 93 MB/s (4) | 2541 MB/s |
+| `direct-connect` | connect | 21 | 1.8 ms (4) | 380 µs (19) | 73 µs |
+| `keyless-tls` | connect | 76 | 2.8 ms (38) | 2.2 ms (50) | 1.1 ms |
+| `direct-connect` | round-trip | 119 | 115 µs (17) | 136 µs (14) | 19 µs |
+| `local-tls` | connect | 127 | 1.6 ms (66) | 2.0 ms (52) | 1.0 ms |
+| `http2` | parallel | 161 | 35 µs (46) | 57 µs (29) | 16 µs |
+| `direct-connect` | transfer | 176 | 110 MB/s (2) | 62 MB/s (1) | 4523 MB/s |
+| `routed-http` | request | 179 | 108 µs | 193 µs |  |
+| `https-tunnel` | request | 252 | 77 µs (55) | 193 µs (22) | 42 µs |
+| `https-tunnel` | download | 1096 | 1004 MB/s (38) | 92 MB/s (3) | 2650 MB/s |
 
 ## Tunnel and relay
 
 | Area | Feature | Works | Speed | vs Tailscale | Proven | Not proven | Tests | Measured |
 | :--- | :--- | ---: | ---: | ---: | :--- | :--- | ---: | :--- |
-| Exposure | Public HTTPS localhost tunnel `https-tunnel` | 100 | 45 | 507 | CLI, Agent, SDK, Relay |  | 5/5 | download 973 MB/s, direct 2541 MB/s (38)<br>ready 151.0 ms<br>request 80 µs, direct 42 µs (53) |
+| Exposure | Public HTTPS localhost tunnel `https-tunnel` | 100 | 46 | 525 | CLI, Agent, SDK, Relay |  | 5/5 | download 1004 MB/s, direct 2650 MB/s (38)<br>ready 153.2 ms<br>request 77 µs, direct 42 µs (55) |
 | Exposure | Browser (WASM) tunnel `browser-tunnel` | 100 | not measured |  | Browser, Relay |  | 1/1 |  |
-| Cache | Opt-in relay static cache `relay-cache` | 67 | 127 |  | SDK, Relay | CLI | 4/4 | request 79 µs, uncached 100 µs (127) |
-| Transport | Dedicated raw TCP `raw-tcp` | 75 | 6 |  | CLI, SDK, Relay | Agent | 7/7 | connect 360 µs, direct 82 µs (23)<br>greeting 101.4 ms, direct 67 µs (0)<br>round-trip 55 µs, direct 20 µs (37)<br>transfer 1026 MB/s, direct 4823 MB/s (21) |
-| Transport | UDP relay `udp` | 75 | 19 |  | CLI, SDK, Relay | Agent | 5/5 | round-trip 104 µs, direct 20 µs (19) |
+| Cache | Opt-in relay static cache `relay-cache` | 67 | 104 |  | SDK, Relay | CLI | 4/4 | request 80 µs, uncached 83 µs (104) |
+| Transport | Dedicated raw TCP `raw-tcp` | 75 | 24 |  | CLI, SDK, Relay | Agent | 7/7 | connect 366 µs, direct 85 µs (23)<br>greeting 350 µs, direct 71 µs (20)<br>round-trip 55 µs, direct 21 µs (38)<br>transfer 936 MB/s, direct 4910 MB/s (19) |
+| Transport | UDP relay `udp` | 75 | 17 |  | CLI, SDK, Relay | Agent | 5/5 | round-trip 116 µs, direct 20 µs (17) |
 | Transport | IPv6-only and dual-stack connectivity `ipv6` | 75 | n/a |  | CLI, SDK, Relay | Agent | 3/3 | uses the same paths as IPv4 |
-| Transport | Direct Connect `direct-connect` | 33 | 6 | 73 | Relay | CLI, Agent | 3/3 | connect 1.8 ms, direct 80 µs (4)<br>round-trip 112 µs, direct 21 µs (18)<br>transfer 100 MB/s, direct 4613 MB/s (2) |
+| Transport | Direct Connect `direct-connect` | 33 | 6 | 76 | Relay | CLI, Agent | 3/3 | connect 1.8 ms, direct 73 µs (4)<br>round-trip 115 µs, direct 19 µs (17)<br>transfer 110 MB/s, direct 4523 MB/s (2) |
 | Relays | Public relay discovery `relay-discovery` | 25 | n/a |  | Relay | CLI, Agent, SDK | 2/2 | runs before and beside traffic |
 | Relays | Explicit and self-hosted relays `explicit-relays` | 100 | n/a |  | CLI, Agent, SDK, Relay |  | 4/4 | a setting; its traffic is measured per transport |
-| Reliability | HTTP replicas `replicas` | 50 | 145 |  | SDK, Relay | CLI, Agent | 2/2 | burst 23.6 ms, plain tunnel 48.1 ms (204)<br>connect 2.7 ms, plain tunnel 2.8 ms (104) |
+| Reliability | HTTP replicas `replicas` | 50 | 142 |  | SDK, Relay | CLI, Agent | 2/2 | burst 24.7 ms, plain tunnel 48.1 ms (195)<br>connect 2.8 ms, plain tunnel 2.9 ms (103) |
 | Reliability | Relay restart recovery `restart-recovery` | 75 | n/a |  | CLI, SDK, Relay | Agent | 4/4 | outage 3.2 s |
 | Overlay | IVNP-backed overlay networking `overlay` | 0 | not measured |  |  | CLI, Agent, SDK, Relay | 1/1 |  |
-| TLS | Keyless certificate signing `keyless-tls` | 100 | 9 | 72 | CLI, Agent, SDK, Relay |  | 4/4 | burst 48.1 ms, direct 1.1 ms (2)<br>connect 2.9 ms, direct 1.1 ms (36) |
-| TLS | Local TLS service namespace `local-tls` | 75 | 66 | 132 | CLI, SDK, Relay | Agent | 9/9 | connect 1.6 ms, direct 1.1 ms (66) |
+| TLS | Keyless certificate signing `keyless-tls` | 100 | 9 | 76 | CLI, Agent, SDK, Relay |  | 4/4 | burst 48.2 ms, direct 1.0 ms (2)<br>connect 2.8 ms, direct 1.1 ms (38) |
+| TLS | Local TLS service namespace `local-tls` | 75 | 66 | 127 | CLI, SDK, Relay | Agent | 9/9 | connect 1.6 ms, direct 1.0 ms (66) |
 | Naming | Custom hostnames `hostnames` | 33 | n/a |  | Relay | CLI, Agent | 4/4 | decided once per registration |
 | Naming | ENS names `ens` | 0 | n/a |  |  | CLI, Agent, Relay | 0/0 | decided once per registration |
 
@@ -152,16 +160,16 @@ Portal is faster in 6 of 9, slower in 2, and within a quarter in the rest.
 
 | Area | Feature | Works | Speed | vs Tailscale | Proven | Not proven | Tests | Measured |
 | :--- | :--- | ---: | ---: | ---: | :--- | :--- | ---: | :--- |
-| HTTP | Multi-upstream routed HTTP `routed-http` | 0 | 72 | 172 |  | CLI, Agent, SDK | 0/0 | request 112 µs, plain tunnel 81 µs (72) |
-| HTTP | Local traffic inspector `inspector` | 0 | 73 |  |  | CLI, Agent | 0/0 | request 116 µs, plain tunnel 84 µs (73) |
-| Static | Local static serving `static-serving` | 0 | 83 |  |  | CLI, Agent, SDK | 0/0 | request 98 µs, plain tunnel 81 µs (83) |
+| HTTP | Multi-upstream routed HTTP `routed-http` | 0 | 76 | 179 |  | CLI, Agent, SDK | 0/0 | request 108 µs, plain tunnel 81 µs (76) |
+| HTTP | Local traffic inspector `inspector` | 0 | 57 |  |  | CLI, Agent | 0/0 | request 126 µs, plain tunnel 72 µs (57) |
+| Static | Local static serving `static-serving` | 0 | 82 |  |  | CLI, Agent, SDK | 0/0 | request 96 µs, plain tunnel 78 µs (82) |
 | Reliability | Multi-relay failover `failover` | 0 | not measured |  |  | CLI, Agent, SDK | 2/2 |  |
 | TLS | Endpoint tenant TLS `tenant-tls` | 33 | n/a |  | SDK | CLI, Agent | 2/2 | measured as keyless-tls and local-tls |
-| HTTP | Canonical HTTP/2 `http2` | 33 | 35 | 131 | SDK | CLI, Agent | 2/2 | parallel 46 µs, direct 16 µs (35) |
+| HTTP | Canonical HTTP/2 `http2` | 33 | 46 | 161 | SDK | CLI, Agent | 2/2 | parallel 35 µs, direct 16 µs (46) |
 | Security | CT/CAA observations `certificate-monitoring` | 0 | n/a |  |  | CLI, Agent, SDK | 0/0 | runs beside traffic |
 | Security | MITM self-probe `mitm-probe` | 33 | n/a |  | SDK | CLI, Agent | 3/3 | runs beside traffic |
 | Identity | Local secp256k1 identity `identity` | 67 | n/a |  | CLI, SDK | Agent | 1/1 | used once per registration |
-| Auth | Application authentication `app-auth` | 50 | 70 |  | CLI | Agent | 4/4 | request 120 µs, plain tunnel 84 µs (70) |
+| Auth | Application authentication `app-auth` | 50 | 67 |  | CLI | Agent | 4/4 | request 119 µs, plain tunnel 80 µs (67) |
 | Payments | x402 Sui payments `x402-sui` | 0 | not measured |  |  | CLI, Agent | 0/0 |  |
 | Payments | x402 Casper payments `x402-casper` | 0 | not measured |  |  | CLI, Agent | 0/0 |  |
 | Payments | x402 Nano payments `x402-nano` | 0 | not measured |  |  | CLI, Agent | 0/0 |  |
@@ -326,8 +334,9 @@ flowchart LR
    `origin/main` touches and everything that needs them, runs their tests and
    benchmarks, and compares them with this board as it was before the change. It
    fails when a test or a benchmark fails, when less is proven, when a scenario
-   keeps a third less speed or is no longer measured, when a duration without a
-   comparison doubles, or when a new feature comes without proof or speed. A
+   is slower and keeps a third less speed, when one that is not compared with
+   "direct" takes twice as long, when one is no longer measured, or when a new
+   feature comes without proof or speed. A
    skipped test proves nothing, so install what its message names, such as
    Chrome, or leave that part to CI. Give the reason in the pull
    request when that is intended. CI does not run this check, because shared
