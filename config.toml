@@ -2,7 +2,7 @@
 # Additive optional features do not bump protocols. See docs/maintainer/sdk-compatibility.md.
 
 [release]
-version  = "v2.8.0"
+version  = "v2.9.0"
 base_url = "https://github.com/gosuda/portal-tunnel/releases"
 
 [protocol]
