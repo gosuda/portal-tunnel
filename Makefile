@@ -65,7 +65,7 @@ test-go-unit:
 	go test -v -coverprofile=coverage.out $(GO_UNIT_PACKAGES)
 
 test-e2e:
-	go test -count=1 -v ./e2e/...
+	go test -count=1 -v -parallel=4 ./e2e/...
 
 scoreboard: build-wasm
 	go run ./cmd/internal/scoreboard

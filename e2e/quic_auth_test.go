@@ -183,6 +183,7 @@ func TestQUICPendingAuthenticationBoundAndShutdown(t *testing.T) {
 }
 
 func TestQUICPendingAuthPerSourceBoundAndTimeoutRelease(t *testing.T) {
+	t.Parallel()
 	requireLoopbackAlias(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
