@@ -797,6 +797,8 @@ func (e *Exposure) wrapAccepted(conn net.Conn) (net.Conn, error) {
 	}, nil
 }
 
+// Close stops every relay listener. After it returns, the exposure writes
+// nothing more to the TLS state directory, even if a listener was closing itself.
 func (e *Exposure) Close() error {
 	var closeErr error
 	e.closeOnce.Do(func() {
@@ -1051,6 +1053,10 @@ func (e *Exposure) runListenerAcceptLoop(listener *listener) {
 			delete(e.relayListeners, relayURL)
 		}
 		e.mu.Unlock()
+		// A listener that closes itself leaves relayListeners before its
+		// cleanup ends, so Exposure.Close can only wait for it through here.
+		_ = listener.Close()
+		listener.running.Wait()
 	}()
 
 	for {
