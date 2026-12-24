@@ -133,16 +133,17 @@ func revokeAndAwaitReconnect(t *testing.T, ctx context.Context, records chan map
 }
 
 func TestPortalExposeWaitsForRelayApproval(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("builds and runs the portal binary")
 	}
 	portalBin := buildPortalTunnelBinary(t)
-	lo, hi := ephemeralPortRange()
+	leasePort := strconv.Itoa(harnessPort(t, "127.0.0.1"))
 	ctx, base, client := startPolicyRelay(t, t.TempDir(),
 		"--approval-mode", "manual",
 		"--tcp-enabled=true",
-		"--min-port="+strconv.Itoa(lo),
-		"--max-port="+strconv.Itoa(hi),
+		"--min-port="+leasePort,
+		"--max-port="+leasePort,
 	)
 	target := serveTCPEchoTarget(t)
 	records := launchTCPExpose(t, portalBin, base.Port(), target.Addr().String())
@@ -155,11 +156,11 @@ func TestPortalExposeWaitsForRelayApproval(t *testing.T) {
 func checkLiveUDPDisablesAtRuntime(t *testing.T) {
 	t.Helper()
 	headers := http.Header{"Authorization": {"Bearer admin-test"}}
-	lo, hi := ephemeralPortRange()
+	leasePort := strconv.Itoa(harnessPort(t, "127.0.0.1"))
 	ctx, base, client := startPolicyRelay(t, t.TempDir(),
 		"--udp-enabled=true",
-		"--min-port="+strconv.Itoa(lo),
-		"--max-port="+strconv.Itoa(hi),
+		"--min-port="+leasePort,
+		"--max-port="+leasePort,
 	)
 	var settings types.PolicySettings
 	if err := utils.HTTPDoAPIPath(ctx, client, base, http.MethodPost, types.PathPolicy,
@@ -183,6 +184,7 @@ func checkUDPEnableRequiresRestart(t *testing.T) {
 }
 
 func TestUDPRuntimeToggle(t *testing.T) {
+	t.Parallel()
 	t.Run("disable while listener is live", func(t *testing.T) {
 		checkLiveUDPDisablesAtRuntime(t)
 	})
