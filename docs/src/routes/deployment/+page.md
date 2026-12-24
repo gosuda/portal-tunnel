@@ -376,10 +376,18 @@ set_real_ip_from 127.0.0.1;     # trust only the loopback hop
 real_ip_header proxy_protocol;
 ```
 
-This is what gives the *other sites* on the box their real client addresses. For
-Portal itself it only matters if you terminate the root host.
+This is what gives the *other sites* on the box their real client addresses. The
+root host gets them too if you terminate it. Tunnel traffic does not: Portal sees
+every visitor at nginx's address. Its limits per source address would count them
+as one visitor, so the Compose override sets `INSPECTIONS_PER_SOURCE=0`. Limit
+connections per client in nginx instead, for example with `limit_conn` in the
+`stream` block. Raw TCP lease ports do not pass through nginx, so with this
+setting they have no limit per visitor. If you publish them, limit connections
+per client in a firewall. See
+[Source addresses](/relay-replacement#source-addresses-and-operational-verification).
 
-If you do, **overwrite `X-Forwarded-For` rather than appending to it**:
+If you terminate the root host, **overwrite `X-Forwarded-For` rather than
+appending to it**:
 
 ```nginx
 proxy_set_header X-Forwarded-For $remote_addr;    # not $proxy_add_x_forwarded_for

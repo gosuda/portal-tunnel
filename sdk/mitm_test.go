@@ -359,7 +359,7 @@ func (fx *stalledAdmissionFixture) admitStalledClient(t *testing.T, first []byte
 		go func() { _, _ = clientRaw.Write(first) }()
 	}
 	fx.listener.admitting <- struct{}{}
-	go fx.listener.admit(t.Context(), &testExporterConn{Conn: serverRaw, exported: fx.exporter})
+	go fx.listener.admit(t.Context(), &testExporterConn{Conn: serverRaw, exported: fx.exporter}, nil, nil)
 	return clientRaw
 }
 

@@ -21,6 +21,46 @@ when offline and never fall back to cached content.
 
 ## Unreleased
 
+### Relay and SDK: one visitor address holds at most 96 connections of a tunnel
+
+One IPv4 address or IPv6 /64 now holds at most 96 of the 128 connections of a
+tunnel, and at most 32 of them may wait for a reverse session. The relay closes
+connections above that and logs a warning at most once a minute per tunnel. The
+other 32 connections stay available to other visitors. A tunnel whose replicas
+are all full now refuses new connections at once instead of after 10 seconds.
+Connections to a tunnel's raw TCP port count as well, so a large connection pool
+at one address can hold 96 of them instead of 128. If it opens more than about
+32 at the same moment, the relay can close some of the new ones.
+
+One address also holds at most 512 of the 1024 tunnel connections of a relay,
+over all its tunnels and including raw TCP ports. Relays with
+`INSPECTIONS_PER_SOURCE=0` have neither limit.
+
+The SDK no longer limits new visitor connections to about 20 per second for the
+whole tunnel, and a visitor that stalls its TLS handshake no longer occupies a
+reverse session. It proxies up to 128 connections for each relay instead of 128
+in total. When it is full, it makes room for a new visitor by ending a
+connection whose visitor has closed its side, or else one whose request has been
+stuck at your service for a second. This includes raw TCP connections. Update
+both sides, the relay first: a new client can ask an old relay for more
+signatures at once than it accepts.
+
+The default of `INSPECTIONS_PER_SOURCE` rises from 16 to 32, because a tunnel
+client can now open about 16 connections to the relay at once.
+`docker-compose.yml` now passes this variable to the container; add that line if
+you keep your own copy. An `.env` made from an earlier `.env.example` contains
+`INSPECTIONS_PER_SOURCE=16`, which Compose ignored until now. Change it to `32`.
+
+If something in front of the relay hides visitor addresses, set
+`INSPECTIONS_PER_SOURCE=0` before you upgrade. With any other value, including
+the default, all visitors behind it now share the connections of one address.
+This can be a TCP proxy, a load balancer, or a container runtime that forwards
+ports through a proxy, such as rootless Docker or Podman, or Docker for IPv6
+visitors of a container without IPv6. The address in the relay's warning shows
+it: a proxy, gateway, or node address instead of a visitor's. Many real visitors
+behind one address, such as an office or a mobile network, also share these
+limits.
+
 ### SDK and agent: a denied registration reports `refused`
 
 When a relay denies or bans a registration, `RelayStatus.Approval` is now
@@ -87,13 +127,13 @@ leases retain their supplied service names.
 
 ### Relay: a per-source budget for ClientHello inspection
 
-`--inspections-per-source` (`INSPECTIONS_PER_SOURCE`, default `16`) bounds the
+`--inspections-per-source` (`INSPECTIONS_PER_SOURCE`, default `32`) bounds the
 public sockets one IPv4 address or IPv6 /64 can hold while the relay waits for
 their TLS ClientHello, inside the existing 128-socket budget. Over the budget,
 the relay closes the new connection. Behind a TCP proxy every visitor shares
 the proxy's address: set `0` there and limit clients at the proxy. An embedder
-of `portal.Server` sets `ServerConfig.InspectionsPerSource`; zero keeps the old
-behavior.
+of `portal.Server` sets `ServerConfig.InspectionsPerSource`; zero disables every
+limit per visitor address.
 
 ### Kubernetes: Helm charts for the relay and the tunnel client
 
