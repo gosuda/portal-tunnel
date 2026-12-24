@@ -60,6 +60,7 @@ sdk = [
   "TestLocalTenantCertificate",
   "TestLocalTenantCertificateWrongHostnameFailsReady",
   "TestMITMProbeFailureBudget",
+  "TestOneVisitorCannotLockOutOthers",
   "TestMITMSelfProbeRunsWithoutTenantTraffic",
   "TestMITMTerminationExcludesRelay",
   "TestManualModeRevokesOfflineCache",
@@ -70,6 +71,7 @@ sdk = [
   "TestRelayMembershipRemoveAndAdd",
   "TestServiceDiscoveryListsNetworkAndIdentityPublicServices",
   "TestServiceNamespaceHTTPAndSiblingIsolation",
+  "TestSharedProxyAddressIsNotOneVisitor",
   "TestStaticCacheOffloadAndOfflineTLS",
   "TestTLSChannelBindingThroughRelays",
   "TestTunnelRemainsUsableAfterFailedTenantHandshake",
@@ -432,12 +434,13 @@ speed = "a cost only for refused traffic"
 id = "connection-limits"
 name = "Connection limits"
 code = ["cmd/relay-server/policy", "portal/transport/quic_backhaul.go"]
-proof = ["TestSNIInspectionPerSourceBudget", "TestSNIPendingAdmissionAndShutdown", "TestTenantSaturationPreservesControlPlane"]
+proof = ["TestOneVisitorCannotLockOutOthers", "TestSNIInspectionPerSourceBudget", "TestSNIPendingAdmissionAndShutdown", "TestTenantSaturationPreservesControlPlane"]
 guard = [
   "TestPublicIngressPreservesRegistrationPeer",
   "TestQUICPendingAuthPerSourceBoundAndTimeoutRelease",
   "TestQUICPendingAuthenticationBoundAndShutdown",
   "TestRelayClosesUnreadControlBodies",
   "TestSNIInspectionSharedProxySource",
+  "TestSharedProxyAddressIsNotOneVisitor",
 ]
 speed = "a cost only for refused traffic"
