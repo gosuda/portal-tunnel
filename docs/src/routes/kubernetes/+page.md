@@ -144,9 +144,10 @@ the ports one Service can publish. Turn UDP and raw TCP on in `env`, not in
 the admin dashboard, so that the Service publishes the ports.
 
 The Service uses `externalTrafficPolicy: Local` so the relay sees visitor and
-tunnel source addresses, which pre-auth limits and `TUNNEL_SOURCE_CIDRS`
-depend on. The relay does not read the PROXY protocol; a load balancer that
-rewrites source addresses hides them from the relay.
+tunnel source addresses, which pre-auth limits, `INSPECTIONS_PER_SOURCE`, the
+share of a tunnel's connections that one visitor can hold, and
+`TUNNEL_SOURCE_CIDRS` depend on. The relay does not read the PROXY protocol; a
+load balancer that rewrites source addresses hides them from the relay.
 
 The persistent volume holds the relay identity, the ACME account and
 certificates, the DNSSEC key, `policy.json`, and the static cache. Its default
@@ -322,7 +323,8 @@ cannot mix TCP and UDP on one Service, or need an annotation for it. Check
 
 **The relay sees node addresses instead of visitor addresses.** Keep
 `externalTrafficPolicy: Local`, and use a load balancer that passes source
-addresses through.
+addresses through. If you cannot, set `INSPECTIONS_PER_SOURCE` to `0` in `env`,
+or the relay treats all visitors as one.
 
 **Lease ports are unreachable.** Check that the load balancer accepted every
 port of the range, and that UDP and TCP are on in `env`.

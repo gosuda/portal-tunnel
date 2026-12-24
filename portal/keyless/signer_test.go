@@ -11,6 +11,7 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/json"
+	"io"
 	"math/big"
 	"net"
 	"net/http"
@@ -328,27 +329,67 @@ type signerAnswerCase struct {
 	message     string
 }
 
-func checkSignerAnswer(t *testing.T, signer *Signer, bindings *BindingRegistry, tc signerAnswerCase) {
+type slowSigner struct{ crypto.Signer }
+
+func (s slowSigner) Sign(random io.Reader, digest []byte, opts crypto.SignerOpts) ([]byte, error) {
+	time.Sleep(20 * time.Millisecond)
+	return s.Signer.Sign(random, digest, opts)
+}
+
+// Every tunnel of a relay signs with one key, so a wave of handshakes on one
+// tunnel must delay the others at most, never fail them.
+func TestSignerQueuesAWaveOfHandshakes(t *testing.T) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bindings := NewBindingRegistry(time.Minute)
+	signer, err := NewSigner(bindings, func([]byte) crypto.Signer { return slowSigner{key} })
+	if err != nil {
+		t.Fatal(err)
+	}
+	certificate := certificateMessage([]byte("known leaf"))
+	answers := make(chan *httptest.ResponseRecorder, 4*maxConcurrentSigns)
+	for range cap(answers) {
+		request := newSignRequest(t, bindings, types.KeylessRelayKeyID, certificate)
+		go func() {
+			recorder := httptest.NewRecorder()
+			signer.ServeHTTP(recorder, request, "lease")
+			answers <- recorder
+		}()
+	}
+	for range cap(answers) {
+		if answer := <-answers; answer.Code != http.StatusOK {
+			t.Fatalf("sign answer in a wave = %d %q, want %d", answer.Code, answer.Body.String(), http.StatusOK)
+		}
+	}
+}
+
+func newSignRequest(t *testing.T, bindings *BindingRegistry, keyID string, certificate []byte) *http.Request {
 	t.Helper()
 	hello := []byte("client hello")
 	binding := bindings.Issue("lease", hello)
 	body, err := json.Marshal(signrpc.TranscriptSignRequest{
-		KeyID:               tc.keyID,
+		KeyID:               keyID,
 		Algorithm:           signrpc.AlgorithmECDSASHA256,
 		Binding:             binding[:],
 		ClientHello:         hello,
 		ServerHello:         []byte("server hello"),
 		EncryptedExtensions: []byte("encrypted extensions"),
-		Certificate:         tc.certificate,
+		Certificate:         certificate,
 		TimestampUnix:       time.Now().Unix(),
 		Nonce:               "nonce",
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
+	return httptest.NewRequest(http.MethodPost, signrpc.SignPath, bytes.NewReader(body))
+}
+
+func checkSignerAnswer(t *testing.T, signer *Signer, bindings *BindingRegistry, tc signerAnswerCase) {
+	t.Helper()
 	recorder := httptest.NewRecorder()
-	request := httptest.NewRequest(http.MethodPost, signrpc.SignPath, bytes.NewReader(body))
-	signer.ServeHTTP(recorder, request, "lease")
+	signer.ServeHTTP(recorder, newSignRequest(t, bindings, tc.keyID, tc.certificate), "lease")
 	if recorder.Code != tc.status || !strings.Contains(recorder.Body.String(), tc.message) {
 		t.Fatalf("sign answer = %d %q, want %d containing %q", recorder.Code, recorder.Body.String(), tc.status, tc.message)
 	}
