@@ -413,6 +413,7 @@ func assertRestartIsolatesSenders(t *testing.T, origin *net.UDPConn, newSender *
 }
 
 func TestUDPRelayRestartIsolatesSenderSockets(t *testing.T) {
+	t.Parallel()
 	origin, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
