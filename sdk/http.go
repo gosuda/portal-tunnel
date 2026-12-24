@@ -32,6 +32,8 @@ const (
 	defaultHTTPReadHeaderTimeout = 30 * time.Second
 	defaultHTTPShutdownTimeout   = 5 * time.Second
 	defaultHTTPIdleTimeout       = 90 * time.Second
+	upstreamIdleTimeout          = time.Second
+	upstreamIdleConnections      = 100
 )
 
 // RunHTTP serves handler on the relay listener and, when localAddr is set, on
@@ -238,7 +240,9 @@ type HTTPRoutes struct {
 	routes []*httpRoute
 }
 
-// NewHTTPRoutes creates routed HTTP handling for the given route configs.
+// NewHTTPRoutes creates routed HTTP handling for the given route configs. The
+// upstream connections take their settings from http.DefaultTransport as it is
+// at the time of the call.
 func NewHTTPRoutes(routeConfigs []HTTPRouteConfig) (*HTTPRoutes, error) {
 	if len(routeConfigs) == 0 {
 		return nil, errLeastOneHTTPRouteRequired
@@ -347,6 +351,7 @@ func (r *httpRoute) baseHandler() http.Handler {
 		return staticsite.NewHandler(r.prefix, r.staticRoot, r.staticIndex)
 	}
 	return &httputil.ReverseProxy{
+		Transport:      newUpstreamTransport(),
 		Rewrite:        r.rewriteProxyRequest,
 		ModifyResponse: r.rewriteProxyResponse,
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
@@ -357,6 +362,19 @@ func (r *httpRoute) baseHandler() http.Handler {
 			http.Error(w, "bad gateway", http.StatusBadGateway)
 		},
 	}
+}
+
+// newUpstreamTransport adapts http.DefaultTransport to a proxy in front of one
+// local app: many connections under load, and none left idle for long.
+func newUpstreamTransport() http.RoundTripper {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return http.DefaultTransport
+	}
+	transport := base.Clone()
+	transport.MaxIdleConnsPerHost = max(transport.MaxIdleConnsPerHost, upstreamIdleConnections)
+	transport.IdleConnTimeout = upstreamIdleTimeout
+	return transport
 }
 
 func (r *httpRoute) rewriteProxyRequest(pr *httputil.ProxyRequest) {
