@@ -362,6 +362,38 @@ func checkListenerRefusalReconnecting(t *testing.T, fixture *listenerRefusalFixt
 	fixture.quiet()
 }
 
+// Sessions open and close on their own goroutines. The last report is what
+// people see until something else changes, so it must count all of them.
+func TestLastAvailabilityReportIsCurrent(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		open  int32
+		other func(*listener)
+		want  RelayState
+	}{
+		{"the last two sessions close", 2, (*listener).reportStreamClosed, RelayConnecting},
+		{"one session closes while another opens", 1, (*listener).reportStreamReady, RelayReady},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, _, _ := newRefusalListener(t)
+			for range 20000 {
+				l.readySessions.Store(tc.open)
+				var reports sync.WaitGroup
+				reports.Go(l.reportStreamClosed)
+				reports.Go(func() { tc.other(l) })
+				reports.Wait()
+				var last listenerStatus
+				for len(l.statusUpdates) > 0 {
+					last = <-l.statusUpdates
+				}
+				if last.state != tc.want {
+					t.Fatalf("last report = %s, want %s", last.state, tc.want)
+				}
+			}
+		})
+	}
+}
+
 func TestRegisterDenialEndsTheListenerAsRefused(t *testing.T) {
 	l, update, _ := newRefusalListener(t)
 	l.lease = utils.NewSnapshot(listenerSnapshot{})
