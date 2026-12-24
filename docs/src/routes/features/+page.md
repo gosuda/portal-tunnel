@@ -43,7 +43,8 @@ Each capability lists its supported interfaces (**CLI**, **Agent**, **SDK**, **R
 | **Payments** | x402 Nano payments | CLI, Agent | XNO send blocks confirmed on independent Nano RPC nodes; one use per block hash | [Configuration: x402 Networks](/configuration#x402-payment-networks) |
 | **Operations** | Portal Agent | CLI, Agent | Multi-tunnel daemon from `config.toml`; service runner & TUI dashboard | [Portal Agent Guide](/portal-agent) |
 | **Operations** | Scriptable CLI lifecycle | CLI | JSON relay events on output; an owning application can end the tunnel by closing its stdin | [CLI Reference: Relay Lifecycle](/cli-reference#machine-readable-relay-lifecycle) |
-| **Operations** | Relay DNS and certificates | Relay | Embedded authoritative DNS or a managed provider; ACME issuance and renewal for the relay domain | [Configuration: Embedded DNS](/configuration#embedded-dns) |
+| **Operations** | Relay DNS | Relay | Embedded authoritative DNS that signs its answers, or a managed provider | [Configuration: Embedded DNS](/configuration#embedded-dns) |
+| **Operations** | Relay certificates | Relay | ACME issuance and renewal for the relay domain | [Configuration: TLS](/configuration#tls) |
 | **Automation** | AI coding assistant plugins | Plugins | `portal-expose` and `portal-connect` skills for Codex, Claude, Cursor | [Agent Plugin Guide](https://github.com/gosuda/portal-tunnel/blob/main/plugins/portal-tunnel/README.md) |
 | **Naming** | Custom hostnames | CLI, Agent, Relay | One DNS label per service on the relay domain; a name held by another identity is refused | [CLI Reference: Identity Names](/cli-reference#identity-names) |
 | **Naming** | ENS names | CLI, Agent, Relay | Verified ENS records for canonical identity names | [Wallet & ENS: ENS Import](/wallet-and-ens#ens-gasless-dns-import) |

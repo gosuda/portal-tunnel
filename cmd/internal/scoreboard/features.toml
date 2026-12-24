@@ -24,10 +24,13 @@
 [tests]
 # The portal binary, or tunnel.Start, which portal expose runs.
 cli = [
+  "TestCasperPayment",
+  "TestENSNames",
   "TestEmailSignInInARealBrowser",
   "TestEmailSignInLegacyAliasAuthority",
   "TestLocalInspector",
   "TestManualProtocol10Compatibility",
+  "TestNanoPayment",
   "TestPortalExposeJSONRelayLifecycleLogs",
   "TestPortalExposeStdinLifetime",
   "TestPortalExposeWaitsForRelayApproval",
@@ -47,7 +50,10 @@ cli = [
   "TestUDPRelayRestartIsolatesSenderSockets",
 ]
 agent = [
+  "TestAgentCasperPayment",
+  "TestAgentENSNames",
   "TestAgentLocalInspector",
+  "TestAgentNanoPayment",
   "TestAgentRelayFailover",
   "TestAgentRoutedHTTP",
   "TestAgentSettingsPreserveRuntimeRelayMembership",
@@ -107,6 +113,7 @@ relay = [
   "TestQUICPendingAuthenticationBoundAndShutdown",
   "TestRelayAccessPolicyTransaction",
   "TestRelayClosesUnreadControlBodies",
+  "TestRelayDNS",
   "TestRelayDomainCompatibilityAndDiscovery",
   "TestRelayInitialApprovalMode",
   "TestRelayOverlayCapabilitiesAndDirectPathPreservation",
@@ -228,7 +235,7 @@ guard = ["TestRelayOverlayCapabilitiesAndDirectPathPreservation"]
 [[feature]]
 id = "keyless-tls"
 name = "Keyless certificate signing"
-needs = ["tenant-tls", "relay-dns"]
+needs = ["tenant-tls", "relay-certificates"]
 code = ["portal/keyless"]
 proof = ["TestAgentSettingsPreserveRuntimeRelayMembership", "TestSessionsFollowTheHostsATunnelHolds", "TestUnnamedKeylessDefault"]
 guard = ["TestTunnelRemainsUsableAfterFailedTenantHandshake"]
@@ -236,7 +243,7 @@ guard = ["TestTunnelRemainsUsableAfterFailedTenantHandshake"]
 [[feature]]
 id = "local-tls"
 name = "Local TLS service namespace"
-needs = ["tenant-tls", "relay-dns"]
+needs = ["tenant-tls", "relay-certificates"]
 code = ["portal/localtls", "portal/acme/tenant.go", "cmd/portal-tunnel/gateway"]
 proof = ["TestAutomaticTenantCertificate", "TestCanonicalTunnel", "TestLocalTenantCertificate", "TestSessionsFollowTheHostsATunnelHolds", "TestUnnamedCanonicalTunnel"]
 guard = [
@@ -260,6 +267,7 @@ id = "ens"
 name = "ENS names"
 needs = ["hostnames", "relay-dns"]
 code = ["portal/acme/ens.go"]
+proof = ["TestAgentENSNames", "TestENSNames"]
 speed = "decided once per registration"
 
 # Tunnel only
@@ -346,12 +354,14 @@ id = "x402-casper"
 name = "x402 Casper payments"
 needs = ["routed-http"]
 code = ["cmd/portal-tunnel/gateway/gateway_payment_methods.go"]
+proof = ["TestAgentCasperPayment", "TestCasperPayment"]
 
 [[feature]]
 id = "x402-nano"
 name = "x402 Nano payments"
 needs = ["routed-http"]
 code = ["cmd/portal-tunnel/gateway/gateway_payment_methods.go"]
+proof = ["TestAgentNanoPayment", "TestNanoPayment"]
 
 [[feature]]
 id = "agent"
@@ -395,7 +405,7 @@ proof = ["TestServiceDiscoveryListsNetworkAndIdentityPublicServices"]
 
 [[feature]]
 id = "relay-dns"
-name = "Relay DNS and certificates"
+name = "Relay DNS"
 code = [
   "portal/acme/cloudflare",
   "portal/acme/embedded",
@@ -408,6 +418,16 @@ code = [
   "portal/acme/route53",
   "portal/acme/vultr",
 ]
+# Not proven: the managed providers.
+proof = ["TestRelayDNS"]
+speed = "answers lookups, carries no traffic"
+
+# An issuance test needs a domain that the public DNS delegates to the relay.
+[[feature]]
+id = "relay-certificates"
+name = "Relay certificates"
+needs = ["relay-dns"]
+code = ["portal/acme/certificate.go", "portal/acme/maintenance.go"]
 speed = "renews in the background"
 
 [[feature]]
