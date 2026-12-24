@@ -255,12 +255,23 @@ func (h *harness) tryGet(publicURL string) (string, bool) {
 	return tenantGet(h.sniAddr, h.certificate, publicURL)
 }
 
+// requireLoopbackAlias skips on hosts such as macOS that answer on 127.0.0.1
+// only, for tests that need clients with different source addresses.
+func requireLoopbackAlias(t *testing.T) {
+	t.Helper()
+	listener, err := net.Listen("tcp", "127.0.0.2:0")
+	if err != nil {
+		t.Skipf("a second loopback address is unavailable: %v", err)
+	}
+	_ = listener.Close()
+}
+
 var (
 	harnessPortsMu sync.Mutex
 	harnessPorts   = map[int]struct{}{}
 )
 
-func harnessPort(t *testing.T, host string) int {
+func harnessPort(t testing.TB, host string) int {
 	t.Helper()
 	harnessPortsMu.Lock()
 	defer harnessPortsMu.Unlock()

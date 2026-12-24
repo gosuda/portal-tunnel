@@ -168,7 +168,7 @@ func startRawTCPTestTunnel(t *testing.T, host, target string) (string, *tunnel.R
 	t.Cleanup(wcancel)
 	return net.JoinHostPort(host, awaitRawTCPPublicAddr(wctx, t, runtime)), runtime, stop
 }
-func startTCPEcho(t *testing.T, host string) (string, func()) {
+func startTCPEcho(t testing.TB, host string) (string, func()) {
 	t.Helper()
 	listener, err := net.Listen("tcp", net.JoinHostPort(host, "0"))
 	if err != nil {
