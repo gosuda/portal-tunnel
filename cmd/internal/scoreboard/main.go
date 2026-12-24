@@ -323,8 +323,10 @@ func (b *board) runBenchmarks(ctx context.Context, tailscale string) error {
 func (b *board) readBenchmarks(out string, runErr error) error {
 	reported := map[string]bool{}
 	if runErr != nil {
-		if tailscaleFailure.MatchString(out) {
-			return fmt.Errorf("the comparison with Tailscale failed, so there is no new board:\n%s", tail([]byte(out)))
+		if at := tailscaleFailure.FindStringIndex(out); at != nil {
+			// The reason follows the match, often far above the end.
+			lines := strings.Split(out[at[0]:], "\n")
+			return fmt.Errorf("the comparison with Tailscale failed, so there is no new board:\n%s", strings.Join(lines[:min(3, len(lines))], "\n"))
 		}
 		failures := benchFailure.FindAllStringSubmatch(out, -1)
 		if len(failures) == 0 || strings.Contains(out, "\npanic: ") {
