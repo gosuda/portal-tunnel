@@ -17,6 +17,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/portal/cache"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
+	"github.com/gosuda/portal-tunnel/v2/portal/transport"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
@@ -359,7 +360,7 @@ func (fx *stalledAdmissionFixture) admitStalledClient(t *testing.T, first []byte
 		go func() { _, _ = clientRaw.Write(first) }()
 	}
 	fx.listener.admitting <- struct{}{}
-	go fx.listener.admit(t.Context(), &testExporterConn{Conn: serverRaw, exported: fx.exporter})
+	go fx.listener.admit(t.Context(), &testExporterConn{Conn: serverRaw, exported: fx.exporter}, false)
 	return clientRaw
 }
 
@@ -405,6 +406,58 @@ func TestAcceptIsNotHeldUpByClientsThatStallDuringAdmission(t *testing.T) {
 			verifyStalledClientCase(t, tc.prefix)
 		})
 	}
+}
+
+func (fx *stalledAdmissionFixture) claimRawSession(t *testing.T) net.Conn {
+	t.Helper()
+	relay, tunnel := net.Pipe()
+	go func() {
+		if _, err := fx.listener.claimReverseSession(t.Context(), &testExporterConn{Conn: tunnel, exported: fx.exporter}, nil); err != nil {
+			t.Errorf("claimReverseSession() error = %v", err)
+		}
+	}()
+	if err := transport.WriteRawStart(relay); err != nil {
+		t.Fatal(err)
+	}
+	return relay
+}
+
+func TestRawTCPClientThatWaitsForTheServerIsAcceptedAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fx := newStalledClientFixture(t)
+		fx.listener.tcpEnabled = true
+		start := time.Now()
+		defer fx.claimRawSession(t).Close()
+		conn, err := fx.listener.Accept()
+		if err != nil {
+			t.Fatalf("Accept() error = %v", err)
+		}
+		defer conn.Close()
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("Accept() took %v for a raw TCP client that waits for the server to speak; want no wait", elapsed)
+		}
+	})
+}
+
+// A relay that ends TLS itself can pass a self-probe on as raw TCP.
+func TestSelfProbePassedOnAsRawTCPIsDetected(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fx := newStalledClientFixture(t)
+		nonce := mitmProbeNonce{6}
+		result := fx.listener.mitmManager.reserveProbe(nonce)
+		fx.listener.mitmManager.attachExpected(nonce, bytes.Repeat([]byte{0xAA}, 32))
+		relay := fx.claimRawSession(t)
+		defer relay.Close()
+		go func() { _, _ = relay.Write(nonce[:]) }()
+		select {
+		case reason := <-result:
+			if reason != types.MITMProbeReasonExporterMismatch {
+				t.Fatalf("probe reason = %q, want %q", reason, types.MITMProbeReasonExporterMismatch)
+			}
+		case <-time.After(defaultMITMProbeTimeout):
+			t.Fatal("the probe was not recognized")
+		}
+	})
 }
 
 type testExporterConn struct {

@@ -541,29 +541,32 @@ func (l *listener) Accept() (net.Conn, error) {
 	}
 }
 
-func (l *listener) admit(ctx context.Context, conn net.Conn) {
+func (l *listener) admit(ctx context.Context, conn net.Conn, rawTCP bool) {
 	defer func() { <-l.admitting }()
 
-	nextConn, handled, err := l.mitmManager.maybeHandleConn(conn)
-	if err != nil {
-		log.Debug().
-			Err(err).
-			Str("relay_url", l.api.relayURL.String()).
-			Str("address", l.identity.Address).
-			Msg("admitting a self-probe or channel binding connection failed")
-	}
-	if handled {
-		return
+	if !rawTCP {
+		nextConn, handled, err := l.mitmManager.maybeHandleConn(conn)
+		if err != nil {
+			log.Debug().
+				Err(err).
+				Str("relay_url", l.api.relayURL.String()).
+				Str("address", l.identity.Address).
+				Msg("admitting a self-probe or channel binding connection failed")
+		}
+		if handled {
+			return
+		}
+		conn = nextConn
 	}
 
 	if ctx.Err() != nil {
-		_ = nextConn.Close()
+		_ = conn.Close()
 		return
 	}
 	select {
 	case <-ctx.Done():
-		_ = nextConn.Close()
-	case l.accepted <- nextConn:
+		_ = conn.Close()
+	case l.accepted <- conn:
 	}
 }
 
@@ -849,7 +852,7 @@ func (l *listener) claimReverseSession(ctx context.Context, conn net.Conn, tenan
 		return true, ctx.Err()
 	case l.admitting <- struct{}{}:
 	}
-	go l.admit(ctx, acceptedConn)
+	go l.admit(ctx, acceptedConn, l.tcpEnabled && len(binding) == 0)
 	return true, nil
 }
 
