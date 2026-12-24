@@ -42,36 +42,33 @@ connection.
 | ready | From starting a tunnel to its public URL |
 | outage | From stopping a relay and starting it again to the next answer |
 
-Measured on 2026-12-25, commit `d667c94e`, Apple M3 Max, darwin/arm64, go1.27.4.
+Measured on 2026-12-25, commit `d671f44e`, Apple M3 Max, darwin/arm64, go1.27.4.
 
 | Side | Features | Works | Fully proven | Nothing proven | Speed | Not measured |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Tunnel and relay | 16 | 61 | 4 | 2 | 53 | 2 |
-| Tunnel | 16 | 48 | 5 | 5 | 63 | 4 |
-| Relay | 8 | 88 | 7 | 1 | n/a | 2 |
-| All | 40 | 61 | 16 | 8 | 57 | 8 |
+| Tunnel and relay | 16 | 68 | 5 | 1 | 52 | 2 |
+| Tunnel | 16 | 60 | 7 | 3 | 67 | 4 |
+| Relay | 9 | 89 | 8 | 1 | n/a | 2 |
+| All | 41 | 69 | 20 | 5 | 58 | 8 |
 
 ## Where to improve first
 
 **Slowest measurements**
 
-- `direct-connect` transfer 110 MB/s, direct 3685 MB/s (3)
-- `direct-connect` connect 1.8 ms, direct 70 µs (4)
-- `raw-tcp` greeting 297 µs, direct 51 µs (17)
-- `direct-connect` round-trip 100 µs, direct 17 µs (17)
-- `raw-tcp` connect 321 µs, direct 64 µs (20)
-- `udp` round-trip 88 µs, direct 18 µs (21)
+- `direct-connect` transfer 107 MB/s, direct 4580 MB/s (2)
+- `direct-connect` connect 1.9 ms, direct 69 µs (4)
+- `direct-connect` round-trip 115 µs, direct 20 µs (18)
+- `udp` round-trip 101 µs, direct 18 µs (18)
+- `raw-tcp` greeting 322 µs, direct 63 µs (20)
+- `raw-tcp` transfer 1079 MB/s, direct 4901 MB/s (22)
 
 **Nothing proven end to end**
 
 - IVNP-backed overlay networking `overlay`
-- ENS names `ens`
 - CT/CAA observations `certificate-monitoring`
 - x402 Sui payments `x402-sui`
-- x402 Casper payments `x402-casper`
-- x402 Nano payments `x402-nano`
 - AI coding assistant plugins `plugins`
-- Relay DNS and certificates `relay-dns`
+- Relay certificates `relay-certificates`
 
 **Speed not measured**
 
@@ -113,58 +110,58 @@ visitors; the relay cache, sign-in, the inspector and replicas, which its
 documentation does not describe for Funnel; static files, which it only serves as
 root; ready and outage, which depend on Tailscale's own servers.
 
-Portal is faster in 7 of 9, slower in 2, and within a quarter in the rest.
+Portal is faster in 6 of 9, slower in 2, and within a quarter in the rest.
 
 | Feature | Scenario | vs Tailscale | Portal | Tailscale | No tunnel |
 | :--- | :--- | ---: | ---: | ---: | ---: |
-| `direct-connect` | connect | 19 | 1.8 ms (4) | 350 µs (20) | 70 µs |
-| `keyless-tls` | connect | 70 | 2.7 ms (41) | 1.9 ms (58) | 1.1 ms |
-| `direct-connect` | round-trip | 132 | 100 µs (17) | 132 µs (13) | 17 µs |
-| `local-tls` | connect | 151 | 1.3 ms (85) | 1.9 ms (56) | 1.1 ms |
-| `direct-connect` | transfer | 167 | 110 MB/s (3) | 66 MB/s (2) | 3685 MB/s |
-| `routed-http` | request | 179 | 92 µs | 165 µs |  |
-| `http2` | parallel | 180 | 33 µs (48) | 59 µs (27) | 16 µs |
-| `https-tunnel` | request | 252 | 62 µs (56) | 157 µs (22) | 35 µs |
-| `https-tunnel` | download | 982 | 986 MB/s (39) | 100 MB/s (4) | 2515 MB/s |
+| `direct-connect` | connect | 19 | 1.9 ms (4) | 346 µs (20) | 69 µs |
+| `keyless-tls` | connect | 75 | 2.7 ms (39) | 2.0 ms (52) | 1.1 ms |
+| `direct-connect` | round-trip | 112 | 115 µs (18) | 128 µs (16) | 20 µs |
+| `local-tls` | connect | 153 | 1.3 ms (82) | 1.9 ms (54) | 1.0 ms |
+| `http2` | parallel | 169 | 32 µs (44) | 55 µs (26) | 14 µs |
+| `routed-http` | request | 170 | 86 µs | 146 µs |  |
+| `direct-connect` | transfer | 179 | 107 MB/s (2) | 60 MB/s (1) | 4580 MB/s |
+| `https-tunnel` | request | 236 | 59 µs (56) | 140 µs (24) | 33 µs |
+| `https-tunnel` | download | 1074 | 1056 MB/s (38) | 98 MB/s (4) | 2785 MB/s |
 
 ## Tunnel and relay
 
 | Area | Feature | Works | Speed | vs Tailscale | Proven | Not proven | Tests | Measured |
 | :--- | :--- | ---: | ---: | ---: | :--- | :--- | ---: | :--- |
-| Exposure | Public HTTPS localhost tunnel `https-tunnel` | 100 | 47 | 498 | CLI, Agent, SDK, Relay |  | 5/5 | download 986 MB/s, direct 2515 MB/s (39)<br>ready 151.2 ms<br>request 62 µs, direct 35 µs (56) |
+| Exposure | Public HTTPS localhost tunnel `https-tunnel` | 100 | 46 | 503 | CLI, Agent, SDK, Relay |  | 5/5 | download 1056 MB/s, direct 2785 MB/s (38)<br>ready 153.8 ms<br>request 59 µs, direct 33 µs (56) |
 | Exposure | Browser (WASM) tunnel `browser-tunnel` | 100 | not measured |  | Browser, Relay |  | 1/1 |  |
-| Cache | Opt-in relay static cache `relay-cache` | 67 | 136 |  | SDK, Relay | CLI | 4/4 | request 76 µs, uncached 103 µs (136) |
-| Transport | Dedicated raw TCP `raw-tcp` | 75 | 24 |  | CLI, SDK, Relay | Agent | 7/7 | connect 321 µs, direct 64 µs (20)<br>greeting 297 µs, direct 51 µs (17)<br>round-trip 40 µs, direct 18 µs (46)<br>transfer 963 MB/s, direct 4482 MB/s (21) |
-| Transport | UDP relay `udp` | 75 | 21 |  | CLI, SDK, Relay | Agent | 5/5 | round-trip 88 µs, direct 18 µs (21) |
+| Cache | Opt-in relay static cache `relay-cache` | 67 | 111 |  | SDK, Relay | CLI | 4/4 | request 75 µs, uncached 84 µs (111) |
+| Transport | Dedicated raw TCP `raw-tcp` | 75 | 26 |  | CLI, SDK, Relay | Agent | 7/7 | connect 351 µs, direct 84 µs (24)<br>greeting 322 µs, direct 63 µs (20)<br>round-trip 47 µs, direct 20 µs (43)<br>transfer 1079 MB/s, direct 4901 MB/s (22) |
+| Transport | UDP relay `udp` | 75 | 18 |  | CLI, SDK, Relay | Agent | 5/5 | round-trip 101 µs, direct 18 µs (18) |
 | Transport | IPv6-only and dual-stack connectivity `ipv6` | 75 | n/a |  | CLI, SDK, Relay | Agent | 3/3 | uses the same paths as IPv4 |
-| Transport | Direct Connect `direct-connect` | 33 | 6 | 75 | Relay | CLI, Agent | 3/3 | connect 1.8 ms, direct 70 µs (4)<br>round-trip 100 µs, direct 17 µs (17)<br>transfer 110 MB/s, direct 3685 MB/s (3) |
+| Transport | Direct Connect `direct-connect` | 33 | 5 | 72 | Relay | CLI, Agent | 3/3 | connect 1.9 ms, direct 69 µs (4)<br>round-trip 115 µs, direct 20 µs (18)<br>transfer 107 MB/s, direct 4580 MB/s (2) |
 | Relays | Public relay discovery `relay-discovery` | 25 | n/a |  | Relay | CLI, Agent, SDK | 2/2 | runs before and beside traffic |
 | Relays | Explicit and self-hosted relays `explicit-relays` | 100 | n/a |  | CLI, Agent, SDK, Relay |  | 4/4 | a setting; its traffic is measured per transport |
-| Reliability | HTTP replicas `replicas` | 50 | 103 |  | SDK, Relay | CLI, Agent | 2/2 | connect 2.6 ms, plain tunnel 2.7 ms (103) |
-| Reliability | Relay restart recovery `restart-recovery` | 75 | n/a |  | CLI, SDK, Relay | Agent | 4/4 | outage 1.7 s |
+| Reliability | HTTP replicas `replicas` | 50 | 112 |  | SDK, Relay | CLI, Agent | 2/2 | connect 2.4 ms, plain tunnel 2.7 ms (112) |
+| Reliability | Relay restart recovery `restart-recovery` | 75 | n/a |  | CLI, SDK, Relay | Agent | 4/4 | outage 3.2 s |
 | Overlay | IVNP-backed overlay networking `overlay` | 0 | not measured |  |  | CLI, Agent, SDK, Relay | 1/1 |  |
-| TLS | Keyless certificate signing `keyless-tls` | 100 | 41 | 70 | CLI, Agent, SDK, Relay |  | 4/4 | connect 2.7 ms, direct 1.1 ms (41) |
-| TLS | Local TLS service namespace `local-tls` | 75 | 85 | 151 | CLI, SDK, Relay | Agent | 9/9 | connect 1.3 ms, direct 1.1 ms (85) |
+| TLS | Keyless certificate signing `keyless-tls` | 100 | 39 | 75 | CLI, Agent, SDK, Relay |  | 4/4 | connect 2.7 ms, direct 1.1 ms (39) |
+| TLS | Local TLS service namespace `local-tls` | 75 | 82 | 153 | CLI, SDK, Relay | Agent | 9/9 | connect 1.3 ms, direct 1.0 ms (82) |
 | Naming | Custom hostnames `hostnames` | 33 | n/a |  | Relay | CLI, Agent | 4/4 | decided once per registration |
-| Naming | ENS names `ens` | 0 | n/a |  |  | CLI, Agent, Relay | 0/0 | decided once per registration |
+| Naming | ENS names `ens` | 100 | n/a |  | CLI, Agent, Relay |  | 2/2 | decided once per registration |
 
 ## Tunnel
 
 | Area | Feature | Works | Speed | vs Tailscale | Proven | Not proven | Tests | Measured |
 | :--- | :--- | ---: | ---: | ---: | :--- | :--- | ---: | :--- |
-| HTTP | Multi-upstream routed HTTP `routed-http` | 100 | 69 | 179 | CLI, Agent, SDK |  | 2/2 | request 92 µs, plain tunnel 64 µs (69) |
-| HTTP | Local traffic inspector `inspector` | 100 | 67 |  | CLI, Agent |  | 2/2 | request 97 µs, plain tunnel 65 µs (67) |
-| Static | Local static serving `static-serving` | 100 | 69 |  | CLI, Agent, SDK |  | 2/2 | request 93 µs, plain tunnel 64 µs (69) |
+| HTTP | Multi-upstream routed HTTP `routed-http` | 100 | 70 | 170 | CLI, Agent, SDK |  | 2/2 | request 86 µs, plain tunnel 60 µs (70) |
+| HTTP | Local traffic inspector `inspector` | 100 | 71 |  | CLI, Agent |  | 2/2 | request 114 µs, plain tunnel 81 µs (71) |
+| Static | Local static serving `static-serving` | 100 | 81 |  | CLI, Agent, SDK |  | 2/2 | request 78 µs, plain tunnel 63 µs (81) |
 | Reliability | Multi-relay failover `failover` | 100 | not measured |  | CLI, Agent, SDK |  | 4/4 |  |
 | TLS | Endpoint tenant TLS `tenant-tls` | 33 | n/a |  | SDK | CLI, Agent | 2/2 | measured as keyless-tls and local-tls |
-| HTTP | Canonical HTTP/2 `http2` | 33 | 48 | 180 | SDK | CLI, Agent | 2/2 | parallel 33 µs, direct 16 µs (48) |
+| HTTP | Canonical HTTP/2 `http2` | 33 | 44 | 169 | SDK | CLI, Agent | 2/2 | parallel 32 µs, direct 14 µs (44) |
 | Security | CT/CAA observations `certificate-monitoring` | 0 | n/a |  |  | CLI, Agent, SDK | 0/0 | runs beside traffic |
 | Security | MITM self-probe `mitm-probe` | 33 | n/a |  | SDK | CLI, Agent | 3/3 | runs beside traffic |
 | Identity | Local secp256k1 identity `identity` | 67 | n/a |  | CLI, SDK | Agent | 1/1 | used once per registration |
-| Auth | Application authentication `app-auth` | 50 | 61 |  | CLI | Agent | 4/4 | request 106 µs, plain tunnel 65 µs (61) |
+| Auth | Application authentication `app-auth` | 50 | 67 |  | CLI | Agent | 4/4 | request 120 µs, plain tunnel 80 µs (67) |
 | Payments | x402 Sui payments `x402-sui` | 0 | not measured |  |  | CLI, Agent | 0/0 |  |
-| Payments | x402 Casper payments `x402-casper` | 0 | not measured |  |  | CLI, Agent | 0/0 |  |
-| Payments | x402 Nano payments `x402-nano` | 0 | not measured |  |  | CLI, Agent | 0/0 |  |
+| Payments | x402 Casper payments `x402-casper` | 100 | not measured |  | CLI, Agent |  | 2/2 |  |
+| Payments | x402 Nano payments `x402-nano` | 100 | not measured |  | CLI, Agent |  | 2/2 |  |
 | Operations | Portal Agent `agent` | 50 | n/a |  | Agent | CLI | 1/1 | runs the same tunnels as the CLI |
 | Operations | Scriptable CLI lifecycle `cli-lifecycle` | 100 | n/a |  | CLI |  | 3/3 | reports traffic, does not carry it |
 | Automation | AI coding assistant plugins `plugins` | 0 | n/a |  |  | Plugins | 0/0 | instructions for the CLI |
@@ -174,7 +171,8 @@ Portal is faster in 7 of 9, slower in 2, and within a quarter in the rest.
 | Area | Feature | Works | Speed | vs Tailscale | Proven | Not proven | Tests | Measured |
 | :--- | :--- | ---: | ---: | ---: | :--- | :--- | ---: | :--- |
 | Relays | Public service directory `service-directory` | 100 | not measured |  | Relay |  | 1/1 |  |
-| Operations | Relay DNS and certificates `relay-dns` | 0 | n/a |  |  | Relay | 0/0 | renews in the background |
+| Operations | Relay DNS `relay-dns` | 100 | n/a |  | Relay |  | 1/1 | answers lookups, carries no traffic |
+| Operations | Relay certificates `relay-certificates` | 0 | n/a |  |  | Relay | 0/0 | renews in the background |
 | Policy | Lease approval `lease-approval` | 100 | n/a |  | Relay |  | 6/7 | decided once per registration |
 | Policy | Publisher access rules `access-rules` | 100 | n/a |  | Relay |  | 4/4 | checked per registration and renewal, not per request |
 | Policy | Tunnel source networks `source-networks` | 100 | n/a |  | Relay |  | 1/1 | checked per registration and renewal, not per request |
@@ -205,7 +203,7 @@ flowchart LR
     keyless-tls["Keyless certificate signing"]:::full
     local-tls["Local TLS service namespace"]:::part
     hostnames["Custom hostnames"]:::part
-    ens["ENS names"]:::none
+    ens["ENS names"]:::full
   end
   subgraph side1["Tunnel"]
     routed-http["Multi-upstream routed HTTP"]:::full
@@ -219,15 +217,16 @@ flowchart LR
     identity["Local secp256k1 identity"]:::part
     app-auth["Application authentication"]:::part
     x402-sui["x402 Sui payments"]:::none
-    x402-casper["x402 Casper payments"]:::none
-    x402-nano["x402 Nano payments"]:::none
+    x402-casper["x402 Casper payments"]:::full
+    x402-nano["x402 Nano payments"]:::full
     agent["Portal Agent"]:::part
     cli-lifecycle["Scriptable CLI lifecycle"]:::full
     plugins["AI coding assistant plugins"]:::none
   end
   subgraph side2["Relay"]
     service-directory["Public service directory"]:::full
-    relay-dns["Relay DNS and certificates"]:::none
+    relay-dns["Relay DNS"]:::full
+    relay-certificates["Relay certificates"]:::none
     lease-approval["Lease approval"]:::full
     access-rules["Publisher access rules"]:::full
     source-networks["Tunnel source networks"]:::full
@@ -258,9 +257,9 @@ flowchart LR
   overlay --> https-tunnel
   overlay --> relay-discovery
   keyless-tls --> tenant-tls
-  keyless-tls --> relay-dns
+  keyless-tls --> relay-certificates
   local-tls --> tenant-tls
-  local-tls --> relay-dns
+  local-tls --> relay-certificates
   hostnames --> identity
   ens --> hostnames
   ens --> relay-dns
@@ -284,6 +283,7 @@ flowchart LR
   plugins --> https-tunnel
   service-directory --> https-tunnel
   service-directory --> relay-discovery
+  relay-certificates --> relay-dns
   lease-approval --> identity
   access-rules --> identity
   bandwidth-limits --> https-tunnel
@@ -308,7 +308,8 @@ flowchart LR
 | Local static serving `static-serving` | `relay-cache` |
 | Endpoint tenant TLS `tenant-tls` | `https-tunnel` `browser-tunnel` `relay-cache` `raw-tcp` `udp` `ipv6` `direct-connect` `replicas` `restart-recovery` `overlay` `keyless-tls` `local-tls` `routed-http` `inspector` `static-serving` `failover` `http2` `certificate-monitoring` `mitm-probe` `app-auth` `x402-sui` `x402-casper` `x402-nano` `agent` `cli-lifecycle` `plugins` `service-directory` `bandwidth-limits` |
 | Local secp256k1 identity `identity` | `https-tunnel` `browser-tunnel` `relay-cache` `raw-tcp` `udp` `ipv6` `direct-connect` `relay-discovery` `explicit-relays` `replicas` `restart-recovery` `overlay` `keyless-tls` `local-tls` `hostnames` `ens` `routed-http` `inspector` `static-serving` `failover` `tenant-tls` `http2` `certificate-monitoring` `mitm-probe` `app-auth` `x402-sui` `x402-casper` `x402-nano` `agent` `cli-lifecycle` `plugins` `service-directory` `lease-approval` `access-rules` `bandwidth-limits` |
-| Relay DNS and certificates `relay-dns` | `https-tunnel` `browser-tunnel` `relay-cache` `raw-tcp` `udp` `ipv6` `direct-connect` `replicas` `restart-recovery` `overlay` `keyless-tls` `local-tls` `ens` `routed-http` `inspector` `static-serving` `failover` `http2` `certificate-monitoring` `app-auth` `x402-sui` `x402-casper` `x402-nano` `agent` `cli-lifecycle` `plugins` `service-directory` `bandwidth-limits` |
+| Relay DNS `relay-dns` | `https-tunnel` `browser-tunnel` `relay-cache` `raw-tcp` `udp` `ipv6` `direct-connect` `replicas` `restart-recovery` `overlay` `keyless-tls` `local-tls` `ens` `routed-http` `inspector` `static-serving` `failover` `http2` `certificate-monitoring` `app-auth` `x402-sui` `x402-casper` `x402-nano` `agent` `cli-lifecycle` `plugins` `service-directory` `relay-certificates` `bandwidth-limits` |
+| Relay certificates `relay-certificates` | `https-tunnel` `browser-tunnel` `relay-cache` `raw-tcp` `udp` `ipv6` `direct-connect` `replicas` `restart-recovery` `overlay` `keyless-tls` `local-tls` `routed-http` `inspector` `static-serving` `failover` `http2` `certificate-monitoring` `app-auth` `x402-sui` `x402-casper` `x402-nano` `agent` `cli-lifecycle` `plugins` `service-directory` `bandwidth-limits` |
 | Lease approval `lease-approval` | `https-tunnel` `browser-tunnel` `relay-cache` `raw-tcp` `udp` `ipv6` `direct-connect` `relay-discovery` `explicit-relays` `replicas` `restart-recovery` `overlay` `keyless-tls` `local-tls` `routed-http` `inspector` `static-serving` `failover` `tenant-tls` `http2` `certificate-monitoring` `mitm-probe` `app-auth` `x402-sui` `x402-casper` `x402-nano` `agent` `cli-lifecycle` `plugins` `service-directory` `bandwidth-limits` |
 | Publisher access rules `access-rules` | `https-tunnel` `browser-tunnel` `relay-cache` `raw-tcp` `udp` `ipv6` `direct-connect` `relay-discovery` `explicit-relays` `replicas` `restart-recovery` `overlay` `keyless-tls` `local-tls` `routed-http` `inspector` `static-serving` `failover` `tenant-tls` `http2` `certificate-monitoring` `mitm-probe` `app-auth` `x402-sui` `x402-casper` `x402-nano` `agent` `cli-lifecycle` `plugins` `service-directory` `bandwidth-limits` |
 | Tunnel source networks `source-networks` | `https-tunnel` `browser-tunnel` `relay-cache` `raw-tcp` `udp` `ipv6` `direct-connect` `relay-discovery` `explicit-relays` `replicas` `restart-recovery` `overlay` `keyless-tls` `local-tls` `routed-http` `inspector` `static-serving` `failover` `tenant-tls` `http2` `certificate-monitoring` `mitm-probe` `app-auth` `x402-sui` `x402-casper` `x402-nano` `agent` `cli-lifecycle` `plugins` `service-directory` `bandwidth-limits` |
