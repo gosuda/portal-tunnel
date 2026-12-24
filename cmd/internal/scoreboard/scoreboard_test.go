@@ -203,6 +203,7 @@ func TestUnfinishedBenchmarksMakeNoBoard(t *testing.T) {
 			features:    []*feature{{ID: "tcp"}, {ID: "udp"}, {ID: "docs"}},
 			benchmarked: map[string]bool{"tcp": true, "udp": true}, speeds: map[string]measurement{},
 		}
+		b.broken = []string{"udp/connect/with"} // in an earlier pass
 		if err := b.readBenchmarks(tc.out, tc.err); (err == nil) != tc.ok {
 			t.Errorf("%s: err = %v, want accepted %v", tc.name, err, tc.ok)
 		}

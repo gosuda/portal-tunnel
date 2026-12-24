@@ -204,10 +204,10 @@ work without Portal, "plain tunnel" a tunnel that does not use the feature, and
 "uncached" the same site without the relay cache. Each result is the fastest of
 three passes, because other work on the machine only makes one slower. Everything
 runs on one machine, so real network latency would hide part of these costs. The
-bandwidth
-and registration limits of the relay are off, or they would be what is measured:
-a default relay gives each identity 1 MiB/s. It signs with its development key,
-P-384; the RSA key that a public relay gets costs more for every connection.
+bandwidth and registration limits of the relay are off, or they would be what is
+measured: a default relay gives each identity 1 MiB/s. It signs with its
+development key, P-384; the RSA key that a public relay gets costs more for every
+connection.
 
 | Scenario | One measurement |
 | :--- | :--- |
@@ -233,13 +233,12 @@ const adding = `## Evaluating a change
 2. Run ` + "`make scoreboard-check`" + `. It finds the features that the change since
    ` + "`origin/main`" + ` touches and everything that needs them, runs their tests and
    benchmarks, and compares them with this board as it was before the change. It
-   fails when a test or a benchmark fails, when less is proven, when a scenario
-   is slower and keeps a third less speed, when one that is not compared with
-   "direct" takes twice as long, when one is no longer measured, or when a new
-   feature comes without proof or speed. A
-   skipped test proves nothing, so install what its message names, such as
-   Chrome, or leave that part to CI. Give the reason in the pull
-   request when that is intended. CI does not run this check, because shared
+   fails when a test or a benchmark fails, when less is proven, when a scenario is
+   a quarter slower and keeps a third less speed, when one that is not compared
+   with "direct" takes twice as long, when one is no longer measured, or when a new
+   feature comes without proof or speed. Give the reason in the pull request when
+   that is intended. A skipped test proves nothing, so install what its message
+   names, such as Chrome, or leave that part to CI. CI does not run this check, because shared
    runners are too noisy to time anything: run it before asking for review.
    On another machine than the one named above it shows speed but does not judge
    it: run ` + "`make scoreboard`" + ` there without and with the change, and compare the two.
@@ -388,8 +387,8 @@ both against no tunnel at all.
   nodes get each other's address from the benchmark and both accept connections.
   ` + "`portal connect`" + ` looks the address up on the public network and by default only
   opens connections.
-- Tailscale runs in a process of its own and Portal in that of the visitor. That
-  changed small requests by about a tenth and downloads not at all.
+- Tailscale runs in a process of its own and Portal in that of the visitor, which
+  can change small requests a little.
 - Tailscale's node software runs unchanged on two nodes that reach each other
   directly. Its public Funnel servers are not open source, so the second node
   stands in for them. They limit bandwidth and so does a default relay; neither
@@ -562,7 +561,7 @@ func (b *board) compare(out io.Writer, earlier string, changed []string) error {
 	// is left differs between machines.
 	judgeSpeed := b.machine != unknownCPU && strings.Contains(earlier, b.platform())
 	if len(before) > 0 && len(b.speeds) > 0 && !judgeSpeed {
-		fmt.Fprint(out, "The board was not measured on this machine, so speed is shown but not judged.\n\n")
+		fmt.Fprint(out, "The board names another machine, or Go cannot name this one, so speed is shown but not judged.\n\n")
 	}
 	var problems []error
 	fmt.Fprint(out, "| Feature | Why | Works | Speed | Measured |\n| :--- | :--- | ---: | ---: | :--- |\n")

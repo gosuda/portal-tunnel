@@ -321,6 +321,7 @@ func (b *board) runBenchmarks(ctx context.Context, tailscale string) error {
 // readBenchmarks adds the results of one pass. A pass that did not run to its
 // end is an error, or what it left out would look as if nobody measured it.
 func (b *board) readBenchmarks(out string, runErr error) error {
+	reported := map[string]bool{}
 	if runErr != nil {
 		if tailscaleFailure.MatchString(out) {
 			return fmt.Errorf("the comparison with Tailscale failed, so there is no new board:\n%s", tail([]byte(out)))
@@ -335,12 +336,9 @@ func (b *board) readBenchmarks(out string, runErr error) error {
 			if !slices.ContainsFunc(b.broken, func(name string) bool { return strings.HasPrefix(name+"/", m[1]+"/") }) {
 				b.broken = append(b.broken, m[1])
 			}
+			id, _, _ := strings.Cut(m[1], "/")
+			reported[id] = true
 		}
-	}
-	reported := map[string]bool{}
-	for _, name := range b.broken {
-		id, _, _ := strings.Cut(name, "/")
-		reported[id] = true
 	}
 	for _, m := range benchLine.FindAllStringSubmatch(out, -1) {
 		ns, err := strconv.ParseFloat(m[2], 64)
