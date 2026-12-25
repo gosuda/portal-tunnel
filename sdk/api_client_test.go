@@ -381,6 +381,83 @@ func TestRefreshReverseEndpointAfterFailureReportsMissingLease(t *testing.T) {
 	}
 }
 
+func TestStrictOverlayListenerOutlivesAnOutage(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		utils.WriteAPIError(w, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay is unavailable")
+	}))
+	defer server.Close()
+	relayURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener := &listener{
+		overlay:        true,
+		overlayRequire: true,
+		api:            &apiClient{relayURL: relayURL, http: server.Client()},
+		lease: utils.NewSnapshot(listenerSnapshot{
+			accessToken: "access-token",
+			reverse:     types.ReverseEndpoint{URL: "https://gateway.example/sdk/connect", Capability: "failed-capability"},
+			expiresAt:   time.Now().UTC().Add(time.Minute),
+		}),
+	}
+
+	// A relay that never served the overlay may lack it, so the listener ends.
+	unavailable := listener.refreshReverseEndpointAfterFailure(t.Context(), "failed-capability")
+	if !errors.Is(unavailable, &types.APIRequestError{Code: types.APIErrorCodeFeatureUnavailable}) {
+		t.Fatalf("refreshReverseEndpointAfterFailure() error = %v, want feature unavailable", unavailable)
+	}
+	if !listener.isTerminalError(unavailable) || !listener.isTerminalError(errOverlayNotAdvertised) {
+		t.Fatal("a relay without an overlay did not end the strict listener")
+	}
+
+	listener.overlayServed = true
+	if err := listener.refreshReverseEndpointAfterFailure(t.Context(), "failed-capability"); err != nil {
+		t.Fatalf("an overlay outage ended the lease: %v", err)
+	}
+	if listener.isTerminalError(unavailable) || listener.isTerminalError(errOverlayNotAdvertised) {
+		t.Fatal("an overlay outage ended the strict listener")
+	}
+	if !listener.isTerminalError(errOverlayRequiredButRelayServedDirect) {
+		t.Fatal("the strict listener accepted a direct reverse endpoint")
+	}
+	listener.discovery = true
+	if !listener.isTerminalError(unavailable) || !listener.isTerminalError(errOverlayNotAdvertised) {
+		t.Fatal("an overlay outage kept discovery from selecting another relay")
+	}
+}
+
+func TestRegisterAsksAgainWhetherTheRelayServesTheOverlay(t *testing.T) {
+	var starting atomic.Bool
+	starting.Store(true)
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != types.PathSDKDomain {
+			utils.WriteAPIError(w, http.StatusForbidden, types.APIErrorCodeLeaseDenied, "denied")
+			return
+		}
+		report := types.DomainResponse{ProtocolVersion: types.SDKVersion}
+		if !starting.Load() {
+			report.Overlay = &types.OverlayCapabilities{FailClosed: true}
+		}
+		utils.WriteAPIData(w, http.StatusOK, report)
+	}))
+	server.EnableHTTP2 = false
+	server.StartTLS()
+	defer server.Close()
+	relayURL, err := url.Parse(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := &apiClient{relayURL: relayURL}
+	request := types.RegisterChallengeRequest{Overlay: true, OverlayRequire: true}
+	if _, err := client.register(t.Context(), request, ""); !errors.Is(err, errOverlayNotAdvertised) {
+		t.Fatalf("register() error = %v while the overlay starts, want %v", err, errOverlayNotAdvertised)
+	}
+	starting.Store(false)
+	if _, err := client.register(t.Context(), request, ""); !errors.Is(err, &types.APIRequestError{Code: types.APIErrorCodeLeaseDenied}) {
+		t.Fatalf("register() error = %v once the overlay is ready, want the answer to the registration", err)
+	}
+}
+
 func TestRenewLeaseReportsStaleCredentialsAfterAuthorityRotation(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		utils.WriteAPIError(w, http.StatusUnauthorized, types.APIErrorCodeUnauthorized, "unauthorized")
