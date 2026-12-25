@@ -190,7 +190,7 @@ speed = "a setting; its traffic is measured per transport"
 [[feature]]
 id = "replicas"
 name = "HTTP replicas"
-needs = ["https-tunnel"]
+needs = ["https-tunnel", "local-tls", "app-auth"]
 code = ["cmd/portal-tunnel/gateway"]
 proof = ["TestHTTPReplicaAliasSessionSurvivesJoiningAndRestarting", "TestHTTPReplicasShareURLAndSurviveOneClientStopping"]
 

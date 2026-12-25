@@ -115,10 +115,10 @@ func TestTailscaleIsNoBaseline(t *testing.T) {
 }
 
 func TestChangesReachLinkedFeatures(t *testing.T) {
-	c := &catalog{Features: []*feature{
-		{ID: "identity", Code: []string{"portal/identity"}},
-		{ID: "tcp", Needs: []string{"identity"}, Code: []string{"sdk/proxy.go"}},
+	c := &catalog{Features: []*feature{ // a feature can come before what it needs
 		{ID: "agent", Needs: []string{"tcp"}, Code: []string{"cmd/agent"}},
+		{ID: "tcp", Needs: []string{"identity"}, Code: []string{"sdk/proxy.go"}},
+		{ID: "identity", Code: []string{"portal/identity"}},
 		{ID: "dashboard", Code: []string{"cmd/agent/dashboard"}},
 	}}
 	for _, tc := range []struct {
@@ -126,11 +126,12 @@ func TestChangesReachLinkedFeatures(t *testing.T) {
 		want []string
 		all  bool
 	}{
-		{"sdk/proxy.go", []string{"tcp", "agent"}, false},
-		{"portal/identity/key.go", []string{"identity", "tcp", "agent"}, false},
+		{"sdk/proxy.go", []string{"agent", "tcp"}, false},
+		{"portal/identity/key.go", []string{"agent", "tcp", "identity"}, false},
 		{"cmd/agent/dashboard/view.go", []string{"agent", "dashboard"}, false},
 		{"portal/identity_other.go", nil, true},
 		{"go.mod", nil, true},
+		{"config.toml", nil, true},
 		{"e2e/harness_test.go", nil, true},
 		{"e2e/benchmark_test.go", nil, true},
 		{"docs/readme.md", nil, false},
@@ -210,6 +211,18 @@ func TestUnfinishedBenchmarksMakeNoBoard(t *testing.T) {
 	}
 }
 
+func TestFastestPassCounts(t *testing.T) {
+	b := &board{speeds: map[string]measurement{}}
+	for _, ns := range []string{"3000", "2000", "4000"} {
+		if err := b.readBenchmarks("BenchmarkFeature/tcp/connect/with-16 \t 100\t "+ns+" ns/op\n", nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := b.speeds["tcp/connect/with"].ns; got != 2000 {
+		t.Fatalf("connect = %v ns, want the fastest pass", got)
+	}
+}
+
 func TestCompareRefusesRegressions(t *testing.T) {
 	run := func(id, status string, speeds map[string]measurement) *board {
 		f := &feature{ID: id, Name: "Raw TCP", area: "Transport", interfaces: []string{"SDK", "Relay"}, Proof: []string{"TestTCP"}}
@@ -235,6 +248,9 @@ func TestCompareRefusesRegressions(t *testing.T) {
 	fasterTunnel.speeds["tcp/cached/plain-tunnel"] = measurement{ns: 32e3}
 	slowerTunnels := run("tcp", "pass", speeds(3e6, 96e3, 100, 1.5e9))
 	slowerTunnels.speeds["tcp/cached/plain-tunnel"] = measurement{ns: 192e3}
+	rebased := run("tcp", "pass", speeds(3e6, 32e3, 100, 1.5e9))
+	delete(rebased.speeds, "tcp/cached/plain-tunnel")
+	rebased.speeds["tcp/cached/direct"] = measurement{ns: 64e3}
 	unmeasured := speeds(3e6, 32e3, 100, 1.5e9)
 	delete(unmeasured, "tcp/outage/with")
 	for _, tc := range []struct {
@@ -252,6 +268,7 @@ func TestCompareRefusesRegressions(t *testing.T) {
 		{"only the tunnel it is compared with got faster", fasterTunnel, ""},
 		{"every tunnel got slower", slowerTunnels, "slower: cached"},
 		{"a longer outage", run("tcp", "pass", speeds(3e6, 32e3, 100, 30e9)), "slower: outage"},
+		{"compared with something else", rebased, "cached is compared with"},
 		{"a benchmark that failed", broken, "BenchmarkFeature/tcp/connect/with"},
 		{"a benchmark that is gone", run("tcp", "pass", unmeasured), "outage is no longer measured"},
 		{"a new feature that nothing proves", run("quic", "skip", nil), "no end-to-end test proves"},
@@ -274,5 +291,8 @@ func TestCompareRefusesRegressions(t *testing.T) {
 	}
 	if err := run("quic", "skip", nil).compare(io.Discard, "", nil); err != nil {
 		t.Errorf("refused without an earlier board: %v", err)
+	}
+	if err := good.compare(io.Discard, "| Feature | in another format |\n", nil); err == nil {
+		t.Error("a board that cannot be read counted as no board")
 	}
 }

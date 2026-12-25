@@ -554,6 +554,9 @@ func (m measurement) cost() float64 {
 func (b *board) compare(out io.Writer, earlier string, changed []string) error {
 	before := parseBoard(earlier)
 	if len(before) == 0 {
+		if earlier != "" {
+			return fmt.Errorf("%s has no rows that this version can read before the change, so nothing can be compared", boardPath)
+		}
 		fmt.Fprint(out, "There is no earlier board, so only failures count.\n\n")
 	}
 	// A wait takes as long on every machine and work does not, so the share that
