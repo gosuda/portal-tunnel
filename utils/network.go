@@ -325,6 +325,10 @@ func NormalizeHTTPUpstream(raw string) (*url.URL, error) {
 	if upstream.Host == "" {
 		return nil, errURLHostIsRequired
 	}
+	// The error leaves out the URL: a rejected one carries credentials.
+	if upstream.User != nil {
+		return nil, errTargetURLHasCredentials
+	}
 	if upstream.Scheme != "http" && upstream.Scheme != "https" {
 		return nil, errURLSchemeMustBeHTTP
 	}

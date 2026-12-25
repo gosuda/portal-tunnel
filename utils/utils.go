@@ -20,6 +20,7 @@ var (
 	errTargetURLPathNotSupported     = errors.New("target url path is not supported")
 	errTargetURLQueryNotSupported    = errors.New("target url query is not supported")
 	errTargetURLFragmentNotSupported = errors.New("target url fragment is not supported")
+	errTargetURLHasCredentials       = errors.New("target url must not include credentials")
 	errTargetPortMustBetween1        = errors.New("target port must be between 1 and 65535")
 	errURLHostIsRequired             = errors.New("url host is required")
 	errURLSchemeMustBeHTTP           = errors.New("url scheme must be http or https")
@@ -98,6 +99,9 @@ func splitNormalizeTargetAddrHost(raw string) (string, error) {
 	if targetURL.Host == "" {
 		return "", errTargetURLHostIsEmpty
 	}
+	if targetURL.User != nil {
+		return "", errTargetURLHasCredentials
+	}
 	if targetURL.Path != "" && targetURL.Path != "/" {
 		return "", errTargetURLPathNotSupported
 	}
@@ -106,6 +110,9 @@ func splitNormalizeTargetAddrHost(raw string) (string, error) {
 	}
 	if targetURL.Fragment != "" {
 		return "", errTargetURLFragmentNotSupported
+	}
+	if targetURL.Port() == "" && strings.EqualFold(targetURL.Scheme, "https") {
+		return net.JoinHostPort(targetURL.Hostname(), "443"), nil
 	}
 	return targetURL.Host, nil
 }
