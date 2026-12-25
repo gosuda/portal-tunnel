@@ -71,3 +71,16 @@ func TestRelayScript_EmptyPortalURL(t *testing.T) {
 		t.Errorf("expected errPortalURLIsRequired, got %v", err)
 	}
 }
+
+func TestAssetFilenameWASMArtifacts(t *testing.T) {
+	for slug, want := range map[string]string{
+		"js-wasm":    "portal-js-wasm.wasm",
+		"js-sockets": "portal-sockets.js",
+		"wasm-exec":  "wasm_exec.js",
+	} {
+		got, ok := AssetFilename(slug)
+		if !ok || got != want {
+			t.Fatalf("AssetFilename(%q) = (%q, %v), want (%q, true)", slug, got, ok, want)
+		}
+	}
+}

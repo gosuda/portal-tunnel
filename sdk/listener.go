@@ -1183,8 +1183,9 @@ func (l *listener) refreshTenantChain(ctx context.Context, tenantTLS tenantTLSCl
 }
 
 func (l *listener) reportedIP(ctx context.Context) string {
-	// Suppress public IP self-reporting in overlay mode to prevent origin IP leaks.
-	if l.overlay || l.overlayRequire {
+	// Suppress public IP self-reporting in overlay mode to prevent origin IP leaks,
+	// and in the browser runtime where cross-origin IP probes violate strict CSP/CORS.
+	if l.overlay || l.overlayRequire || runtime.GOOS == "js" {
 		return ""
 	}
 	return utils.ResolvePublicIP(ctx)
@@ -1244,6 +1245,12 @@ func (l *listener) registerAndConfigure(ctx context.Context) error {
 		return &types.APIRequestError{
 			Code:    types.APIErrorCodeFeatureUnavailable,
 			Message: "relay did not enable required udp support",
+		}
+	}
+	if l.tcpEnabled && (!resp.TCPEnabled || strings.TrimSpace(resp.TCPAddr) == "") {
+		return &types.APIRequestError{
+			Code:    types.APIErrorCodeFeatureUnavailable,
+			Message: "relay did not enable required tcp support",
 		}
 	}
 	if l.certificateMonitor != nil {
