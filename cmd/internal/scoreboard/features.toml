@@ -41,6 +41,7 @@ cli = [
   "TestRoutedHTTP",
   "TestSessionsFollowTheHostsATunnelHolds",
   "TestStaticServing",
+  "TestSuiPayment",
   "TestTCPProxyOriginEOFOnShutdownOrPublicReset",
   "TestTCPProxyRequestHalfClose",
   "TestTCPProxyResponseHalfClosePreservesRequestUpload",
@@ -60,6 +61,7 @@ agent = [
   "TestAgentRoutedHTTP",
   "TestAgentSettingsPreserveRuntimeRelayMembership",
   "TestAgentStaticServing",
+  "TestAgentSuiPayment",
 ]
 sdk = [
   "TestAliasURLOnlyForAliasOwner",
@@ -351,6 +353,8 @@ id = "x402-sui"
 name = "x402 Sui payments"
 needs = ["routed-http"]
 code = ["cmd/portal-tunnel/gateway/gateway_payment_methods.go"]
+# Not proven: the payment page for a browser wallet and /x402/prepare.
+proof = ["TestAgentSuiPayment", "TestSuiPayment"]
 
 [[feature]]
 id = "x402-casper"
