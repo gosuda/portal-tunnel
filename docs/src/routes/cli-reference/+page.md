@@ -24,6 +24,26 @@ $ProgressPreference = 'SilentlyContinue';
 irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 | iex;
 ```
 
+Run the command in PowerShell run as administrator. The installer puts
+`portal.exe` in `%ProgramFiles%\Portal\bin` and adds that directory to the
+`PATH` of the machine. Only administrators can change the files in that
+directory. The agent service and Portal Desktop run the CLI with administrator
+rights, so they use only the CLI there, and `portal agent run` installs the
+service only from that CLI.
+
+The installer downloads and checks the programs in a new directory in
+`%ProgramFiles%\Portal`, which only administrators can change, and moves them
+into `%ProgramFiles%\Portal\bin` from there.
+
+Older installers put `portal.exe`, and `portal-desktop.exe` when you opted in,
+in `%LOCALAPPDATA%\portal\bin`, where any program of the user can replace
+them. The installer moves such an installation. It points the agent service at
+the new CLI. If the old installation has Portal Desktop and `PORTAL_WITH_GUI`
+is not set, it installs Portal Desktop in `%ProgramFiles%\Portal\bin` too. It
+removes the old programs, the Start menu shortcut of the user for the old
+Portal Desktop, and the old directory in the `PATH` of the user. If you run the
+installer again, it does the same steps.
+
 ### From A Relay
 
 If your relay publishes its own installer:
@@ -35,6 +55,22 @@ curl -sSL https://portal.example.com/api/install.sh | bash
 The installer downloads the `portal` binary and adds it to your `PATH`. It does
 not create a config file.
 
+### With Portal Desktop
+
+The installers install Portal Desktop only when you opt in:
+
+```bash
+curl -fsSL https://github.com/gosuda/portal-tunnel/releases/latest/download/install.sh | sh -s -- --with-gui
+```
+
+```powershell
+$env:PORTAL_WITH_GUI = '1'; irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 | iex
+```
+
+The installer gets the CLI and Portal Desktop from one release, so it also
+replaces an older CLI. The install script of a relay installs only the CLI. See
+[Portal Desktop](/portal-desktop#install).
+
 ## Command Overview
 
 | Command | Purpose |
@@ -44,7 +80,8 @@ not create a config file.
 | `portal auth issue` | Issue a Portal-native application access credential |
 | `portal list` | Print relay URLs resolved for this invocation |
 | `portal agent` | Run a durable local multi-tunnel agent |
-| `portal update` | Replace the CLI with the latest release |
+| `portal gui` | Open Portal Desktop, the desktop window for the agent |
+| `portal update` | Replace the CLI, and Portal Desktop when installed, with the latest release |
 | `portal version` | Print the current version |
 
 ## `portal expose`
@@ -786,6 +823,24 @@ Agent flags:
 | `portal agent stop` | `--state-dir` | config/default | Agent state directory to stop |
 | `portal agent restart` | `--config` | platform default | Config path used to reinstall and restart the service |
 
+## `portal gui`
+
+Open [Portal Desktop](/portal-desktop):
+
+```bash
+portal gui
+portal gui --config ./agent.toml
+```
+
+| Flag | Default | Purpose |
+|------|---------|---------|
+| `--config` | platform default | Agent config path that Portal Desktop reads to find the agent |
+
+`portal gui` opens the Portal Desktop installed with this CLI and returns. It
+does not install anything, and it does not start or stop the agent. If Portal
+Desktop is not installed, it shows the install command. On Linux, it stops with
+an error if neither `DISPLAY` nor `WAYLAND_DISPLAY` is set.
+
 ## `portal update`
 
 Update the CLI binary:
@@ -797,6 +852,24 @@ portal update
 The updater downloads the matching asset of the latest GitHub release, verifies
 its SHA256 checksum, and replaces the current executable. Use `--version` to
 install a specific release, such as `portal update --version v2.9.0`.
+
+If Portal Desktop is installed with the CLI, the updater updates it to the same
+release. It verifies both downloads before it replaces either, and it puts the
+old Portal Desktop back if it cannot replace the CLI. An installation without
+Portal Desktop stays CLI-only.
+
+On Windows, run the updater in a terminal that runs as administrator. It
+updates only the CLI in `%ProgramFiles%\Portal\bin`. For a CLI in another
+directory, it stops and shows the install command.
+
+| Flag | Default | Description |
+|------|---------|-------------|
+| `--version` | latest | Release to install, such as `v2.1.9` |
+| `--cli-only` | `false` | Update the CLI alone and leave an installed Portal Desktop at its release |
+
+If Portal Desktop cannot be updated, the updater changes nothing and says why.
+Use `--cli-only` to update the CLI alone. See
+[Portal Desktop](/portal-desktop#update).
 
 ## `portal version`
 

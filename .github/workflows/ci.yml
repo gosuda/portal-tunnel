@@ -107,7 +107,8 @@ jobs:
         if: needs.changes.outputs.go == 'true'
         run: |
           go mod tidy
-          git diff --exit-code -- go.mod go.sum
+          (cd cmd/portal-desktop && go mod tidy)
+          git diff --exit-code -- go.mod go.sum cmd/portal-desktop/go.mod cmd/portal-desktop/go.sum
 
       - name: Restore CI linter cache
         if: needs.changes.outputs.go == 'true'
@@ -321,9 +322,13 @@ jobs:
       - name: Test application-owned expose lifetime
         run: go test -count=1 -timeout=10m ./e2e -run '^TestPortalExposeStdinLifetime$'
 
-      - name: Test protected agent state and identities
+      - name: Test protected agent state, identities, and CLI paths
         if: ${{ !cancelled() && runner.os == 'Windows' && steps.go.outcome == 'success' }}
-        run: go test -count=1 ./utils ./portal/identity ./cmd/portal-tunnel/agent
+        run: go test -count=1 ./utils ./portal/identity ./cmd/portal-tunnel/agent ./cmd/portal-tunnel/installer
+
+      - name: Test that the agent service refuses an unprotected CLI
+        if: ${{ !cancelled() && runner.os == 'Windows' && steps.go.outcome == 'success' }}
+        run: go test -count=1 -run '^TestAgentServiceRefusesACLIOutsideProgramFiles$' ./cmd/portal-tunnel
 
       - name: Save Go cache
         if: github.ref == 'refs/heads/main'

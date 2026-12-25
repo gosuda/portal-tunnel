@@ -8,7 +8,7 @@ Expose your local service to the internet via a [Portal](https://github.com/gosu
 - `Portal: Start Tunnel (Advanced)` prompts for host, optional service name, relay source, and optional thumbnail
 - `Portal: Stop Tunnel` stops the active tunnel terminal
 - Persisted settings for relay URLs, default local host, and default service name
-- Runs the latest Portal release installer script before starting the tunnel
+- Runs the latest Portal release installer script before starting the tunnel; on Windows, only when `portal.exe` is not in `%ProgramFiles%\Portal\bin`
 - When no relay URL is configured, the extension can use the public registry at `https://raw.githubusercontent.com/gosuda/portal-tunnel/main/registry.json`
 
 ## Requirements
@@ -47,6 +47,8 @@ Use `Portal: Start Tunnel (Advanced)` when you need a different host, custom rel
 The extension requires a trusted VS Code workspace and validates the requested local target before launching. Host inputs may be a port, host and port, IP address, or HTTP(S) URL. The CLI treats the target as a positional argument, never as an option.
 
 The extension runs the platform-appropriate installer script from the latest GitHub release assets and then runs `portal expose ...` with the selected relay settings.
+
+On Windows, the installer puts `portal.exe` in `%ProgramFiles%\Portal\bin` and needs administrator rights. The extension runs it only when `portal.exe` is not there yet, so install Portal first in PowerShell run as administrator, then use the extension without elevation. To update Portal on Windows, run `portal update` in a terminal that runs as administrator.
 
 To stop, run `Portal: Stop Tunnel` or close the `Portal Tunnel` terminal.
 

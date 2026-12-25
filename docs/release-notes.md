@@ -94,6 +94,61 @@ it: a proxy, gateway, or node address instead of a visitor's. Many real visitors
 behind one address, such as an office or a mobile network, also share these
 limits.
 
+### Windows installs portal where only administrators can change it
+
+`install.ps1` now puts `portal.exe`, and `portal-desktop.exe` when you opt in,
+in `%ProgramFiles%\Portal\bin` and adds that directory to the `PATH` of the
+machine. Run it in PowerShell run as administrator. It downloads and checks the
+programs in a directory that only administrators can change, not in the
+temporary directory of the user. Older installers put `portal.exe` in
+`%LOCALAPPDATA%\portal\bin`, where any program of the user can replace it, and
+`portal agent run` from an elevated terminal registered that file as a
+LocalSystem service. The installer moves such an installation: it points its
+agent service at the new CLI, installs Portal Desktop in Program Files when the
+old installation has it, removes the old directory from the `PATH` of the user,
+and warns about the remaining user-controlled programs and Start menu shortcut
+for their owner to remove. The elevated installer never deletes those
+user-controlled paths itself.
+
+On Windows, `portal agent run` installs the service only from the CLI in
+`%ProgramFiles%\Portal\bin`, Portal Desktop uses only that CLI, and
+`portal update` updates only that CLI from a terminal that runs as
+administrator.
+
+### Portal Desktop: a desktop window for the agent
+
+Portal Desktop shows the tunnels that the Portal agent runs. It adds, changes,
+and removes them through the local Control API of the agent, as
+`portal agent dashboard` does. It shows relay approval, failures, and
+certificate errors, copies URLs and TCP addresses, and opens `http` and `https`
+URLs in the browser. It sends desktop notifications. On macOS and Windows, it
+stays in the tray. Closing or quitting it leaves the agent and its tunnels
+running.
+
+If the agent is not running, Portal Desktop offers to set it up. After you
+agree, it creates an agent config without tunnels when there is none, and runs
+`portal agent run`, which installs the agent as a service of the OS.
+
+Portal Desktop is opt-in. `install.sh --with-gui` and
+`PORTAL_WITH_GUI=1` for `install.ps1` install it with the CLI from one release,
+and verify each download with its own SHA-256 sidecar. `portal gui` opens it.
+`portal update` updates it with the CLI, and a CLI-only installation stays
+CLI-only. `portal update --cli-only` updates the CLI alone. The install script
+of a relay installs only the CLI. Releases publish `portal-desktop-*` assets
+for macOS, Windows, and Linux on amd64 and arm64, in a job after the CLI
+assets, so a failed desktop build does not hold back the CLI. The desktop is a
+Go module of its own, so the CLI, the SDK, the relay, and the container images
+do not depend on its GUI libraries. See [Portal Desktop](/portal-desktop).
+
+The terminal dashboard now keeps the port of a relay URL that it opens.
+`portal agent dashboard` without `--config` reads the state directory from the
+default agent config when one exists. `/agent/status` reports a relay from the
+tunnel config that was disconnected with the state `disconnected`, so the
+dashboard and Portal Desktop can connect it again. The CLI writes its logs
+without colors when the output is not a terminal, for example in service logs.
+On macOS, `portal agent run` starts the agent service again after
+`portal agent stop`, which disabled its launchd label.
+
 ### SDK and agent: a denied registration reports `refused`
 
 When a relay denies or bans a registration, `RelayStatus.Approval` is now

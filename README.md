@@ -53,7 +53,7 @@ curl -fsSL https://github.com/gosuda/portal-tunnel/releases/latest/download/inst
 portal expose 3000
 ```
 
-**Windows (PowerShell):**
+**Windows (PowerShell run as administrator, installs to `%ProgramFiles%\Portal\bin`):**
 ```powershell
 $ProgressPreference = 'SilentlyContinue';
 irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 | iex;
@@ -116,6 +116,15 @@ portal agent dashboard --config config.toml
 ```
 
 See the [Portal Agent Guide](https://gosuda.github.io/portal-tunnel/portal-agent) for configuration syntax and OS service installation.
+
+To manage the agent's tunnels in a desktop window, install Portal Desktop with the CLI and open it:
+
+```bash
+curl -fsSL https://github.com/gosuda/portal-tunnel/releases/latest/download/install.sh | sh -s -- --with-gui
+portal gui
+```
+
+See [Portal Desktop](https://gosuda.github.io/portal-tunnel/portal-desktop) for Windows, platform support, and updates.
 
 ### Run a relay. Stay in control.
 
@@ -181,6 +190,7 @@ If you operate a public Portal relay, open a pull request to add your relay URL 
 - **[Keyless TLS Explained](https://gosuda.github.io/portal-tunnel/keyless-tls)** - Technical article on transcript signing, MITM self-probes, and delegation.
 - **[CLI Reference](https://gosuda.github.io/portal-tunnel/cli-reference)** - Complete command-line syntax and flag guide.
 - **[Portal Agent](https://gosuda.github.io/portal-tunnel/portal-agent)** - Multi-tunnel daemon and interactive dashboard.
+- **[Portal Desktop](https://gosuda.github.io/portal-tunnel/portal-desktop)** - Desktop window for the agent's tunnels.
 - **[Self-Hosting](https://gosuda.github.io/portal-tunnel/self-hosting)** - Running and securing your own relay instances.
 - **[Configuration](https://gosuda.github.io/portal-tunnel/configuration)** - Environment variables and configuration options.
 - **[API Reference](https://gosuda.github.io/portal-tunnel/api-reference)** - Relay wire protocol and client APIs.
