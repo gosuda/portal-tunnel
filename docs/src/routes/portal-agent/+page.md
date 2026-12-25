@@ -220,11 +220,11 @@ the default state directory or an explicit `--state-dir`.
 `portal agent run --service` is the internal service entrypoint installed by
 `portal agent run`. Operators normally do not run it directly.
 
-### Docker Compose TUI
+### Docker Compose
 
-See the [Portal CLI Docker Compose instructions](https://github.com/gosuda/portal-tunnel/blob/main/cmd/portal-tunnel/README.md#agent-dashboard-tui)
-for the single maintained setup, including persistent agent state and host
-directory permissions.
+The [bundled Compose setup](https://github.com/gosuda/portal-tunnel/blob/main/cmd/portal-tunnel/README.md#docker-compose)
+runs `portal expose`, not the agent. Its instructions cover the persistent identity
+and host directory permissions.
 
 ## Remote Access to a Home Service
 
@@ -264,7 +264,7 @@ services:
     restart: unless-stopped
 ```
 
-The hostname is derived from the identity in `./identity/identity.json`, so it stays the same across restarts while that file persists. Copy the published hostname from the agent log. Credentials are bound to the hostname they are issued for, so use the one you will open:
+The hostname comes from `name`, so it stays the same across restarts. Keep `./identity/identity.json` too: its key signs the registration and the credentials. Copy the published hostname from the agent log. Credentials are bound to the hostname they are issued for, so use the one you will open:
 
 ```bash
 docker compose logs portal-agent | grep "service ready at"
@@ -300,10 +300,10 @@ by default. It polls agent status every two seconds and edits the same TOML
 config file that the service uses. It is laid out for a terminal of at least
 80 columns by 24 rows and uses the extra room of a larger one.
 
-For a ready named tunnel, the Relays pane displays and opens the short URL
-without an Ethereum address when the relay granted that name. Otherwise it uses
-the identity-bound URL. `/agent/status` keeps `public_url` as the identity-bound
-URL and includes `alias_url` only for a ready relay with an assigned short name.
+For a ready tunnel, the Relays pane displays and opens the short URL
+without an Ethereum address when the relay granted one. Otherwise it uses
+`public_url`. In `/agent/status`, `public_url` is the short URL, or the canonical
+URL with Local TLS, and `alias_url` is set only for a ready relay with an assigned short name.
 It includes `approval` as `pending` or `refused` while the relay refuses the
 tunnel. Its absence does not mean approved. A relay that refuses the
 registration also reports `state` `failed` with `failure` `terminal`, and its
@@ -473,6 +473,8 @@ Common fields:
 | `discovery` | Include registry and relay discovery expansion |
 | `max_active_relays` | Maximum auto-selected relays kept connected; explicit relays are always included |
 | `overlay` | Prefer an [IVNP overlay path](/concepts#ivnp-backed-overlay-networking) when available; defaults to direct and retains direct fallback |
+| `overlay_require` | Require an IVNP overlay gateway and fail closed if unavailable; cannot be combined with `udp` |
+| `direct`, `direct_relayed_only`, `direct_lan`, `direct_listen`, `direct_state_dir`, `direct_participation`, `direct_mesh_config` | Direct Connect listener for [`portal connect`](/cli-reference#portal-connect); see the [field reference](/configuration#configtoml) |
 | `identity_path` | Tunnel identity JSON path |
 | `identity_json` | In-memory identity JSON; takes precedence over `identity_path` without reading or writing that file |
 | `tls_auto`, `tls_state_dir`, `tls_require_local` | Automatic canonical Local TLS, persistent material, and strict namespace/readiness selection; see [Local TLS configuration](/configuration#local-tls-services) |
@@ -498,12 +500,14 @@ Common fields:
 | `auth_smtp_password` | SMTP password for `auth = "email"` |
 | `auth_smtp_from` | Fixed sender address of every login link; required when `auth = "email"` |
 | `auth_identity_headers` | Inject verified Portal identity headers into upstream requests |
+| `strip_request_headers` | Client request headers removed before routed HTTP forwards them; requires `target` or `http_routes`; `Host` and `X-Forwarded-Proto` cannot be listed |
 | `x402_pay_to` | Payment recipient for paid HTTP routes |
 | `x402_testnet` | Use Sui testnet when `x402_network` is omitted |
-| `x402_network` | Optional Sui or Casper CAIP-2 network |
+| `x402_network` | Optional Sui, Casper, or Nano CAIP-2 network |
 | `x402_asset` | wCSPR CEP-18 contract hash required by Casper |
-| `x402_endpoints` | Optional Sui RPC endpoints or Casper facilitator URL |
+| `x402_endpoints` | Optional Sui RPC endpoints, Casper facilitator URL, or at least two Nano RPC nodes |
 | `x402_facilitator_token` | Casper facilitator token; falls back to `CSPR_CLOUD_API_KEY` |
+| `x402_options` | Network-specific payment options, such as `nano_claims_file`; an option the network does not support stops the tunnel |
 | `http_routes[].amount` | Optional human payment amount, such as `0.01`, for one HTTP route prefix |
 | `http_routes[].methods` | Optional HTTP methods that require payment on that route; empty means every method |
 
@@ -538,7 +542,8 @@ If `identity_path` is omitted:
 
 An existing identity file or `identity_json` supplies the signing key. An
 explicit `tunnels.name` selects a service without rewriting that identity.
-When omitted, a legacy saved name remains the default; new identity files do
+When omitted, a legacy saved name remains the default; without one, Keyless HTTP
+gets a random name each time the tunnel starts. New identity files do
 not store service names. Reuse the same key and explicit name for stable lease
 identity across restarts. Distinct explicit names under one key have independent
 leases and targets; separate identity paths are needed only for different keys.
@@ -590,7 +595,7 @@ Control endpoints:
 | `POST` | `/agent/tunnels/{id}/relays` | Bearer token | Connect a relay |
 | `DELETE` | `/agent/tunnels/{id}/relays` | Bearer token | Disconnect a relay |
 
-`POST /agent/tunnels` accepts the `auth`, `auth_allowed_wallets`, `auth_email_list`, `auth_identity_headers`, `auth_oidc_*`, `auth_saml_*`, `auth_smtp_*`, `x402_testnet`, `x402_network`, `x402_asset`, `x402_pay_to`, `x402_endpoints`, `x402_options`, and `x402_facilitator_token` fields, with the meaning they have in `config.toml`. `x402_facilitator_token` is write-only. The agent does not write the settings that the request leaves out, such as `discovery` or `max_active_relays`, to `config.toml`. `GET /agent/status` reports their defaults.
+`POST /agent/tunnels` accepts the `auth`, `auth_allowed_wallets`, `auth_email_list`, `auth_identity_headers`, `auth_oidc_*`, `auth_saml_*`, `auth_smtp_*`, `x402_testnet`, `x402_network`, `x402_asset`, `x402_pay_to`, `x402_endpoints`, `x402_options`, and `x402_facilitator_token` fields, with the meaning they have in `config.toml`. `x402_facilitator_token` is write-only. It also accepts `strip_request_headers`, `overlay_require`, `direct`, and `direct_relayed_only`; set the other `direct_*` keys in `config.toml`. The agent does not write the settings that the request leaves out, such as `discovery` or `max_active_relays`, to `config.toml`. `GET /agent/status` reports their defaults. It also reports `overlay_require`, `direct`, and `direct_relayed_only` when set, and `direct_destination` and `direct_statement` while Direct Connect runs.
 
 `POST /agent/tunnels` accepts `serve`, a static site directory or HTML file with the meaning it has in `config.toml`. A tunnel with `serve` gets no default target, and `serve` cannot be combined with `target_addr` or `http_routes`. A relative `serve` path is resolved from the directory of `config.toml`, not from the caller's working directory, and saved as the resulting absolute path.
 
@@ -607,7 +612,7 @@ use the local bearer token from the state directory.
 Each relay in `/agent/status` carries `state` (`connecting`, `ready`, or
 `failed`), optional `failure` (`runtime`, `terminal`, or `mitm`), and optional
 `approval` (`pending` or `refused`). Use `state` for connection status; a failed
-relay can retain its last canonical URL. The Relays pane displays this state
+relay can retain its last `public_url`. The Relays pane displays this state
 directly. A tunnel without a runtime has no relay entries, including while it
 is stopped or waiting to retry.
 

@@ -312,6 +312,7 @@ func TestPublishedDefaultNameSurvivesLateConflict(t *testing.T) {
 // TestUnnamedAliasSurvivesRelayRestart protects reconnect continuity: the
 // same exposure registers its alias again after the relay loses all leases.
 func TestUnnamedAliasSurvivesRelayRestart(t *testing.T) {
+	t.Parallel()
 	h := newHarnessWithName(t, "", "127.0.0.1", "")
 	publicURL := h.waitForPublicURL()
 	if relays := h.exposure.Relays(); len(relays) != 1 || relays[0].AliasURL != publicURL {

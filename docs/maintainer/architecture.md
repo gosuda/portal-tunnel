@@ -79,7 +79,8 @@ granted friendly alias. The Local TLS canonical origin remains tunnel-owned.
   Portal selects and authorizes the ingress and gateway and owns identity, leases,
   and delegated reverse capabilities. IVNP owns the gateway-to-ingress path,
   including routers, tunnels, and internal hop ordering. Direct reverse transport
-  remains the tunnel default and fallback. See the
+  remains the tunnel default, and the fallback unless a lease requires the overlay
+  (`overlay_require`), which fails closed. See the
   [Public Architecture Guide](https://gosuda.github.io/portal-tunnel/architecture#ivnp-backed-overlay-networking)
   for the protocol flow.
 
@@ -305,21 +306,38 @@ at most 128 sockets may await inspection, and at most 1024 tenant connections
 may be pending or active. Root API and reverse-connect handoff does not consume
 the tenant budget, so tenant saturation does not prevent a fresh root connection.
 Within the inspection budget, one IPv4 address or IPv6 /64 may hold at most
-`InspectionsPerSource` sockets (`INSPECTIONS_PER_SOURCE`, default 16 in the relay
+`InspectionsPerSource` sockets (`INSPECTIONS_PER_SOURCE`, default 32 in the relay
 server; zero disables the per-source budget); unparseable peer addresses share
 the same fallback budget. This keeps
 one source from occupying every slot until the two-second deadlines expire while
 the aggregate cap continues to bound memory and workers. Root capacity is not
-reserved, and the budget only covers sources with distinct addresses: eight
+reserved, and the budget only covers sources with distinct addresses: four
 IPv4 addresses, or one routed IPv6 /56 split into /64s, still fill all 128 slots.
 Distributed floods, address rotation within one network, and many clients
 behind one proxy still require protection at the deployment boundary when root
 availability must be guaranteed.
 
+One IPv4 address or IPv6 /64 holds at most 512 of the 1024 tenant connections,
+on TLS ingress and raw TCP ports together, so one source cannot shut out the
+visitors of every tunnel.
+
 A lease independently admits at most 128 pending reverse acquisitions and active
-bridges; the SDK also limits its local TCP proxy workers to 128. Idle established
-connections count toward these limits. Capacity is held until the owning worker
-finishes, including cancellation and socket cleanup.
+bridges. Capacity is held until the owning worker finishes, including
+cancellation and socket cleanup. The SDK also limits its local TCP proxy
+connections to 128 for each relay it uses. Idle established connections count
+toward both limits. The relay frees its place as soon as a visitor is gone, while
+the origin may still work on that visitor's request. So when the SDK is full, it
+ends the connection whose relay side ended the longest ago. If there is none, it
+ends the one whose request has been stuck at the origin the longest, for at least
+a second. If there is none either, it refuses the new connection.
+
+One IPv4 address or IPv6 /64 holds at most 96 of the 128 bridges of a lease, and
+at most 32 of those may wait for a reverse session. TLS ingress and the lease's
+raw TCP port count together. The relay owns this bound because the SDK sees only
+the relay's address. When `InspectionsPerSource` is zero, where visitors share a
+proxy address, neither the share of a lease nor the share of the relay applies.
+Both shares bound one source. Distributed floods still require protection at the
+deployment boundary.
 
 The lease registry owns expiry and routing decisions. Admission and final
 activation after a reverse wait both read these under the registry lock, then
@@ -362,17 +380,19 @@ last lease is removed. Registration of a replica does not suspend its siblings.
 Incoming TLS connections rotate among routable, unexpired replicas with ready
 reverse streams. The registry serializes selection, comparing each lease's last
 selection order only against its siblings. The reverse pool supports immediate
-claims so a lost readiness race can try another candidate. Attempts share a claim
-deadline and visit each ready replica at most once; when none is ready, ingress
-waits briefly on one live replica, then rescans all of them, until that
+claims so a lost readiness race can try another candidate. Attempts share a
+claim deadline and visit each ready replica at most once; when none is ready,
+ingress waits briefly on one live replica, then rescans all of them, until that
 deadline. A crashed client keeps its lease until expiry, so one wait target
-never holds the whole deadline. Replica acquisition and TLS start framing share
-a 250 ms candidate budget within the overall claim deadline, so stalled writers
-leave time to try healthy siblings. Expiry is checked
-again before taking ownership of the inbound connection. A bridge initially
-owns only the reverse stream, taking the inbound connection after TLS framing
-succeeds and admission is rechecked. Each attempt has its own lease-bound TLS
-signing binding; application traffic is never replayed onto another replica.
+never holds the whole deadline. A replica without a place for the connection is
+not waited on, and when no replica has one, ingress refuses at once: a held
+connection takes one of the 1024 tenant places. Replica acquisition and TLS
+start framing share a 250 ms candidate budget within the overall claim deadline,
+so stalled writers leave time to try healthy siblings. Expiry is checked again
+before taking ownership of the inbound connection. A bridge initially owns only
+the reverse stream, taking the inbound connection after TLS framing succeeds and
+admission is rechecked. Each attempt has its own lease-bound TLS signing
+binding; application traffic is never replayed onto another replica.
 
 The public directory aggregates visible replicas into one service with combined
 readiness and lifetime bounds. Metadata comes from the live visible lease with
@@ -388,8 +408,9 @@ send-side close starts its default five-minute stream-close timer: a response
 still streaming five minutes after request EOF can be reset. This is a carrier
 limitation, not an unlimited TCP half-close guarantee. Relay-side revocation may
 reach the SDK as a clean EOF; the SDK preserves response-after-EOF semantics and
-can retain its local origin socket until the origin closes. Explicit SDK
-cancellation or exposure closure closes and joins those local connections.
+can retain its local origin socket until the origin closes or the SDK needs the
+place for a new connection. Explicit SDK cancellation or exposure closure closes
+and joins those local connections.
 
 ### Tenant TLS certificate ownership
 

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -31,6 +32,12 @@ var (
 	errKeylessClientIsUnavailable                   = errors.New("keyless client is unavailable")
 	errKeylessCertificateChainIsRequired            = errors.New("keyless certificate chain is required")
 )
+
+// unlimitedHandshakes lifts the TLS engine's admission limits, where zero means
+// a small default. The engine counts per peer address, and here the peer is
+// always the relay, so its limits would let one visitor spend the budget of all.
+// The relay bounds each visitor and the SDK bounds handshakes in progress.
+const unlimitedHandshakes = math.MaxInt32
 
 // ClientConfig contains the lease-scoped inputs for a tenant TLS client.
 type ClientConfig struct {
@@ -256,10 +263,14 @@ func (c *Client) newPin(chainPEM []byte) (*pinnedChain, error) {
 		return nil, fmt.Errorf("create keyless remote signer: %w", err)
 	}
 	server, err := t13server.NewServer(t13server.Config{
-		CertPEM:          chainPEM,
-		NextProtos:       []string{"http/1.1"},
-		KeyID:            types.KeylessRelayKeyID,
-		TranscriptSigner: remoteSigner,
+		CertPEM:                      chainPEM,
+		NextProtos:                   []string{"http/1.1"},
+		KeyID:                        types.KeylessRelayKeyID,
+		TranscriptSigner:             remoteSigner,
+		MaxConcurrentHandshakes:      unlimitedHandshakes,
+		MaxHandshakesPerSource:       unlimitedHandshakes,
+		HandshakesPerSourcePerSecond: unlimitedHandshakes,
+		HandshakeBurstPerSource:      unlimitedHandshakes,
 	})
 	if err != nil {
 		_ = remoteSigner.Close()

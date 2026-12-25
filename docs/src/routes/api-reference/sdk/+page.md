@@ -157,8 +157,8 @@ the same explicit name and signing identity to share a service. Negotiating `loc
 adds the independent canonical Local TLS endpoint. Old one-label canonical
 URLs and `legacy_canonical_hostname` / `LegacyURL` have been removed, without
 redirects. SDK v2.7.3 and v2.7.4 require the removed canonical field even when
-their caller wants only an alias. They are rejected by protocol negotiation and
-need a protocol-10 relay until upgraded. See [Upgrading](/deployment#upgrading).
+their caller wants only an alias. They pass protocol negotiation but fail at
+registration, so upgrade them or keep a relay that still returns that field. See [Upgrading](/deployment#upgrading).
 
 `RelayStatus.PublicURL` is the canonical URL with Local TLS, empty until its
 certificate is usable; otherwise it is the granted alias. `AliasURL` names the
@@ -421,9 +421,8 @@ A relay exposes the maintained connector and matching Go runtime glue at
 so the relay rejects an incompatible cached artifact.
 
 The maintained connector's `portalTunnel.start(options)` resolves to an object
-with `publicURL` (the identity-bound canonical URL, preserving the existing
-contract) and `aliasURL` (the granted short URL, or an empty string when no alias
-was granted). Consumers can explicitly choose `aliasURL || publicURL` for sharing.
+with `publicURL` and `aliasURL`. Both hold the granted short URL, because the
+browser runtime has no Local TLS. Consumers can explicitly choose `aliasURL || publicURL` for sharing.
 Consumers of older connector artifacts should treat a missing `aliasURL` the
 same as an empty value.
 
@@ -439,7 +438,7 @@ The repository's
 [`cmd/portal-tunnel/wasm`](https://github.com/gosuda/portal-tunnel/tree/main/cmd/portal-tunnel/wasm)
 command is the maintained JS interop reference. See
 [Browser reverse transport](/architecture#browser-reverse-transport) for the
-carrier protocol and [Browser/WASM transport](/security-model#browser-wasm-transport)
+carrier protocol and [Browser/WASM transport](/security-model#browserwasm-transport)
 for its trust boundary.
 
 ## HTTP Replicas
@@ -595,7 +594,7 @@ These do not survive a rebuild:
 - Email links that were mailed and not used: the visitor asks for a new one.
 - Sessions on an alias, when `PublicHosts` gives its `Since`: a new exposure holds
   the alias anew, and another identity may have held it in between. Sessions on
-  `PublicURL` are not affected.
+  a Local TLS canonical host are not affected.
 
 SIWE logins in progress survive a rebuild with the same identity. With relay-issued
 alias epochs, alias sessions and login state also survive a rebuild while ownership
@@ -613,10 +612,9 @@ redeploy changes nothing about sign-in, and an in-progress login also survives.
 ### Hostnames
 
 The gate builds a redirect from the host the visitor used, so it works on every
-host. An identity provider needs a registered URI for each one: the canonical
-host on each relay, and the alias if you share it. Portal has no setting for one
-public base URL, because an exposure on several relays has several canonical
-hosts.
+host. An identity provider needs a registered URI for each one: the granted alias
+on each relay, and with Local TLS also the canonical host. Portal has no setting
+for one public base URL, because an exposure on several relays has several hosts.
 
 `Config.PublicHosts` lists the hosts the application holds now. Set it whenever the
 gate serves an exposure. The `email` provider needs it, and `New` refuses `email`
@@ -624,17 +622,23 @@ without one. With it, the gate answers `421` to a request for any other host. A
 session or sign-in on a host with an `Epoch` must carry that epoch. Without one,
 the `Since` cutoff applies, so neither carries over from an earlier hold of an
 alias. Credentials are not dated,
-because they have to outlive a restart, so issue them for `PublicURL`. Without
-`PublicHosts`, the gate believes the `Host` of a request:
+because they have to outlive a restart, so a credential for an alias works again
+each time this identity holds that alias. With Local TLS, issue them for the
+canonical host, which no other identity can hold. Without `PublicHosts`, the gate
+believes the `Host` of a request.
+
+The gate uses the first entry that matches a host. Without Local TLS, `PublicURL`
+is the alias, so do not list it without its `Epoch` and `Since`:
 
 ```go
 func publicHosts(exposure *sdk.Exposure) func() []appauth.PublicHost {
 	return func() []appauth.PublicHost {
 		var hosts []appauth.PublicHost
 		for _, relay := range exposure.Relays() {
-			hosts = append(hosts,
-				appauth.PublicHost{URL: relay.PublicURL},
-				appauth.PublicHost{URL: relay.AliasURL, Epoch: relay.AliasEpoch, Since: relay.AliasSince})
+			if relay.PublicURL != relay.AliasURL {
+				hosts = append(hosts, appauth.PublicHost{URL: relay.PublicURL})
+			}
+			hosts = append(hosts, appauth.PublicHost{URL: relay.AliasURL, Epoch: relay.AliasEpoch, Since: relay.AliasSince})
 		}
 		return hosts
 	}
