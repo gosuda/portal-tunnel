@@ -3,7 +3,6 @@ package overlay
 import (
 	"bytes"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,13 +11,9 @@ import (
 
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
-	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
 	"github.com/gosuda/portal-tunnel/v2/types"
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
-
-func normalizeIVNPDestination(destination string) (string, error) {
-	return ivnpnet.ParseDestination(destination)
-}
 
 func (r *Runtime) Handles(capability string) bool {
 	return strings.HasPrefix(strings.TrimSpace(capability), types.OverlayCapabilityPrefix+".")
@@ -104,21 +99,17 @@ func verifyCapabilityAttest(claims capabilityClaims, payload []byte, signature [
 	if err != nil {
 		return capabilityClaims{}, err
 	}
-	verifiedIngress.IVNPDestination, err = normalizeIVNPDestination(verifiedIngress.IVNPDestination)
+	verifiedIngress.IVNPDestination, err = utils.ParseIVNPDestination(verifiedIngress.IVNPDestination)
 	if err != nil {
 		return capabilityClaims{}, err
 	}
-	publicKey, err := identity.RecoverSHA256Secp256k1Compact(payload, signature)
-	if err != nil {
-		return capabilityClaims{}, err
-	}
-	address, err := identity.AddressFromCompressedPublicKeyHex(hex.EncodeToString(publicKey.SerializeCompressed()))
+	address, err := identity.RecoverSHA256Secp256k1Address(payload, signature)
 	if err != nil || !strings.EqualFold(address, verifiedIngress.Address) {
 		return capabilityClaims{}, errOverlayCapabilitySignerDoesNotMatch
 	}
 	claims.LeaseID = strings.TrimSpace(claims.LeaseID)
 	claims.GatewayAddress = strings.TrimSpace(claims.GatewayAddress)
-	claims.GatewayDestination, err = normalizeIVNPDestination(claims.GatewayDestination)
+	claims.GatewayDestination, err = utils.ParseIVNPDestination(claims.GatewayDestination)
 	incomplete := claims.Version != 1 || claims.LeaseID == "" || claims.GatewayAddress == ""
 	invalidExpiry := !claims.ExpiresAt.After(now) || claims.ExpiresAt.After(verifiedIngress.ExpiresAt)
 	if err != nil || incomplete || invalidExpiry {

@@ -164,7 +164,9 @@ func TestFindZonePrefersChildOnLaterPageOverCachedParent(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := New("token")
-	p.zones.UpdateCopy(func(zones *map[string]string) { (*zones)["example.com"] = "example.com" })
+	if zone, err := p.findZone(t.Context(), client, "example.com"); err != nil || zone != "example.com" {
+		t.Fatalf("parent zone = %q, %v", zone, err)
+	}
 	zone, err := p.findZone(context.Background(), client, "token.acme.example.com")
 	if err != nil || zone != "acme.example.com" {
 		t.Fatalf("zone = %q, %v", zone, err)

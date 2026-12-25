@@ -18,7 +18,6 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
 	"github.com/gosuda/portal-tunnel/v2/sdk"
 	"github.com/gosuda/portal-tunnel/v2/types"
-	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 func assertFriendlyTunnelServes(t *testing.T, h *harness, friendlyURL string) {
@@ -416,7 +415,7 @@ func TestChosenRandomShapedName(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	relay, server := startMembershipRelayServer(t, ctx)
-	id, err := identity.Generate(utils.RandomServiceName())
+	id, err := identity.Generate(namespace.RandomServiceName())
 	if err != nil {
 		t.Fatal(err)
 	}

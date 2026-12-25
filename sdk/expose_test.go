@@ -685,7 +685,7 @@ func TestOverlayReportedIPSuppressionAndStrictValidation(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	gatewayDesc, err := discovery.SignRelayDescriptor(types.RelayDescriptor{
 		APIHTTPSAddr:    gatewayURL,
-		IVNPDestination: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.b32.i2p",
+		IVNPDestination: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba.b32.i2p",
 		IssuedAt:        now,
 		ExpiresAt:       now.Add(time.Hour),
 	}, identity.NewLocalAuthority(gatewayID))

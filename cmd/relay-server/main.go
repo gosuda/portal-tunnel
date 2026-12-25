@@ -22,6 +22,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/portal"
 	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
 	"github.com/gosuda/portal-tunnel/v2/types"
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 var (
@@ -304,7 +305,7 @@ func runServer(ctx context.Context, cfg appConfig, ingress *policy.Ingress, x402
 	}
 	base := policy.ControlBodyHandler(appRoutes)
 	handler := policy.Mux(server, base, ingress,
-		policy.NewSourceLimiter(cfg.PreAuth.SourcePerMinute, cfg.PreAuth.SourceBurst, cfg.PreAuth.GlobalPerMinute, cfg.PreAuth.GlobalBurst),
+		utils.NewSourceLimiter(cfg.PreAuth.SourcePerMinute, cfg.PreAuth.SourceBurst, cfg.PreAuth.GlobalPerMinute, cfg.PreAuth.GlobalBurst),
 		policies, cfg.PreAuth)
 	handler = relayAPI.metrics.instrument(handler)
 	if !cfg.PprofEnabled {

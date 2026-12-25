@@ -60,7 +60,7 @@ func rotateRelayAuthority(t *testing.T, h *harness) {
 	if err != nil {
 		t.Fatalf("create rotated identity: %v", err)
 	}
-	rotatedBytes, err := identity.Marshal(rotatedIdentity.Identity)
+	rotatedBytes, err := identity.Marshal(rotatedIdentity)
 	if err != nil {
 		t.Fatalf("marshal rotated identity: %v", err)
 	}

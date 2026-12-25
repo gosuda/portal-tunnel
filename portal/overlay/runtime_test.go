@@ -28,6 +28,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
 	"github.com/gosuda/portal-tunnel/v2/types"
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 type peerConn struct {
@@ -63,44 +64,50 @@ func TestGatewayKeepsTheRefusalReason(t *testing.T) {
 	}
 }
 
-func newHandshakeResponseCarrier(response []byte) carrierStub {
-	return carrierStub{
-		destination: testDestination("gateway"),
-		dial: func(context.Context, string, string) (net.Conn, error) {
-			local, remote := net.Pipe()
-			go func() {
-				defer remote.Close()
-				session, err := yamux.Server(remote, overlayYamuxConfig())
-				if err != nil {
-					return
-				}
-				defer session.Close()
-				stream, err := session.AcceptStream()
-				if err != nil {
-					return
-				}
-				defer stream.Close()
-				var size uint16
-				if binary.Read(stream, binary.BigEndian, &size) != nil {
-					return
-				}
-				if _, err := io.CopyN(io.Discard, stream, int64(size)); err != nil {
-					return
-				}
-				if len(response) > 0 {
-					_, _ = stream.Write(response)
-				}
-			}()
-			return peerConn{Conn: local, remote: ivnp.Addr{Hash: sha256.Sum256([]byte("ingress")), Port: 4018}}, nil
-		},
+func seedHandshakeResponseSession(t *testing.T, gate *Runtime, response []byte) {
+	t.Helper()
+	local, remote := net.Pipe()
+	clientSession, err := yamux.Client(local, overlayYamuxConfig())
+	if err != nil {
+		_ = local.Close()
+		_ = remote.Close()
+		t.Fatal(err)
 	}
+	serverSession, err := yamux.Server(remote, overlayYamuxConfig())
+	if err != nil {
+		_ = clientSession.Close()
+		_ = remote.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = clientSession.Close()
+		_ = serverSession.Close()
+	})
+	go func() {
+		stream, err := serverSession.AcceptStream()
+		if err != nil {
+			return
+		}
+		defer stream.Close()
+		var size uint16
+		if binary.Read(stream, binary.BigEndian, &size) != nil {
+			return
+		}
+		if _, err := io.CopyN(io.Discard, stream, int64(size)); err != nil {
+			return
+		}
+		if len(response) > 0 {
+			_, _ = stream.Write(response)
+		}
+	}()
+	gate.muxSessions[testDestination("ingress")] = clientSession
 }
 
 func checkRefusalReasonCase(t *testing.T, status byte, code int, api string) {
 	t.Helper()
 	gate, capability := testGateway(t)
-	gate.sourceLimiter = newSourceLimiter(1000, 1000)
-	gate.carrier = newHandshakeResponseCarrier([]byte{status})
+	gate.sourceLimiter = utils.NewSourceLimiter(1000, 1000, 0, 0)
+	seedHandshakeResponseSession(t, gate, []byte{status})
 	response := httptest.NewRecorder()
 	gate.HandleConnect(response, httptest.NewRequest(http.MethodGet, "/sdk/connect", nil), capability, netip.MustParseAddr("192.0.2.1"))
 	var body struct {
@@ -119,8 +126,8 @@ func checkRefusalReasonCase(t *testing.T, status byte, code int, api string) {
 func TestGatewayTruncatedUpstreamResponseIsUnavailable(t *testing.T) {
 	t.Parallel()
 	gate, capability := testGateway(t)
-	gate.sourceLimiter = newSourceLimiter(1000, 1000)
-	gate.carrier = newHandshakeResponseCarrier(nil)
+	gate.sourceLimiter = utils.NewSourceLimiter(1000, 1000, 0, 0)
+	seedHandshakeResponseSession(t, gate, nil)
 	response := httptest.NewRecorder()
 	gate.HandleConnect(response, httptest.NewRequest(http.MethodGet, "/sdk/connect", nil), capability, netip.MustParseAddr("192.0.2.1"))
 	var body struct {
@@ -135,33 +142,6 @@ func TestGatewayTruncatedUpstreamResponseIsUnavailable(t *testing.T) {
 		t.Fatalf("truncated upstream answered %d %q, want %d %q", response.Code, body.Error.Code, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable)
 	}
 }
-
-type carrierStub struct {
-	destination string
-	networks    []string
-	dial        func(context.Context, string, string) (net.Conn, error)
-}
-
-func (c carrierStub) Destination() string { return c.destination }
-func (c carrierStub) Networks() []string {
-	if len(c.networks) == 0 {
-		return []string{ivnpnet.NetworkNameIVNP}
-	}
-	return c.networks
-}
-func (c carrierStub) Ready() bool                     { return true }
-func (c carrierStub) WaitReady(context.Context) error { return nil }
-func (c carrierStub) ListenStream(context.Context, string) (net.Listener, error) {
-	return nil, errors.New("listen stub")
-}
-func (c carrierStub) DialStream(ctx context.Context, destination, port string) (net.Conn, error) {
-	return c.dial(ctx, destination, port)
-}
-func (c carrierStub) Stats() ivnpnet.Stats {
-	return ivnpnet.Stats{Destination: c.destination, Ready: true}
-}
-func (c carrierStub) Drain(context.Context) error { return nil }
-func (c carrierStub) Close() error                { return nil }
 
 func testGateway(t *testing.T) (*Runtime, string) {
 	t.Helper()
@@ -183,7 +163,11 @@ func testGateway(t *testing.T) (*Runtime, string) {
 	runtime := &Runtime{
 		config:        Config{Authority: gatewayAuthority},
 		ctx:           context.Background(),
+		dest:          testDestination("gateway"),
+		networks:      []string{ivnpnet.NetworkNameIVNP},
 		activeSources: make(map[netip.Prefix]int),
+		muxSessions:   make(map[string]*yamux.Session),
+		muxDialing:    make(map[string]*muxDialAttempt),
 	}
 	runtime.ready.Store(true)
 	return runtime, capability
@@ -192,8 +176,7 @@ func testGateway(t *testing.T) (*Runtime, string) {
 func TestGatewayLimitsSourceRequests(t *testing.T) {
 	t.Parallel()
 	gate, capability := testGateway(t)
-	gate.carrier = carrierStub{destination: testDestination("gateway")}
-	gate.sourceLimiter = newSourceLimiter(1, 2)
+	gate.sourceLimiter = utils.NewSourceLimiter(1, 2, 0, 0)
 	source := netip.MustParseAddr("192.0.2.1")
 	for range 2 {
 		_, release, ok := gate.admitHandleConnectRequest(httptest.NewRecorder(), source, capability)
@@ -208,28 +191,10 @@ func TestGatewayLimitsSourceRequests(t *testing.T) {
 	}
 }
 
-func TestSourceLimiterSharesIPv6PrefixBudget(t *testing.T) {
-	t.Parallel()
-	limiter := newSourceLimiter(1, 2)
-	if retry := limiter.Allow(netip.MustParseAddr("2001:db8:1:2::1"), 1); retry != 0 {
-		t.Fatalf("first IPv6 addr denied: %v", retry)
-	}
-	if retry := limiter.Allow(netip.MustParseAddr("2001:db8:1:2:ffff::2"), 1); retry != 0 {
-		t.Fatalf("second IPv6 addr in same /64 denied: %v", retry)
-	}
-	if retry := limiter.Allow(netip.MustParseAddr("2001:db8:1:2:aaaa::3"), 1); retry == 0 {
-		t.Fatal("third IPv6 addr in same /64 bypassed shared /64 budget")
-	}
-	if retry := limiter.Allow(netip.MustParseAddr("2001:db8:1:3::1"), 1); retry != 0 {
-		t.Fatalf("different IPv6 /64 denied: %v", retry)
-	}
-}
-
 func TestGatewayReservesCapacityForOtherSources(t *testing.T) {
 	t.Parallel()
 	gate, capability := testGateway(t)
-	gate.carrier = carrierStub{destination: testDestination("gateway")}
-	gate.sourceLimiter = newSourceLimiter(1000, 1000)
+	gate.sourceLimiter = utils.NewSourceLimiter(1000, 1000, 0, 0)
 	source := netip.MustParseAddr("192.0.2.1")
 	var releases []func()
 	for range sourceConnectionLimit {
@@ -282,19 +247,6 @@ func TestDialRequiresAuthenticatedIVNPPeer(t *testing.T) {
 	}
 }
 
-func newAuthenticatedPeerRuntime(t *testing.T, destination string, local net.Conn, remoteAddr net.Addr) *Runtime {
-	t.Helper()
-	return &Runtime{carrier: carrierStub{
-		destination: testDestination("gateway"),
-		dial: func(_ context.Context, target, port string) (net.Conn, error) {
-			if target != destination || port != types.OverlayMuxPort {
-				t.Fatalf("dial = %q %q, want %q %q", target, port, destination, types.OverlayMuxPort)
-			}
-			return peerConn{Conn: local, remote: remoteAddr}, nil
-		},
-	}}
-}
-
 func checkAuthenticatedDialAccepted(t *testing.T, destination string, remoteAddr net.Addr) {
 	t.Helper()
 	local, remote := net.Pipe()
@@ -303,8 +255,7 @@ func checkAuthenticatedDialAccepted(t *testing.T, destination string, remoteAddr
 	if err := remote.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	runtime := newAuthenticatedPeerRuntime(t, destination, local, remoteAddr)
-	session, err := runtime.dialMuxSession(t.Context(), destination)
+	session, err := verifyAndOpenMuxSession(peerConn{Conn: local, remote: remoteAddr}, destination)
 	if err != nil || session == nil {
 		t.Fatalf("authenticated dial = %v, %v", session, err)
 	}
@@ -319,8 +270,7 @@ func checkAuthenticatedDialRejected(t *testing.T, destination string, remoteAddr
 	if err := remote.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	runtime := newAuthenticatedPeerRuntime(t, destination, local, remoteAddr)
-	session, err := runtime.dialMuxSession(t.Context(), destination)
+	session, err := verifyAndOpenMuxSession(peerConn{Conn: local, remote: remoteAddr}, destination)
 	if err == nil || session != nil {
 		t.Fatalf("untrusted dial = %v, %v", session, err)
 	}
@@ -347,8 +297,8 @@ func TestStartRejectsInvalidMeshConfiguration(t *testing.T) {
 			if err := runtime.Start(t.Context()); err == nil {
 				t.Fatal("invalid mesh configuration was accepted")
 			}
-			if runtime.activeCarrier() != nil {
-				t.Fatal("invalid configuration started a carrier")
+			if runtime.activeNode() != nil {
+				t.Fatal("invalid configuration started a node")
 			}
 		})
 	}
@@ -454,7 +404,6 @@ func TestRealTwoRelayOverlayMultiplexedStreams(t *testing.T) {
 
 	ingressAuth := testAuthority(t, "ingress")
 	gatewayAuth := testAuthority(t, "gateway")
-	var ingressNode, gatewayNode *ivnpnet.Node
 
 	ingressRuntime, err := New(Config{
 		Authority: ingressAuth,
@@ -467,11 +416,6 @@ func TestRealTwoRelayOverlayMultiplexedStreams(t *testing.T) {
 			DisableAutoNAT:    true,
 			DisableReseed:     true,
 			Mesh:              &ivnpnet.MeshConfig{NetID: 91},
-		},
-		CarrierFactory: func(ctx context.Context, cfg ivnpnet.Config) (Carrier, error) {
-			n, err := ivnpnet.New(ctx, cfg)
-			ingressNode = n
-			return n, err
 		},
 	})
 	if err != nil {
@@ -491,11 +435,6 @@ func TestRealTwoRelayOverlayMultiplexedStreams(t *testing.T) {
 			DisableReseed:     true,
 			Mesh:              &ivnpnet.MeshConfig{NetID: 91},
 		},
-		CarrierFactory: func(ctx context.Context, cfg ivnpnet.Config) (Carrier, error) {
-			n, err := ivnpnet.New(ctx, cfg)
-			gatewayNode = n
-			return n, err
-		},
 	})
 	if err != nil {
 		t.Fatalf("New(gateway): %v", err)
@@ -510,6 +449,8 @@ func TestRealTwoRelayOverlayMultiplexedStreams(t *testing.T) {
 	}
 
 	const meshName = "mesh_91"
+	ingressNode := ingressRuntime.activeNode()
+	gatewayNode := gatewayRuntime.activeNode()
 	riIn, err := ingressNode.ExportLocalRouterInfo(meshName)
 	if err != nil {
 		t.Fatalf("ExportLocalRouterInfo(ingress): %v", err)
@@ -772,7 +713,8 @@ func newRotationRuntime(t *testing.T, authority identity.Authority, ingressDesti
 	t.Helper()
 	runtime := &Runtime{
 		config:      Config{Authority: authority},
-		carrier:     carrierStub{destination: ingressDestination},
+		dest:        ingressDestination,
+		networks:    []string{ivnpnet.NetworkNameIVNP},
 		assignments: make(map[string]string),
 		failures:    make(map[string]map[string]time.Time),
 	}

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"strings"
 	"time"
 
@@ -38,7 +37,7 @@ type Provider struct {
 func New(token string) *Provider {
 	return &Provider{
 		token: strings.TrimSpace(token),
-		zones: utils.NewSnapshot(map[string]string{}, maps.Clone[map[string]string]),
+		zones: dnsrecord.NewZoneCache(),
 	}
 }
 
@@ -109,22 +108,15 @@ func (p *Provider) EnsureAddressRecords(ctx context.Context, baseDomain, publicI
 	if p == nil {
 		return errNjallaProviderIsNil
 	}
-	baseDomain, recordType, publicIP, err := dnsrecord.AddressRecordsInputs(baseDomain, publicIP)
-	if err != nil {
-		return err
-	}
-
-	client, zone, err := p.clientAndZone(ctx, baseDomain)
-	if err != nil {
-		return err
-	}
-
-	for _, recordName := range dnsrecord.ApexWildcard(baseDomain) {
-		if err := ensureRecord(ctx, client, zone, recordName, recordType, publicIP); err != nil {
-			return fmt.Errorf("upsert njalla %s record %s: %w", recordType, recordName, err)
+	return dnsrecord.EnsureApexWildcardRecords(baseDomain, publicIP, func(normalizedBaseDomain string) (func(string, string, string) error, error) {
+		client, zone, err := p.clientAndZone(ctx, normalizedBaseDomain)
+		if err != nil {
+			return nil, err
 		}
-	}
-	return nil
+		return func(recordName, recordType, canonicalIP string) error {
+			return ensureRecord(ctx, client, zone, recordName, recordType, canonicalIP)
+		}, nil
+	})
 }
 
 func (p *Provider) EnsureAddressRecord(ctx context.Context, name, publicIP string) error {
@@ -269,12 +261,7 @@ func (p *Provider) findZone(ctx context.Context, client *apiClient, domain strin
 			lastErr = err
 			continue
 		}
-		p.zones.UpdateCopy(func(zones *map[string]string) {
-			if *zones == nil {
-				*zones = make(map[string]string)
-			}
-			(*zones)[candidate] = candidate
-		})
+		dnsrecord.CacheZone(p.zones, candidate, candidate)
 		return candidate, nil
 	}
 	if lastErr != nil {

@@ -22,17 +22,6 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
-func buildRelayBinary(t *testing.T) string {
-	t.Helper()
-	bin := filepath.Join(t.TempDir(), "relay-server.exe")
-	build := exec.CommandContext(t.Context(), "go", "build", "-o", bin, "./cmd/relay-server")
-	build.Dir = ".."
-	if output, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build relay: %v\n%s", err, output)
-	}
-	return bin
-}
-
 func relayTenantClient(t *testing.T, client *http.Client, base *url.URL) *http.Client {
 	t.Helper()
 	transport := client.Transport.(*http.Transport).Clone()
@@ -219,20 +208,12 @@ func checkPolicyLimits(t *testing.T, ctx context.Context, client *http.Client, b
 	}
 }
 
-func postLeasePolicyUpdate(t *testing.T, ctx context.Context, client *http.Client, base *url.URL, update types.LeasePolicyUpdate) {
-	t.Helper()
-	headers := http.Header{"Authorization": {"Bearer admin-test"}}
-	if err := utils.HTTPDoAPIPath(ctx, client, base, http.MethodPost, types.PathPolicyLeases, update, headers, nil); err != nil {
-		t.Fatal(err)
-	}
-}
-
 func checkBandwidthOverrides(t *testing.T, stateDir string, identities []types.Identity) {
 	t.Helper()
 	ctx, base, client := startBandwidthPhase(t, stateDir, identities, types.DefaultIdentityBPS)
 	checkPolicyLimits(t, ctx, client, base, identities, []int64{types.DefaultIdentityBPS, types.DefaultIdentityBPS, types.DefaultIdentityBPS})
 	for i, bps := range []int64{4 * types.DefaultIdentityBPS, 0} {
-		postLeasePolicyUpdate(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: identities[i].Key(), BPS: &bps})
+		setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: identities[i].Key(), BPS: &bps})
 	}
 	checkPolicyLimits(t, ctx, client, base, identities, []int64{4 * types.DefaultIdentityBPS, 0, types.DefaultIdentityBPS})
 }
@@ -252,7 +233,7 @@ func checkBandwidthReset(t *testing.T, stateDir string, identities []types.Ident
 	checkPolicyLimits(t, ctx, client, base, identities, []int64{4 * types.DefaultIdentityBPS, 0, int64(defaultBPS)})
 
 	for _, tenant := range identities[:2] {
-		postLeasePolicyUpdate(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: tenant.Key(), ResetBPS: true})
+		setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: tenant.Key(), ResetBPS: true})
 	}
 	checkPolicyLimits(t, ctx, client, base, identities, []int64{int64(defaultBPS), int64(defaultBPS), int64(defaultBPS)})
 }
@@ -278,8 +259,6 @@ func TestRelayIdentityBandwidthDefaultsAndOverrides(t *testing.T) {
 		checkBandwidthInheritance(t, stateDir, identities)
 	})
 }
-
-func ptr[T any](value T) *T { return &value }
 
 func waitPendingApproval(t *testing.T, ctx context.Context, client *http.Client, base *url.URL) types.PendingApproval {
 	t.Helper()

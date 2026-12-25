@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -62,15 +61,7 @@ func TestPortalExposeStdinLifetime(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds and runs portal and its owning application")
 	}
-	bin := filepath.Join(t.TempDir(), "portal")
-	if runtime.GOOS == "windows" {
-		bin += ".exe"
-	}
-	build := exec.CommandContext(t.Context(), "go", "build", "-o", bin, "./cmd/portal-tunnel")
-	build.Dir = repoRoot(t)
-	if out, err := build.CombinedOutput(); err != nil {
-		t.Fatalf("build portal: %v\n%s", err, out)
-	}
+	bin := buildPortalTunnelBinary(t)
 
 	t.Run("requires-pipe", func(t *testing.T) {
 		input, err := os.Open(os.DevNull)

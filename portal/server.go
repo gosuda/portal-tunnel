@@ -60,7 +60,6 @@ type OverlayConfig struct {
 	// exposed as relay CLI flags or environment variables.
 	AllowPrivatePeers bool
 	DisableReseed     bool
-	CarrierFactory    overlay.CarrierFactory
 }
 
 func (c OverlayConfig) enabled(discoveryEnabled bool) bool {
@@ -338,7 +337,7 @@ type Server struct {
 	ingressWorkers     sync.WaitGroup
 
 	cfg         *utils.Snapshot[ServerConfig]
-	identity    identity.RelayIdentity
+	identity    types.Identity
 	authority   identity.Authority
 	acmeManager *acme.Manager
 	proxy       proxy
@@ -585,9 +584,8 @@ func attachOverlay(server *Server, cfg ServerConfig, relayAuthority identity.Aut
 		return nil
 	}
 	overlayRuntime, err := overlay.New(overlay.Config{
-		IVNP:           buildRelayIVNPConfig(cfg),
-		Authority:      relayAuthority,
-		CarrierFactory: cfg.Overlay.CarrierFactory,
+		IVNP:      buildRelayIVNPConfig(cfg),
+		Authority: relayAuthority,
 	})
 	if err != nil {
 		return err
@@ -597,7 +595,7 @@ func attachOverlay(server *Server, cfg ServerConfig, relayAuthority identity.Aut
 	return nil
 }
 
-func completeNewServer(cfg ServerConfig, registry *leaseRegistry, relayIdentity identity.RelayIdentity, relayAuthority identity.Authority) (*Server, error) {
+func completeNewServer(cfg ServerConfig, registry *leaseRegistry, relayIdentity types.Identity, relayAuthority identity.Authority) (*Server, error) {
 	resolved, relaySet, err := resolveRelaySet(cfg)
 	if err != nil {
 		return nil, err
@@ -626,7 +624,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load relay identity: %w", err)
 	}
-	relayAuthority := identity.NewLocalAuthority(relayIdentity.Identity)
+	relayAuthority := identity.NewLocalAuthority(relayIdentity)
 	registry, err := newLeaseRegistry(validated.MinPort, validated.MaxPort, relayIdentity.Name, relayAuthority, validated.PortalURL, int64(validated.DefaultIdentityBPS))
 	if err != nil {
 		return nil, err
@@ -1093,16 +1091,14 @@ func (s *Server) emitStartLog(cfg ServerConfig) {
 		logEvent = logEvent.Str("internal_quic_backhaul_addr", s.quicBackhaul.Addr().String())
 	}
 	if s.overlay != nil {
-		ivnpCfg, err := buildRelayIVNPConfig(cfg).Normalize()
-		if err == nil {
-			logEvent = logEvent.
-				Str("overlay_mode", string(cfg.Overlay.Mode)).
-				Str("overlay_participation", string(ivnpCfg.Participation)).
-				Int("overlay_max_transit_tunnels", ivnpCfg.MaxTransitTunnels).
-				Int64("overlay_max_transit_bps", ivnpCfg.MaxTransitBPS).
-				Int("overlay_hops", ivnpCfg.Hops).
-				Bool("overlay_i2p_fallback", ivnpCfg.I2PFallback)
-		}
+		ivnpCfg := s.overlay.IVNPConfig()
+		logEvent = logEvent.
+			Str("overlay_mode", string(cfg.Overlay.Mode)).
+			Str("overlay_participation", string(ivnpCfg.Participation)).
+			Int("overlay_max_transit_tunnels", ivnpCfg.MaxTransitTunnels).
+			Int64("overlay_max_transit_bps", ivnpCfg.MaxTransitBPS).
+			Int("overlay_hops", ivnpCfg.Hops).
+			Bool("overlay_i2p_fallback", ivnpCfg.I2PFallback)
 	}
 	logEvent.Msg("relay server started")
 }
@@ -1282,9 +1278,9 @@ func (s *Server) AccessProjectionKeys() []types.ServiceIdentityKey {
 	return out
 }
 
-func (s *Server) RelayIdentity() identity.RelayIdentity {
+func (s *Server) RelayIdentity() types.Identity {
 	if s == nil {
-		return identity.RelayIdentity{}
+		return types.Identity{}
 	}
 	return s.identity
 }
@@ -1457,11 +1453,6 @@ func (s *Server) bridgeTCPConn(record *leaseRecord, bridge *leaseBridge, inbound
 	}
 }
 
-// SetServiceIdentityAccess applies the relay's current access decision for one
-// identity to the portal data path. The relay owns the decision; this only
-// carries the result across the boundary, including revoking cached content.
-// False means a newer relay snapshot has already reached Portal: the caller
-// must reload the committed snapshot before retrying. Stale values never apply.
 func (s *Server) admitIngress(conn net.Conn, inspecting bool) bool {
 	s.ingressMu.Lock()
 	defer s.ingressMu.Unlock()

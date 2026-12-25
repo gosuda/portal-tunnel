@@ -29,6 +29,8 @@ import (
 	"github.com/go-acme/lego/v4/registration"
 	"github.com/rs/zerolog/log"
 
+	"github.com/gosuda/portal-tunnel/v2/portal/acme/internal/dnsrecord"
+
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
@@ -58,7 +60,7 @@ func (m *Manager) shouldRenew(ctx context.Context) (bool, string, time.Duration)
 	if err != nil {
 		return false, "", defaultRenewInterval
 	}
-	domains := certificateDomains(m.cfg.BaseDomain)
+	domains := dnsrecord.ApexWildcard(m.cfg.BaseDomain)
 	now := time.Now().UTC()
 	var ari *certificate.RenewalInfoResponse
 	if certificateUsable(cert, domains, now) {
@@ -71,10 +73,6 @@ func (m *Manager) shouldRenew(ctx context.Context) (bool, string, time.Duration)
 		}
 	}
 	return evaluateRenewal(cert, domains, ari, now)
-}
-
-func certificateDomains(baseDomain string) []string {
-	return []string{baseDomain, "*." + baseDomain}
 }
 
 func evaluateRenewal(cert *x509.Certificate, domains []string, ari *certificate.RenewalInfoResponse, now time.Time) (renew bool, replacesCertID string, recheck time.Duration) {
@@ -140,7 +138,7 @@ func (m *Manager) reusableCertificate(now time.Time) (certFile, keyFile string, 
 	if err != nil {
 		return "", "", false
 	}
-	return certFile, keyFile, certificateUsable(cert, certificateDomains(m.cfg.BaseDomain), now)
+	return certFile, keyFile, certificateUsable(cert, dnsrecord.ApexWildcard(m.cfg.BaseDomain), now)
 }
 
 func certificateUsable(cert *x509.Certificate, domains []string, now time.Time) bool {

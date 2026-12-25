@@ -9,9 +9,6 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
-	"slices"
-	"strings"
-	"time"
 
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
@@ -43,7 +40,7 @@ func requirePublicRelayURL(raw string) error {
 	if u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
 		return errDiscoveredRelayMustHavePublicHTTPS
 	}
-	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
+	host := utils.NormalizeHostname(u.Hostname())
 	if utils.IsLocalOnlyRelayHost(host) {
 		return fmt.Errorf("discovered relay host %q is local-only", host)
 	}
@@ -54,38 +51,7 @@ func requirePublicRelayURL(raw string) error {
 }
 
 func dialPublicRelay(ctx context.Context, network, address string) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(ctx, defaultRequestTimeout)
-	defer cancel()
-
-	if network != "tcp" && network != "tcp4" && network != "tcp6" {
-		return nil, fmt.Errorf("unsupported discovery dial network %q", network)
-	}
-	host, port, err := net.SplitHostPort(address)
-	if err != nil {
-		return nil, fmt.Errorf("invalid discovery dial address: %w", err)
-	}
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-	if err != nil {
-		return nil, fmt.Errorf("resolve discovery relay %q: %w", host, err)
-	}
-	ips = slices.DeleteFunc(ips, func(ip netip.Addr) bool { return !utils.IsPublicIP(ip) })
-	deadline, _ := ctx.Deadline()
-	var dialErr error
-	for index, ip := range ips {
-		if err := ctx.Err(); err != nil {
-			return nil, fmt.Errorf("dial discovery relay %q: %w", host, err)
-		}
-		dialer := net.Dialer{Timeout: time.Until(deadline) / time.Duration(len(ips)-index)}
-		conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port))
-		if err == nil {
-			return conn, nil
-		}
-		dialErr = err
-	}
-	if dialErr != nil {
-		return nil, fmt.Errorf("dial discovery relay %q: %w", host, dialErr)
-	}
-	return nil, fmt.Errorf("discovery relay %q has no public IP addresses", host)
+	return utils.DialPublicTCP(ctx, network, address, defaultRequestTimeout)
 }
 
 func rejectDiscoveryRedirect(_ *http.Request, _ []*http.Request) error {

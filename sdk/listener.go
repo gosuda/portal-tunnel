@@ -6,7 +6,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -1531,7 +1530,6 @@ type tenantTLSClient interface {
 	TerminateConn(context.Context, net.Conn, []byte) (net.Conn, error)
 	RefreshChain(context.Context) (bool, error)
 	TenantTLSConfig() *tls.Config
-	TenantCertPool() *x509.CertPool
 	SetAccessToken(string)
 	Close() error
 }
@@ -1560,8 +1558,7 @@ func (c *namespaceTLS) TerminateConn(ctx context.Context, conn net.Conn, binding
 	return c.alias.TerminateConn(ctx, buffered, binding)
 }
 
-func (c *namespaceTLS) TenantTLSConfig() *tls.Config   { return c.local.TenantTLSConfig() }
-func (c *namespaceTLS) TenantCertPool() *x509.CertPool { return c.local.TenantCertPool() }
+func (c *namespaceTLS) TenantTLSConfig() *tls.Config { return c.local.TenantTLSConfig() }
 func (c *namespaceTLS) SetAccessToken(token string) {
 	if c.alias != nil {
 		c.alias.SetAccessToken(token)

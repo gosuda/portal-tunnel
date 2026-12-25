@@ -173,3 +173,37 @@ func TestFindZoneMatchesParentCandidate(t *testing.T) {
 		t.Fatalf("findZone outside every listed domain = %v; want a no-domain refusal", err)
 	}
 }
+
+func TestFindZoneCachesZoneWithoutPerSubdomainGrowth(t *testing.T) {
+	t.Parallel()
+
+	var listCalls int
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		listCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"domains": []map[string]any{{"domain": "example.com"}},
+			"meta":    map[string]any{"total": 1},
+		})
+	}))
+	defer server.Close()
+
+	client := govultr.NewClient(server.Client())
+	if err := client.SetBaseURL(server.URL); err != nil {
+		t.Fatal(err)
+	}
+	provider := New("test-key")
+
+	for _, fqdn := range []string{"a.tenant.example.com", "b.tenant.example.com", "_acme-challenge.c.tenant.example.com"} {
+		zone, err := provider.findZone(context.Background(), client, fqdn)
+		if err != nil || zone != "example.com" {
+			t.Fatalf("findZone(%q) = %q, %v; want example.com", fqdn, zone, err)
+		}
+	}
+	if listCalls != 1 {
+		t.Fatalf("Vultr list calls = %d, want 1", listCalls)
+	}
+	if got := len(provider.zones.Load()); got != 1 {
+		t.Fatalf("cached zone entries = %d, want 1", got)
+	}
+}

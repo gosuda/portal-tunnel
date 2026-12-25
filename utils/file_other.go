@@ -4,6 +4,7 @@ package utils
 
 import (
 	"errors"
+	"fmt"
 	"os"
 )
 
@@ -11,7 +12,17 @@ func EnsurePrivateDir(path string) error {
 	return os.MkdirAll(path, 0o700)
 }
 
-func EnsurePrivateFile(string) error {
+func EnsurePrivateFile(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("private path %q has unexpected file type", path)
+	}
+	if perm := info.Mode().Perm(); perm&0o077 != 0 {
+		return os.Chmod(path, perm&^0o077)
+	}
 	return nil
 }
 

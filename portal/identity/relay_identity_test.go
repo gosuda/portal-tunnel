@@ -65,3 +65,40 @@ func injectedStaleRelaySeed(t *testing.T, path string) {
 		t.Fatalf("write identity file: %v", err)
 	}
 }
+
+func TestRelayIdentityImportsKeyMaterial(t *testing.T) {
+	id, err := Generate("relay")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, input := range map[string]storedIdentity{
+		"private key":    {PrivateKey: id.PrivateKey},
+		"mnemonic":       {Mnemonic: "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"},
+		"blank mnemonic": {PrivateKey: id.PrivateKey, Mnemonic: " ", Address: id.Address, PublicKey: id.PublicKey},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), types.RelayIdentityFilename)
+			data, err := json.Marshal(input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(path, data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			got, err := LoadOrCreateRelayIdentity(path, "relay.example.com")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Address == "" || got.PublicKey == "" || got.PrivateKey == "" || (input.PrivateKey != "" && got.PrivateKey != input.PrivateKey) {
+				t.Fatal("missing or changed key material")
+			}
+			reloaded, err := LoadOrCreateRelayIdentity(path, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != reloaded || reloaded.Name != "relay.example.com" {
+				t.Fatal("relay identity changed on reload")
+			}
+		})
+	}
+}

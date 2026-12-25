@@ -20,8 +20,8 @@ import (
 
 	"github.com/gosuda/portal-tunnel/v2/portal/acme"
 	"github.com/gosuda/portal-tunnel/v2/portal/cache"
-	"github.com/gosuda/portal-tunnel/v2/portal/direct"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
+	"github.com/gosuda/portal-tunnel/v2/portal/internal/directstatement"
 	"github.com/gosuda/portal-tunnel/v2/portal/keyless"
 	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
 	"github.com/gosuda/portal-tunnel/v2/portal/overlay"
@@ -1022,24 +1022,11 @@ func clampRegisterStartedAt(requested time.Time, issuedAt time.Time) time.Time {
 }
 
 func validateLeaseDirectStatement(leaseIdentity types.Identity, raw string, now time.Time) error {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
+	if strings.TrimSpace(raw) == "" {
 		return nil
 	}
-	stmt, err := direct.DecodeStatement(trimmed)
-	if err != nil {
+	if _, err := directstatement.VerifyForService(raw, leaseIdentity.Address, leaseIdentity.Name, now); err != nil {
 		return fmt.Errorf("invalid direct_statement metadata: %w", err)
-	}
-	verified, err := direct.VerifyStatement(stmt, now)
-	if err != nil {
-		return fmt.Errorf("invalid direct_statement metadata: %w", err)
-	}
-	if !strings.EqualFold(verified.Address, leaseIdentity.Address) {
-		return errors.New("direct_statement signer does not match lease identity address")
-	}
-	leaseName := strings.TrimSpace(leaseIdentity.Name)
-	if !strings.EqualFold(verified.Name, leaseName) {
-		return errors.New("direct_statement service name does not match lease identity name")
 	}
 	return nil
 }
@@ -1477,45 +1464,6 @@ func (r *leaseRegistry) refreshRenewRecordLocked(record *leaseRecord, req types.
 	}
 	r.cache.Renew(record.cacheLeaseLocked())
 	return record.Identity, record.id, record.Overlay, record.OverlayRequire, expiresAt
-}
-
-func (r *leaseRegistry) Renew(req types.RenewRequest, sourceAddr netip.Addr, current *acme.TLSMaterial) (types.RenewResponse, reverseEndpointInput, error) {
-	if r == nil {
-		return types.RenewResponse{}, reverseEndpointInput{}, errFeatureUnavailable
-	}
-	claims, ttl, leaseKey, err := r.verifyRenewClaim(req)
-	if err != nil {
-		return types.RenewResponse{}, reverseEndpointInput{}, err
-	}
-	r.mu.Lock()
-	record, err := r.recordForVerifiedLeaseLocked(leaseKey, claims.LeaseID, time.Time{})
-	if err != nil {
-		r.mu.Unlock()
-		return types.RenewResponse{}, reverseEndpointInput{}, err
-	}
-	if !req.RepinsChain && r.stalePinLocked(record, current) {
-		r.mu.Unlock()
-		return types.RenewResponse{}, reverseEndpointInput{}, errLeaseNotFound
-	}
-	now := time.Now()
-	expiresAt := now.Add(ttl).UTC().Truncate(time.Second)
-	recordIdentity, leaseID, useOverlay, overlayRequire, expiresAt := r.refreshRenewRecordLocked(record, req, now, expiresAt, sourceAddr)
-	r.mu.Unlock()
-
-	nextAccessToken, _, err := identity.IssueLeaseAccessToken(r.tokenAuthority, r.tokenIssuer, recordIdentity, leaseID, ttl)
-	if err != nil {
-		return types.RenewResponse{}, reverseEndpointInput{}, &apiError{types.APIErrorCodeInternal, err.Error(), http.StatusInternalServerError}
-	}
-	return types.RenewResponse{
-		ExpiresAt:   expiresAt,
-		AccessToken: nextAccessToken,
-	}, reverseEndpointInput{
-		leaseIdentity:  recordIdentity,
-		leaseID:        leaseID,
-		expiresAt:      expiresAt,
-		useOverlay:     useOverlay,
-		overlayRequire: overlayRequire,
-	}, nil
 }
 
 func (r *leaseRegistry) renewWithEndpoint(req types.RenewRequest, sourceAddr netip.Addr, current *acme.TLSMaterial, issueEndpoint func(reverseEndpointInput) (types.ReverseEndpoint, error)) (types.RenewResponse, error) {
