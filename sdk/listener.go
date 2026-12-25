@@ -544,7 +544,7 @@ func (l *listener) Accept() (net.Conn, error) {
 
 // admit completes the tenant handshake outside the reverse session loop: a
 // visitor that stalls its handshake must not occupy one of the few sessions.
-func (l *listener) admit(ctx context.Context, conn net.Conn, tenantTLS tenantTLSClient, binding []byte, rawTCP bool) {
+func (l *listener) admit(ctx context.Context, conn net.Conn, tenantTLS tenantTLSClient, binding []byte) {
 	defer func() { <-l.admitting }()
 
 	if len(binding) != 0 {
@@ -562,7 +562,9 @@ func (l *listener) admit(ctx context.Context, conn net.Conn, tenantTLS tenantTLS
 	}
 
 	nextConn := conn
-	if !rawTCP {
+	// A raw TCP port carries no probe, and looking for one delays a server that
+	// speaks first.
+	if !l.tcpEnabled || len(binding) != 0 {
 		var handled bool
 		var err error
 		nextConn, handled, err = l.mitmManager.maybeHandleConn(conn)
@@ -851,7 +853,7 @@ func (l *listener) claimReverseSession(ctx context.Context, conn net.Conn, tenan
 		return ctx.Err()
 	case l.admitting <- struct{}{}:
 	}
-	go l.admit(ctx, conn, tenantTLS, binding, l.tcpEnabled && len(binding) == 0)
+	go l.admit(ctx, conn, tenantTLS, binding)
 	return nil
 }
 
