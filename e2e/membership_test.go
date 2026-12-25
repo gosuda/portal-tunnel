@@ -141,8 +141,8 @@ func testRelayFailover(t *testing.T, start startTunnel) {
 	}
 	reused := false
 	trace := httptrace.WithClientTrace(t.Context(), &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused }})
-	// The tunnel tries the failed relay again in the meantime.
-	for end := time.Now().Add(3 * time.Second); time.Now().Before(end); <-time.After(100 * time.Millisecond) {
+	// The tunnel tries the failed relay again after 3 s.
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); <-time.After(100 * time.Millisecond) {
 		req, err := http.NewRequestWithContext(trace, http.MethodGet, started.urls[surviving.relayURL], nil)
 		if err != nil {
 			t.Fatal(err)
