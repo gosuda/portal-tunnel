@@ -2,6 +2,7 @@ package acme
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/x509"
 	"encoding/base64"
@@ -540,6 +541,39 @@ func TestShouldRenewReadsTheConfiguredCAsCertificate(t *testing.T) {
 	}
 	if renew, _, _ := manager.shouldRenew(t.Context()); !renew {
 		t.Fatal("shouldRenew() = false; want the expired staging certificate renewed")
+	}
+}
+
+func TestStartRenewsAnEndingCertificate(t *testing.T) {
+	ca := accountTestCA(t, false)
+	ordered := make(chan struct{}, 1)
+	accounts := ca.Config.Handler
+	ca.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/order" {
+			accounts.ServeHTTP(w, r)
+			return
+		}
+		select {
+		case ordered <- struct{}{}:
+		default:
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	cfg := Config{BaseDomain: "portal.example.com", KeyDir: t.TempDir(), DNSProvider: TypeCloudflare, CloudflareToken: "test-token", CADirURL: ca.URL + "/directory"}
+	certFile, keyFile := certificateFilePaths(cfg.KeyDir, cfg.CADirURL)
+	if err := writeRelayCertificate(t, certFile, keyFile, cfg.BaseDomain, time.Now().Add(10*24*time.Hour)); err != nil {
+		t.Fatal(err)
+	}
+	manager, err := NewManager(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	manager.Start(t.Context())
+	t.Cleanup(func() { _ = manager.Stop(context.Background()) })
+	select {
+	case <-ordered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a started relay did not order a replacement for its ending certificate")
 	}
 }
 

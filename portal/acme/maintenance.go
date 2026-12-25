@@ -92,7 +92,9 @@ func (m *Manager) maintenanceLoopNewState() *maintenanceLoopState {
 		log.Info().Str("base_domain", m.cfg.BaseDomain).Msg("embedded dns address pending: refusing queries until the public ip syncs")
 	}
 	m.commandMu.RUnlock()
-	state.renewTimer = time.NewTimer(defaultRenewInterval)
+	// Startup reuses any unexpired certificate, so check renewal at once: a relay
+	// that restarts more often than the interval would otherwise never renew.
+	state.renewTimer = time.NewTimer(0)
 	state.dnsTicker = time.NewTicker(defaultManagedDNSSyncInterval)
 	state.retryTimer = time.NewTimer(nextSyncDelay(state.consecutiveDNSFailures))
 	return state
