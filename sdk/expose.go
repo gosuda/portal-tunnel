@@ -282,9 +282,9 @@ func WithTCP() Option {
 	return func(opts *options) { opts.TCPEnabled = true }
 }
 
-// WithMITMProtection controls relay MITM self-probing. The probe requires a
-// relay tenant TLS stack that exports keying material; exposures with this
-// option enabled fail at start against relays whose stack does not.
+// WithMITMProtection controls what a MITM self-probe detection does. When
+// enabled, a detection closes that relay's listener and bans the relay;
+// otherwise it is only logged. A probe that fails or times out is only logged.
 func WithMITMProtection(enabled bool) Option {
 	return func(opts *options) { opts.BanMITM = enabled }
 }

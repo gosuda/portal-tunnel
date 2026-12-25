@@ -19,7 +19,40 @@ when offline and never fall back to cached content.
 
 # Release notes
 
-## Unreleased
+## v2.9.0
+
+### Relay: the overlay starts with discovery, and `IVNP_CONFIG` is removed
+
+A relay with `DISCOVERY=true` now joins the public IVNP overlay when it starts,
+because `OVERLAY_MODE` defaults to `auto`. It carries traffic for other routers,
+up to 512 tunnels and 1 MiB/s. Set `OVERLAY_MODE=off` before the upgrade to keep
+the overlay off. A relay without discovery does not change.
+
+The `OVERLAY_*` settings replace `IVNP_CONFIG` and `--ivnp-config`. A relay that
+still has `IVNP_CONFIG` set does not start; the error names the new settings. An
+embedder of `portal.Server` sets `ServerConfig.Overlay` instead of
+`ServerConfig.IVNPConfigPath`.
+
+The overlay advertises the address in `PUBLIC_IPS` when `OVERLAY_ADVERTISE` is
+empty. If that address is private, the relay does not start while the overlay is
+on. Set `OVERLAY_MODE=off`, or set `OVERLAY_ADVERTISE` to a public address.
+
+### Relay: managed certificates use RSA-4096
+
+A relay that gets its certificate through ACME now requests an RSA-4096 key. If
+its current certificate has a shorter RSA key than 3072 bits or an ECDSA P-256 or
+P-224 key, the relay orders a replacement 24 hours after it starts and serves the
+current one until then. The order counts toward the limits of your CA, and the
+public key changes, so update any key pin. The relay does not replace certificate
+files that you supply.
+
+A new certificate for a local relay, such as `https://localhost`, uses ECDSA
+P-384. Clients up to v2.8.0 refuse it with `unsupported ECDSA curve: P-384`.
+Update those clients. A local relay that already has a certificate keeps it until
+it is due for renewal.
+
+A tunnel with `--tls-auto` that still has an ECDSA P-256 key gets a new P-384 key
+at its next certificate renewal. Update any pin of the tunnel's own key.
 
 ### Relay and SDK: one visitor address holds at most 96 connections of a tunnel
 
@@ -101,11 +134,60 @@ even when they were empty. A file with the capitalized keys still loads, and
 the next save writes them in lower case. The JSON fields and the relay wire
 format do not change.
 
-### Relay overlay uses discovery protocol 10
+### Relay and SDK: discovery protocol 10
+
+Relays and clients on discovery protocol 9 (v2.8.0) and 10 do not discover each
+other. Tunnels keep protocol 10, so a client still connects to a relay that you
+name or that is built in. A v2.8.0 client that is already running and that chose
+its relay itself leaves the relay within about 5 minutes of the relay's upgrade.
+After a restart it uses the relay again only if the relay is built in. For any
+other relay, name the relay or upgrade the client.
 
 Relay peers use yamux on IVNP port 4018. Upgrade relay peers and clients that use
 automatic discovery or overlay gateways before moving overlay traffic. See the
 [deployment compatibility notes](maintainer/sdk-compatibility.md#deployment-compatibility).
+
+### Tunnel: Direct Connect and `portal connect`
+
+`portal expose --direct` also publishes the service over the IVNP overlay, next to
+its HTTPS URL. `portal connect <target>` opens a local TCP or UDP port to such a
+service. The relay publishes a signed statement of the direct address with the
+tunnel's metadata. `--direct` cannot be combined with `--cache`.
+
+### Tunnel: `--overlay-require`
+
+With `--overlay-require` (`OVERLAY_REQUIRE`, `sdk.WithOverlayRequire`) the tunnel
+uses only the overlay to reach a relay. If the overlay is not available there, the
+tunnel fails on that relay instead of falling back to a direct connection. It
+cannot be combined with `--udp` or `--replica`.
+
+### Tunnel: an invalid environment value stops `portal expose`
+
+A setting with an invalid value, such as `UDP_ENABLED=yes`, now stops
+`portal expose` with `invalid environment configuration`. Before, the value was
+ignored.
+
+### Tunnel: routed HTTP paths keep their trailing slash
+
+With `--http-route`, `--auth`, or `--inspect`, the tunnel forwarded `/docs/` as
+`/docs`. An app that redirects to the path with a slash then redirected forever.
+
+### Compose and Helm: settings that did not reach the relay
+
+`docker-compose.yml` now passes the `PREAUTH_*` and `X402_*` settings,
+`TENANT_CERTIFICATES`, and `TENANT_ISSUANCE_STATE_DIR` to the container. Values in
+your `.env` that Compose ignored before now take effect. The relay does not start
+with `X402_ENABLED=true` and no valid Sui `X402_PAY_TO`, or with
+`TENANT_CERTIFICATES=true` and no usable `TENANT_ISSUANCE_STATE_DIR`.
+
+The Helm charts write large integers without an exponent. Before, `1048576`
+reached the container as `1.048576e+06`. The tunnel chart no longer requires
+`name` for an HTTP service, but it does for `replicaCount` above 1.
+
+### SDK: Go 1.27.4 and a removed constant
+
+The Go module needs Go 1.27.4. `types.OverlayStreamPort` is removed, because relay
+peers now use `types.OverlayMuxPort`.
 
 ### Default HTTP exposures get a random service name
 
@@ -125,15 +207,17 @@ explicit name and signing identity on every replica. Unnamed Local TLS keeps the
 canonical `default.<address>.<relay-root>` and fail-closed behavior; raw TCP/UDP
 leases retain their supplied service names.
 
+## v2.8.0
+
 ### Relay: a per-source budget for ClientHello inspection
 
-`--inspections-per-source` (`INSPECTIONS_PER_SOURCE`, default `32`) bounds the
+`--inspections-per-source` (`INSPECTIONS_PER_SOURCE`, default `16`) bounds the
 public sockets one IPv4 address or IPv6 /64 can hold while the relay waits for
 their TLS ClientHello, inside the existing 128-socket budget. Over the budget,
 the relay closes the new connection. Behind a TCP proxy every visitor shares
 the proxy's address: set `0` there and limit clients at the proxy. An embedder
-of `portal.Server` sets `ServerConfig.InspectionsPerSource`; zero disables every
-limit per visitor address.
+of `portal.Server` sets `ServerConfig.InspectionsPerSource`; zero keeps the old
+behavior.
 
 ### Kubernetes: Helm charts for the relay and the tunnel client
 
