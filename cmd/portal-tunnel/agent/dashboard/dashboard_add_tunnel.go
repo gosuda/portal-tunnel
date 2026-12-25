@@ -13,6 +13,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/agent"
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gateway"
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
+	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
@@ -110,7 +111,7 @@ func (m *agentDashboardModel) resetAddTunnelForm() {
 	}
 	m.addX402Testnet.SetValue("false")
 	m.addDiscovery.SetValue("true")
-	m.addMaxRelays.SetValue("3")
+	m.addMaxRelays.SetValue(strconv.Itoa(discovery.DefaultMaxActiveRelays))
 	m.addX402Testnet.CursorEnd()
 	m.addDiscovery.CursorEnd()
 	m.addMaxRelays.CursorEnd()
@@ -138,103 +139,73 @@ func (m agentDashboardModel) addTunnelRequest() (agent.AgentTunnelRequest, error
 	if agent.AgentTunnelID(name) == "" {
 		return agent.AgentTunnelRequest{}, fmt.Errorf("tunnel name is required")
 	}
-	target, routes, err := m.addTunnelTarget()
+	target := strings.TrimSpace(m.addTarget.Value())
+	routes, err := agentDashboardParseAddHTTPRoutes(m.addHTTPRoutes.Value())
 	if err != nil {
 		return agent.AgentTunnelRequest{}, err
 	}
-	x402, err := m.addTunnelX402Config(routes)
+	x402, err := m.addTunnelX402Config()
 	if err != nil {
 		return agent.AgentTunnelRequest{}, err
 	}
-	discovery, maxRelays, err := m.addTunnelRunSettings()
+	discoveryOn, maxRelays, err := m.addTunnelRunSettings()
 	if err != nil {
+		return agent.AgentTunnelRequest{}, err
+	}
+	relays := utils.SplitCSV(m.addRelays.Value())
+	resolvedTarget := target
+	if resolvedTarget == "" && len(routes) == 0 {
+		resolvedTarget = "127.0.0.1:3000"
+	}
+	if _, err := (tunnel.Config{
+		Name:            name,
+		TargetAddr:      resolvedTarget,
+		HTTPRoutes:      routes,
+		RelayURLs:       relays,
+		Discovery:       &discoveryOn,
+		MaxActiveRelays: maxRelays,
+		X402Config:      x402,
+	}).Resolve(); err != nil {
 		return agent.AgentTunnelRequest{}, err
 	}
 	return agent.AgentTunnelRequest{
 		Name:            name,
 		TargetAddr:      target,
 		HTTPRoutes:      routes,
-		RelayURLs:       utils.SplitCSV(m.addRelays.Value()),
-		Discovery:       &discovery,
+		RelayURLs:       relays,
+		Discovery:       &discoveryOn,
 		MaxActiveRelays: maxRelays,
 		X402Config:      x402,
 	}, nil
 }
 
-func (m agentDashboardModel) addTunnelTarget() (string, []tunnel.HTTPRoute, error) {
-	targetInput := strings.TrimSpace(m.addTarget.Value())
-	routesInput := strings.TrimSpace(m.addHTTPRoutes.Value())
-	if targetInput != "" && routesInput != "" {
-		return "", nil, fmt.Errorf("target cannot be combined with routes")
-	}
-	if targetInput == "" && routesInput == "" {
-		return "", nil, fmt.Errorf("target or routes is required")
-	}
-	var target string
-	if targetInput != "" {
-		var err error
-		target, err = utils.NormalizeLoopbackTarget(targetInput)
-		if err != nil || target == "" {
-			return "", nil, fmt.Errorf("invalid target %q", targetInput)
-		}
-	}
-	routes, err := agentDashboardParseAddHTTPRoutes(routesInput)
-	if err != nil {
-		return "", nil, err
-	}
-	return target, routes, nil
-}
-
-func (m agentDashboardModel) addTunnelX402Config(routes []tunnel.HTTPRoute) (gateway.X402Config, error) {
-	payTo := strings.TrimSpace(m.addX402PayTo.Value())
-	hasPaidRoute := false
-	for _, route := range routes {
-		if strings.TrimSpace(route.Amount) != "" {
-			hasPaidRoute = true
-			break
-		}
-	}
-	if hasPaidRoute && payTo == "" {
-		return gateway.X402Config{}, fmt.Errorf("paid routes require X402 Pay To")
-	}
-	if len(routes) == 0 && payTo != "" {
-		return gateway.X402Config{}, fmt.Errorf("X402 Pay To requires routes")
-	}
-	x402TestnetRaw := strings.TrimSpace(m.addX402Testnet.Value())
-	x402TestnetRaw = cmp.Or(x402TestnetRaw, "false")
+func (m agentDashboardModel) addTunnelX402Config() (gateway.X402Config, error) {
+	x402TestnetRaw := cmp.Or(strings.TrimSpace(m.addX402Testnet.Value()), "false")
 	x402Testnet, err := strconv.ParseBool(x402TestnetRaw)
 	if err != nil {
 		return gateway.X402Config{}, fmt.Errorf("X402 Testnet must be true or false")
 	}
-	if x402Testnet && !hasPaidRoute {
-		return gateway.X402Config{}, fmt.Errorf("X402 Testnet requires paid routes")
-	}
-	x402Network := strings.ToLower(strings.TrimSpace(m.addX402Network.Value()))
-	x402Asset := strings.TrimSpace(m.addX402Asset.Value())
-	x402Endpoints := utils.SplitCSV(m.addX402Endpoints.Value())
-	if x402Network != "" && !hasPaidRoute {
-		return gateway.X402Config{}, fmt.Errorf("X402 Network requires paid routes")
-	}
 	return gateway.X402Config{
-		PayTo: payTo, Testnet: x402Testnet, Network: x402Network,
-		Asset: x402Asset, Endpoints: x402Endpoints,
+		PayTo:     strings.TrimSpace(m.addX402PayTo.Value()),
+		Testnet:   x402Testnet,
+		Network:   strings.ToLower(strings.TrimSpace(m.addX402Network.Value())),
+		Asset:     strings.TrimSpace(m.addX402Asset.Value()),
+		Endpoints: utils.SplitCSV(m.addX402Endpoints.Value()),
 	}, nil
 }
 
 func (m agentDashboardModel) addTunnelRunSettings() (bool, int, error) {
-	discoveryRaw := strings.TrimSpace(m.addDiscovery.Value())
-	discoveryRaw = cmp.Or(discoveryRaw, "true")
-	discovery, err := strconv.ParseBool(discoveryRaw)
+	discoveryRaw := cmp.Or(strings.TrimSpace(m.addDiscovery.Value()), "true")
+	discoveryOn, err := strconv.ParseBool(discoveryRaw)
 	if err != nil {
 		return false, 0, fmt.Errorf("discovery must be true or false")
 	}
-	maxRelaysRaw := strings.TrimSpace(m.addMaxRelays.Value())
-	maxRelaysRaw = cmp.Or(maxRelaysRaw, "3")
+	maxRelaysRaw := cmp.Or(strings.TrimSpace(m.addMaxRelays.Value()), strconv.Itoa(discovery.DefaultMaxActiveRelays))
 	maxRelays, err := strconv.Atoi(maxRelaysRaw)
 	if err != nil || maxRelays <= 0 {
 		return false, 0, fmt.Errorf("max relays must be a positive integer")
 	}
-	return discovery, maxRelays, nil
+	return discoveryOn, maxRelays, nil
 }
 
 func agentDashboardParseAddHTTPRoutes(value string) ([]tunnel.HTTPRoute, error) {

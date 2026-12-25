@@ -3,6 +3,7 @@ package dashboard
 import (
 	"context"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -10,6 +11,7 @@ import (
 	tea "github.com/charmbracelet/bubbletea"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/agent"
+	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
 )
 
 const agentDashboardPollInterval = 2 * time.Second
@@ -141,8 +143,9 @@ func (m *agentDashboardModel) setDashboardInputs(theme agentDashboardTheme) {
 	m.addX402Endpoints = theme.newInput("https://x402-facilitator.cspr.cloud")
 	m.addRelays = theme.newInput("https://portal.example.com")
 	m.addDiscovery = theme.newInput("true")
-	m.addMaxRelays = theme.newInput("3")
-	m.settingsMaxRelays = theme.newInput("3")
+	defaultMaxRelays := strconv.Itoa(discovery.DefaultMaxActiveRelays)
+	m.addMaxRelays = theme.newInput(defaultMaxRelays)
+	m.settingsMaxRelays = theme.newInput(defaultMaxRelays)
 	m.metadataDescription = theme.newInput("description")
 	m.metadataTags = theme.newInput("api,staging")
 	m.metadataOwner = theme.newInput("owner")

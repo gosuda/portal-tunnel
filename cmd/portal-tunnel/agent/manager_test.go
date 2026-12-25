@@ -619,3 +619,44 @@ func connectTunnelRelay(t *testing.T, m *manager, tunnelID, relayURL string) {
 func statusHasRelay(status AgentTunnelStatus, relayURL string) bool {
 	return slices.ContainsFunc(status.Relays, func(relay AgentRelayStatus) bool { return relay.RelayURL == relayURL })
 }
+
+func TestX402FacilitatorTokenWriteOnlyLifecycle(t *testing.T) {
+	const initialToken = "cspr-secret-token-1"
+	const updatedToken = "cspr-secret-token-2"
+	m, path := testManager(t)
+
+	createBody := `{"id":"paid","http_routes":[{"prefix":"/","upstream":"127.0.0.1:3000"}],"x402_facilitator_token":"` + initialToken + `","discovery":false,"relays":["` + unreachableRelay + `"]}`
+	if code, resp := callControl(t, m, http.MethodPost, types.PathAgentTunnels, createBody); code != http.StatusAccepted || strings.Contains(resp, initialToken) {
+		t.Fatalf("create status = %d, body = %s", code, resp)
+	}
+	if saved := savedTunnel(t, path, "paid"); saved.FacilitatorToken != initialToken {
+		t.Fatalf("saved FacilitatorToken = %q, want %q", saved.FacilitatorToken, initialToken)
+	}
+	status := tunnelStatus(t, m, "paid")
+	if !status.X402FacilitatorTokenSet {
+		t.Fatal("expected X402FacilitatorTokenSet = true after create")
+	}
+	if data := marshalTunnelStatus(t, m); strings.Contains(string(data), initialToken) {
+		t.Fatalf("status leaked facilitator token: %s", data)
+	}
+
+	if code, resp := callControl(t, m, http.MethodPatch, types.PathAgentTunnelsPrefix+"paid", `{"x402_facilitator_token":"`+updatedToken+`"}`); code != http.StatusAccepted || strings.Contains(resp, updatedToken) {
+		t.Fatalf("update status = %d, body = %s", code, resp)
+	}
+	if saved := savedTunnel(t, path, "paid"); saved.FacilitatorToken != updatedToken {
+		t.Fatalf("updated FacilitatorToken = %q, want %q", saved.FacilitatorToken, updatedToken)
+	}
+	if data := marshalTunnelStatus(t, m); strings.Contains(string(data), updatedToken) {
+		t.Fatalf("status leaked updated facilitator token: %s", data)
+	}
+
+	if code, resp := callControl(t, m, http.MethodPatch, types.PathAgentTunnelsPrefix+"paid", `{"x402_facilitator_token":""}`); code != http.StatusAccepted {
+		t.Fatalf("clear status = %d, body = %s", code, resp)
+	}
+	if saved := savedTunnel(t, path, "paid"); saved.FacilitatorToken != "" {
+		t.Fatalf("cleared FacilitatorToken = %q, want empty", saved.FacilitatorToken)
+	}
+	if tunnelStatus(t, m, "paid").X402FacilitatorTokenSet {
+		t.Fatal("expected X402FacilitatorTokenSet = false after clear")
+	}
+}

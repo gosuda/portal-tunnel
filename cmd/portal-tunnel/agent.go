@@ -81,6 +81,9 @@ func parseAgentRunArgs(args []string) (string, bool, bool, string, error) {
 	if err := cli.ParseFlagSet(fs, args, printAgentRunUsage); err != nil {
 		return "", false, false, "", err
 	}
+	if err := env.Err(); err != nil {
+		return "", false, false, "", err
+	}
 	if err := cli.RequireNoArgs(fs.Args(), "agent run"); err != nil {
 		printAgentRunUsage(os.Stderr)
 		return "", false, false, "", err
@@ -129,7 +132,7 @@ func runAgentRestartCommand(args []string) error {
 func loadRunAgentRestartCommandConfig(args []string) (string, agent.Config, error) {
 	var configPath string
 	fs := cli.NewFlagSet("agent restart", printAgentRestartUsage)
-	fs.StringVar(&configPath, "config", "", "Portal agent TOML config path")
+	fs.StringVar(&configPath, "config", service.DefaultConfigPath(), "Portal agent TOML config path")
 	if err := cli.ParseFlagSet(fs, args, printAgentRestartUsage); err != nil {
 		return "", agent.Config{}, err
 	}
@@ -137,9 +140,7 @@ func loadRunAgentRestartCommandConfig(args []string) (string, agent.Config, erro
 		printAgentRestartUsage(os.Stderr)
 		return "", agent.Config{}, err
 	}
-	if strings.TrimSpace(configPath) == "" {
-		configPath = service.DefaultConfigPath()
-	}
+	configPath = cmp.Or(strings.TrimSpace(configPath), service.DefaultConfigPath())
 	cfg, err := agent.LoadExistingConfig(configPath)
 	if err != nil {
 		return "", agent.Config{}, err
@@ -174,7 +175,7 @@ func startAgentService(ctx context.Context, configPath string, cfg agent.Config)
 	if err := installStartAgentService(ctx, def, cfg.Agent.ServiceName); err != nil {
 		return agent.AgentStatusResponse{}, err
 	}
-	return waitAgentStatus(ctx, cfg.Agent.StateDir)
+	return waitAgentStatus(ctx, cfg.Agent.StateDir, nil)
 }
 
 func resolveStartAgentServicePaths(configPath string) (string, string, error) {
@@ -215,9 +216,12 @@ func runAgentForeground(configPath string, cfg agent.Config, theme string) error
 		return err
 	}
 	defer restoreLogs()
-	if err := waitRunAgentForegroundReady(ctx, cfg.Agent.StateDir, errCh); err != nil {
+	readyCtx, readyCancel := context.WithTimeout(ctx, 15*time.Second)
+	_, readyErr := waitAgentStatus(readyCtx, cfg.Agent.StateDir, errCh)
+	readyCancel()
+	if readyErr != nil {
 		stop()
-		return err
+		return readyErr
 	}
 	dashboardErr := dashboard.RunDashboard(resolvedConfigPath, cfg.Agent.StateDir, theme, true)
 	stop()
@@ -246,12 +250,6 @@ func startForegroundAgent(ctx context.Context, configPath string, cfg agent.Conf
 		errCh <- agent.Run(ctx, cfg)
 	}()
 	return resolvedConfigPath, restoreLogs, errCh, nil
-}
-
-func waitRunAgentForegroundReady(ctx context.Context, stateDir string, errCh <-chan error) error {
-	readyCtx, readyCancel := context.WithTimeout(ctx, 15*time.Second)
-	defer readyCancel()
-	return waitAgentStatusOrExit(readyCtx, stateDir, errCh)
 }
 
 func runAgentStopCommand(args []string) error {
@@ -347,10 +345,13 @@ func parseRunAgentDashboardCommandArgs(args []string) (string, string, string, e
 	var stateDir string
 	var theme string
 	fs := cli.NewFlagSet("agent dashboard", printAgentDashboardUsage)
-	fs.StringVar(&configPath, "config", "", "Portal agent TOML config path")
+	fs.StringVar(&configPath, "config", service.DefaultConfigPath(), "Portal agent TOML config path")
 	fs.StringVar(&stateDir, "state-dir", "", "Portal agent state directory")
 	env.String(fs, &theme, "theme", dashboard.DefaultDashboardTheme, "Dashboard color theme: amber or green", "PORTAL_TUI_THEME")
 	if err := cli.ParseFlagSet(fs, args, printAgentDashboardUsage); err != nil {
+		return "", "", "", err
+	}
+	if err := env.Err(); err != nil {
 		return "", "", "", err
 	}
 	if err := cli.RequireNoArgs(fs.Args(), "agent dashboard"); err != nil {
@@ -397,17 +398,31 @@ func validateDashboardTheme(fs *flag.FlagSet, theme string) error {
 	return fmt.Errorf("invalid dashboard theme from %s: %w", source, err)
 }
 
-func waitAgentStatus(ctx context.Context, stateDir string) (agent.AgentStatusResponse, error) {
+func waitAgentStatus(ctx context.Context, stateDir string, errCh <-chan error) (agent.AgentStatusResponse, error) {
 	ticker := time.NewTicker(300 * time.Millisecond)
 	defer ticker.Stop()
 	var lastErr error
 	for {
+		select {
+		case err := <-errCh:
+			if err == nil {
+				return agent.AgentStatusResponse{}, errPortalAgentStoppedBeforeDashboard
+			}
+			return agent.AgentStatusResponse{}, err
+		default:
+		}
+
 		status, err := agent.Status(ctx, stateDir)
 		if err == nil {
 			return status, nil
 		}
 		lastErr = err
 		select {
+		case err := <-errCh:
+			if err == nil {
+				return agent.AgentStatusResponse{}, errPortalAgentStoppedBeforeDashboard
+			}
+			return agent.AgentStatusResponse{}, err
 		case <-ctx.Done():
 			return agent.AgentStatusResponse{}, fmt.Errorf("wait for portal agent status: %w", lastErr)
 		case <-ticker.C:
@@ -432,39 +447,6 @@ func waitAgentStopped(ctx context.Context, stateDir string) error {
 		case <-ticker.C:
 		}
 	}
-}
-
-func waitAgentStatusOrExit(ctx context.Context, stateDir string, errCh <-chan error) error {
-	ticker := time.NewTicker(300 * time.Millisecond)
-	defer ticker.Stop()
-	var lastErr error
-	for {
-		select {
-		case err := <-errCh:
-			return wrapWaitAgentStatusOrExitStopped(err)
-		default:
-		}
-
-		_, err := agent.Status(ctx, stateDir)
-		if err == nil {
-			return nil
-		}
-		lastErr = err
-		select {
-		case err := <-errCh:
-			return wrapWaitAgentStatusOrExitStopped(err)
-		case <-ctx.Done():
-			return fmt.Errorf("wait for portal agent status: %w", lastErr)
-		case <-ticker.C:
-		}
-	}
-}
-
-func wrapWaitAgentStatusOrExitStopped(err error) error {
-	if err == nil {
-		return errPortalAgentStoppedBeforeDashboard
-	}
-	return err
 }
 
 func agentCLIInteractive() bool {
@@ -511,6 +493,14 @@ func printAgentRunUsage(w io.Writer) {
 			"portal agent run --foreground --theme green",
 		},
 	)
+	fs := cli.NewFlagSet("agent run", nil)
+	var configPath, theme string
+	var serviceMode, foreground bool
+	fs.StringVar(&configPath, "config", service.DefaultConfigPath(), "Portal agent TOML config path")
+	fs.BoolVar(&serviceMode, "service", false, "Run the foreground service process")
+	fs.BoolVar(&foreground, "foreground", false, "Run in the current process without installing the OS service")
+	cli.NewEnv(nil).String(fs, &theme, "theme", dashboard.DefaultDashboardTheme, "Dashboard color theme with --foreground: amber or green", "PORTAL_TUI_THEME")
+	cli.WriteFlagDefaults(w, fs)
 }
 
 func printAgentDashboardUsage(w io.Writer) {
@@ -522,6 +512,12 @@ func printAgentDashboardUsage(w io.Writer) {
 			"portal agent dashboard --theme green",
 		},
 	)
+	fs := cli.NewFlagSet("agent dashboard", nil)
+	var configPath, stateDir, theme string
+	fs.StringVar(&configPath, "config", service.DefaultConfigPath(), "Portal agent TOML config path")
+	fs.StringVar(&stateDir, "state-dir", "", "Portal agent state directory")
+	cli.NewEnv(nil).String(fs, &theme, "theme", dashboard.DefaultDashboardTheme, "Dashboard color theme: amber or green", "PORTAL_TUI_THEME")
+	cli.WriteFlagDefaults(w, fs)
 }
 
 func printAgentStopUsage(w io.Writer) {
@@ -532,6 +528,11 @@ func printAgentStopUsage(w io.Writer) {
 			"portal agent stop --config config.toml",
 		},
 	)
+	fs := cli.NewFlagSet("agent stop", nil)
+	var configPath, stateDir string
+	fs.StringVar(&configPath, "config", "", "Portal agent TOML config path")
+	fs.StringVar(&stateDir, "state-dir", "", "Portal agent state directory")
+	cli.WriteFlagDefaults(w, fs)
 }
 
 func printAgentRestartUsage(w io.Writer) {
@@ -542,4 +543,8 @@ func printAgentRestartUsage(w io.Writer) {
 			"portal agent restart --config config.toml",
 		},
 	)
+	fs := cli.NewFlagSet("agent restart", nil)
+	var configPath string
+	fs.StringVar(&configPath, "config", service.DefaultConfigPath(), "Portal agent TOML config path")
+	cli.WriteFlagDefaults(w, fs)
 }

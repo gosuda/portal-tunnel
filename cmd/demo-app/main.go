@@ -7,11 +7,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"net"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 
 	"github.com/rs/zerolog"
@@ -56,7 +54,7 @@ type demoConfig struct {
 	maxActiveRelays int
 }
 
-func registerConnectivityFlags(fs *flag.FlagSet, cfg *demoConfig, defaultRelays string) {
+func registerConnectivityFlags(fs *flag.FlagSet, cfg *demoConfig, defaultRelays string) *cli.Env {
 	env := cli.NewEnv(os.Environ())
 	env.String(fs, &cfg.relayURLs, "relays", defaultRelays, "additional relay API URLs (comma-separated; scheme omitted defaults to https; merged with bootstrap relays when discovery is enabled)", "RELAYS")
 	env.Bool(fs, &cfg.discovery, "discovery", true, "include bootstrap relays and enable discovery", "DISCOVERY")
@@ -65,19 +63,25 @@ func registerConnectivityFlags(fs *flag.FlagSet, cfg *demoConfig, defaultRelays 
 	env.String(fs, &cfg.identityJSON, "identity-json", "", "identity json payload kept in memory; takes precedence over --identity-path", "IDENTITY_JSON")
 	env.Int(fs, &cfg.maxActiveRelays, "max-active-relays", 3, nil, "maximum number of auto-selected relays to keep connected; explicit --relays are always included", "MAX_ACTIVE_RELAYS")
 	fs.StringVar(&cfg.owner, "owner", "PortalApp Developer", "lease owner")
+	return env
 }
 
-func runTCPCommand(args []string) error {
-	cfg := demoConfig{}
-
-	fs := cli.NewFlagSet("demo-app", printTCPUsage)
-	registerConnectivityFlags(fs, &cfg, "https://gosunuts.xyz")
+func registerTCPFlags(fs *flag.FlagSet, cfg *demoConfig) *cli.Env {
+	env := registerConnectivityFlags(fs, cfg, "https://gosunuts.xyz")
 	fs.StringVar(&cfg.addr, "addr", "127.0.0.1:8092", "local demo HTTP listen address (host:port or URL; disable if empty)")
 	fs.StringVar(&cfg.name, "name", "demo-app", "public hostname prefix (normalized single DNS label, maximum 63 ASCII characters)")
 	fs.StringVar(&cfg.desc, "description", "Portal demo connectivity app", "lease description")
 	fs.StringVar(&cfg.tags, "tags", "demo,connectivity,activity,cloud,sun,morning", "comma-separated lease tags")
 	fs.StringVar(&cfg.thumbnail, "thumbnail", "https://picsum.photos/640/360", "lease thumbnail")
 	fs.BoolVar(&cfg.hide, "hide", false, "hide this lease from listings")
+	return env
+}
+
+func runTCPCommand(args []string) error {
+	cfg := demoConfig{}
+
+	fs := cli.NewFlagSet("demo-app", printTCPUsage)
+	env := registerTCPFlags(fs, &cfg)
 
 	if err := cli.ParseFlagSet(fs, args, printTCPUsage); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -85,12 +89,11 @@ func runTCPCommand(args []string) error {
 		}
 		return err
 	}
-	if err := cli.RequireNoArgs(fs.Args(), "demo-app"); err != nil {
-		printTCPUsage(os.Stderr)
+	if err := env.Err(); err != nil {
 		return err
 	}
-	cfg, err := normalizeDemoName(cfg)
-	if err != nil {
+	if err := cli.RequireNoArgs(fs.Args(), "demo-app"); err != nil {
+		printTCPUsage(os.Stderr)
 		return err
 	}
 
@@ -100,25 +103,20 @@ func runTCPCommand(args []string) error {
 	return runTCPDemo(ctx, cfg)
 }
 
-func normalizeDemoName(cfg demoConfig) (demoConfig, error) {
-	normalizedName, err := utils.NormalizeDNSLabel(cfg.name)
-	if err != nil {
-		return cfg, fmt.Errorf("invalid --name value: %w", err)
-	}
-	cfg.name = normalizedName
-	return cfg, nil
-}
-
-func runUDPCommand(args []string) error {
-	cfg := demoConfig{}
-	fs := cli.NewFlagSet("demo-app-udp", printUDPUsage)
-
-	registerConnectivityFlags(fs, &cfg, "https://localhost")
+func registerUDPFlags(fs *flag.FlagSet, cfg *demoConfig) *cli.Env {
+	env := registerConnectivityFlags(fs, cfg, "https://localhost")
 	fs.StringVar(&cfg.name, "name", "demo-udp", "public hostname prefix (normalized single DNS label, maximum 63 ASCII characters)")
 	fs.StringVar(&cfg.desc, "description", "Portal demo UDP echo service", "lease description")
 	fs.StringVar(&cfg.tags, "tags", "demo,udp,echo", "comma-separated lease tags")
 	fs.StringVar(&cfg.thumbnail, "thumbnail", "", "lease thumbnail")
 	fs.BoolVar(&cfg.hide, "hide", true, "hide this lease from listings")
+	return env
+}
+
+func runUDPCommand(args []string) error {
+	cfg := demoConfig{}
+	fs := cli.NewFlagSet("demo-app-udp", printUDPUsage)
+	env := registerUDPFlags(fs, &cfg)
 
 	if err := cli.ParseFlagSet(fs, args, printUDPUsage); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -126,12 +124,11 @@ func runUDPCommand(args []string) error {
 		}
 		return err
 	}
-	if err := cli.RequireNoArgs(fs.Args(), "udp"); err != nil {
-		printUDPUsage(os.Stderr)
+	if err := env.Err(); err != nil {
 		return err
 	}
-	cfg, err := normalizeDemoName(cfg)
-	if err != nil {
+	if err := cli.RequireNoArgs(fs.Args(), "udp"); err != nil {
+		printUDPUsage(os.Stderr)
 		return err
 	}
 
@@ -149,7 +146,7 @@ func runTCPDemo(ctx context.Context, cfg demoConfig) error {
 		Thumbnail:   cfg.thumbnail,
 		Hide:        cfg.hide,
 	}
-	listenerIdentity, err := resolveDemoIdentity(cfg)
+	listenerIdentity, err := identity.LoadOrCreate(cfg.name, cfg.identityPath, cfg.identityJSON)
 	if err != nil {
 		return err
 	}
@@ -211,7 +208,7 @@ func runUDPDemo(ctx context.Context, cfg demoConfig) error {
 }
 
 func exposeRunUDPDemo(ctx context.Context, cfg demoConfig) (*sdk.Exposure, error) {
-	listenerIdentity, err := resolveDemoIdentity(cfg)
+	listenerIdentity, err := identity.LoadOrCreate(cfg.name, cfg.identityPath, cfg.identityJSON)
 	if err != nil {
 		return nil, err
 	}
@@ -241,44 +238,6 @@ func exposeDemo(ctx context.Context, cfg demoConfig, identity types.Identity, op
 		opts = append(opts, sdk.WithDiscovery(cfg.maxActiveRelays))
 	}
 	return sdk.Expose(ctx, identity, explicitRelayURLs, opts...)
-}
-
-func resolveDemoIdentity(cfg demoConfig) (types.Identity, error) {
-	if raw := strings.TrimSpace(cfg.identityJSON); raw != "" {
-		return identity.Parse([]byte(raw))
-	}
-	path := strings.TrimSpace(cfg.identityPath)
-	if path != "" {
-		data, err := os.ReadFile(path)
-		if err == nil {
-			return identity.Parse(data)
-		}
-		if !errors.Is(err, fs.ErrNotExist) {
-			return types.Identity{}, fmt.Errorf("read identity file: %w", err)
-		}
-	}
-	return generateResolveDemoIdentity(path, strings.TrimSpace(cfg.name))
-}
-
-func generateResolveDemoIdentity(path, name string) (types.Identity, error) {
-	generated, err := identity.Generate(name)
-	if err != nil {
-		return types.Identity{}, err
-	}
-	if path == "" {
-		return generated, nil
-	}
-	data, err := identity.Marshal(generated)
-	if err != nil {
-		return types.Identity{}, err
-	}
-	if err := utils.EnsureParentDir(path); err != nil {
-		return types.Identity{}, err
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return types.Identity{}, fmt.Errorf("write identity file: %w", err)
-	}
-	return generated, nil
 }
 
 func runUDPEchoLoop(ctx context.Context, exposure *sdk.Exposure) {
@@ -333,6 +292,9 @@ func printTCPUsage(w io.Writer) {
 			"demo-app tcp --addr 127.0.0.1:9000",
 		},
 	)
+	fs := cli.NewFlagSet("demo-app", nil)
+	registerTCPFlags(fs, &demoConfig{})
+	cli.WriteFlagDefaults(w, fs)
 }
 
 func printUDPUsage(w io.Writer) {
@@ -346,4 +308,7 @@ func printUDPUsage(w io.Writer) {
 			"demo-app udp --discovery=true",
 		},
 	)
+	fs := cli.NewFlagSet("demo-app-udp", nil)
+	registerUDPFlags(fs, &demoConfig{})
+	cli.WriteFlagDefaults(w, fs)
 }

@@ -2,7 +2,96 @@ $ErrorActionPreference = "Stop"
 $BaseUrl = if ($env:BASE_URL) { $env:BASE_URL } else { "https://github.com/gosuda/portal-tunnel/releases/latest/download" }
 $RelayUrl = if ($env:RELAY_URL) { $env:RELAY_URL } else { "https://your-relay.example.com" }
 $OriginalSecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol
+$OriginalCertCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
 [System.Net.ServicePointManager]::SecurityProtocol = [System.Net.SecurityProtocolType]::Tls12
+
+function Test-LocalHttpsUrl([string]$RawUrl) {
+    try {
+        $Parsed = [Uri]$RawUrl
+        if ($Parsed.Scheme -ne "https") { return $false }
+        $HostName = $Parsed.Host.Trim('[', ']').ToLowerInvariant()
+        return ($HostName -eq "localhost" -or $HostName -eq "127.0.0.1" -or $HostName -eq "::1" -or $HostName.EndsWith(".localhost"))
+    } catch {
+        return $false
+    }
+}
+
+function Invoke-PortalDownloadCore([string]$Uri, [string]$OutFile) {
+    $WebRequestParameters = (Get-Command Invoke-WebRequest).Parameters
+    $CurrentUri = $Uri
+    for ($RedirectCount = 0; ; $RedirectCount++) {
+        $RequestArgs = @{
+            Uri = $CurrentUri
+            UseBasicParsing = $true
+            MaximumRedirection = 0
+        }
+        if ($WebRequestParameters.ContainsKey("SkipHttpErrorCheck")) {
+            $RequestArgs.SkipHttpErrorCheck = $true
+        }
+        if (Test-LocalHttpsUrl $CurrentUri) {
+            if (-not $WebRequestParameters.ContainsKey("SkipCertificateCheck")) {
+                throw "Downloading a self-signed loopback relay requires PowerShell 7 or later."
+            }
+            $RequestArgs.SkipCertificateCheck = $true
+        }
+        $RequestArgs.ErrorAction = "SilentlyContinue"
+        $Response = Invoke-WebRequest @RequestArgs
+        if ($null -eq $Response) {
+            throw "Download failed for $CurrentUri."
+        }
+
+        $StatusCode = [int]$Response.StatusCode
+        $Location = $Response.Headers.Location
+        if ($StatusCode -ge 300 -and $StatusCode -lt 400) {
+            if (-not $Location) {
+                throw "Download redirect from $CurrentUri did not include a Location header."
+            }
+            if ($RedirectCount -ge 5) {
+                throw "Too many redirects downloading $Uri."
+            }
+            $CurrentUri = [System.Uri]::new([Uri]$CurrentUri, [string]$Location).AbsoluteUri
+            continue
+        }
+        if ($StatusCode -lt 200 -or $StatusCode -ge 300) {
+            throw "Download failed for $CurrentUri with HTTP status $StatusCode."
+        }
+        if ($OutFile) {
+            if ($Response.Content -is [byte[]]) {
+                $Bytes = $Response.Content
+            } else {
+                $Bytes = [System.Text.Encoding]::UTF8.GetBytes([string]$Response.Content)
+            }
+            [System.IO.File]::WriteAllBytes($OutFile, $Bytes)
+            return
+        }
+        return $Response
+    }
+}
+
+function Invoke-PortalDownload([string]$Uri, [string]$OutFile) {
+    if ($PSVersionTable.PSVersion.Major -ge 6) {
+        return Invoke-PortalDownloadCore -Uri $Uri -OutFile $OutFile
+    }
+
+    $PrevCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
+    try {
+        if (Test-LocalHttpsUrl $Uri) {
+            [System.Net.ServicePointManager]::ServerCertificateValidationCallback = {
+                param($Sender, $Certificate, $Chain, $Errors)
+                if ($Errors -eq [System.Net.Security.SslPolicyErrors]::None) { return $true }
+                return ($Sender -is [System.Net.HttpWebRequest] -and (Test-LocalHttpsUrl $Sender.Address.AbsoluteUri))
+            }
+        }
+        if ($OutFile) {
+            Invoke-WebRequest -UseBasicParsing -Uri $Uri -OutFile $OutFile
+        } else {
+            return Invoke-WebRequest -UseBasicParsing -Uri $Uri
+        }
+    } finally {
+        [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $PrevCallback
+    }
+}
+
 $WorkDir = $null
 try {
     $Arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
@@ -28,10 +117,10 @@ try {
     $BinPath = Join-Path $WorkDir "portal.exe"
 
     Write-Host "Downloading portal (windows/$PortalArch)..."
-    Invoke-WebRequest -UseBasicParsing -Uri $BinUrl -OutFile $BinPath
+    Invoke-PortalDownload -Uri $BinUrl -OutFile $BinPath
 
     Write-Host "Verifying SHA256 checksum..."
-    $ChecksumResponse = Invoke-WebRequest -UseBasicParsing -Uri $ChecksumUrl
+    $ChecksumResponse = Invoke-PortalDownload -Uri $ChecksumUrl -OutFile ""
     if ($ChecksumResponse.Content -is [byte[]]) {
         $ChecksumPayload = [System.Text.Encoding]::UTF8.GetString($ChecksumResponse.Content)
     } else {
@@ -48,10 +137,42 @@ try {
         throw "Checksum mismatch for portal binary."
     }
 
-    $InstallDir = Join-Path $env:LOCALAPPDATA "portal\bin"
-    New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
-    $InstallPath = Join-Path $InstallDir "portal.exe"
-    Copy-Item -Force $BinPath $InstallPath
+    $InstallPath = $null
+    $ExistingCmd = Get-Command portal.exe -ErrorAction SilentlyContinue
+    if ($ExistingCmd -and $ExistingCmd.Source) {
+        $CandidateDir = Split-Path -Parent $ExistingCmd.Source
+        if (Test-Path $CandidateDir) {
+            try {
+                $Probe = Join-Path $CandidateDir (".portal-write-test-" + [Guid]::NewGuid().ToString())
+                [IO.File]::WriteAllBytes($Probe, @())
+                Remove-Item -Force $Probe -ErrorAction SilentlyContinue
+                $InstallPath = $ExistingCmd.Source
+                $InstallDir = $CandidateDir
+            } catch {}
+        }
+    }
+    if (-not $InstallPath) {
+        $InstallDir = Join-Path $env:LOCALAPPDATA "portal\bin"
+        New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
+        $InstallPath = Join-Path $InstallDir "portal.exe"
+    }
+
+    $OldPath = "$InstallPath.old"
+    Remove-Item -Force $OldPath -ErrorAction SilentlyContinue
+    $RenamedOld = $false
+    if (Test-Path $InstallPath) {
+        Move-Item -Force $InstallPath $OldPath
+        $RenamedOld = $true
+    }
+    try {
+        Copy-Item -Force $BinPath $InstallPath
+    } catch {
+        if ($RenamedOld -and (Test-Path $OldPath) -and -not (Test-Path $InstallPath)) {
+            Move-Item -Force $OldPath $InstallPath -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+    Remove-Item -Force $OldPath -ErrorAction SilentlyContinue
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $UserEntries = @()
     if (-not [string]::IsNullOrWhiteSpace($UserPath)) {
@@ -75,6 +196,7 @@ try {
     Write-Host "Next step:"
     Write-Host "  portal expose 3000 --relays $RelayUrl"
 } finally {
+    [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $OriginalCertCallback
     [System.Net.ServicePointManager]::SecurityProtocol = $OriginalSecurityProtocol
     if ($WorkDir -and (Test-Path $WorkDir)) {
         Remove-Item -Recurse -Force $WorkDir

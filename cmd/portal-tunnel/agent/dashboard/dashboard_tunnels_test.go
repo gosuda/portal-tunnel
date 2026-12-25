@@ -84,3 +84,26 @@ func TestAgentDashboardTunnelLookTellsStatesApartWithoutColor(t *testing.T) {
 		t.Fatalf("an unknown state must look idle, got LED %q", led)
 	}
 }
+
+func TestAddTunnelRequestDelegatesToTunnelConfig(t *testing.T) {
+	theme := newAgentDashboardTheme("amber", agentDashboardTerminal{})
+	model := newAgentDashboardModel("config.toml", "state", theme)
+	model.addName.SetValue("myapp")
+	// Empty target + dormant x402 testnet/network without paid routes are allowed by tunnel.Config.
+	model.addX402Testnet.SetValue("true")
+	model.addX402Network.SetValue("sui:testnet")
+	req, err := model.addTunnelRequest()
+	if err != nil {
+		t.Fatalf("addTunnelRequest(empty target + dormant x402): %v", err)
+	}
+	if req.TargetAddr != "" || !req.Testnet || req.Network != "sui:testnet" {
+		t.Fatalf("unexpected request: %+v", req)
+	}
+
+	// Both target and routes together are rejected by tunnel.Config.Resolve().
+	model.addTarget.SetValue("3000")
+	model.addHTTPRoutes.SetValue("/=5173")
+	if _, err := model.addTunnelRequest(); err == nil {
+		t.Fatal("addTunnelRequest accepted target + routes together")
+	}
+}

@@ -17,7 +17,7 @@ import (
 
 func postReputationVote(t *testing.T, api *RelayAPI, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodPost, pathReputationVote, strings.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, types.PathReputationVote, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.RemoteAddr = "203.0.113.11:2000"
 	rec := httptest.NewRecorder()
@@ -152,6 +152,10 @@ func checkRemovedIPEndpoints(t *testing.T, api *RelayAPI) {
 		api.Handler().ServeHTTP(response, req)
 		if response.Code != http.StatusNotFound {
 			t.Fatalf("removed IP policy endpoint: %d", response.Code)
+		}
+		var envelope types.APIEnvelope[any]
+		if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil || envelope.OK || envelope.Error == nil || envelope.Error.Code != types.APIErrorCodeNotFound {
+			t.Fatalf("removed IP policy endpoint envelope = %+v (err=%v, body=%s)", envelope, err, response.Body.String())
 		}
 	}
 }

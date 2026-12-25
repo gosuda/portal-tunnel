@@ -14,7 +14,6 @@ import (
 	"syscall"
 	"time"
 
-	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/internal/cli"
@@ -72,16 +71,11 @@ func runConnectCommand(args []string) error {
 		}
 		return err
 	}
-	if err := checkEnvIssues(env); err != nil {
+	if err := env.Err(); err != nil {
 		return err
 	}
-	switch flags.logFormat {
-	case "", "text", "json":
-	default:
-		return fmt.Errorf("--log-format %q: supported values are text and json", flags.logFormat)
-	}
-	if flags.logFormat == "json" {
-		log.Logger = zerolog.New(os.Stdout).With().Timestamp().Logger()
+	if err := configureLogFormat(flags.logFormat); err != nil {
+		return err
 	}
 	if flags.udp && strings.TrimSpace(flags.udpListenAddr) != "" {
 		return errors.New("--udp and --udp-listen cannot be combined")

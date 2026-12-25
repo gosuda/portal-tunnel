@@ -6,7 +6,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"io/fs"
 	"net/http"
 	"os"
 	"os/signal"
@@ -72,7 +71,7 @@ func main() {
 func run(args []string) error {
 	cfg := paymentConfig{}
 	fs := cli.NewFlagSet("payment-app", printUsage)
-	registerRunPaymentFlags(fs, &cfg)
+	env := registerRunPaymentFlags(fs, &cfg)
 
 	if err := cli.ParseFlagSet(fs, args, printUsage); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -80,15 +79,13 @@ func run(args []string) error {
 		}
 		return err
 	}
+	if err := env.Err(); err != nil {
+		return err
+	}
 	if err := cli.RequireNoArgs(fs.Args(), "payment-app"); err != nil {
 		printUsage(os.Stderr)
 		return err
 	}
-	normalizedName, err := utils.NormalizeDNSLabel(cfg.name)
-	if err != nil {
-		return fmt.Errorf("invalid --name value: %w", err)
-	}
-	cfg.name = normalizedName
 	if err := validatePaymentConfig(cfg); err != nil {
 		return err
 	}
@@ -99,7 +96,7 @@ func run(args []string) error {
 	return runPaymentApp(ctx, cfg)
 }
 
-func registerRunPaymentFlags(fs *flag.FlagSet, cfg *paymentConfig) {
+func registerRunPaymentFlags(fs *flag.FlagSet, cfg *paymentConfig) *cli.Env {
 	env := cli.NewEnv(os.Environ())
 	env.String(fs, &cfg.relayURLs, "relays", "https://localhost", "additional relay API URLs (comma-separated; scheme omitted defaults to https; merged with bootstrap relays when discovery is enabled)", "RELAYS")
 	env.Bool(fs, &cfg.discovery, "discovery", false, "include bootstrap relays and enable discovery", "DISCOVERY")
@@ -121,6 +118,7 @@ func registerRunPaymentFlags(fs *flag.FlagSet, cfg *paymentConfig) {
 	cli.RepeatedStringFlag(fs, &cfg.x402Endpoints, "x402-rpc", "Sui gRPC endpoint; repeat to try multiple endpoints before defaults")
 	fs.IntVar(&cfg.x402MaxTimeoutSeconds, "x402-max-timeout", 0, "x402 max payment timeout seconds advertised to clients")
 	fs.IntVar(&cfg.x402RequestTimeout, "x402-request-timeout", 30, "Sui gRPC and x402 verify/settle timeout seconds")
+	return env
 }
 
 func validatePaymentConfig(cfg paymentConfig) error {
@@ -163,7 +161,7 @@ func servePaymentExposure(ctx context.Context, cfg paymentConfig, metadata types
 }
 
 func exposeServePaymentExposure(ctx context.Context, cfg paymentConfig, metadata types.LeaseMetadata) (*sdk.Exposure, error) {
-	listenerIdentity, err := resolvePaymentIdentity(cfg)
+	listenerIdentity, err := identity.LoadOrCreate(cfg.name, cfg.identityPath, cfg.identityJSON)
 	if err != nil {
 		return nil, fmt.Errorf("resolve identity: %w", err)
 	}
@@ -199,7 +197,7 @@ func runPaymentApp(ctx context.Context, cfg paymentConfig) error {
 		return fmt.Errorf("invalid --addr value %q: %w", rawAddr, err)
 	}
 
-	handler, err := newHandler(paymentHandlerConfig{
+	handler, closeHandler, err := newHandler(paymentHandlerConfig{
 		Metadata:          metadata,
 		Testnet:           cfg.x402Testnet,
 		PayTo:             cfg.x402PayTo,
@@ -212,6 +210,7 @@ func runPaymentApp(ctx context.Context, cfg paymentConfig) error {
 	if err != nil {
 		return err
 	}
+	defer func() { _ = closeHandler() }()
 
 	return servePaymentExposure(ctx, cfg, metadata, handler, addr)
 }
@@ -227,42 +226,7 @@ func printUsage(w io.Writer) {
 			"payment-app --x402-testnet=false --x402-pay-to 0x... --x402-amount 0.01",
 		},
 	)
-}
-
-func resolvePaymentIdentity(cfg paymentConfig) (types.Identity, error) {
-	if raw := strings.TrimSpace(cfg.identityJSON); raw != "" {
-		return identity.Parse([]byte(raw))
-	}
-	path := strings.TrimSpace(cfg.identityPath)
-	if path != "" {
-		data, err := os.ReadFile(path)
-		if err == nil {
-			return identity.Parse(data)
-		}
-		if !errors.Is(err, fs.ErrNotExist) {
-			return types.Identity{}, fmt.Errorf("read identity file: %w", err)
-		}
-	}
-	return generateResolvePaymentIdentity(path, strings.TrimSpace(cfg.name))
-}
-
-func generateResolvePaymentIdentity(path, name string) (types.Identity, error) {
-	generated, err := identity.Generate(name)
-	if err != nil {
-		return types.Identity{}, err
-	}
-	if path == "" {
-		return generated, nil
-	}
-	data, err := identity.Marshal(generated)
-	if err != nil {
-		return types.Identity{}, err
-	}
-	if err := utils.EnsureParentDir(path); err != nil {
-		return types.Identity{}, err
-	}
-	if err := os.WriteFile(path, data, 0o600); err != nil {
-		return types.Identity{}, fmt.Errorf("write identity file: %w", err)
-	}
-	return generated, nil
+	fs := cli.NewFlagSet("payment-app", nil)
+	registerRunPaymentFlags(fs, &paymentConfig{})
+	cli.WriteFlagDefaults(w, fs)
 }

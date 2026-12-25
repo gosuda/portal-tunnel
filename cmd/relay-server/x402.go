@@ -57,23 +57,25 @@ type domainResponse struct {
 	X402 x402FacilitatorInfo `json:"x402"`
 }
 
-func mountRelayRoutes(settings x402FacilitatorSettings, server *portal.Server, policies *policy.Store, mux *http.ServeMux) error {
+func mountRelayRoutes(settings x402FacilitatorSettings, server *portal.Server, policies *policy.Store, mux *http.ServeMux) (func() error, error) {
 	network := "sui:mainnet"
 	if settings.Testnet {
 		network = "sui:testnet"
 	}
 
+	closeFn := func() error { return nil }
 	if settings.Enabled {
 		asset, ok := suischeme.GetGaslessStablecoinType(network, "USDC")
 		if !ok {
-			return fmt.Errorf("x402 USDC is not registered on %s", network)
+			return nil, fmt.Errorf("x402 USDC is not registered on %s", network)
 		}
 		facilitator, err := suifacilitator.NewSuiFacilitatorWithOptions(network, "", "", suifacilitator.SuiFacilitatorOptions{
 			GaslessStablecoinTypes: []string{asset},
 		})
 		if err != nil {
-			return fmt.Errorf("mount x402 facilitator: %w", err)
+			return nil, fmt.Errorf("mount x402 facilitator: %w", err)
 		}
+		closeFn = facilitator.Close
 		mux.Handle(pathX402Facilitator+"/", http.StripPrefix(pathX402Facilitator, facilitatorapi.NewServer(facilitator)))
 		log.Info().Str("path", pathX402Facilitator).Str("network", network).Msg("relay-owned x402 facilitator enabled")
 	}
@@ -97,5 +99,5 @@ func mountRelayRoutes(settings x402FacilitatorSettings, server *portal.Server, p
 		}
 		utils.WriteAPIData(w, http.StatusOK, report)
 	})
-	return nil
+	return closeFn, nil
 }

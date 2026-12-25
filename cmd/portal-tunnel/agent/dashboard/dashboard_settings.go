@@ -280,23 +280,11 @@ func agentDashboardHTTPRouteSummary(route tunnel.HTTPRoute) string {
 	if amount := strings.TrimSpace(route.Amount); amount != "" {
 		methods := "ALL"
 		if len(route.Methods) > 0 {
-			if normalized := agentDashboardNormalizeMethods(route.Methods); len(normalized) > 0 {
-				methods = strings.Join(normalized, ",")
-			}
+			methods = strings.Join(route.Methods, ",")
 		}
 		return fmt.Sprintf("%s -> %s (%s %s)", prefix, upstream, methods, amount)
 	}
 	return prefix + " -> " + upstream
-}
-
-func agentDashboardNormalizeMethods(raw []string) []string {
-	var normalized []string
-	for _, method := range raw {
-		if method := strings.ToUpper(strings.TrimSpace(method)); method != "" {
-			normalized = append(normalized, method)
-		}
-	}
-	return normalized
 }
 
 func agentDashboardX402Network(network string, testnet bool) string {

@@ -3,12 +3,12 @@ package main
 import (
 	"cmp"
 	"context"
-	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"strings"
@@ -34,14 +34,13 @@ import (
 )
 
 var (
-	errCacheTTLRequiresCache               = errors.New("--cache-ttl requires --cache")
-	errStripRequestHeaderRequiresHTTPRoute = errors.New("--strip-request-header requires --http-route, --target, or --auth")
-	errAuthSubcommandMustBeIssue           = errors.New("auth subcommand must be issue")
-	errTunnelIsRequired                    = errors.New("tunnel is required")
-	errSubjectIsRequired                   = errors.New("--subject is required")
-	errExpiresMustBePositive               = errors.New("--expires must be positive")
-	errNoRelayURLsConfigured               = errors.New("no relay URLs configured")
-	errStdinPipeRequired                   = errors.New("--exit-on-stdin-eof requires a caller-owned stdin pipe")
+	errCacheTTLRequiresCache     = errors.New("--cache-ttl requires --cache")
+	errAuthSubcommandMustBeIssue = errors.New("auth subcommand must be issue")
+	errTunnelIsRequired          = errors.New("tunnel is required")
+	errSubjectIsRequired         = errors.New("--subject is required")
+	errExpiresMustBePositive     = errors.New("--expires must be positive")
+	errNoRelayURLsConfigured     = errors.New("no relay URLs configured")
+	errStdinPipeRequired         = errors.New("--exit-on-stdin-eof requires a caller-owned stdin pipe")
 )
 
 func main() {
@@ -136,7 +135,7 @@ func registerPaymentTransportFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *
 	env.String(fs, &cfg.FacilitatorToken, "x402-facilitator-token", "", "Casper facilitator authorization token", "CSPR_CLOUD_API_KEY")
 	cli.RepeatedStringFlag(fs, &flags.x402Options, "x402-option", "Network-specific x402 option in KEY=VALUE form, passed to the facilitator unchanged, such as nano_claims_file=/var/lib/portal/claims.jsonl or nano_require_binding=true; repeatable; an option the network does not support is an error")
 	cli.RepeatedStringFlag(fs, &flags.httpRoutes, "http-route", "HTTP route mapping in PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT] form; repeat to aggregate multiple local HTTP services behind one public URL")
-	cli.RepeatedStringFlag(fs, &cfg.StripRequestHeaders, "strip-request-header", "Client request header removed before routed HTTP forwards it upstream; repeat for multiple headers; case-insensitive; applies to HTTP and WebSocket upgrades; Portal-owned headers (Host, X-Forwarded-*) are always rewritten by the tunnel; requires --http-route or --auth")
+	cli.RepeatedStringFlag(fs, &cfg.StripRequestHeaders, "strip-request-header", "Client request header removed before HTTP proxying forwards it upstream; repeat for multiple headers; case-insensitive; applies to HTTP and WebSocket upgrades; Portal-owned headers (Host, X-Forwarded-Proto) cannot be stripped; incompatible with --serve, --tcp, or --udp")
 	fs.StringVar(&cfg.Serve, "serve", "", "Serve a local static site: pass a directory (served with index.html) or an HTML file (its folder is served with that file as the SPA/CSR entry). Unknown paths fall back to the entry file")
 	fs.BoolVar(&flags.cache, "cache", false, "Allow selected relays to store --serve content and terminate browser TLS; cached responses lose end-to-end TLS to this client")
 	fs.DurationVar(&flags.cacheTTL, "cache-ttl", 0, "Requested offline cache lifetime, clamped by the relay; 0 uses relay policy (requires --cache)")
@@ -167,15 +166,16 @@ func registerExposeFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *exposeFlag
 	return env
 }
 
-func checkEnvIssues(env *cli.Env) error {
-	if env == nil || len(env.Issues) == 0 {
+func configureLogFormat(format string) error {
+	switch format {
+	case "", "text":
 		return nil
+	case "json":
+		log.Logger = zerolog.New(os.Stdout).With().Timestamp().Logger()
+		return nil
+	default:
+		return fmt.Errorf("--log-format %q: supported values are text and json", format)
 	}
-	parts := make([]string, 0, len(env.Issues))
-	for _, issue := range env.Issues {
-		parts = append(parts, fmt.Sprintf("%s=%q (%s)", issue.Name, issue.Value, issue.Problem))
-	}
-	return fmt.Errorf("invalid environment configuration: %s", strings.Join(parts, "; "))
 }
 
 func runExposeCommand(args []string) error {
@@ -191,16 +191,11 @@ func runExposeCommand(args []string) error {
 		}
 		return err
 	}
-	if err := checkEnvIssues(env); err != nil {
+	if err := env.Err(); err != nil {
 		return err
 	}
-	switch flags.logFormat {
-	case "", "text", "json":
-	default:
-		return fmt.Errorf("--log-format %q: supported values are text and json", flags.logFormat)
-	}
-	if flags.logFormat == "json" {
-		log.Logger = zerolog.New(os.Stdout).With().Timestamp().Logger()
+	if err := configureLogFormat(flags.logFormat); err != nil {
+		return err
 	}
 	var err error
 	cfg.TargetAddr, err = cli.OptionalSingleArg(fs.Args(), "target")
@@ -349,11 +344,6 @@ func tunnelConfigFromExposeFlags(fs *flag.FlagSet, cfg tunnel.Config, flags expo
 	if !cfg.IdentityHeaders && !proofFlagGiven {
 		cfg.IdentityProof = ""
 	}
-	auth := cfg.AuthConfig
-	hasHTTPSource := strings.TrimSpace(cfg.Serve) != "" || len(cfg.HTTPRoutes) > 0 || strings.TrimSpace(cfg.TargetAddr) != ""
-	if len(cfg.StripRequestHeaders) > 0 && !hasHTTPSource && auth.IsZero() && cfg.Cache == nil {
-		return tunnel.Config{}, errStripRequestHeaderRequiresHTTPRoute
-	}
 	if _, err := cfg.Resolve(); err != nil {
 		return tunnel.Config{}, err
 	}
@@ -378,6 +368,9 @@ func runAuthCommand(args []string) error {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
+		return err
+	}
+	if err := env.Err(); err != nil {
 		return err
 	}
 	if strings.TrimSpace(subject) == "" {
@@ -508,25 +501,18 @@ func runListCommand(args []string) error {
 	return table.Flush()
 }
 
+var listHTTPClient = utils.NewHTTPClient(utils.WithHTTPTimeout(3 * time.Second))
+
 func fetchRelayVersion(ctx context.Context, relayURL string) string {
-	client := utils.NewHTTPClient(utils.WithHTTPTimeout(3 * time.Second))
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, relayURL+types.PathSDKDomain, nil)
+	baseURL, err := url.Parse(relayURL)
 	if err != nil {
 		return ""
 	}
-	resp, err := client.Do(req)
-	if err != nil {
+	var domain types.DomainResponse
+	if err := utils.HTTPDoAPIPath(ctx, listHTTPClient, baseURL, http.MethodGet, types.PathSDKDomain, nil, nil, &domain); err != nil {
 		return ""
 	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		return ""
-	}
-	var envelope types.APIEnvelope[types.DomainResponse]
-	if err := json.NewDecoder(resp.Body).Decode(&envelope); err != nil || !envelope.OK {
-		return ""
-	}
-	return envelope.Data.ReleaseVersion
+	return domain.ReleaseVersion
 }
 
 func printRootUsage(w io.Writer) {
@@ -546,6 +532,7 @@ func printRootUsage(w io.Writer) {
 		},
 		[]string{
 			"portal expose 3000",
+			"portal connect https://my-app.gosunuts.xyz --listen 127.0.0.1:8080",
 			"portal expose 3000 --auth siwe",
 			"portal expose 3000 --auth credential",
 			"portal expose 3000 --auth oidc --auth-oidc-issuer https://accounts.google.com --auth-oidc-client-id <id> --auth-email-list alice@example.com",
@@ -643,6 +630,11 @@ func printListUsage(w io.Writer) {
 			"portal list --relays https://portal.example.com --default-relays=false",
 		},
 	)
+	fs := cli.NewFlagSet("list", nil)
+	var flags listFlags
+	fs.StringVar(&flags.relayCSV, "relays", "", "Additional Portal relay server API URLs (comma-separated; scheme omitted defaults to https)")
+	fs.BoolVar(&flags.defaultRelays, "default-relays", true, "Include bootstrap relays")
+	cli.WriteFlagDefaults(w, fs)
 }
 
 func printUpdateUsage(w io.Writer) {
@@ -655,4 +647,8 @@ func printUpdateUsage(w io.Writer) {
 			"portal update --version v2.1.9",
 		},
 	)
+	fs := cli.NewFlagSet("update", nil)
+	var version string
+	fs.StringVar(&version, "version", "", "Release version to install; defaults to latest")
+	cli.WriteFlagDefaults(w, fs)
 }
