@@ -150,11 +150,11 @@ accepted in the same command; advanced flags do not require a configuration file
 | `--discovery` | bool | `true` | Include registry relays and relay discovery expansion |
 | `--overlay` | bool | `false` | Prefer an [IVNP overlay path](/concepts#ivnp-backed-overlay-networking) for reverse streams when available; retains direct fallback and suppresses `ReportedIP` self-reporting; when combined with `--udp`, UDP uses the relay's QUIC backhaul |
 | `--overlay-require` | bool | `false` | Require an IVNP overlay gateway and fail closed if unavailable; suppresses `ReportedIP` self-reporting (env: `OVERLAY_REQUIRE`); cannot be combined with `--udp` because the UDP backhaul connects directly to the relay |
-| `--direct` | bool | `false` | Enable the parallel IVNP Direct Connect listener alongside the untouched HTTPS relay path and publish a signed `direct_statement` in lease metadata (env: `DIRECT_ENABLED`) |
+| `--direct` | bool | `false` | Enable the parallel IVNP Direct Connect listener alongside the untouched HTTPS relay path and publish a signed `direct_statement` in lease metadata (env: `DIRECT_ENABLED`); cannot be combined with `--cache`; with `--discovery=false` and no `--relays`, the tunnel has no HTTPS URL |
 | `--http-route` | string | | HTTP route mapping in `PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT]` form; repeatable; route amounts require `--x402-pay-to` |
 | `--serve` | string | | Serve a local directory or HTML file; unknown paths fall back to the entry HTML |
 | `--tcp` | bool | `false` | Request a dedicated raw TCP port on the relay |
-| `--replica` | bool | `false` | Join HTTP replicas sharing one service identity key and URL; requires a supporting relay; excludes dedicated TCP/UDP ports, relay cache, overlay, email/SAML authentication, and Nano payments |
+| `--replica` | bool | `false` | Join HTTP replicas sharing one service identity key and URL; requires a supporting relay; excludes dedicated TCP/UDP ports, relay cache, overlay, email/SAML authentication, and Nano payments; Keyless HTTP replicas need `--name` or a legacy saved name |
 | `--udp` | bool | `false` | Enable public UDP relay in addition to the default stream path |
 | `--auth` | string | | Protect HTTP application access with `siwe`, `credential`, `oidc`, `saml`, or `email`; cannot be combined with `--cache` |
 | `--auth-allow` | string | | Principal allowed to sign in with `siwe` (Ethereum wallet) or `credential` (subject); repeat for multiple principals (empty allows any valid principal); `oidc` and `saml` also read it, as `--auth-email-list`; requires `--auth` |
@@ -180,7 +180,7 @@ accepted in the same command; advanced flags do not require a configuration file
 |------|------|---------|-------------|
 | `--tls-auto` | bool | `false` | Obtain and renew exact canonical certificates through an approved relay; enables the Local TLS service namespace |
 | `--tls-state-dir` | path | identity path plus `.tls` | Persistent automatic certificate/key storage; requires `--tls-auto`; must be explicit with `--identity-json` |
-| `--tls-require-local` | bool | `false` | Require namespace support; in automatic mode also require usable canonical readiness. Requires automatic or manual Local TLS; manual mode already rejects legacy-only relays |
+| `--tls-require-local` | bool | `false` | Require relay support for the Local TLS namespace. Requires automatic or manual Local TLS, which already refuse a relay without it. The tunnel does not wait for the canonical certificate |
 | `--tls-cert` | path | | Manual certificate chain PEM; requires `--tls-key`; only the exact service canonical DNS SAN is allowed |
 | `--tls-key` | path | | Matching manual private key PEM; requires `--tls-cert` |
 | `--tls-monitor-state-dir` | path | disabled | Opt into evaluation-only, warning-only [certificate monitoring](/keyless-tls#certificate-monitoring); persist evidence and send hostname queries to independent DNS and CertSpotter |
@@ -212,7 +212,7 @@ accepted in the same command; advanced flags do not require a configuration file
 | `--inspect-bodies` | bool | `false` | Capture request/response body previews up to 8 KiB each; may expose secrets; requires `--inspect` |
 | `--direct-relayed-only` | bool | `false` | Disable 0-hop direct and LAN shortcuts on Direct Connect; forces relayed IVNP hops (implies `--direct`, env: `DIRECT_RELAYED_ONLY`) |
 | `--direct-lan` | bool | `true` | Enable 0-hop local LAN direct discovery for Direct Connect (ignored with `--direct-relayed-only`, env: `DIRECT_LAN`) |
-| `--direct-listen` | string | | Optional IVNP transport bind address (`host:port`) for Direct Connect (env: `DIRECT_LISTEN`) |
+| `--direct-listen` | string | | Optional IVNP transport bind address (`IP:port` or `:port`, not a host name) for Direct Connect (env: `DIRECT_LISTEN`) |
 | `--direct-state-dir` | path | | Persistent state directory for Direct Connect IVNP identity and NetDB (env: `DIRECT_STATE_DIR`) |
 | `--direct-participation` | string | `off` | Direct Connect IVNP transit participation: `off`, `light`, `warm`, or `contributor` (env: `DIRECT_PARTICIPATION`) |
 | `--direct-mesh-config` | path | | Optional fail-closed dedicated IVNP mesh JSON file for Direct Connect (env: `DIRECT_MESH_CONFIG`) |
@@ -300,20 +300,25 @@ portal connect portal-direct-v1.... --listen 127.0.0.1:8080
 portal connect <destination>.b32.i2p --listen 127.0.0.1:25565
 ```
 
+A service published with `--hide` cannot be found by URL, name, or address. Use
+the `direct_statement` or `direct_destination` from the publisher's log instead.
+A logged statement expires after 24 hours. The destination stays valid while that
+tunnel runs.
+
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--listen` | string | `127.0.0.1:0` | Local listen address (TCP by default, or UDP with `--udp`) |
 | `--udp` | bool | `false` | Forward UDP datagrams over Direct Connect UDP on `--listen` instead of TCP |
 | `--udp-listen` | string | | Optional local UDP listen address in parallel with TCP `--listen` (cannot be combined with `--udp`) |
-| `--relays` | string | | Additional Portal relay API URLs (comma-separated) for resolving Portal identities |
+| `--relays` | string | | Additional Portal relay API URLs (comma-separated) for resolving Portal identities; ignored for a short URL target without `--expected-address` |
 | `--default-relays` | bool | `true` | Include default Portal bootstrap relays when resolving `0x...` / `name:0x...` targets |
 | `--expected-address` | string | | Pin expected Portal `0x...` service identity address and verify against the signed `direct_statement` |
 | `--relayed-only` | bool | `false` | Disable 0-hop direct and LAN shortcuts; use relayed IVNP hops only (env: `DIRECT_RELAYED_ONLY`) |
 | `--lan` | bool | `false` | Enable 0-hop local LAN direct discovery (ignored with `--relayed-only`, env: `DIRECT_LAN`) |
 | `--enable-inbound-direct` | bool | `false` | Open an inbound IVNP listener/AutoNAT instead of outbound-only client mode |
-| `--ivnp-listen` | string | | Optional IVNP transport bind address (`host:port`, env: `DIRECT_LISTEN`) |
+| `--ivnp-listen` | string | | Optional IVNP transport bind address (`IP:port` or `:port`, not a host name; env: `DIRECT_LISTEN`) |
 | `--state-dir` | path | | Optional persistent IVNP state directory (env: `DIRECT_STATE_DIR`) |
-| `--participation` | string | `client` | IVNP participation mode: `client` (default outbound-only), `off`, `light`, `warm`, or `contributor` (env: `DIRECT_PARTICIPATION`) |
+| `--participation` | string | `client` | IVNP participation mode: `client` (default outbound-only), `off`, `light`, `warm`, or `contributor` (env: `DIRECT_PARTICIPATION`); the default is `off` with `--lan` or `--enable-inbound-direct` |
 | `--hops` | int | `1` | IVNP hops per direction (`1..3`) |
 | `--i2p-fallback` | bool | `false` | Enable public I2P (`netId=2`) as a non-contributing staggered fallback network |
 | `--mesh-config` | path | | Optional dedicated IVNP mesh JSON configuration file (env: `DIRECT_MESH_CONFIG`) |
@@ -355,7 +360,7 @@ chooses an ordinary service name such as `sunny-otter-k7m2q6rt3vx5z4ab`, without
 a tenant certificate order. The SDK generates an 80-bit random suffix once per
 run and keeps the name across reconnects and listener recreation. Before first
 readiness, a hostname conflict chooses a fresh name for all relays, up to four
-draws. After first readiness the name is fixed for the rest of the run, and a
+draws; with `--direct` the name is drawn once, and a conflict fails that relay. After first readiness the name is fixed for the rest of the run, and a
 conflict fails only that relay, even while other relays are offline. The name holds
 no address and its shape can also be chosen explicitly. Use `--name` for a URL
 that survives restarts. Unnamed Keyless HTTP replicas are rejected; replicas
@@ -372,9 +377,10 @@ portal expose 3000 --name blog --identity-path identity.json \
 Automatic issuance needs a relay with tenant issuance enabled and, for public
 CA orders, explicit approval for this service plus shared durable issuance
 budget state. See [relay configuration](/configuration#public-tenant-issuance-admission).
-Without `--tls-require-local`, an older relay may still provide a friendly alias, and
-a compatible relay's alias can become ready while canonical issuance is
-pending. The new canonical hostname itself never falls back to Keyless.
+Registration on a relay without Local TLS namespace support fails. A relay's
+friendly alias can become ready while canonical issuance is pending, with or
+without `--tls-require-local`. The new canonical hostname itself never falls back
+to Keyless.
 
 Certificate/key bundles persist per hostname in `--tls-state-dir`, defaulting
 to the identity file path plus `.tls`. With `--identity-json`, supply this
@@ -488,7 +494,7 @@ portal expose 3000 --log-format json
 One ready record:
 
 ```json
-{"level":"info","event":"relay_status","relay_url":"https://relay.example.com","state":"ready","public_url":"https://myapp-<identity>.relay.example.com","alias_url":"https://myapp.relay.example.com","deselected":false,"time":"2026-01-01T00:00:00Z","message":"service ready at https://myapp-<identity>.relay.example.com (short URL: https://myapp.relay.example.com)"}
+{"level":"info","event":"relay_status","relay_url":"https://relay.example.com","state":"ready","public_url":"https://myapp.relay.example.com:443","deselected":false,"alias_url":"https://myapp.relay.example.com:443","address":"0x...","time":"2026-01-01T00:00:00Z","message":"service ready at https://myapp.relay.example.com:443 (short URL: https://myapp.relay.example.com:443)"}
 ```
 
 Fields on `event=relay_status` records:
@@ -500,9 +506,9 @@ Fields on `event=relay_status` records:
 | `state` | `connecting`, `ready`, or `failed` |
 | `failure` | Present when `state` is `failed`: `runtime` (recoverable), `terminal`, or `mitm` (TLS termination detected; requires `--ban-mitm`) |
 | `approval` | Present while the relay refuses this lease: `pending` (not approved yet) or `refused` (denied or banned). `public_url` is empty. `state` is `connecting` while the tunnel waits for approval, and `failed` with `failure` `terminal` when the relay refused the registration. Its absence does not mean approved |
-| `public_url` | Identity-bound canonical URL; usable only when nonempty and `state` is `ready`. Local TLS keeps it empty before usable material exists and withdraws it on expiry |
-| `legacy_url` | Separate one-label canonical compatibility URL for a Local TLS lease; use only while `state` is `ready` and not deselected |
-| `alias_url` | Short `<name>.<relay-domain>` URL without an Ethereum address; prefer this for sharing when present. Present **only while `state` is `ready` and granted**: a failed, deselected, or address-only relay never reports one |
+| `public_url` | Granted short URL, or the canonical URL with Local TLS; includes the port, such as `:443`; usable only when nonempty and `state` is `ready`. Local TLS keeps it empty before usable material exists and withdraws it on expiry |
+| `alias_url` | Short `<name>.<relay-domain>` URL without an Ethereum address, equal to `public_url` without Local TLS; prefer this for sharing when present. Present **only while `state` is `ready` and granted**: a relay that failed, was deselected, or granted no short URL never reports one |
+| `address` | Ethereum address of the tunnel's identity; absent on the `deselected` notification |
 | `deselected` | `true` on the removal notification for a relay that left the membership set; a previously advertised relay URL must be retracted |
 
 Records never carry access tokens, private identities, or other secrets;
@@ -513,9 +519,9 @@ snapshot should use the SDK's `Relays()`, not the lossy event stream.
 A `connecting` record retracts readiness until a subsequent `ready`
 record, and never reports an `alias_url`.
 For Local TLS, a `ready` record may have an empty `public_url` and a usable
-`legacy_url` or `alias_url`. Retract a previously advertised canonical when a
+`alias_url`. Retract a previously advertised canonical when a
 later record empties `public_url`, even if `state` remains `ready` for the
-separate compatibility endpoint.
+separate alias.
 
 On a `manual` relay, a waiting tunnel logs `waiting for relay approval` once,
 not on every retry, and needs no restart after approval:
@@ -547,7 +553,7 @@ Protect it without requiring a browser wallet, then issue a host-scoped
 credential from the tunnel identity:
 
 ```bash
-portal expose 3000 --auth credential
+portal expose 3000 --name myapp --auth credential
 portal auth issue myapp.example.com --subject alice --expires 720h
 ```
 
@@ -843,9 +849,9 @@ Update the CLI binary:
 portal update
 ```
 
-The updater resolves the latest GitHub release, compares it with the installed
-version, downloads the matching asset, verifies its SHA256 checksum, and
-replaces the current executable.
+The updater downloads the matching asset of the latest GitHub release, verifies
+its SHA256 checksum, and replaces the current executable. Use `--version` to
+install a specific release, such as `portal update --version v2.9.0`.
 
 If Portal Desktop is installed with the CLI, the updater updates it to the same
 release. It verifies both downloads before it replaces either, and it puts the
@@ -903,6 +909,10 @@ Prints the installed version string and exits.
 - Bare `portal [flags]` is not accepted; use `portal expose` explicitly.
 - Runtime `APP_*`, `RELAYS`, and `DEFAULT_RELAYS` environment variable fallbacks
   are not used.
+- An invalid boolean or integer in an environment variable that the command reads,
+  such as `UDP_ENABLED=yes` for `portal expose` or `DIRECT_LAN=yes` for
+  `portal connect`, stops it with `invalid environment configuration`, even when
+  the flag is also given.
 
 ## Next Steps
 

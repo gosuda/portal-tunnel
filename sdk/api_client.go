@@ -335,7 +335,11 @@ func validateReverseEndpoint(endpoint types.ReverseEndpoint, leaseExpiresAt time
 	return endpoint, nil
 }
 
+// unregister is best-effort cleanup that a closing exposure waits for, so an
+// unresponsive relay must not hold it for the full request timeout.
 func (c *apiClient) unregister(ctx context.Context, accessToken string) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	err := utils.HTTPDoAPIPath(ctx, c.httpClient(), c.relayURL, http.MethodPost, types.PathSDKUnregister, types.UnregisterRequest{
 		AccessToken: accessToken,
 	}, nil, nil)
