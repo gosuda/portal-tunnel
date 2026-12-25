@@ -21,8 +21,8 @@ Read this when the user asks to host, publish, or share a game server (Minecraft
 Game hosting fails silently if the relay does not have TCP/UDP allocation enabled. Most public relays do **not** — check before promising the user anything:
 
 - Relay must set `TCP_ENABLED` and/or `UDP_ENABLED` with a `MIN_PORT`–`MAX_PORT` range.
-- The relay must publish those ports (`MIN_PORT-MAX_PORT:MIN_PORT-MAX_PORT/tcp` and `/udp` in its compose).
-- For UDP, the relay must additionally publish `443/udp`, the QUIC backhaul on the public `PORTAL_URL` port, not only the lease range. The bundled `docker-compose.yml` ships that line commented out.
+- The relay must accept those ports. A Docker relay runs with `network_mode: host` and binds the range directly.
+- For UDP, the relay must also accept `443/udp`, the QUIC backhaul on the public `PORTAL_URL` port, not only the lease range.
 - The relay's cloud firewall must allow the same ports.
 
 If no participating relay has raw transport enabled, tell the user they need a relay that does (self-hosted relay with TCP/UDP enabled, or a community relay that supports it). Do not attempt the tunnel — it will fail without a clear error.

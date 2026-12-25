@@ -54,6 +54,22 @@ it is due for renewal.
 A tunnel with `--tls-auto` that still has an ECDSA P-256 key gets a new P-384 key
 at its next certificate renewal. Update any pin of the tunnel's own key.
 
+### Relay: TCP/UDP leases can run on the host network
+
+Docker Compose no longer publishes the lease range. Docker wrote one NAT rule
+for each published port, so a large range kept the relay down for many minutes
+at each start. The Compose default `MAX_PORT` is now `49000`.
+
+In Docker Compose, remove `ports:` and uncomment `network_mode: host` and
+`user: "0:0"` for leases. The relay keeps only `NET_BIND_SERVICE`, so give the
+state folder to root first with `sudo chown -R 0:0 ./.portal-certs`. See
+[TCP/UDP Tunneling](/tcp-udp-tunneling#run-the-relay-on-the-host-network).
+
+The relay chart has a new `hostNetwork` value for a large lease range. With
+it, the relay binds its ports on its node, and the chart creates no Service.
+Without it, the Service still publishes `443/udp` and each lease port. See
+[Run the relay on the node network](/kubernetes#run-the-relay-on-the-node-network).
+
 ### Relay and SDK: one visitor address holds at most 96 connections of a tunnel
 
 One IPv4 address or IPv6 /64 now holds at most 96 of the 128 connections of a
