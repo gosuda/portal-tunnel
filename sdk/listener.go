@@ -185,6 +185,7 @@ type listener struct {
 	datagram      *transport.DatagramSession
 	mitmManager   *mitmManager
 	statusUpdates chan listenerStatus
+	reportMu      sync.Mutex
 	readySessions atomic.Int32
 	http2Enabled  atomic.Bool
 
@@ -332,7 +333,11 @@ func (l *listener) reportStreamClosed() {
 	}
 }
 
+// reportAvailable reads and reports under one lock. Without it a caller that
+// read the older state could report last, and that state would stay visible.
 func (l *listener) reportAvailable() {
+	l.reportMu.Lock()
+	defer l.reportMu.Unlock()
 	lease, ok := l.leaseSnapshot()
 	if !ok {
 		return
