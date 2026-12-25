@@ -30,7 +30,8 @@ import (
 const dnsZone = "portal.example.test"
 
 // zoneRelay is a relay for dnsZone with a certificate from its operator. Only
-// its own DNS server knows the zone.
+// its own DNS server knows the zone. The relay and the tunnel still ask the
+// resolver of the machine for these names, which are reserved and never exist.
 type zoneRelay struct {
 	membershipRelay
 	server     *portal.Server
@@ -206,7 +207,11 @@ func testENSNames(t *testing.T, command func(*testing.T, tunnel.Config) []string
 		relay.waitENS(t, names, owner.Address)
 	})
 	relay.waitENS(t, names, "")
-	relay.waitENS(t, []string{dnsZone}, relay.server.DomainReport().ENS.Address)
+	operator, err := identity.LoadOrCreateRelayIdentity(filepath.Join(relay.stateDir, types.RelayIdentityFilename), dnsZone)
+	if err != nil {
+		t.Fatal(err)
+	}
+	relay.waitENS(t, []string{dnsZone}, operator.Address)
 }
 
 // runPortal runs the portal command until the test ends. The command trusts the
