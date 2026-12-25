@@ -79,7 +79,8 @@ granted friendly alias. The Local TLS canonical origin remains tunnel-owned.
   Portal selects and authorizes the ingress and gateway and owns identity, leases,
   and delegated reverse capabilities. IVNP owns the gateway-to-ingress path,
   including routers, tunnels, and internal hop ordering. Direct reverse transport
-  remains the tunnel default and fallback. See the
+  remains the tunnel default, and the fallback unless a lease requires the overlay
+  (`overlay_require`), which fails closed. See the
   [Public Architecture Guide](https://gosuda.github.io/portal-tunnel/architecture#ivnp-backed-overlay-networking)
   for the protocol flow.
 
