@@ -19,7 +19,8 @@ services:
       # Embedded authoritative DNS (the default DNS provider).
       - "${EMBEDDED_DNS_PORT:-53}:${EMBEDDED_DNS_PORT:-53}/tcp"
       - "${EMBEDDED_DNS_PORT:-53}:${EMBEDDED_DNS_PORT:-53}/udp"
-      # Uncomment for a fixed IVNP overlay port.
+      # Uncomment for a fixed IVNP overlay port. The overlay port also needs
+      # OVERLAY_LISTEN=:4242 and a public address in PUBLIC_IPS or OVERLAY_ADVERTISE.
       # - "4242:4242/tcp"
       # - "4242:4242/udp"
       # Do not publish the TCP/UDP lease range here. For leases, remove this
@@ -72,7 +73,6 @@ services:
       ADMIN_TOKEN: ${ADMIN_TOKEN:-}
       APPROVAL_MODE: ${APPROVAL_MODE:-auto}
       UNAPPROVED_LEASES_PER_SOURCE: ${UNAPPROVED_LEASES_PER_SOURCE:-64}
-      INSPECTIONS_PER_SOURCE: ${INSPECTIONS_PER_SOURCE:-16}
       DEFAULT_IDENTITY_BPS: ${DEFAULT_IDENTITY_BPS:-1048576}
       TUNNEL_SOURCE_CIDRS: ${TUNNEL_SOURCE_CIDRS:-}
       TRUST_PROXY_HEADERS: ${TRUST_PROXY_HEADERS:-false}
@@ -103,7 +103,8 @@ services:
       ACME_EAB_HMAC: ${ACME_EAB_HMAC:-}
       LEGO_CA_CERTIFICATES: ${LEGO_CA_CERTIFICATES:-}
       TENANT_CERTIFICATES: ${TENANT_CERTIFICATES:-false}
-      # No separate mount: .env.example points this at the identity volume.
+      # Required for public tenant issuance: an existing directory on a
+      # mounted volume, such as /portal-certs.
       TENANT_ISSUANCE_STATE_DIR: ${TENANT_ISSUANCE_STATE_DIR:-}
       ACME_DNS_PROVIDER: ${ACME_DNS_PROVIDER:-}
       EMBEDDED_DNS_PORT: ${EMBEDDED_DNS_PORT:-53}

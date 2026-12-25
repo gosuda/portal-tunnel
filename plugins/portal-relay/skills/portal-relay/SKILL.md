@@ -42,7 +42,7 @@ Any Linux host with:
 
 - A **public IPv4 address** and the ability to open ports
 - **Docker and Docker Compose v2**
-- Open inbound: `443/tcp` (tunnel traffic), `53/tcp` + `53/udp` (embedded DNS) and, when UDP leases are enabled, `443/udp` (the QUIC backhaul on the public `PORTAL_URL` port) plus the `MIN_PORT`–`MAX_PORT` range for each enabled protocol
+- Open inbound: `443/tcp` (tunnel traffic), `53/tcp` + `53/udp` (embedded DNS) and, when UDP leases are enabled, `443/udp` (the QUIC backhaul on the public `PORTAL_URL` port) plus the `MIN_PORT`–`MAX_PORT` range for each enabled protocol; with a fixed overlay port, also that port over TCP and UDP (see Deploy)
 - A **domain name** you can delegate a subdomain of
 
 Bandwidth guidance: web/API tunnels are lightweight (tens of GB/month for typical use). Game hosting via TCP/UDP leases consumes more (hundreds of GB to TB/month). Any budget VPS, cloud instance, or home server with a static IP qualifies. Free-tier cloud instances (Oracle Ampere A1, for example) work well because the relay binary is a single Go process with minimal memory and CPU.
@@ -101,6 +101,13 @@ APPROVAL_MODE=auto          # default; set manual so only tunnels you approve re
 ```
 
 `APPROVAL_MODE` is only the initial value. A mode saved in `policy.json` wins, and any admin change saves the mode. If a relay that has saved `auto` starts with `APPROVAL_MODE=manual`, it stays open and logs a warning, so set the mode from the admin dashboard. In manual mode, review pending requests in the dashboard or pre-approve a service identity key. Each waiting identity occupies one request slot (256 globally, normally 64 per source, 15 minutes since last refresh). Only approved publishers receive leases.
+
+`DISCOVERY=true` also joins the public IVNP overlay (`ivnp_net`), because `OVERLAY_MODE` defaults to `auto`. The relay then carries transit traffic for other overlay members, up to 512 tunnels and 1 MiB/s by default. Tell the user, and set `OVERLAY_MODE=off` when they want discovery without it. With an empty `OVERLAY_LISTEN` the overlay uses a random port that Compose does not publish. For a fixed port that peers can reach, set these values, uncomment both `4242` lines in `docker-compose.yml`, and open `4242/tcp` and `4242/udp` in the firewall. The advertised address must be an IP address, not a host name:
+
+```dotenv
+OVERLAY_LISTEN=:4242
+OVERLAY_ADVERTISE=<public IP>:4242
+```
 
 Other settings, all optional: `CACHE_ENABLED` (default `true`), `CACHE_MAX_BYTES` (default `1073741824`, 1 GiB), and `CACHE_MAX_TTL` (default `24h`) bound the relay disk cache that `portal expose --cache` opts into. `X402_ENABLED`, `X402_TESTNET`, and `X402_PAY_TO` turn on relay-owned `/api/x402/*` endpoints. Relay x402 is Sui-only and control-plane only; it never configures tunnel paid routes.
 
@@ -184,4 +191,4 @@ For anything beyond these first checks, run `portal-relay-diagnose`.
 - DNS delegation not resolving: verify the glue A record at the parent zone with `dig @<parent NS> ns.relay.example.com`.
 - Game hosting port allocation fails: confirm the host firewall allows the `MIN_PORT`–`MAX_PORT` range, not just Docker's published ports.
 - Relay starts but tunnels cannot connect: verify port `443/tcp` is open inbound — the relay's SNI router listens there.
-- Identity directory lost: the relay generates a new identity and cannot serve tunnels under the old hostnames — back up `IDENTITY_PATH` before migrations.
+- Identity directory lost: the relay generates a new identity and a new DNSSEC key and loses the saved policy. Tunnel hostnames stay the same, but validating resolvers reject them until the parent DS matches the new key. Back up `IDENTITY_PATH` before migrations.

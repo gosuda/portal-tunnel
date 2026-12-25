@@ -33,8 +33,7 @@ run. From a checkout, install `docs/examples/helm/portal-relay` or
 
 - Kubernetes 1.26 or later, and Helm 3.8 or later for OCI charts.
 - Portal v2.8.0 or later. Earlier clients ignore `--name` for an identity
-  from a Secret and lack `--replica`. Until v2.8.0 is published, the `2` image
-  tag that charts from a checkout use points at an earlier release.
+  from a Secret and lack `--replica`.
 - For the relay:
   - A `LoadBalancer` Service that can publish TCP and UDP on one address, or
     a node with a static public address for
@@ -146,6 +145,11 @@ The Service publishes only what the relay serves, judged from `env`:
 | `HTTP_REDIRECT_ENABLED` | `80/tcp` |
 | `UDP_ENABLED` | the HTTPS port over UDP for the QUIC backhaul, and each UDP lease port |
 | `TCP_ENABLED` | each TCP lease port |
+
+The Service does not publish an IVNP overlay port. With `DISCOVERY: "true"`, set
+`OVERLAY_MODE: "off"`, or set a fixed `OVERLAY_LISTEN` such as `:4242` and a
+public `OVERLAY_ADVERTISE`, and publish that port over TCP and UDP with your own
+Service.
 
 Lease ports keep their numbers end to end, because the relay announces them to
 clients. A Service cannot declare a port range, so the chart lists each port
@@ -355,7 +359,7 @@ it; the client logs `waiting for relay approval` meanwhile. A relay with
 ## Operations
 
 **Upgrades.** Relays and tunnel clients must speak the same tunnel protocol
-version, so upgrade both charts to the same release together; see
+version, so upgrade both charts to the same release, the relay first; see
 [Upgrading](/deployment#upgrading). Each chart version installs the matching
 image tag. The relay runs one pod on a `ReadWriteOnce` volume, so
 `helm upgrade` stops it before the new pod starts, and tunnels reconnect once

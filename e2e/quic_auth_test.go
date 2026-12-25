@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -187,15 +188,23 @@ func TestQUICPendingAuthPerSourceBoundAndTimeoutRelease(t *testing.T) {
 	defer cancel()
 	_, addr := startQUICRelay(t, ctx)
 
-	var held []*quic.Conn
-	for i := 0; i < 4; i++ {
-		held = append(held, dialQUICFrom(t, ctx, addr, "127.0.0.1"))
+	// The relay admits connections in handshake-completion order, which can
+	// differ from dial order while the host is busy, so any one of the five
+	// can be the one beyond the bound.
+	held := make([]*quic.Conn, 5)
+	closed := make(chan int, len(held))
+	for i := range held {
+		held[i] = dialQUICFrom(t, ctx, addr, "127.0.0.1")
+		context.AfterFunc(held[i].Context(), func() { closed <- i })
 	}
-	fifth := dialQUICFrom(t, ctx, addr, "127.0.0.1")
 	select {
-	case <-fifth.Context().Done():
+	case i := <-closed:
+		if !isBoundRejection(held[i]) {
+			t.Fatalf("connection %d closed for another reason than the per-source bound: %v", i, context.Cause(held[i].Context()))
+		}
+		held = slices.Delete(held, i, i+1)
 	case <-time.After(2 * time.Second):
-		t.Fatal("connection beyond per-source pending-auth capacity remained open")
+		t.Fatal("all five connections from one source remained open")
 	}
 	other := dialQUICFrom(t, ctx, addr, "127.0.0.2")
 	select {
@@ -208,6 +217,9 @@ func TestQUICPendingAuthPerSourceBoundAndTimeoutRelease(t *testing.T) {
 		case <-peer.Context().Done():
 		case <-time.After(6 * time.Second):
 			t.Fatalf("authentication timeout left held connection %d open", i)
+		}
+		if isBoundRejection(peer) {
+			t.Fatal("the per-source bound rejected more than one of five connections")
 		}
 	}
 	reacquired := dialQUICFrom(t, ctx, addr, "127.0.0.1")

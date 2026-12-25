@@ -30,6 +30,8 @@ services:
       - "${EMBEDDED_DNS_PORT:-53}:${EMBEDDED_DNS_PORT:-53}/tcp"
       - "${EMBEDDED_DNS_PORT:-53}:${EMBEDDED_DNS_PORT:-53}/udp"
       # - "443:443/udp"
+      # - "4242:4242/tcp"
+      # - "4242:4242/udp"
       # - "${PPROF_PORT:-6060}:${PPROF_PORT:-6060}"
     environment:
       # Portal sees every visitor at nginx's address, so its limits per source

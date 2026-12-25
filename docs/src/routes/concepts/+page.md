@@ -94,7 +94,8 @@ portal expose 3000 --overlay
 
 `--overlay` prefers an available overlay gateway. Direct reverse transport remains
 the default and fallback; the lease and SDK-facing reverse-endpoint contract stay
-identical. See [the architecture and protocol flow](/architecture#ivnp-backed-overlay-networking).
+identical. `--overlay-require` never falls back to direct transport.
+See [the architecture and protocol flow](/architecture#ivnp-backed-overlay-networking).
 
 ---
 
@@ -176,7 +177,7 @@ plus any explicit relay URLs, then expands through peer discovery gossip.
 
 ## MITM Self-Probe
 
-Portal runs an active TLS passthrough self-probe after stream traffic begins:
+Portal runs an active TLS passthrough self-probe in the background once a reverse connection is ready, without waiting for visitor traffic:
 
 1. The tunnel establishes a client connection to its own public URL.
 2. The tunnel receives that incoming connection as the tenant TLS server.
@@ -192,7 +193,7 @@ On first run, Portal creates a local secp256k1 key pair in `identity.json`.
 
 - Lease registration uses Sign-In with Ethereum (EIP-4361) challenge signing.
 - After registration, the relay issues a lease-scoped access token for renewals and signing, and a capability token for reverse streams.
-- Reusing `identity.json` preserves domain reservations across sessions.
+- Reusing `identity.json` keeps the same address across sessions. It does not reserve a friendly name: while the tunnel is stopped, another identity can register it.
 
 ---
 

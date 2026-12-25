@@ -156,9 +156,8 @@ recognizable probes while attacking other traffic, or prevent a probe from
 finishing. Random padding does not prove that probes are indistinguishable
 from real application traffic.
 
-An explicit blocking request fails at startup if the tenant TLS stack cannot
-export keying material. This capability check is useful, but it does not turn
-the asynchronous probe into a gate that withholds all traffic until verification.
+`--ban-mitm` does not turn the asynchronous probe into a gate that withholds all
+traffic until verification.
 
 ## Why not use Delegated Credentials?
 
@@ -228,14 +227,15 @@ Native tunnels can opt into best-effort CAA and certificate transparency (CT)
 monitoring. It is disabled by default and independent of certificate provisioning:
 Keyless, manual local certificates, and automatic local certificates are supported.
 The SDK lease owns the `portal/certmonitor` observer separately from its TLS
-client. The observer receives only the canonical hostname and copied public local-certificate installation
+client. The observer receives only the monitored hostname and copied public local-certificate installation
 events. Its bounded queue, DNS/CT requests, evidence writes, and shutdown never
 participate in TLS activation or acquisition. Events are best-effort: a crash or
 full queue can cause a conservative unrecognized-key warning, not silently approve
 an unknown key.
 
-The monitor checks the canonical hostname only, not a short alias. It neither
-changes DNS nor issues, replaces, revokes, or approves a certificate. Findings do
+The monitor checks one hostname per lease: the canonical hostname with Local TLS,
+otherwise the friendly alias. This section calls it the canonical hostname. The
+monitor neither changes DNS nor issues, replaces, revokes, or approves a certificate. Findings do
 not switch relays, block traffic, or enable a fallback. Source failures leave the
 observation unknown rather than declaring the hostname safe. Invalid initial
 configuration can reject startup; runtime observations remain warning-only.
@@ -354,4 +354,4 @@ and exceptions.
 - [Connection bindings](https://github.com/gosuda/portal-tunnel/blob/main/portal/keyless/bindings.go): lease and captured-ClientHello checks, expiry, and consumption.
 - [Signer endpoint](https://github.com/gosuda/portal-tunnel/blob/main/portal/keyless/signer.go): Portal policy around transcript signing.
 - [Native self-probe](https://github.com/gosuda/portal-tunnel/blob/main/sdk/mitm.go): exporter comparison, warnings, and blocking behavior.
-- [Honest-relay probe E2E](https://github.com/gosuda/portal-tunnel/blob/main/e2e/mitm_test.go): a real traffic-triggered passthrough check, not an exhaustive malicious-relay proof.
+- [Honest-relay probe E2E](https://github.com/gosuda/portal-tunnel/blob/main/e2e/mitm_relay_test.go): a real background passthrough check, not an exhaustive malicious-relay proof.
