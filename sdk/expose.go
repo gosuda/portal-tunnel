@@ -297,7 +297,8 @@ func WithOverlay() Option {
 
 // WithOverlayRequire enables fail-closed relay overlay routing. Relays without
 // an available overlay path are rejected rather than falling back to direct
-// reverse transport.
+// reverse transport. Without discovery, a relay that has served the overlay is
+// retried when it loses it, for example while its gateway restarts.
 func WithOverlayRequire() Option {
 	return func(opts *options) {
 		opts.Overlay = true
@@ -961,6 +962,7 @@ func (e *Exposure) publishRelayListenerLocked(relayURL string) (bool, error) {
 		Identity:           identity,
 		Overlay:            e.options.Overlay || e.options.OverlayRequire,
 		OverlayRequire:     e.options.OverlayRequire,
+		Discovery:          e.discovery != nil,
 		UDPEnabled:         e.options.UDPEnabled,
 		TCPEnabled:         e.options.TCPEnabled,
 		BanMITM:            e.options.BanMITM,

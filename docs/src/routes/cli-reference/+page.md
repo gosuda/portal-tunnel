@@ -245,6 +245,8 @@ This asks the relay to prefer an available overlay gateway for reverse streams.
 Portal selects and authorizes the endpoints; IVNP owns the gateway-to-ingress
 path. Direct reverse transport remains the default and fallback for `--overlay`,
 while `--overlay-require` fails closed and suppresses `ReportedIP` reporting.
+With `--discovery=false`, a tunnel that has served over the overlay waits for it
+to return after an outage instead of exiting.
 See [the overlay networking concepts](/concepts#ivnp-backed-overlay-networking)
 for why endpoint policy and network routing are separate, and
 [the architecture](/architecture#ivnp-backed-overlay-networking) for the protocol.
