@@ -2,13 +2,10 @@ package installer
 
 import (
 	_ "embed"
-	"errors"
 	"strings"
 
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
-
-var errPortalURLIsRequired = errors.New("portal url is required")
 
 //go:embed install.sh
 var installShellScript string
@@ -16,24 +13,12 @@ var installShellScript string
 //go:embed install.ps1
 var installPowerShellScript string
 
-func RelayScript(portalURL string, isWindows bool) (script, filename, contentType string, err error) {
-	portalURL = strings.TrimSpace(portalURL)
-	if portalURL == "" {
-		return "", "", "", errPortalURLIsRequired
-	}
-
-	script, filename, contentType = scriptFor(isWindows)
+func Script(isWindows bool) (script, filename, contentType string) {
+	script, filename, contentType = installShellScript, "install.sh", "text/x-shellscript"
 	if isWindows {
-		return relayPowerShellScript(portalURL, script), filename, contentType, nil
+		script, filename, contentType = installPowerShellScript, "install.ps1", "text/plain; charset=utf-8"
 	}
-	return relayShellScript(portalURL, script), filename, contentType, nil
-}
-
-func scriptFor(isWindows bool) (script, filename, contentType string) {
-	if isWindows {
-		return installPowerShellScript, "install.ps1", "text/plain; charset=utf-8"
-	}
-	return installShellScript, "install.sh", "text/x-shellscript"
+	return strings.Replace(script, "@PORTAL_VERSION@", types.ReleaseVersion, 1), filename, contentType
 }
 
 func AssetFilename(slug string) (string, bool) {
@@ -49,43 +34,4 @@ func AssetFilename(slug string) (string, bool) {
 	default:
 		return "", false
 	}
-}
-
-func relayShellScript(portalURL, script string) string {
-	script = strings.ReplaceAll(script, "\r\n", "\n")
-	script = strings.ReplaceAll(script, "\r", "\n")
-	overrides := strings.Join([]string{
-		"BASE_URL=" + quoteShellValue(portalURL),
-		"RELAY_URL=" + quoteShellValue(portalURL),
-		"BIN_PATH_PREFIX=" + quoteShellValue(strings.Trim(types.PathInstallBinPrefix, "/")),
-		"",
-	}, "\n")
-	return insertAfterShebang(script, overrides)
-}
-
-func relayPowerShellScript(portalURL, script string) string {
-	overrides := strings.Join([]string{
-		"$env:BASE_URL = " + quotePowerShellValue(portalURL),
-		"$env:RELAY_URL = " + quotePowerShellValue(portalURL),
-		"$env:BIN_PATH_PREFIX = " + quotePowerShellValue(strings.Trim(types.PathInstallBinPrefix, "/")),
-		"",
-	}, "\n")
-	return overrides + script
-}
-
-func insertAfterShebang(script, prefix string) string {
-	if strings.HasPrefix(script, "#!") {
-		if newline := strings.IndexByte(script, '\n'); newline >= 0 {
-			return script[:newline+1] + prefix + script[newline+1:]
-		}
-	}
-	return prefix + script
-}
-
-func quoteShellValue(value string) string {
-	return "'" + strings.ReplaceAll(value, "'", `'\"'\"'`) + "'"
-}
-
-func quotePowerShellValue(value string) string {
-	return "'" + strings.ReplaceAll(value, "'", "''") + "'"
 }
