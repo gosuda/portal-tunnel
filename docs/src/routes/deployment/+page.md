@@ -282,7 +282,7 @@ Check these points before you upgrade a relay from v2.8.0:
   tunnel share the connection limit of one address.
 - At its first renewal check, the relay replaces a managed RSA-2048 certificate
   with an RSA-4096 one. v2.9.0 makes that check 24 hours after start, later
-  versions when they start. Update anything that pins the old public key.
+  versions a minute after start. Update anything that pins the old public key.
 - A new certificate for a `localhost` relay uses ECDSA P-384, which v2.8.0 clients
   do not accept. Upgrade those clients too.
 
