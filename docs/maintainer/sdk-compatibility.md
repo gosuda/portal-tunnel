@@ -17,6 +17,7 @@ solely because of a new protocol label.
 | --- | --- | --- |
 | `v2.7.3` | `10` | Passes version negotiation; registration requires the removed nonempty `canonical_hostname` and remains incompatible |
 | `v2.7.4` | `10` | Same as `v2.7.3` |
+| `v2.8.0` | `10` | Registers and serves over relay URLs that are named or built in; its discovery protocol `9` does not find current relays |
 | Current SDK source | `10` | Named friendly aliases; identity-bound canonical URLs require explicit `local-tls-v1`; replicas and cache require their own advertised capabilities |
 
 The legacy canonical removal in #790 changed registration-response behavior
@@ -42,7 +43,7 @@ module. The matrix does not promise support for every historical `v2` SDK.
   SDKs. The current relay advertises `["10"]`. If absent or null, newer SDKs use
   exact equality with `protocol_version`. A present empty list supports nothing.
   An explicit list excludes protocols not in it even if they equal the default.
-- `namespaces`, `replicas`, `cache`, and `tenant_certificate_issuance`: separate,
+- `namespaces`, `replicas`, `cache`, `overlay`, and `tenant_certificate_issuance`: separate,
   narrowly scoped feature advertisements. Protocol compatibility alone does
   not enable any of them.
 
@@ -90,7 +91,14 @@ Discovery protocol 10 requires relay overlay streams over yamux on IVNP port
 4018. Discovery protocol 9 and 10 peers cannot discover each other, and SDKs
 verify overlay gateway descriptors against their own discovery version.
 Upgrade SDKs that use discovery or overlay gateways alongside the relays.
-Explicit direct connections do not require relay discovery.
+Clients that name their relay or use a built-in one do not require relay discovery.
+
+SDKs up to v2.8.0 accept RSA and ECDSA P-256 relay certificates and refuse P-384
+with `unsupported ECDSA curve: P-384`. A relay requests RSA-4096 from ACME and
+creates P-384 only for a new local development certificate.
+
+Upgrade the relay before its clients. A current client can ask an older relay for
+more signatures at the same time than that relay accepts.
 
 For SDK v2.7.3/v2.7.4 deployments, retain a relay that provides their required
 canonical response and routing behavior until the clients can be upgraded.

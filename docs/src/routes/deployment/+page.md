@@ -233,6 +233,7 @@ The Compose stack publishes:
 | `443/tcp` | Portal HTTPS, SPA, APIs, and SNI tunnel ingress |
 | `53/tcp` + `53/udp` | Embedded authoritative DNS for the delegated relay zone |
 | configured lease range | Optional UDP and raw TCP leases |
+| `4242/tcp` + `4242/udp` | Optional fixed IVNP overlay port; set `OVERLAY_LISTEN=:4242` and a public address in `PUBLIC_IPS` or `OVERLAY_ADVERTISE`, and publish both protocols |
 
 Port `80/tcp` is optional. To enable the built-in redirect listener, set
 `HTTP_REDIRECT_ENABLED=true` and publish `80:80`. It redirects to the canonical
@@ -262,6 +263,27 @@ subdomains must continue to reach their tunnel targets through the same public
 443 listener.
 
 ## Upgrading
+
+Check these points before you upgrade a relay from v2.8.0:
+
+- With `DISCOVERY=true`, the relay also joins the public IVNP overlay and carries
+  transit traffic for other routers, by default up to 512 tunnels and 1 MiB/s.
+  The v2.8.0 `.env.example` sets `DISCOVERY=true`. Set `OVERLAY_MODE=off` to keep
+  the overlay off. See [IVNP overlay](/configuration#ivnp-overlay).
+- Remove `IVNP_CONFIG`. The relay does not start while it has a value.
+- With the overlay on and `OVERLAY_ADVERTISE` empty, the relay does not start if
+  the `PUBLIC_IPS` address that the overlay advertises is private.
+- The bundled Compose file passes `INSPECTIONS_PER_SOURCE`, `PREAUTH_*`, `X402_*`,
+  `TENANT_CERTIFICATES`, and `TENANT_ISSUANCE_STATE_DIR` to the relay. The v2.8.0
+  file did not, so values already in `.env` take effect. The v2.8.0
+  `.env.example` sets `INSPECTIONS_PER_SOURCE=16`; the default is `32`.
+- If a proxy, load balancer, or container runtime in front of the relay hides
+  visitor addresses, set `INSPECTIONS_PER_SOURCE=0`. Otherwise all visitors of a
+  tunnel share the connection limit of one address.
+- About 24 hours after start, the relay replaces a managed RSA-2048 certificate
+  with an RSA-4096 one. Update anything that pins the old public key.
+- A new certificate for a `localhost` relay uses ECDSA P-384, which v2.8.0 clients
+  do not accept. Upgrade those clients too.
 
 The current relay uses tunnel protocol 10 and discovery protocol 10. New SDKs
 select their implemented protocol from `supported_protocol_versions`, falling
@@ -322,7 +344,7 @@ host :443 -> nginx container
 
 Mixing this with a host-loopback port mapping does not work: if Portal also
 published `127.0.0.1:8443`, nginx's own listener on that address could not
-bind. Pick this topology or a host nginx reaching Portal over published ports ??
+bind. Pick this topology or a host nginx reaching Portal over published ports,
 not both.
 
 `SNI_PORT` stays `443` inside the container. The SNI router is Portal's single
@@ -376,10 +398,18 @@ set_real_ip_from 127.0.0.1;     # trust only the loopback hop
 real_ip_header proxy_protocol;
 ```
 
-This is what gives the *other sites* on the box their real client addresses. For
-Portal itself it only matters if you terminate the root host.
+This is what gives the *other sites* on the box their real client addresses. The
+root host gets them too if you terminate it. Tunnel traffic does not: Portal sees
+every visitor at nginx's address. Its limits per source address would count them
+as one visitor, so the Compose override sets `INSPECTIONS_PER_SOURCE=0`. Limit
+connections per client in nginx instead, for example with `limit_conn` in the
+`stream` block. Raw TCP lease ports do not pass through nginx, so with this
+setting they have no limit per visitor. If you publish them, limit connections
+per client in a firewall. See
+[Source addresses](/relay-replacement#source-addresses-and-operational-verification).
 
-If you do, **overwrite `X-Forwarded-For` rather than appending to it**:
+If you terminate the root host, **overwrite `X-Forwarded-For` rather than
+appending to it**:
 
 ```nginx
 proxy_set_header X-Forwarded-For $remote_addr;    # not $proxy_add_x_forwarded_for
@@ -405,7 +435,7 @@ allowlist also lets the wrong tunnels in.
 
 That address has to be *fixed*. Compose assigns container addresses
 dynamically, so a `/32` matching whatever nginx got today stops matching the
-next time it is recreated ??and the failure is silent: everything still works,
+next time it is recreated, and the failure is silent: everything still works,
 Portal just ignores the forwarded address and starts applying rate
 limits to nginx instead of to visitors. Give the network its own IPAM and pin
 nginx into it:

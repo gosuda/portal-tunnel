@@ -27,10 +27,12 @@ const (
 	handshakeTypeCertificate = 11
 	defaultAllowedSkew       = 30 * time.Second
 	maxSignRequestBody       = 512 << 10
+	maxConcurrentSigns       = 8
 )
 
 type Signer struct {
 	service *ksigner.Service
+	signing chan struct{}
 }
 
 // NewSigner builds the relay-side transcript signer bound to Portal's
@@ -47,9 +49,11 @@ func NewSigner(bindings *BindingRegistry, signingKey func(leafDER []byte) crypto
 	}
 
 	return &Signer{
+		signing: make(chan struct{}, maxConcurrentSigns),
 		service: &ksigner.Service{
-			Store:       certificateKeys(signingKey),
-			AllowedSkew: defaultAllowedSkew,
+			Store:                    certificateKeys(signingKey),
+			AllowedSkew:              defaultAllowedSkew,
+			MaxConcurrentSignsPerKey: maxConcurrentSigns,
 			TranscriptValidator: ksigner.TranscriptValidatorFunc(func(ctx context.Context, req *signrpc.TranscriptSignRequest) error {
 				leaseID, _ := ctx.Value(signLeaseIDContextKey{}).(string)
 				if leaseID == "" {
@@ -129,6 +133,14 @@ func (s *Signer) transcriptResponse(r *http.Request) (*signrpc.TranscriptSignRes
 	leaf, err := presentedLeaf(req.Certificate)
 	if err != nil {
 		return nil, http.StatusBadRequest, err.Error()
+	}
+	// Every tunnel signs with one key, and the service refuses work over its
+	// limit, so wait here: one busy tunnel must not fail the handshakes of others.
+	select {
+	case s.signing <- struct{}{}:
+		defer func() { <-s.signing }()
+	case <-r.Context().Done():
+		return nil, http.StatusServiceUnavailable, r.Context().Err().Error()
 	}
 	ctx := context.WithValue(r.Context(), presentedLeafContextKey{}, leaf)
 	resp, err := s.service.SignTranscript(ctx, &req)

@@ -282,9 +282,9 @@ func WithTCP() Option {
 	return func(opts *options) { opts.TCPEnabled = true }
 }
 
-// WithMITMProtection controls relay MITM self-probing. The probe requires a
-// relay tenant TLS stack that exports keying material; exposures with this
-// option enabled fail at start against relays whose stack does not.
+// WithMITMProtection controls what a MITM self-probe detection does. When
+// enabled, a detection closes that relay's listener and bans the relay;
+// otherwise it is only logged. A probe that fails or times out is only logged.
 func WithMITMProtection(enabled bool) Option {
 	return func(opts *options) { opts.BanMITM = enabled }
 }
@@ -805,6 +805,8 @@ func (e *Exposure) wrapAccepted(conn net.Conn) (net.Conn, error) {
 	}, nil
 }
 
+// Close stops every relay listener. After it returns, the exposure writes
+// nothing more to the TLS state directory, even if a listener was closing itself.
 func (e *Exposure) Close() error {
 	var closeErr error
 	e.closeOnce.Do(func() {
@@ -1059,6 +1061,10 @@ func (e *Exposure) runListenerAcceptLoop(listener *listener) {
 			delete(e.relayListeners, relayURL)
 		}
 		e.mu.Unlock()
+		// A listener that closes itself leaves relayListeners before its
+		// cleanup ends, so Exposure.Close can only wait for it through here.
+		_ = listener.Close()
+		listener.running.Wait()
 	}()
 
 	for {

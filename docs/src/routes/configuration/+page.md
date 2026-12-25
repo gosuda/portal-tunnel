@@ -11,8 +11,7 @@ Capability is enabled by default in the relay binary. Exposures are eligible
 only with `portal expose --serve ./dist --cache`. Cached responses terminate
 TLS at the selected relay and lose browser-to-origin end-to-end encryption.
 Only currently granted friendly aliases use the cache. New canonical
-`<service>.<address>.<relay-root>` hostnames are never relay cached, and friendly aliases always
-use the live origin.
+`<service>.<address>.<relay-root>` hostnames are never relay cached.
 
 | Environment | Flag | Default | Meaning |
 | --- | --- | --- | --- |
@@ -160,22 +159,22 @@ TCP 80 in the firewall; binding privileged ports may require OS permissions.
 
 | Variable | Default | Type | Description |
 |----------|---------|------|-------------|
-| `DISCOVERY` | `false` | bool | Serve relay discovery endpoints and poll discovery peers |
+| `DISCOVERY` | `false` | bool | Serve relay discovery endpoints and poll discovery peers; with the default `OVERLAY_MODE=auto`, `true` also turns on the [IVNP overlay](#ivnp-overlay) |
 | `BOOTSTRAPS` | `""` | string | Additional bootstrap relay API URLs used for discovery expansion (comma-separated) |
 | `OVERLAY_MODE` | `auto` | string | IVNP overlay mode (`auto` \| `on` \| `off`); `auto` enables `ivnp_net` when `DISCOVERY=true` and disables it when `DISCOVERY=false`; `on` also requires `DISCOVERY=true` |
-| `OVERLAY_LISTEN` | `""` | host:port | Shared TCP+UDP listen address for IVNP transports (`VQUIC`, `VTLS`, `NTCP2`, `SSU2`); empty binds an ephemeral shared port |
-| `OVERLAY_ADVERTISE` | `""` | host:port | Explicit public IVNP advertise address; empty derives from `PUBLIC_IPS` or falls back to AutoNAT (NAT-PMP/UPnP) |
+| `OVERLAY_LISTEN` | `""` | IP:port | Shared TCP+UDP listen address for IVNP transports (`VQUIC`, `VTLS`, `NTCP2`, `SSU2`), such as `:4242` (all IPv4 addresses) or `[::]:4242`; a host name is a startup error; empty binds an ephemeral shared port |
+| `OVERLAY_ADVERTISE` | `""` | IP:port | Explicit public IVNP advertise address, such as `203.0.113.10:4242`, in the same IP family as `OVERLAY_LISTEN`; a host name, a missing IP, or a private address is a startup error (an exclusive allowlist mesh accepts private addresses); empty derives from `PUBLIC_IPS` or falls back to AutoNAT (NAT-PMP/UPnP) |
 | `OVERLAY_PARTICIPATION` | `contributor` | string | `ivnp_net` (`netId=105`) contribution policy (`off` \| `light` \| `warm` \| `contributor`); public I2P (`netId=2`) fallback always remains `on-demand` |
 | `OVERLAY_MAX_TRANSIT_TUNNELS` | `512` | int | Maximum concurrent participating transit tunnels on `ivnp_net` (`0` uses role default: `512` on `contributor`/`light`, uncapped on `warm`) |
 | `OVERLAY_MAX_TRANSIT_BPS` | `1048576` | int | Maximum `ivnp_net` transit bandwidth in bytes/second (default `1 MiB/s`; `0` uses role default: `1 MiB/s` on `contributor`/`light`, uncapped on `warm`) |
 | `OVERLAY_HOPS` | `1` | int | Per-direction tunnel hops on `ivnp_net` (`1..3`, always `PathRelayed` on relays) |
 | `OVERLAY_I2P_FALLBACK` | `false` | bool | Enable public I2P (`netId=2`) as a staggered non-contributing (`on-demand`) fallback alongside `ivnp_net` |
 | `OVERLAY_MESH_CONFIG` | `""` | path | Optional fail-closed dedicated IVNP mesh JSON config path for self-hosted private relay clusters |
-| `OVERLAY_DRAIN_TIMEOUT` | `15s` | duration | Graceful transit tunnel drain budget before shutting down the embedded IVNP router |
+| `OVERLAY_DRAIN_TIMEOUT` | `15s` | duration | Graceful transit tunnel drain budget before shutting down the embedded IVNP router; `0` uses the default. Shutdown can take 5 seconds longer than this value, so keep the container stop grace period above it (the bundled Compose file sets `30s`) |
 | `APPROVAL_MODE` | `auto` | string | Initial lease approval mode (`auto` \| `manual`). A mode saved in `policy.json` wins; see [Private relay](/self-hosting#private-relay) |
 | `DEFAULT_IDENTITY_BPS` | `1048576` | int | Stream bytes/second per service identity without an individual admin override (`--default-identity-bps`); shared across all connections and both directions; `0` is unlimited |
 | `UNAPPROVED_LEASES_PER_SOURCE` | `64` | int | Per-source unapproved lease or pending request budget (0 disables the per-source limit); see [Private relay](/self-hosting#private-relay) |
-| `INSPECTIONS_PER_SOURCE` | `16` | int | Public sockets one IPv4 address or IPv6 /64 can hold while the relay reads their TLS ClientHello; `0` leaves only the 128-socket server-wide budget. Behind a TCP proxy every visitor shares the proxy's address; see [Source addresses](/relay-replacement#source-addresses-and-operational-verification) |
+| `INSPECTIONS_PER_SOURCE` | `32` | int | Public sockets one IPv4 address or IPv6 /64 can hold while the relay reads their TLS ClientHello; `0` leaves only the 128-socket server-wide budget and also lifts the per-visitor share of a tunnel (96 of its 128 connections, 32 of them waiting) and of the relay (512 of its 1024 tunnel connections). Behind a TCP proxy every visitor shares the proxy's address; see [Source addresses](/relay-replacement#source-addresses-and-operational-verification) |
 | `TUNNEL_SOURCE_CIDRS` | `""` | string | Networks that may register tunnels (comma-separated CIDRs); a tunnel from anywhere else gets `403 source_not_allowed`; empty allows every network, and a value that names no network is a startup error; see [Accept tunnels only from your networks](/self-hosting#accept-tunnels-only-from-your-networks) |
 
 `TUNNEL_SOURCE_CIDRS` limits tunnel registration and renewal, not discovery
@@ -208,6 +207,12 @@ stored automatically under `<IDENTITY_PATH>/ivnp` using crash-safe persistence
 `PUBLIC_IPS` when `OVERLAY_ADVERTISE` is empty, falling back to AutoNAT
 (NAT-PMP/UPnP).
 
+An empty `OVERLAY_LISTEN` picks a random port at each start, which Compose does
+not publish. To accept inbound overlay connections in a container, set a fixed
+port such as `OVERLAY_LISTEN=:4242`, publish it over both TCP and UDP, and set
+`PUBLIC_IPS` or `OVERLAY_ADVERTISE=<public IP>:4242` so that peers learn the
+address.
+
 To join a self-hosted private relay mesh instead of (or alongside) `ivnp_net`,
 point `OVERLAY_MESH_CONFIG` to a JSON file:
 
@@ -226,6 +231,11 @@ Mesh configuration decoding is fail-closed: unknown fields, duplicate JSON keys,
 reserved network IDs (`2`, `105`, `106`, `109`), non-HTTPS reseed URLs, and
 reseed URLs without trusted certificates fail startup rather than falling back
 to public `ivnp_net`.
+
+`exclusive` defaults to `true`, which turns public `ivnp_net` off. Set it to
+`false` to run both networks. `allow_routers` takes router hashes in I2P base64,
+which uses `-` and `~` instead of `+` and `/`. `OVERLAY_PARTICIPATION` and the
+`OVERLAY_MAX_TRANSIT_*` limits do not apply to the mesh.
 
 Router bootstrap and tunnel convergence run asynchronously in the background so
 public HTTPS ingress and direct reverse transport remain immediately available.
@@ -322,6 +332,14 @@ budget. The certificate order itself uses the provider's configured propagation
 timeout and the existing HTTP request timeouts, rather than sharing the
 two-minute DNS synchronization limit. Relay shutdown still cancels the order.
 
+Managed relay certificates use RSA-4096 keys. The relay replaces a managed
+certificate that has an RSA key below 3072 bits or an ECDSA P-256 or P-224 key at
+its first renewal check, 24 hours after start. It serves the old certificate
+until the new one is ready. Operator-managed certificates are not replaced. New
+local development certificates, for hosts such as `localhost`, use ECDSA P-384,
+which v2.8.0 clients do not accept. Existing local certificates stay in use until
+they are due for renewal.
+
 ### IPv4 and IPv6
 
 Managed DNS discovers public IPv4 and IPv6 independently and publishes A and
@@ -345,7 +363,10 @@ published. Embedded DNS stops answering for it after the restart; external
 providers keep that family's existing records, so remove them by hand when you
 drop a family. Entries must be bare IP addresses. Unspecified, loopback,
 link-local, and multicast addresses are rejected; private and special-use
-addresses start with a warning. The relay reads the list at startup, so a
+addresses start with a warning. With the overlay on and `OVERLAY_ADVERTISE`
+empty, the overlay advertises the listed address in the family of
+`OVERLAY_LISTEN` (IPv4 by default), and a private one is a startup error.
+The relay reads the list at startup, so a
 change needs a restart, and it logs the addresses it publishes with
 `source=PUBLIC_IPS` or `source=discovery`.
 
@@ -383,7 +404,7 @@ Authoritative RRsets, including apex DNSKEY and denial-of-existence NSEC records
 
 External managed providers (`cloudflare`, `gcloud`, `hetzner`, `njalla`, `route53`, `vultr`) are supported first-class backends; `embedded` remains the canonical default. Keep any vendor as the **parent** DNS provider and delegate only the relay subdomain to embedded DNS. Manual/external certificate ownership remains supported via `fullchain.pem` and `privatekey.pem` when neither ACME state file is present. Certificate loading itself needs no vendor API credentials, and the embedded provider needs none for DNS management. Managed certificates use the selected external provider for DNS publication. With `ENS_GASLESS_ENABLED=true`, ENS/DNSSEC synchronization also uses that provider before certificate loading; a manual certificate does not bypass ENS provider credentials.
 
-For Local TLS leases on external managed DNS, reserve the exact service hostname and its address-only parent under the relay root for Portal-managed A/AAAA records. Do not provision unrelated address records at these names. The exact parent preserves legacy address-only URLs when a child suppresses wildcard DNS answers. Regardless of ENS configuration, Portal publishes the parent before the canonical child and waits for provider acknowledgment before starting tenant DNS-01. The parent remains owned while any sibling canonical service or legacy lease needs it, and failed child removal retains the parent for retry. ENS TXT publication remains opt-in. Provider propagation is not atomic across resolvers; a failed cleanup may still require manual removal of the stale challenge TXT record.
+For Local TLS leases on external managed DNS, reserve the exact service hostname under the relay root for Portal-managed A/AAAA records. Do not provision unrelated address records at this name. Regardless of ENS configuration, Portal publishes the canonical hostname and waits for provider acknowledgment before starting tenant DNS-01. ENS TXT publication remains opt-in. Provider propagation is not atomic across resolvers; a failed cleanup may still require manual removal of the stale challenge TXT record.
 
 | Variable | Default | Type | Description |
 |----------|---------|------|-------------|
@@ -464,7 +485,7 @@ The `portal expose` subcommand accepts the following flags. Flags that read from
 | `--direct` | `DIRECT_ENABLED` | bool | `false` | Enable the parallel IVNP Direct Connect listener alongside the HTTPS relay path and publish a signed `direct_statement` |
 | `--direct-relayed-only` | `DIRECT_RELAYED_ONLY` | bool | `false` | Disable direct WAN dialing and require relayed IVNP paths for Direct Connect |
 | `--direct-lan` | `DIRECT_LAN` | bool | `true` | Allow local LAN peer discovery/dialing for Direct Connect (ignored when `--direct-relayed-only` is set) |
-| `--direct-listen` | `DIRECT_LISTEN` | string | | Optional listen address (`host:port`) for the Direct Connect IVNP node |
+| `--direct-listen` | `DIRECT_LISTEN` | string | | Optional listen address (`IP:port`, not a host name) for the Direct Connect IVNP node |
 | `--direct-state-dir` | `DIRECT_STATE_DIR` | string | | Optional state directory for persisting Direct Connect IVNP identity and router state |
 | `--direct-participation` | `DIRECT_PARTICIPATION` | string | `off` | IVNP transit participation mode for Direct Connect (`off`, `light`, `warm`, or `contributor`) |
 | `--direct-mesh-config` | `DIRECT_MESH_CONFIG` | string | | Optional path to a dedicated IVNP mesh configuration JSON file for Direct Connect |
@@ -650,7 +671,7 @@ The agent supports `serve` for static sites. It does not support `cache` or `cac
 | Field | Type | Description |
 |-------|------|-------------|
 | `id` | string | Stable tunnel ID used by the agent dashboard |
-| `name` | string | Selects this service under the signing key, overriding any legacy saved name without rewriting the identity file; omitted uses the saved name or an unnamed service |
+| `name` | string | Selects this service under the signing key, overriding any legacy saved name without rewriting the identity file; omitted uses the saved name; without one, Keyless HTTP gets a random name that changes on every run, and Local TLS and raw TCP/UDP stay unnamed |
 | `max_active_relays` | int | Auto-selected relay limit; defaults to `3`; explicit relays remain included |
 | `ban_mitm` | bool | Ban on suspected TLS termination; defaults to warning-only |
 | `target` | string | Local TCP target, equivalent to the `portal expose <target>` argument |
@@ -663,7 +684,7 @@ The agent supports `serve` for static sites. It does not support `cache` or `cac
 | `direct` | bool | Enable the parallel IVNP Direct Connect listener alongside the HTTPS relay path |
 | `direct_relayed_only` | bool | Disable direct WAN dialing and require relayed IVNP paths for Direct Connect |
 | `direct_lan` | bool | Allow local LAN peer discovery/dialing for Direct Connect; defaults to `true` (ignored when `direct_relayed_only` is `true`) |
-| `direct_listen` | string | Optional listen address (`host:port`) for the Direct Connect IVNP node |
+| `direct_listen` | string | Optional listen address (`IP:port`, not a host name) for the Direct Connect IVNP node |
 | `direct_state_dir` | string | Optional state directory for persisting Direct Connect IVNP identity and router state |
 | `direct_participation` | string | IVNP transit participation mode for Direct Connect (`off` (default), `light`, `warm`, or `contributor`) |
 | `direct_mesh_config` | string | Optional path to a dedicated IVNP mesh configuration JSON file for Direct Connect |
@@ -844,8 +865,8 @@ agent `name` selects a service without changing the persisted identity. Omitting
 the name retains an old file's saved default; new files store no service name.
 Distinct explicit service names can share one key and retain independent leases
 and targets. Use a separate identity path when a different signing key is wanted.
-See [Identity Names](/cli-reference#identity-names) for friendly, Local TLS, and
-legacy canonical hostnames and the reserved unnamed-service label.
+See [Identity Names](/cli-reference#identity-names) for friendly and
+Local TLS hostnames and the reserved unnamed-service label.
 
 When `mnemonic` is present, Portal derives the private key at `derivation_path`
 and preserves the mnemonic form when rewriting `identity.json`. The same
@@ -947,7 +968,7 @@ v2.4.3 alongside the relay: the SDK treats admission limits as temporary, honors
 retry guidance, and retains a valid signed registration challenge across retries.
 Source buckets expire after 30 minutes idle, are collected
 on subsequent traffic, and have a hard ceiling of 65,536 entries. Invalid
-signatures incur no additional penalty. IPv6 buckets use individual addresses.
+signatures incur no additional penalty. IPv6 buckets group addresses by /64.
 
 Since v2.4.3, startup explicitly removes legacy `banned_ips` from `policy.json`.
 Identity approvals, denials, bans, and bandwidth settings are preserved.

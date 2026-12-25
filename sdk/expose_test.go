@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -164,6 +165,77 @@ func TestProxyValidationDoesNotCloseExposure(t *testing.T) {
 	default:
 	}
 	_ = exposure.Close()
+}
+
+// heldTLS is tenant TLS material whose worker stops only after release.
+type heldTLS struct {
+	tenantTLSClient
+	release <-chan struct{}
+}
+
+func (h heldTLS) Close() error {
+	<-h.release
+	return nil
+}
+
+func TestCloseWaitsForAListenerClosingItself(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		hold func(l *listener) (release func())
+	}{
+		{"tenant TLS still stopping", func(l *listener) func() {
+			release := make(chan struct{})
+			l.lease.Store(listenerSnapshot{tenantTLS: heldTLS{release: release}})
+			return func() { close(release) }
+		}},
+		{"registration still stopping", func(l *listener) func() {
+			l.metadataMu.Lock() // Registration reads the metadata first.
+			return l.metadataMu.Unlock
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const relay = "https://relay.example"
+			l, err := newListener(context.Background(), relay, listenerConfig{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			release := sync.OnceFunc(tc.hold(l))
+			defer release()
+			go func() { _ = l.Close() }()
+			<-l.doneCh
+
+			ctx, cancel := context.WithCancel(context.Background())
+			exposure := &Exposure{
+				cancel: cancel, done: ctx.Done(), accepted: make(chan net.Conn, 1),
+				relayListeners: make(map[string]*listener),
+			}
+			if !exposure.publishCreatedListener(relay, l) {
+				t.Fatal("listener was not published")
+			}
+			for deadline := time.Now().Add(10 * time.Second); len(exposure.listenerRelayURLs()) != 0; time.Sleep(time.Millisecond) {
+				if time.Now().After(deadline) {
+					t.Fatal("the closing listener was not removed")
+				}
+			}
+
+			closed := make(chan struct{})
+			go func() {
+				_ = exposure.Close()
+				close(closed)
+			}()
+			select {
+			case <-closed:
+				t.Fatal("Close returned while the listener was still stopping")
+			case <-time.After(100 * time.Millisecond):
+			}
+			release()
+			select {
+			case <-closed:
+			case <-time.After(10 * time.Second):
+				t.Fatal("Close did not return after the listener stopped")
+			}
+		})
+	}
 }
 
 func TestRelayApprovalReadsTheRefusalCode(t *testing.T) {

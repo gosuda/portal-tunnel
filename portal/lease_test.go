@@ -1435,7 +1435,7 @@ func TestLeaseBridgeRejectsExpiredAdmissionAfterWait(t *testing.T) {
 	registry := &leaseRegistry{records: []*leaseRecord{record}}
 	inbound, peer := net.Pipe()
 	defer peer.Close()
-	bridge, err := registry.admitBridge(t.Context(), record, inbound)
+	bridge, err := registry.admitBridge(t.Context(), record, netip.Prefix{}, inbound)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1651,7 +1651,7 @@ func admitCapacityBridges(t *testing.T, registry *leaseRegistry, record *leaseRe
 	var bridges []*leaseBridge
 	for index := range defaultLeaseBridgeLimit {
 		inbound, peer := net.Pipe()
-		bridge, err := registry.admitBridge(t.Context(), record, inbound)
+		bridge, err := registry.admitBridge(t.Context(), record, netip.Prefix{}, inbound)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1668,6 +1668,64 @@ func admitCapacityBridges(t *testing.T, registry *leaseRegistry, record *leaseRe
 	return bridges
 }
 
+func TestBridgeCapacityKeepsRoomForOtherSources(t *testing.T) {
+	greedy, ordinary := netip.MustParsePrefix("192.0.2.1/32"), netip.MustParsePrefix("192.0.2.2/32")
+	for _, tc := range []struct {
+		name     string
+		source   netip.Prefix
+		connects bool
+		admitted int
+		refusal  error
+		others   bool
+	}{
+		{"waiting for a reverse session", greedy, false, defaultLeaseWaitersPerSource, errLeaseSourceLimit, true},
+		{"connected", greedy, true, defaultLeaseBridgesPerSource, errLeaseSourceLimit, true},
+		{"no per-source budget", netip.Prefix{}, true, defaultLeaseBridgeLimit, errLeaseRejected, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			registry := newTestRegistry(t, false, false)
+			record, _ := registerHTTPReplica(t, registry, newTestLeaseIdentity(t, "shared"))
+			admit := func(source netip.Prefix) (*leaseBridge, error) {
+				bridge, err := registry.admitBridge(t.Context(), record, source, nil)
+				if err == nil && tc.connects {
+					reverse, peer := net.Pipe()
+					t.Cleanup(func() { _ = peer.Close() })
+					err = registry.activateBridge(record, bridge, reverse, nil)
+				}
+				return bridge, err
+			}
+			var last *leaseBridge
+			for i := range tc.admitted {
+				bridge, err := admit(tc.source)
+				if err != nil {
+					t.Fatalf("connection %d = %v, want it admitted", i+1, err)
+				}
+				last = bridge
+			}
+			if _, err := admit(tc.source); !errors.Is(err, tc.refusal) {
+				t.Fatalf("connection over the limit = %v, want %v", err, tc.refusal)
+			}
+			if _, err := admit(ordinary); (err == nil) != tc.others {
+				t.Fatalf("another source's connection = %v, want admitted %v", err, tc.others)
+			}
+			// A full lease still tells a source over its share that it is at
+			// its limit, so a replica tunnel refuses it instead of waiting.
+			for i := range defaultLeaseBridgeLimit - len(record.bridges) {
+				if _, err := admit(netip.PrefixFrom(netip.AddrFrom4([4]byte{198, 51, 100, byte(i)}), 32)); err != nil {
+					t.Fatalf("connection %d from other sources = %v", i+1, err)
+				}
+			}
+			if _, err := admit(tc.source); !errors.Is(err, tc.refusal) {
+				t.Fatalf("connection over the limit of a full lease = %v, want %v", err, tc.refusal)
+			}
+			record.releaseBridge(last)
+			if _, err := admit(tc.source); err != nil {
+				t.Fatalf("released capacity was not reusable: %v", err)
+			}
+		})
+	}
+}
+
 func releaseCapacityBridges(record *leaseRecord, bridges []*leaseBridge) {
 	for i := len(bridges) - 1; i >= 0; i-- {
 		record.releaseBridge(bridges[i])
@@ -1676,7 +1734,7 @@ func releaseCapacityBridges(record *leaseRecord, bridges []*leaseBridge) {
 
 func checkBridgeOverLimit(t *testing.T, registry *leaseRegistry, record *leaseRecord, excess net.Conn) {
 	t.Helper()
-	if _, err := registry.admitBridge(t.Context(), record, excess); !errors.Is(err, errLeaseRejected) {
+	if _, err := registry.admitBridge(t.Context(), record, netip.Prefix{}, excess); !errors.Is(err, errLeaseRejected) {
 		t.Fatalf("capacity admission = %v", err)
 	}
 }
@@ -1701,11 +1759,11 @@ func revokeCapacityBridges(t *testing.T, registry *leaseRegistry, record *leaseR
 
 func checkBridgeCapacityRecovered(t *testing.T, registry *leaseRegistry, record *leaseRecord, excess net.Conn, bridges []*leaseBridge) {
 	t.Helper()
-	if _, err := registry.admitBridge(t.Context(), record, excess); !errors.Is(err, errLeaseRejected) {
+	if _, err := registry.admitBridge(t.Context(), record, netip.Prefix{}, excess); !errors.Is(err, errLeaseRejected) {
 		t.Fatalf("revoked workers prematurely released capacity: %v", err)
 	}
 	record.releaseBridge(bridges[0])
-	fresh, err := registry.admitBridge(t.Context(), record, excess)
+	fresh, err := registry.admitBridge(t.Context(), record, netip.Prefix{}, excess)
 	if err != nil {
 		t.Fatalf("capacity not recovered: %v", err)
 	}
@@ -1726,7 +1784,7 @@ func admitBridgesConcurrently(t *testing.T, registry *leaseRegistry, record *lea
 	t.Helper()
 	for range 100 {
 		inbound, peer := net.Pipe()
-		bridge, err := registry.admitBridge(t.Context(), record, inbound)
+		bridge, err := registry.admitBridge(t.Context(), record, netip.Prefix{}, inbound)
 		if err != nil {
 			_ = inbound.Close()
 			_ = peer.Close()

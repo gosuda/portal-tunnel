@@ -97,10 +97,11 @@ https://myapp.relay.example.com/
 Open the URL in a browser. The relay routes the connection, but tenant TLS
 terminates in the tunnel process running on your machine.
 
-The same message also includes an identity-bound URL containing your Ethereum
-address. Use the short URL for sharing; use the identity-bound URL when you need
-an origin tied to your identity or opt-in relay caching. If the name is already
-taken, Portal provides only the identity-bound URL. An explicit `--name`
+If another identity holds the name, registration on that relay fails with
+`hostname_conflict`. Another identity can also claim the name while your tunnel is
+stopped. When you need an origin tied to your identity, use
+[Local TLS](/cli-reference#tunnel-owned-local-tls), which adds a URL containing
+your Ethereum address. Opt-in relay caching uses the short URL. An explicit `--name`
 selects a service without rewriting the existing identity file; omitting it
 keeps a legacy file's saved name as the default.
 
@@ -178,13 +179,12 @@ portal expose 3000 \
   --identity-path ~/.config/portal/myapp.identity.json
 ```
 
-In the default legacy mode, a service with neither an explicit name nor a
-legacy saved name claims no friendly alias and publishes an address-only
-canonical hostname (`<address>.<relay-domain>`).
+A default HTTPS service with neither an explicit name nor a legacy saved name
+gets a random short URL that changes on every run.
 When `--name` is provided and available, share the short URL
-`https://<name>.<relay-domain>/`. Portal also publishes the identity-bound
-canonical hostname (`<name>-<address>.<relay-domain>`). If the short name is
-unavailable, the tunnel continues with only its identity-bound URL.
+`https://<name>.<relay-domain>/`. If another identity holds the name, a default
+HTTPS tunnel does not register on that relay. Only Local TLS adds an
+identity-bound canonical hostname (`<name>.<address>.<relay-domain>`).
 An existing identity file or `--identity-json` supplies the signing key.
 Explicit `--name` selects a service without rewriting that identity. Omitting
 it keeps a legacy saved name as the default; new identity files store no name.
