@@ -254,13 +254,13 @@ func answerFallbackDNS(hostname string) dns.Handler {
 	})
 }
 
-func driveLocalDNSService(t *testing.T, packet net.PacketConn, hostname string) {
+func driveLocalDNSService(t *testing.T, packet net.PacketConn, handler dns.Handler) {
 	t.Helper()
 	started := make(chan struct{})
 	server := &dns.Server{
 		PacketConn:        packet,
 		NotifyStartedFunc: func() { close(started) },
-		Handler:           answerFallbackDNS(hostname),
+		Handler:           handler,
 	}
 	stopped := make(chan struct{})
 	var serveErr error
@@ -289,13 +289,13 @@ func driveLocalDNSService(t *testing.T, packet net.PacketConn, hostname string) 
 	}
 }
 
-func serveLocalDNSStub(t *testing.T, hostname string) net.PacketConn {
+func serveLocalDNSStub(t *testing.T, handler dns.Handler) net.PacketConn {
 	t.Helper()
 	packet, err := net.ListenPacket("udp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen for local DNS: %v", err)
 	}
-	driveLocalDNSService(t, packet, hostname)
+	driveLocalDNSService(t, packet, handler)
 	return packet
 }
 
@@ -313,7 +313,7 @@ func overrideLocalDNSResolver(t *testing.T, packet net.PacketConn) {
 
 func TestUDPRelayAddressFallback(t *testing.T) {
 	const hostname = "fallback.localhost"
-	packet := serveLocalDNSStub(t, hostname)
+	packet := serveLocalDNSStub(t, answerFallbackDNS(hostname))
 	overrideLocalDNSResolver(t, packet)
 
 	for _, tc := range []struct {

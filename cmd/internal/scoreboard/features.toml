@@ -25,6 +25,7 @@
 # The portal binary, or tunnel.Start, which portal expose runs.
 cli = [
   "TestCasperPayment",
+  "TestCertificateMonitoring",
   "TestENSNames",
   "TestEmailSignInInARealBrowser",
   "TestEmailSignInLegacyAliasAuthority",
@@ -51,6 +52,7 @@ cli = [
 ]
 agent = [
   "TestAgentCasperPayment",
+  "TestAgentCertificateMonitoring",
   "TestAgentENSNames",
   "TestAgentLocalInspector",
   "TestAgentNanoPayment",
@@ -319,6 +321,7 @@ id = "certificate-monitoring"
 name = "CT/CAA observations"
 needs = ["local-tls"]
 code = ["portal/certmonitor"]
+proof = ["TestAgentCertificateMonitoring", "TestCertificateMonitoring"]
 speed = "runs beside traffic"
 
 [[feature]]
