@@ -1,12 +1,13 @@
 # syntax=docker/dockerfile:1
 
 FROM --platform=$BUILDPLATFORM node:24-slim AS frontend-builder
-WORKDIR /src
+WORKDIR /src/frontend
 
 COPY frontend/package.json frontend/package-lock.json ./
 RUN --mount=type=cache,target=/root/.npm npm ci
 
 COPY frontend/ ./
+COPY shared/ /src/shared/
 RUN npm run build
 
 FROM --platform=$BUILDPLATFORM golang:1.27.4 AS go-builder
@@ -20,7 +21,7 @@ RUN --mount=type=cache,target=/go/pkg/mod go mod download
 
 COPY . .
 RUN rm -rf bin/ cmd/relay-server/dist && mkdir -p cmd/relay-server/dist && touch cmd/relay-server/dist/.gitkeep
-COPY --from=frontend-builder /src/dist ./cmd/relay-server/dist/app
+COPY --from=frontend-builder /src/frontend/dist ./cmd/relay-server/dist/app
 
 ARG TARGETOS
 ARG TARGETARCH

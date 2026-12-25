@@ -3,7 +3,10 @@ import * as vscode from "vscode";
 import {
   buildCommand,
   defaultRelayRegistryURL,
+  validateName,
   validateRelayUrl,
+  normalizeRelayURL,
+  validateThumbnailUrl,
   validateHost,
 } from "./command";
 
@@ -114,6 +117,7 @@ async function promptName(): Promise<string | undefined> {
     title: "Portal: Service Name",
     prompt: "Optional public hostname prefix. Leave empty to omit --name.",
     value: defaultName,
+    validateInput: validateName,
   });
 }
 
@@ -122,10 +126,10 @@ async function resolveRelaySelection(interactive: boolean): Promise<string[] | u
   const saved = config.get<string[]>("relayUrls") ?? [];
   if (saved.length > 0) {
     if (saved.some((url) => validateRelayUrl(url) !== undefined)) {
-      vscode.window.showErrorMessage("portal.relayUrls must contain only valid https:// relay URLs.");
+      vscode.window.showErrorMessage("portal.relayUrls must contain only relay URLs accepted by portal expose.");
       return undefined;
     }
-    return saved.map((url) => url.trim());
+    return saved.map((url) => normalizeRelayURL(url));
   }
 
   if (!interactive) {
@@ -161,7 +165,7 @@ async function resolveRelaySelection(interactive: boolean): Promise<string[] | u
   if (!input) {
     return undefined;
   }
-  return [input.trim()];
+  return [normalizeRelayURL(input)];
 }
 
 async function promptThumbnail(): Promise<string | undefined> {
@@ -169,10 +173,7 @@ async function promptThumbnail(): Promise<string | undefined> {
     title: "Portal: Thumbnail URL (optional)",
     prompt: "Image URL to display as thumbnail. Leave empty to skip.",
     placeHolder: "https://example.com/image.png",
-    validateInput: (v) => {
-      if (!v.trim()) { return undefined; }
-      try { new URL(v.trim()); return undefined; } catch { return "Enter a valid URL or leave empty"; }
-    },
+    validateInput: validateThumbnailUrl,
   });
 }
 

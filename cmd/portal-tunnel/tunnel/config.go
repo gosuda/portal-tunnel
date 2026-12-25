@@ -170,7 +170,12 @@ func (c Config) Resolve() (Config, error) {
 
 func (c Config) usesHTTP() bool {
 	return c.Inspect || c.TLSAuto || c.TLSCert != "" || c.Replica || c.Serve != "" || len(c.HTTPRoutes) > 0 ||
-		!c.IsZero() || c.Cache != nil || len(c.StripRequestHeaders) > 0
+		!c.IsZero() || c.Cache != nil || len(c.StripRequestHeaders) > 0 || targetUsesHTTP(c.TargetAddr)
+}
+
+func targetUsesHTTP(raw string) bool {
+	lower := strings.ToLower(raw)
+	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
 }
 
 func (c Config) certificateMonitor() *certmonitor.MonitorConfig {

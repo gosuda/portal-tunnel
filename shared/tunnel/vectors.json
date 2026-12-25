@@ -1,0 +1,280 @@
+{
+  "notes": "Shared command-builder input, shell-quoting, relay URL, and service-name vectors exercised by TypeScript consumers and Go owners.",
+  "exposeName": [
+    {
+      "input": "my-app",
+      "expected": "my-app"
+    },
+    {
+      "input": "  My App  ",
+      "expected": "my-app"
+    },
+    {
+      "input": "m\u00fcnchen",
+      "expected": "xn--mnchen-3ya"
+    },
+    {
+      "input": "\u2474",
+      "expected": ""
+    },
+    {
+      "input": "---",
+      "expected": ""
+    },
+    {
+      "input": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expected": ""
+    },
+    {
+      "input": "blog-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expected": ""
+    },
+    {
+      "input": "xn--aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "expected": ""
+    }
+  ],
+  "shareInput": [
+    {
+      "input": "   ",
+      "kind": "port",
+      "target": "",
+      "path": ""
+    },
+    {
+      "input": "3000",
+      "kind": "port",
+      "target": "3000",
+      "path": ""
+    },
+    {
+      "input": "localhost:8080",
+      "kind": "port",
+      "target": "localhost:8080",
+      "path": ""
+    },
+    {
+      "input": "myserver.local",
+      "kind": "port",
+      "target": "myserver.local",
+      "path": ""
+    },
+    {
+      "input": "http://localhost:3000/x",
+      "kind": "url",
+      "target": "http://localhost:3000/x",
+      "path": ""
+    },
+    {
+      "input": "http://example.com",
+      "kind": "url",
+      "target": "http://example.com/",
+      "path": ""
+    },
+    {
+      "input": "https://example.com",
+      "kind": "url",
+      "target": "https://example.com/",
+      "path": ""
+    },
+    {
+      "input": "https://localhost:8443/api",
+      "kind": "url",
+      "target": "https://localhost:8443/api",
+      "path": ""
+    },
+    {
+      "input": "file:///Users/me/site/main.html",
+      "kind": "file",
+      "target": "",
+      "path": "/Users/me/site/main.html"
+    },
+    {
+      "input": "file:///C:/Users/me/site/main.html",
+      "kind": "file",
+      "target": "",
+      "path": "C:/Users/me/site/main.html"
+    },
+    {
+      "input": "C:\\Users\\me\\site\\main.html",
+      "kind": "file",
+      "target": "",
+      "path": "C:\\Users\\me\\site\\main.html"
+    },
+    {
+      "input": "\\\\host\\share\\index.html",
+      "kind": "file",
+      "target": "",
+      "path": "\\\\host\\share\\index.html"
+    },
+    {
+      "input": "/Users/me/site",
+      "kind": "file",
+      "target": "",
+      "path": "/Users/me/site"
+    },
+    {
+      "input": "index.html",
+      "kind": "file",
+      "target": "",
+      "path": "index.html"
+    },
+    {
+      "input": "app.HTM",
+      "kind": "file",
+      "target": "",
+      "path": "app.HTM"
+    },
+    {
+      "input": "./dist",
+      "kind": "file",
+      "target": "",
+      "path": "./dist"
+    },
+    {
+      "input": "site/index.html",
+      "kind": "file",
+      "target": "",
+      "path": "site/index.html"
+    },
+    {
+      "input": "http://localhost:3000/app?tenant=a",
+      "kind": "url",
+      "target": "http://localhost:3000/app?tenant=a",
+      "path": ""
+    },
+    {
+      "input": "ws://localhost:3000/socket",
+      "kind": "url",
+      "target": "ws://localhost:3000/socket",
+      "path": ""
+    },
+    {
+      "input": "tcp://127.0.0.1:25565",
+      "kind": "url",
+      "target": "tcp://127.0.0.1:25565",
+      "path": ""
+    },
+    {
+      "input": "http:/localhost:3000",
+      "kind": "url",
+      "target": "http:/localhost:3000",
+      "path": ""
+    },
+    {
+      "input": "localhost:3000/api",
+      "kind": "url",
+      "target": "http://localhost:3000/api",
+      "path": ""
+    }
+  ],
+  "shellToken": [
+    {
+      "value": "https://relay.example.com",
+      "unix": "https://relay.example.com",
+      "windows": "https://relay.example.com"
+    },
+    {
+      "value": "https://a.example.com,https://b.example.com",
+      "unix": "'https://a.example.com,https://b.example.com'",
+      "windows": "'https://a.example.com,https://b.example.com'"
+    },
+    {
+      "value": "/Users/me/my site/main.html",
+      "unix": "'/Users/me/my site/main.html'",
+      "windows": "'/Users/me/my site/main.html'"
+    },
+    {
+      "value": "a'b\u2018c\u2019d\u201ae\u201bf",
+      "unix": "'a'\"'\"'b\u2018c\u2019d\u201ae\u201bf'",
+      "windows": "'a''b\u2018\u2018c\u2019\u2019d\u201a\u201ae\u201b\u201bf'"
+    }
+  ],
+  "relayURL": [
+    {
+      "input": "https://relay.example.com",
+      "expected": "https://relay.example.com",
+      "valid": true
+    },
+    {
+      "input": "relay.example.com",
+      "expected": "https://relay.example.com",
+      "valid": true
+    },
+    {
+      "input": "https://relay.example.com/",
+      "expected": "https://relay.example.com",
+      "valid": true
+    },
+    {
+      "input": "https://relay.example.com/relay",
+      "expected": "https://relay.example.com",
+      "valid": true
+    },
+    {
+      "input": "https://relay.example.com/?a=1,2#frag",
+      "expected": "https://relay.example.com",
+      "valid": true
+    },
+    {
+      "input": "http://localhost:3000",
+      "expected": "https://localhost:3000",
+      "valid": true
+    },
+    {
+      "input": "http://relay.example.com",
+      "expected": "",
+      "valid": false
+    },
+    {
+      "input": "https://user:pass@relay.example.com",
+      "expected": "",
+      "valid": false
+    },
+    {
+      "input": "https://@relay.example.com",
+      "expected": "",
+      "valid": false
+    },
+    {
+      "input": "https://relay.example.com:0",
+      "expected": "",
+      "valid": false
+    },
+    {
+      "input": "https://relay.example.com:",
+      "expected": "",
+      "valid": false
+    },
+    {
+      "input": "https://relay.example.com/RELAY",
+      "expected": "https://relay.example.com/RELAY",
+      "valid": true
+    },
+    {
+      "input": "https://relay.example.com:abc",
+      "expected": "",
+      "valid": false
+    },
+    {
+      "input": "https://relay.example.com:65536",
+      "expected": "",
+      "valid": false
+    },
+    {
+      "input": "https:relay.example.com",
+      "expected": "",
+      "valid": false
+    },
+    {
+      "input": "//relay.example.com",
+      "expected": "https://relay.example.com",
+      "valid": true
+    },
+    {
+      "input": "http://127.1:3000",
+      "expected": "",
+      "valid": false
+    }
+  ]
+}

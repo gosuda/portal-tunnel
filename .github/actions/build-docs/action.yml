@@ -18,6 +18,13 @@ runs:
       working-directory: docs
       run: bun install --frozen-lockfile
 
+    - name: Check docs types and tests
+      shell: bash
+      working-directory: docs
+      run: |
+        bun run typecheck
+        bun test
+
     - name: Build docs site
       shell: bash
       working-directory: docs

@@ -12,7 +12,7 @@ export interface PublicRelaysSectionProps {
   relayReleases: RelayReleases;
   loading: boolean;
   copiedURL: string | null;
-  onCopyURL: (key: string, text: string) => void | Promise<void>;
+  onCopyURL: (text: string, key?: string) => void | Promise<void>;
 }
 
 function matchesRelaySearch(
@@ -44,7 +44,7 @@ function PublicRelayCard({ relay, releases, copiedURL, onCopyURL }: {
   relay: KnownRelay;
   releases: RelayReleases;
   copiedURL: string | null;
-  onCopyURL: (key: string, text: string) => void | Promise<void>;
+  onCopyURL: (text: string, key?: string) => void | Promise<void>;
 }): JSX.Element {
   const releaseLabel = relayReleaseLabel(releases.versions, relay, releases.discovery);
   const isCopied = copiedURL === relay.relayURL;

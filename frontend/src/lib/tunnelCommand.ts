@@ -73,9 +73,16 @@ function buildTunnelCommandParts({
   const normalizedName = normalizeExposeName(name);
   const relayURLValue =
     relayUrls.length > 0 ? relayUrls.join(",") : currentOrigin;
+  const isOptionLikeTarget = !isFile && targetValue.startsWith("-");
   const leadingArgs = isFile
-    ? ["--serve", formatToken(servePath, os)]
-    : [formatToken(targetValue, os)];
+    ? [
+        servePath.startsWith("-")
+          ? formatToken(`--serve=${servePath}`, os)
+          : `--serve ${formatToken(servePath, os)}`,
+      ]
+    : isOptionLikeTarget
+      ? []
+      : [formatToken(targetValue, os)];
   const installScriptURL = new URL(
     RELAY_API_PATHS.install.shell,
     currentOrigin
@@ -107,7 +114,9 @@ function buildTunnelCommandParts({
     exposeArgs.push(...buildAuthArgs(auth, os));
   }
 
-  const exposeOptions = [...leadingArgs, ...exposeArgs];
+  const exposeOptions = isOptionLikeTarget
+    ? [...exposeArgs, "--", formatToken(targetValue, os)]
+    : [...leadingArgs, ...exposeArgs];
   if (os === "windows") {
     return {
       installLine: [
@@ -119,7 +128,7 @@ function buildTunnelCommandParts({
     };
   }
 
-  const curlFlags = isLocalRelayOrigin(currentOrigin) ? "-ksSL" : "-sSL";
+  const curlFlags = isLocalRelayOrigin(currentOrigin) ? "-fksSL" : "-fsSL";
   return {
     installLine: `curl ${curlFlags} ${formatToken(installScriptURL, os)} | bash && export PATH="$HOME/.local/bin:$HOME/bin:$PATH"`,
     exposeHead: "portal expose",

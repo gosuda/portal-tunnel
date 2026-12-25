@@ -5,6 +5,7 @@ on:
     branches: [main]
     paths:
       - 'docs/**'
+      - 'shared/**'
       - '.github/actions/build-docs/**'
       - '.github/workflows/docs.yml'
   workflow_dispatch:

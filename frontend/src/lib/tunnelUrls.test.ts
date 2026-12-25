@@ -7,6 +7,7 @@ import {
   buildAuthIssueCommand,
   buildAuthRedirectURLs,
   buildTunnelPreviewURL,
+  isLocalRelayOrigin,
 } from "./tunnelUrls";
 
 describe("tunnelUrls", () => {
@@ -93,5 +94,12 @@ describe("tunnelUrls", () => {
         "my-app"
       )
     ).toBe("https://my-app.portal.example.com");
+  });
+
+  it("detects IPv6 loopback relay origins", () => {
+    expect(isLocalRelayOrigin("https://[::1]:8443")).toBe(true);
+    expect(isLocalRelayOrigin("https://127.0.0.1:8443")).toBe(true);
+    expect(isLocalRelayOrigin("https://sub.localhost")).toBe(true);
+    expect(isLocalRelayOrigin("https://portal.example.com")).toBe(false);
   });
 });

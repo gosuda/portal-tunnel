@@ -9,6 +9,23 @@
 		"skipLibCheck": true,
 		"sourceMap": true,
 		"strict": true,
-		"moduleResolution": "bundler"
-	}
+		"moduleResolution": "bundler",
+		"types": [
+			"$app/types",
+			"bun",
+			"node"
+		],
+		"paths": {
+			"#lib": [
+				"./src/lib"
+			],
+			"#lib/*": [
+				"./src/lib/*"
+			]
+		}
+	},
+	"exclude": [
+		"build",
+		"static/pagefind"
+	]
 }

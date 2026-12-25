@@ -1,7 +1,9 @@
 import { normalizeExposeName } from './expose-name';
+import { formatToken, type TunnelCommandOS } from '../../../shared/tunnel/shell';
 import type { ShareInput } from './share-link';
 
-export type TunnelCommandOS = 'unix' | 'windows';
+export { formatToken };
+export type { TunnelCommandOS };
 
 export function buildTunnelCommand(
 	share: ShareInput,
@@ -10,16 +12,22 @@ export function buildTunnelCommand(
 ): { install: string; run: string } {
 	const target = share.kind === 'file' ? share.path : share.target || '3000';
 	const normalizedName = normalizeExposeName(name);
-	const args = share.kind === 'file' ? ['--serve', target] : [target];
+	const flagArgs: string[] = [];
 	if (normalizedName !== '') {
-		args.push('--name', normalizedName);
+		flagArgs.push(`--name ${formatToken(normalizedName, os)}`);
 	}
-	const run = 'portal expose ' + args.map((value) => {
-		if (/^[A-Za-z0-9:/.=_-]+$/.test(value)) return value;
-		return os === 'windows'
-			? "'" + value.replace(/'/g, "''") + "'"
-			: "'" + value.replace(/'/g, `'"'"'`) + "'";
-	}).join(' ');
+	let runParts: string[];
+	if (share.kind === 'file') {
+		const serveArg = target.startsWith('-')
+			? formatToken(`--serve=${target}`, os)
+			: `--serve ${formatToken(target, os)}`;
+		runParts = [serveArg, ...flagArgs];
+	} else if (target.startsWith('-')) {
+		runParts = [...flagArgs, '--', formatToken(target, os)];
+	} else {
+		runParts = [formatToken(target, os), ...flagArgs];
+	}
+	const run = 'portal expose ' + runParts.join(' ');
 	const release = 'https://github.com/gosuda/portal-tunnel/releases/latest/download';
 	const install = os === 'windows'
 		? `$ProgressPreference = 'SilentlyContinue';\nirm ${release}/install.ps1 | iex;`

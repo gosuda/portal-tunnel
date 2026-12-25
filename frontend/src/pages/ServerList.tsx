@@ -6,6 +6,7 @@ import { ServerListView } from "@/components/ServerListView";
 import { ServerCommentsPanel } from "@/components/ServerCommentsPanel";
 import { useServerComments } from "@/hooks/useServerComments";
 import { useFederatedComments } from "@/hooks/useFederatedComments";
+import { ROUTE_PATHS } from "@/lib/apiPaths";
 import { isIdentityAddress, type BaseServer } from "@/lib/server";
 import type { ReputationVoteAction } from "@/types/api";
 import { useServiceDiscovery } from "@/hooks/useServiceDiscovery";
@@ -107,7 +108,7 @@ export function ServerList(): JSX.Element {
     : relayDiscovery;
 
   return (
-    <SsgoiTransition id="/">
+    <SsgoiTransition id={ROUTE_PATHS.home}>
       <ServerListView
         onOpenRelays={(server) => setRelayServerId(server.id)}
         thisRelayActive={!networkScope}
