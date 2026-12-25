@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
@@ -382,48 +383,107 @@ func TestRefreshReverseEndpointAfterFailureReportsMissingLease(t *testing.T) {
 }
 
 func TestStrictOverlayListenerOutlivesAnOutage(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		utils.WriteAPIError(w, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay is unavailable")
-	}))
-	defer server.Close()
-	relayURL, err := url.Parse(server.URL)
-	if err != nil {
-		t.Fatal(err)
-	}
-	listener := &listener{
-		overlay:        true,
-		overlayRequire: true,
-		api:            &apiClient{relayURL: relayURL, http: server.Client()},
-		lease: utils.NewSnapshot(listenerSnapshot{
-			accessToken: "access-token",
-			reverse:     types.ReverseEndpoint{URL: "https://gateway.example/sdk/connect", Capability: "failed-capability"},
-			expiresAt:   time.Now().UTC().Add(time.Minute),
-		}),
-	}
+	relay := roundTripFunc(func(*http.Request) (*http.Response, error) {
+		answer := httptest.NewRecorder()
+		utils.WriteAPIError(answer, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay is unavailable")
+		return answer.Result(), nil
+	})
+	for _, tc := range []struct {
+		name                      string
+		strict, served, discovery bool
+		ends                      bool
+	}{
+		{"the relay never served the overlay and may lack it", true, false, false, true},
+		{"the relay served the overlay", true, true, false, false},
+		{"discovery can select another relay", true, true, true, true},
+		{"another feature is gone", false, true, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				listener := &listener{
+					overlay:        true,
+					overlayRequire: tc.strict,
+					discovery:      tc.discovery,
+					api:            &apiClient{relayURL: &url.URL{Scheme: "https", Host: "relay.example"}, http: &http.Client{Transport: relay}},
+					lease: utils.NewSnapshot(listenerSnapshot{
+						accessToken: "access-token",
+						reverse:     types.ReverseEndpoint{URL: "https://gateway.example/sdk/connect", Capability: "failed-capability"},
+						expiresAt:   time.Now().UTC().Add(time.Minute),
+					}),
+				}
+				if tc.served {
+					listener.reportStreamReady()
+					listener.reportStreamClosed()
+				}
 
-	// A relay that never served the overlay may lack it, so the listener ends.
-	unavailable := listener.refreshReverseEndpointAfterFailure(t.Context(), "failed-capability")
-	if !errors.Is(unavailable, &types.APIRequestError{Code: types.APIErrorCodeFeatureUnavailable}) {
-		t.Fatalf("refreshReverseEndpointAfterFailure() error = %v, want feature unavailable", unavailable)
+				if err := listener.refreshReverseEndpointAfterFailure(t.Context(), "failed-capability"); (err != nil) != tc.ends {
+					t.Errorf("a refused reverse endpoint returned %v, want it to end the lease: %v", err, tc.ends)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+				defer cancel()
+				if err := listener.renewLeaseWithRetry(ctx); (ctx.Err() == nil) != tc.ends {
+					t.Errorf("a refused renewal returned %v, want it to end the lease: %v", err, tc.ends)
+				}
+				unavailable := &types.APIRequestError{StatusCode: http.StatusServiceUnavailable, Code: types.APIErrorCodeFeatureUnavailable}
+				for _, err := range []error{unavailable, errOverlayNotAdvertised} {
+					if ended := listener.closeForTerminalRelayError(err); ended != tc.ends {
+						t.Errorf("%v ended the listener: %v, want %v", err, ended, tc.ends)
+					}
+				}
+				if !listener.closeForTerminalRelayError(errOverlayRequiredButRelayServedDirect) {
+					t.Error("the strict listener accepted a direct reverse endpoint")
+				}
+			})
+		})
 	}
-	if !listener.isTerminalError(unavailable) || !listener.isTerminalError(errOverlayNotAdvertised) {
-		t.Fatal("a relay without an overlay did not end the strict listener")
-	}
+}
 
-	listener.overlayServed = true
-	if err := listener.refreshReverseEndpointAfterFailure(t.Context(), "failed-capability"); err != nil {
-		t.Fatalf("an overlay outage ended the lease: %v", err)
-	}
-	if listener.isTerminalError(unavailable) || listener.isTerminalError(errOverlayNotAdvertised) {
-		t.Fatal("an overlay outage ended the strict listener")
-	}
-	if !listener.isTerminalError(errOverlayRequiredButRelayServedDirect) {
-		t.Fatal("the strict listener accepted a direct reverse endpoint")
-	}
-	listener.discovery = true
-	if !listener.isTerminalError(unavailable) || !listener.isTerminalError(errOverlayNotAdvertised) {
-		t.Fatal("an overlay outage kept discovery from selecting another relay")
-	}
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// Tunnels from one address share the registration budget of a relay. An attempt
+// costs 6 of 100 units, and 10 come back in a minute.
+func TestOverlayOutageLeavesBudgetToOtherTunnels(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const burst, perMinute, cost = 100.0, 10.0, 6.0
+		start, budget := time.Now(), burst
+		var refused []time.Time
+		relay := roundTripFunc(func(*http.Request) (*http.Response, error) {
+			now := time.Now()
+			if now.Sub(start) < time.Minute {
+				return nil, errors.New("connection refused")
+			}
+			if len(refused) > 0 {
+				budget = min(burst, budget+now.Sub(refused[len(refused)-1]).Minutes()*perMinute)
+			}
+			budget -= cost
+			if budget < burst/2 {
+				t.Errorf("%.0f units left after %d attempts", budget, len(refused)+1)
+			}
+			refused = append(refused, now)
+			answer := httptest.NewRecorder()
+			utils.WriteAPIError(answer, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay is unavailable")
+			return answer.Result(), nil
+		})
+		l := &listener{overlay: true, overlayRequire: true, api: &apiClient{
+			relayURL: &url.URL{Scheme: "https", Host: "relay.example"}, http: &http.Client{Transport: relay}, overlay: &types.OverlayCapabilities{},
+		}}
+		l.served.Store(true)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Hour)
+		defer cancel()
+		l.run(ctx)
+
+		if len(refused) < 2 {
+			t.Fatalf("%d attempts in an hour", len(refused))
+		}
+		if wait := refused[1].Sub(refused[0]); wait > 5*time.Second {
+			t.Errorf("a relay that is back was asked again only after %v", wait)
+		}
+		if idle := start.Add(time.Hour).Sub(refused[len(refused)-1]); idle > time.Minute {
+			t.Errorf("no attempt in the last %v", idle)
+		}
+	})
 }
 
 func TestRegisterAsksAgainWhetherTheRelayServesTheOverlay(t *testing.T) {

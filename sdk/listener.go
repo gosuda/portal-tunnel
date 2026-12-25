@@ -61,6 +61,7 @@ const (
 	defaultRenewBefore      = 30 * time.Second
 	defaultReadyTarget      = 8
 	defaultRetryWait        = 3 * time.Second
+	maxOverlayRetryWait     = time.Minute
 
 	defaultChainCheckInterval = time.Hour
 
@@ -149,7 +150,7 @@ func staleLeaseError(err error) bool {
 // gateway is restarting, not that the relay lacks the feature. With discovery
 // the failure stays terminal, so that another relay takes over.
 func (l *listener) isTerminalError(err error) bool {
-	if l.overlayServed && !l.discovery &&
+	if l.overlayRequire && l.served.Load() && !l.discovery &&
 		(errors.Is(err, errOverlayNotAdvertised) || errors.Is(err, &types.APIRequestError{Code: types.APIErrorCodeFeatureUnavailable})) {
 		return false
 	}
@@ -189,7 +190,7 @@ type listener struct {
 	replica           bool
 	overlay           bool
 	overlayRequire    bool
-	overlayServed     bool // a strict overlay registration succeeded; run sets it before the lease workers start
+	served            atomic.Bool // a reverse session was open
 	discovery         bool
 	warnOverlayDirect sync.Once
 	udpEnabled        bool
@@ -287,6 +288,7 @@ func (l *listener) UpdateMetadata(metadata types.LeaseMetadata) {
 }
 
 func (l *listener) reportStreamReady() {
+	l.served.Store(true)
 	l.readySessions.Add(1)
 	l.setApproval("")
 	l.reportAvailable()
@@ -378,7 +380,7 @@ func (l *listener) reportAvailable() {
 }
 
 func (l *listener) run(ctx context.Context) {
-	var retries int
+	var retries, refusals int
 	for {
 		if retries == 0 {
 			l.report(listenerStatus{state: RelayConnecting})
@@ -395,6 +397,12 @@ func (l *listener) run(ctx context.Context) {
 				l.report(listenerStatus{state: RelayConnecting, approval: approval, version: l.api.relayReleaseVersion()})
 			}
 			retries++
+			// Each refusal spends the registration budget of this address, which
+			// other tunnels share, so wait longer after each one.
+			if apiErr, ok := errors.AsType[*types.APIRequestError](err); ok && apiErr.Code == types.APIErrorCodeFeatureUnavailable {
+				refusals++
+				apiErr.RetryAfter = max(apiErr.RetryAfter, min(time.Duration(refusals)*defaultRetryWait, maxOverlayRetryWait))
+			}
 			if !l.waitRetry(ctx, "lease registration", err, retries, 0) {
 				if ctx.Err() == nil {
 					l.report(listenerStatus{state: RelayFailed, failure: RelayFailureRuntime, err: err})
@@ -404,8 +412,7 @@ func (l *listener) run(ctx context.Context) {
 			}
 			continue
 		}
-		retries = 0
-		l.overlayServed = l.overlayRequire
+		retries, refusals = 0, 0
 		lease, ok := l.leaseSnapshot()
 		if !ok || (l.publicURLForLease(lease) == "" && !lease.hasRawEndpoint()) {
 			log.Info().Str("address", l.identity.Address).Msg("relay listener registered")
