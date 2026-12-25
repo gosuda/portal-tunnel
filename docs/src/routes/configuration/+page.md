@@ -327,14 +327,16 @@ other tenant orders and relay renewal after cancellation. Tenant issuance
 remains disabled by default. The same cancellation and cleanup behavior applies
 to relay certificates without shortening the configured propagation budget.
 
-Scheduled relay certificate renewal gives the ARI lookup a separate two-minute
-budget. The certificate order itself uses the provider's configured propagation
-timeout and the existing HTTP request timeouts, rather than sharing the
-two-minute DNS synchronization limit. Relay shutdown still cancels the order.
+The relay checks its certificate for renewal a minute after it starts and at
+least once a day after that, while it keeps serving the current one. The ARI
+lookup has a separate two-minute budget. The certificate order itself uses the
+provider's configured propagation timeout and the existing HTTP request
+timeouts, rather than sharing the two-minute DNS synchronization limit. Relay
+shutdown still cancels the order.
 
 Managed relay certificates use RSA-4096 keys. The relay replaces a managed
 certificate that has an RSA key below 3072 bits or an ECDSA P-256 or P-224 key at
-its first renewal check, 24 hours after start. It serves the old certificate
+its first renewal check, a minute after start. It serves the old certificate
 until the new one is ready. Operator-managed certificates are not replaced. New
 local development certificates, for hosts such as `localhost`, use ECDSA P-384,
 which v2.8.0 clients do not accept. Existing local certificates stay in use until

@@ -13,6 +13,7 @@ import (
 
 const (
 	defaultRenewInterval          = 24 * time.Hour
+	startRenewDelay               = time.Minute
 	defaultManagedDNSSyncInterval = 3 * time.Hour
 	defaultDNSRetryInterval       = 10 * time.Minute
 	defaultSyncTimeout            = 2 * time.Minute
@@ -92,7 +93,10 @@ func (m *Manager) maintenanceLoopNewState() *maintenanceLoopState {
 		log.Info().Str("base_domain", m.cfg.BaseDomain).Msg("embedded dns address pending: refusing queries until the public ip syncs")
 	}
 	m.commandMu.RUnlock()
-	state.renewTimer = time.NewTimer(defaultRenewInterval)
+	// Startup reuses any unexpired certificate, so check renewal soon: a relay
+	// that restarts more often than the interval would otherwise never renew. An
+	// order holds this loop, so the tunnels that come back get their records first.
+	state.renewTimer = time.NewTimer(startRenewDelay)
 	state.dnsTicker = time.NewTicker(defaultManagedDNSSyncInterval)
 	state.retryTimer = time.NewTimer(nextSyncDelay(state.consecutiveDNSFailures))
 	return state
@@ -210,7 +214,14 @@ func (m *Manager) maintenanceLoopRenewTick(ctx context.Context) time.Duration {
 	if err := m.provision(ctx, replacesCertID); err != nil {
 		log.Warn().Err(err).Str("base_domain", m.cfg.BaseDomain).Msg("renew acme certificate")
 	}
-	return defaultRenewInterval
+	certFile, _ := m.certificateFiles()
+	cert, err := loadCertificate(certFile)
+	if err != nil {
+		return defaultRenewInterval
+	}
+	// Check a short-lived certificate again well before it ends, also after a
+	// failed order.
+	return min(max(time.Until(cert.NotAfter)/2, minARIRecheckDelay), defaultRenewInterval)
 }
 
 func (m *Manager) maintenanceLoopHandleENSCommand(ctx context.Context, state *maintenanceLoopState, command ensDNSCommand) {

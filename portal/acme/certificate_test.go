@@ -2,6 +2,7 @@ package acme
 
 import (
 	"bytes"
+	"context"
 	"crypto"
 	"crypto/x509"
 	"encoding/base64"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/go-acme/lego/v4/acme"
@@ -338,8 +340,12 @@ func TestEvaluateRenewal(t *testing.T) {
 		{"zero window renews below the threshold", newEvaluateRenewalCert(now, domains, 10*day, lifetime), domains, newEvaluateRenewalARI(&acme.Window{}, 0), true, false, 24 * time.Hour},
 		{"inverted window falls back to the threshold", newEvaluateRenewalCert(now, domains, 60*day, lifetime), domains, newEvaluateRenewalARI(&acme.Window{Start: farWindow.End, End: farWindow.Start}, 0), false, false, 24 * time.Hour},
 		{"inverted window renews below the threshold", newEvaluateRenewalCert(now, domains, 10*day, lifetime), domains, newEvaluateRenewalARI(&acme.Window{Start: pastWindow.End, End: pastWindow.Start}, 0), true, false, 24 * time.Hour},
+		{"window of a new one-day certificate defers", newEvaluateRenewalCert(now, domains, 24*time.Hour, 24*time.Hour), domains, newEvaluateRenewalARI(&acme.Window{Start: now.Add(16 * time.Hour), End: now.Add(17 * time.Hour)}, 0), false, false, 8 * time.Hour},
 		{"missing ARI falls back to the threshold", newEvaluateRenewalCert(now, domains, 60*day, lifetime), domains, nil, false, false, 24 * time.Hour},
 		{"missing ARI renews below the threshold", newEvaluateRenewalCert(now, domains, 10*day, lifetime), domains, nil, true, false, 24 * time.Hour},
+		{"missing ARI leaves a new short-lived certificate alone", newEvaluateRenewalCert(now, domains, 6*day, 7*day), domains, nil, false, false, 24 * time.Hour},
+		{"missing ARI renews a short lifetime in its last third", newEvaluateRenewalCert(now, domains, 2*day, 7*day), domains, nil, true, false, 24 * time.Hour},
+		{"next check is no later than the fallback threshold", newEvaluateRenewalCert(now, domains, 30*day+2*time.Hour, lifetime), domains, nil, false, false, 2 * time.Hour},
 		{"certificate that is not valid yet is left alone", newEvaluateRenewalCert(now, domains, 60*day, 59*day), domains, nil, false, false, 24 * time.Hour},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -541,6 +547,60 @@ func TestShouldRenewReadsTheConfiguredCAsCertificate(t *testing.T) {
 	if renew, _, _ := manager.shouldRenew(t.Context()); !renew {
 		t.Fatal("shouldRenew() = false; want the expired staging certificate renewed")
 	}
+}
+
+func TestStartRenewsAnEndingCertificate(t *testing.T) {
+	ca := accountTestCA(t, false)
+	ordered := make(chan struct{}, 10)
+	accounts := ca.Config.Handler
+	ca.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Connection", "close") // an open connection stops the fake clock
+		if r.URL.Path != "/order" {
+			accounts.ServeHTTP(w, r)
+			return
+		}
+		select {
+		case ordered <- struct{}{}:
+		default:
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+	timeout := time.After(10 * time.Second) // real time, for the requests to the CA
+	synctest.Test(t, func(t *testing.T) {
+		cfg := Config{BaseDomain: "portal.example.com", KeyDir: t.TempDir(), DNSProvider: TypeCloudflare, CloudflareToken: "test-token", CADirURL: ca.URL + "/directory"}
+		certFile, keyFile := certificateFilePaths(cfg.KeyDir, cfg.CADirURL)
+		if err := writeRelayCertificate(t, certFile, keyFile, cfg.BaseDomain, time.Now().Add(150*time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		manager, err := NewManager(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		manager.Start(t.Context())
+		defer func() {
+			_ = manager.Stop(context.Background())
+			time.Sleep(time.Hour) // for the request timeouts that the ACME client leaves running
+		}()
+
+		// An order holds the loop that publishes the records of returning tunnels.
+		time.Sleep(30 * time.Second)
+		synctest.Wait()
+		select {
+		case <-ordered:
+			t.Fatal("the relay ordered a certificate before its tunnels could return")
+		default:
+		}
+		time.Sleep(30 * time.Second)
+		select {
+		case <-ordered:
+		case <-timeout:
+			t.Fatal("a started relay did not order a replacement for its ending certificate")
+		}
+		time.Sleep(2 * time.Hour)
+		if n := len(ordered); n != 1 {
+			t.Fatalf("%d orders in the two hours after a failed one, want 1 before the certificate ends", n)
+		}
+	})
 }
 
 func TestLocalDevelopmentCertificateIgnoresTheConfiguredCA(t *testing.T) {

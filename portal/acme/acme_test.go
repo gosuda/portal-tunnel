@@ -370,7 +370,7 @@ func createWriteRelayCertificateDER(privateKey *ecdsa.PrivateKey, baseDomain str
 }
 
 func generateWriteRelayCertificateKey() (*ecdsa.PrivateKey, error) {
-	return ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	return ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 }
 
 func TestEnsureCertificateGeneratesLocalDevelopmentMaterial(t *testing.T) {
