@@ -30,7 +30,7 @@ Installation changes user or system paths. Obtain approval before running it. A 
 
 `portal expose` defaults `--identity-path` to `identity.json` in the process working directory. That file is created automatically and contains private key material. Always pass an absolute path outside the repository. The `IDENTITY_PATH` environment variable sets the same flag, and the same variable name means the identity directory for `relay-server`; on a host that runs both, prefer the explicit flag.
 
-An existing identity file supplies the signing key. Explicit `--name` selects a service without rewriting that file; omitting it keeps a legacy saved name or an unnamed service. Distinct explicit service names may share a signing key while retaining independent leases and targets.
+An existing identity file supplies the signing key. Explicit `--name` selects a service without rewriting that file; omitting it keeps a legacy saved name, draws a random service name for Keyless HTTP, or uses the unnamed service for Local TLS and raw TCP/UDP. Distinct explicit service names may share a signing key while retaining independent leases and targets.
 
 Web app:
 
@@ -126,7 +126,7 @@ The flag is `--description`, not `--desc`. Environment variables in the third co
 | `--strip-request-header` | | | Client request header to remove before the app sees it, repeatable. HTTP only; not with `--serve`, and not for `Host` or `X-Forwarded-Proto` |
 | `--http-route` | | | `PATH=UPSTREAM [METHOD[,METHOD...]:AMOUNT]`, repeatable |
 | `--serve` | | | Serve a directory, or an HTML file as the SPA entry of its folder |
-| `--cache` | `false` | | Let selected relays store `--serve` content and terminate browser TLS |
+| `--cache` | `false` | | Let selected relays store `--serve` content on the granted friendly alias `<name>.<relay-host>` and terminate browser TLS |
 | `--cache-ttl` | `0` | | Requested offline cache lifetime; `0` uses relay policy |
 | `--udp` | `false` | `UDP_ENABLED` | Add a public UDP relay |
 | `--udp-addr` | the target | `UDP_ADDR` | Local UDP target when it differs from the positional target |
@@ -236,7 +236,7 @@ Default config locations:
 ## Output and readiness
 
 - A Portal process can start while relay discovery, lease registration, and reconnects continue in the background.
-- HTTP readiness log: `service ready at <identity-bound URL>`, followed by ` (short URL: <short URL>)` when the relay granted the name. Hand off the short URL when present.
+- HTTP readiness log: `service ready at <URL>`, followed by ` (short URL: <alias_url>)` when the relay granted a friendly alias. Keyless HTTP serves only the friendly `<name>.<relay-host>` (`--cache` also serves only that friendly alias, never a canonical Local TLS host). When `local-tls-v1` Local TLS is negotiated and its local certificate is ready, `<URL>` is the canonical `https://<name>.<address>.<relay-host>`, which never uses relay static cache. Hand off the granted `alias_url` when present, falling back to `public_url` on `local-tls-v1` leases without an alias.
 - Raw TCP/UDP readiness log: `raw transport endpoints allocated` with `tcp_addr` and/or `udp_addr`. Do not wait for an HTTPS URL in that mode.
 - `waiting for relay approval` and `refused by relay`: the relay does not route this tunnel. Neither is a readiness log. An approved tunnel becomes ready without a restart.
 - Multiple relays can produce multiple public URLs. Report and verify each URL or raw endpoint that is handed off.

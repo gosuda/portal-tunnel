@@ -1,6 +1,6 @@
 {
   "name": "portal-tunnel",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Safely expose, verify, and reach apps published through Portal tunnels.",
   "author": {
     "name": "gosuda"
