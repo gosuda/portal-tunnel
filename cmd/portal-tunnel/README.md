@@ -187,9 +187,9 @@ Hostname policy never changes in place:
   usable. Issuance failure, expiry, or lost state cannot downgrade it to Keyless.
 - Legacy `<name>-<address>.<root>`, `<hash>--<address>.<root>`, and
   `<address>.<root>` canonical URLs were removed without redirects.
-  `--tls-require-local` requires a usable Local TLS canonical certificate before
-  advertising readiness instead of serving on a granted friendly alias while
-  issuance is pending.
+- `--tls-require-local` refuses a relay that does not support the Local TLS
+  namespace. It does not wait for the certificate, so a granted friendly alias
+  can serve while issuance is pending.
 
 There is no automatic redirect or origin migration between the friendly alias
 and the Local TLS canonical origin. Applications must configure links, callback

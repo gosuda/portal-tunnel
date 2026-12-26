@@ -692,7 +692,7 @@ The agent supports `serve` for static sites. It does not support `cache` or `cac
 | `identity_json` | string | In-memory identity JSON; takes precedence over `identity_path` without reading or writing that file |
 | `tls_auto` | bool | Obtain and renew exact canonical certificates through the relay; defaults to `false` |
 | `tls_state_dir` | string | Automatic certificate/key directory; requires `tls_auto`; defaults to resolved `identity_path` plus `.tls`; must be explicit with `identity_json` |
-| `tls_require_local` | bool | Require namespace support and, in automatic mode, usable canonical readiness; defaults to `false`; requires automatic or manual Local TLS; manual mode already rejects legacy-only relays |
+| `tls_require_local` | bool | Require relay support for the Local TLS namespace; the tunnel does not wait for the canonical certificate; defaults to `false`; requires automatic or manual Local TLS, which already refuse a relay without it |
 | `tls_cert`, `tls_key` | string | Manual certificate-chain and matching private-key PEM files; supply both; cannot be combined with `tls_auto` |
 | `tls_monitor_state_dir` | string | Opt into warning-only CT/CAA observations and persist public evidence; omitted disables monitoring |
 | `tls_monitor_baseline` | string | Operator-maintained CAA/SPKI baseline JSON; requires `tls_monitor_state_dir`; omitted leaves CAA unconfigured |
@@ -832,7 +832,9 @@ Explicit names do not rewrite the shared identity file. Automatic mode requires
 relay operator [issuance admission](#public-tenant-issuance-admission); it
 persists and reuses each hostname's key across restart and renewal. Protect and
 back up this state. Deleting it loses the leaf key and can require a new CA order.
-Without `tls_require_local`, older relays may still provide friendly aliases.
+A relay without Local TLS support is refused, with or without
+`tls_require_local`. On a supported relay, a granted friendly alias can serve
+while issuance is pending.
 Canonical certificate failure never changes that hostname to Keyless.
 
 For manual mode, set `tls_cert` and `tls_key` instead of `tls_auto` and
