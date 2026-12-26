@@ -142,7 +142,7 @@ health or block the existing local `/api/state` endpoint.
 for shipped clients with exact-version checks. The optional
 `supported_protocol_versions` array is authoritative for newer SDKs: an absent
 or null list falls back to exact equality; an empty list accepts no protocols.
-Feature support remains separate (`namespaces`, `replicas`, `cache`, and
+Feature support remains separate (`namespaces`, `replicas`, `cache`, `overlay`, and
 `tenant_certificate_issuance`). Additive fields do not change old defaults.
 
 New SDKs send their selected `protocol_version` in
@@ -367,7 +367,7 @@ their endpoints are unavailable.
 | `tenant_issuance_disabled` | the relay does not offer automatic tenant certificate issuance |
 | `tenant_issuance_not_approved` | the service lacks explicit approval for automatic tenant certificate issuance |
 | `rate_limited` | request was throttled |
-| `hostname_conflict` | canonical hostname is inconsistently bound; routing fails closed |
+| `hostname_conflict` | another identity holds the requested hostname on this relay |
 | `replica_conflict` | a replica cannot join a live exclusive lease or retained cache entry; retryable |
 | `lease_not_found` | lease token or identity has no active lease |
 | `lease_rejected` | lease is not approved to route yet |

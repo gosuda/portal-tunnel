@@ -63,7 +63,7 @@ Use the `credential` provider when visitors should not need an Ethereum wallet o
 EIP-1193 browser extension:
 
 ```bash
-portal expose 3000 --auth credential
+portal expose 3000 --name myapp --auth credential
 portal auth issue myapp.example.com --subject alice --expires 720h
 ```
 
@@ -71,7 +71,7 @@ The issue command loads the same existing `identity.json` used by the tunnel;
 it never creates a new identity. It prints both the signed credential and an
 HTTPS redeem URL. Send the URL to the intended user. A credential works only on
 the host it was issued for, so issue it for the host of the URL you share: the
-short URL when the relay granted it, otherwise the identity-bound one. The
+short URL, or the address-bound URL that Local TLS adds. The
 credential is carried in the URL fragment, so it is not sent to the relay or web server as part of
 the request URL. The tunnel-local login page submits it to the same-origin
 redeem endpoint and stores the resulting `Secure`, `HttpOnly`, `SameSite=Lax`
@@ -155,13 +155,15 @@ that a browser marks with `Sec-Fetch-Site: same-origin`, which a page with
 `Referrer-Policy: no-referrer` sends, are not affected.
 
 A session also works only on a host the tunnel holds now. Portal answers `421` to a
-request for any other host. A session on an alias lasts as long as the tunnel keeps
-holding that alias: after a restart, or after the tunnel registers again, such as
-after a network drop or a laptop sleep, visitors on the alias sign in again, because
-another identity may have held the name in between. A sign-in that began before
-then does not finish either. Sessions on the address-bound URL keep working through
-all of these, because only this identity can hold that URL. A credential outlives a
-restart on either host, so issue it for the address-bound URL.
+request for any other host. A session on an alias lasts as long as the relay keeps
+that alias for this tunnel. The relay releases it when the tunnel stops, when the
+relay restarts, or when the lease expires during a network drop or a laptop sleep, at
+most two minutes after the last renewal. Visitors on the alias then sign in again, because another identity may
+have held the name in between. A sign-in that began before then does not finish
+either. [Local TLS](/cli-reference#tunnel-owned-local-tls) adds an address-bound URL.
+Sessions on that URL keep working through all of these, because only this identity can
+hold it. A credential outlives a restart on either host. Issue it for the
+address-bound URL if the tunnel has one, otherwise for the short URL.
 
 Inbound `X-Portal-User`, `X-Portal-Auth`, and `X-Portal-Proof` headers are always removed. Add
 `--auth-identity-headers` to inject the verified subject and provider (`siwe`,
@@ -218,7 +220,7 @@ portal expose 3000 \
   --auth-email-list alice@example.com
 ```
 
-Configure the identity provider's redirect URI as `https://<tunnel-host>/_portal/auth/callback`. Portal builds it from the host the visitor opened, so register it for every host visitors use: the short `<name>.<relay-domain>` URL and the identity-bound one, on every relay the tunnel is published on. Pinning one relay with `--relays <url> --discovery=false` keeps that list short. Portal verifies the ID token against the provider's `.well-known/openid-configuration` and `jwks_uri` and enforces `--auth-email-list` on login and on every subsequent session request. A session is bound to the issuer and client ID that created it, so changing `--auth-oidc-issuer` or `--auth-oidc-client-id` signs every visitor out; rotating the client secret does not. On the not-allowed screen, Sign in again asks the provider for its account chooser, so a browser still signed in to the refused account can pick another one.
+Configure the identity provider's redirect URI as `https://<tunnel-host>/_portal/auth/callback`. Portal builds it from the host the visitor opened, so register it for every host visitors use: the short `<name>.<relay-domain>` URL, and with Local TLS also the address-bound one, on every relay the tunnel is published on. Pinning one relay with `--relays <url> --discovery=false` keeps that list short. Portal verifies the ID token against the provider's `.well-known/openid-configuration` and `jwks_uri` and enforces `--auth-email-list` on login and on every subsequent session request. A session is bound to the issuer and client ID that created it, so changing `--auth-oidc-issuer` or `--auth-oidc-client-id` signs every visitor out; rotating the client secret does not. On the not-allowed screen, Sign in again asks the provider for its account chooser, so a browser still signed in to the refused account can pick another one.
 
 `--auth-email-list` is required with `--auth oidc`: an identity provider authenticates accounts it does not restrict to your application, so without an allowlist every one of them would pass, and Portal refuses to start. It accepts an email address, an `@example.com` domain (that exact domain only, not its subdomains), or a `sub:<subject>` entry for the provider's opaque `sub` claim. Email and domain entries match only when the ID token carries `email_verified: true`; a provider that omits the claim, or one whose `sub` is not an email, can be allowed by `sub:` only. A `sub` claim value can never satisfy an email or domain entry, so an email-shaped `sub` cannot impersonate a verified-email allowlist entry.
 
@@ -283,8 +285,8 @@ documents on, and turn Client signature required and Encrypt assertions off.
 The SP entity ID is the metadata address of the host the visitor opened,
 unless you set `--auth-saml-entity-id`. The ACS address also follows that
 host, as the OIDC redirect URI does. A tunnel has a short
-`<name>.<relay-domain>` URL and an identity-bound URL on every relay that
-publishes it. If visitors use more than one host, set one
+`<name>.<relay-domain>` URL, and with Local TLS also an address-bound URL, on every
+relay that publishes it. If visitors use more than one host, set one
 `--auth-saml-entity-id`, so that the IdP sees one application, and register the
 ACS address of every host with it. To keep that list short, pin one relay with
 `--relays <url> --discovery=false`.
@@ -480,8 +482,8 @@ the host that it was sent for. A restart of the tunnel cancels every link that
 was not used. The visitor then asks for a new link.
 
 Portal sends a link only for a host where the tunnel is published now: the
-identity-bound URL of a relay, or the short URL while that relay holds the
-name. Portal refuses a request for any other host with `421`. This keeps a
+short URL while the relay holds the name for this tunnel, or the address-bound URL
+that Local TLS adds. Portal refuses a request for any other host with `421`. This keeps a
 forged `Host` header from putting another host into the link.
 
 The link is not bound to the browser that asked for it. A visitor can ask on a

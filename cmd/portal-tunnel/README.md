@@ -75,7 +75,8 @@ portal expose localhost:25565 --tcp
 ### Common Flags
 
 - `--name`: Select a service and request a short URL such as `https://myapp.<relay-domain>/`, without the Ethereum address (normalized DNS label, maximum 63 ASCII characters). When granted, it appears as `short URL` in readiness messages and `alias_url` in JSON logs. An explicit name overrides a legacy saved name without rewriting the key file; omitting it uses that saved default or a random name for Keyless HTTP; Local TLS and raw TCP/UDP keep an unnamed service. Different explicit names can share one signing key and have independent leases and targets.
-- `--relays`, `--discovery`, `--overlay`: Select relays and prefer an available overlay path.
+- `--relays`, `--discovery`, `--overlay`, `--overlay-require`: Select relays, and prefer or require an overlay path.
+- `--direct`: Also accept `portal connect` clients over IVNP; cannot be combined with `--cache`.
 - `--http-route`, `--serve`, `--tcp`, `--udp`: Choose routed HTTP, a static site, raw TCP, or UDP exposure.
 - `--auth siwe`, `--auth credential`, `--auth oidc`, `--auth saml`, or `--auth email`: Protect HTTP application access. `--auth-allow` restricts access for `siwe` (Ethereum wallets) and `credential` (credential subjects); repeatable. `--auth-email-list` is the list for `oidc` and `saml` (verified emails, `@example.com` domains, or `sub:` subjects) and `email` (emails and `@example.com` domains); these three require at least one entry; repeatable. `oidc` and `saml` also read `--auth-allow`. `--auth email` sends a one-time sign-in link through the SMTP server set by `--auth-smtp-addr`, from the sender set by `--auth-smtp-from`.
 - `--x402-pay-to`: Payment recipient for paid HTTP routes.
@@ -96,7 +97,7 @@ The CLI enforces the following contractual invariants at startup:
 
 1. **Target Exclusivity**:
    - A positional `<target>` argument cannot be combined with `--http-route` or `--serve`.
-   - `--serve` cannot be combined with `--http-route`, `--tcp`, or `--udp`. The entry file must exist. Path traversal (`..`) is refused, and a symlink whose target is outside the served folder answers `404`.
+   - `--serve` cannot be combined with `--http-route`, `--tcp`, or `--udp`. The entry file must exist. Path traversal (`..`) is refused, and a symlink that points outside the served folder answers `404`.
 2. **Static Offload**:
    - `--cache` and `--cache-ttl` require `--serve`.
    - `--cache` cannot be combined with `--ban-mitm` (caching intentionally trusts the relay with browser TLS).
@@ -259,7 +260,7 @@ portal expose 3000 --tls-auto --identity-path identity.json \
   --tls-monitor-state-dir evidence --tls-monitor-baseline baseline.json
 ```
 
-This monitors each canonical hostname, not short aliases. Only an enabled runtime
+This monitors the canonical hostname with Local TLS, and the short URL's hostname with Keyless. Only an enabled runtime
 sends hostname queries to the independent DNS resolver (default `1.1.1.1:53`,
 override with `--tls-monitor-dns-resolver IP:port`) and to CertSpotter over HTTPS.
 No monitoring is activated merely by installing or updating Portal. Runtime
