@@ -191,7 +191,7 @@ UDP client
 - Raw TCP reverse-connect is the canonical stream transport.
 - Do not introduce websocket or legacy compatibility paths by default.
 - Derive lease hostnames from the full normalized `PORTAL_URL` host, not from apex extraction.
-- Preserve explicit root-host fallback through SNI no-route handling to the admin/API handler.
+- Route the exact root host, and a ClientHello without SNI, to the admin/API handler before lease lookup.
 - Stream ingress is TLS-only. UDP exposure, when enabled, is raw UDP.
 - Portal endpoint policy stops at endpoint selection; IVNP owns the network path. Discovery routes and leases carry no IVNP-internal topology.
 
@@ -270,7 +270,7 @@ A/AAAA records. See [IPv4 and IPv6 configuration](/configuration#ipv4-and-ipv6).
 
 ## Package Layout
 
-The relay runtime lives in `portal/` (server, route table, transport runtimes, ACME, keyless, auth, discovery, policy).
+The relay runtime lives in `portal/` (server, leases, `transport`, `overlay`, `ivnpnet`, `direct`, `discovery`, `acme`, `keyless`, `localtls`, `namespace`, `cache`, `certmonitor`, `identity`). Relay access policy lives in `cmd/relay-server/policy`.
 The SDK client library lives in `sdk/` (listener, exposure, relay API client, MITM self-probe, transport clients).
 CLI entry points live in `cmd/relay-server` (relay, built on `portal/`) and `cmd/portal-tunnel` (tunnel, built on `sdk/` plus `portal/discovery` and `portal/identity`). The relay also serves the tunnel installer scripts from `cmd/portal-tunnel/installer`.
 Shared wire types, API envelope, error codes, path constants, and transport frame codec live in `types/`.
@@ -282,7 +282,7 @@ and admission, storage, expiry, and serving on the relay side. A lease must
 explicitly opt in before the relay accepts its files. Eligible snapshots route
 through the relay HTTP handler and terminate browser TLS there; ordinary
 uncached connections retain TLS passthrough. Snapshots are routed only by the
-identity-bound canonical hostname; friendly aliases always use the live origin.
+currently granted friendly alias; the Local TLS canonical hostname never uses the cache.
 See [the cache trust boundary](/security-model#opt-in-static-cache)
 and [cache limits and expiry](/configuration#static-relay-cache).
 
@@ -406,7 +406,7 @@ Protocol flow:
 
 ### Tenant TLS Self-Probe Detection
 
-1. After a real tenant connection begins I/O, the SDK may start one asynchronous self-probe for that listener if no probe is in flight and the 30-second cooldown has expired.
+1. Once a reverse connection is ready, one background loop per lease runs the self-probe without waiting for visitor traffic. See [the schedule](/security-model#mitm-self-probe).
 2. The SDK opens a new TLS connection to its own public URL using the same tenant-facing TLS characteristics as normal traffic.
 3. The probe client exports TLS keying material (`ExportKeyingMaterial`) from that probe connection and stores it under a random nonce.
 4. The first encrypted probe payload is `16-byte nonce + random padding`; there is no fixed probe magic or dedicated ALPN.
@@ -458,8 +458,8 @@ Result: raw public UDP exposure with an internal QUIC datagram backhaul. UDP and
 
 - `POST /sdk/register/challenge` then `POST /sdk/register`.
 - Caller signs the returned SIWE message with the identity secp256k1 key (`personal_sign`).
-- `name` must normalize to a valid single DNS label of at most 63 ASCII characters that is not shaped like a canonical label (40 lowercase hex characters, alone or after a hyphen). The relay publishes the friendly `<name>.<root host>` route when available and always derives the canonical hostname from the SIWE-authenticated identity: `<name>-<40 lowercase address hex>.<root host>` for names of at most 22 characters, and `<21-character name hash>--<40 lowercase address hex>.<root host>` for longer names. The hash is the first 21 lowercase unpadded base32 characters of SHA-256 over `"portal-canonical-name-v1" || 0x00 || uint8(len(name)) || name`. A normalized name never ends with a hyphen, so the two forms never produce the same label.
-- Registration publishes the identity-bound route immediately. A friendly-name conflict does not transfer or block the canonical origin; if no reverse session is ready yet, inbound SNI claims wait up to `ClaimTimeout`.
+- `name` must normalize to a valid single DNS label of at most 63 ASCII characters that is not shaped like a canonical label (40 lowercase hex characters, alone or after a hyphen). The relay publishes the friendly `<name>.<root host>` route when the name is available. A lease that requests the `local-tls-v1` namespace also gets the canonical hostname `<service>.<40 lowercase address hex>.<root host>`, derived from the SIWE-authenticated identity; an unnamed service uses `default`.
+- Registration publishes the granted hostnames immediately. When another identity holds the name, an HTTP lease without Local TLS fails with `hostname_conflict`; a Local TLS or raw TCP/UDP lease registers without the alias. If no reverse session is ready yet, inbound SNI claims wait up to `ClaimTimeout`.
 - On success, the relay issues a lease-scoped ES256K JWT access token for lease operations and a separate reverse-only capability for the returned reverse endpoint.
 - UDP registration requires server `UDP_ENABLED=true`, a valid `MIN_PORT/MAX_PORT` range, and admin enablement. Failures: `udp_disabled` (403), `udp_capacity_exceeded` (503), `udp_port_exhausted` (503).
 - TCP port registration has equivalent three-condition gating. Failures: `tcp_port_disabled` (403), `tcp_port_capacity_exceeded` (503), `tcp_port_exhausted` (503).
@@ -475,10 +475,10 @@ Result: raw public UDP exposure with an internal QUIC datagram backhaul. UDP and
   Overlay gateways validate the ingress-signed delegated capability before
   dialing IVNP; the ingress then verifies the authenticated gateway peer and
   lease instance before admitting the stream.
-- Overlay gateway requests are limited per source IP to 120/minute with a burst
-  of 16, before signature verification. At most 16 pending or bridged connections
-  per source share the gateway's 128 outbound slots. Exceeding either budget
-  returns HTTP 429. Source IP follows the configured trusted-proxy policy;
+- Overlay gateway requests are limited per source to 240/minute with a burst
+  of 64, before signature verification. At most 64 pending or bridged connections
+  per source share the gateway's 512 outbound slots. Exceeding either budget
+  returns HTTP 429. A source is one IPv4 address or one IPv6 /64. Source IP follows the configured trusted-proxy policy;
   callers behind the same NAT share a budget.
 - After claim, relay writes `0x02` plus a 16-byte binding before switching the session into tenant TLS passthrough.
 - After hijack, the connection becomes a broker-managed reverse session.
@@ -499,9 +499,12 @@ therefore preserves the ingress lease and public hostname.
 
 Route lookup order:
 
-1. Exact friendly or identity-bound hostname match
-2. Single-label wildcard match (`*.example.com`)
-3. Root-host fallback to the admin/API handler
+1. Exact root host, or no SNI, to the admin/API handler
+2. Friendly alias with a cached snapshot, to the relay HTTP handler, which terminates TLS
+3. Exact friendly or Local TLS hostname match
+4. Single-label wildcard match (`*.example.com`)
+
+The relay closes connections for unknown hostnames.
 
 Notes:
 
@@ -526,9 +529,9 @@ For uncached HTTPS tunnels, the relay signs handshake transcripts via `/v1/sign`
 - One canonical raw TCP reverse transport
 - Dedicated TCP port allocation for non-TLS services with raw TCP bridging
 - Raw public UDP exposure with an internal QUIC datagram backhaul
-- SNI-based routing with root-host fallback
+- SNI-based routing, with the root host served by the relay
 - End-to-end tenant TLS with relay-backed keyless signing
-- Traffic-triggered MITM self-probing for probable relay-side TLS termination; the keyless tenant TLS exports keying material on both sides, and callers can opt into relay banning
+- Background MITM self-probing for probable relay-side TLS termination; the keyless tenant TLS exports keying material on both sides, and callers can opt into relay banning
 - SIWE identity proof for registration plus relay-issued ES256K JWT access tokens for the lease lifecycle
 - Lease-owned reverse pools, carriers, TCP listeners, and UDP endpoints
 - Optional QUIC/UDP datagram transport coexisting with TCP on the same lease

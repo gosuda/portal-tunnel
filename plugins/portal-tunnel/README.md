@@ -121,6 +121,7 @@ An agent working in that repository then has every value the relay's quick-start
 - `Is my-app.portal.example.com reachable? Fetch /api/health and tell me what it returns.`
 - `List the services currently live on https://portal.example.com.`
 - `Connect to the Minecraft server that was exposed through Portal as "survival" and check that it answers.`
+- `Expose my local VS Code in the browser through a hidden Portal tunnel with a password and sync my settings.`
 
 ## Marketplace review cases
 

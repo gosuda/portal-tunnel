@@ -69,6 +69,8 @@ func authorizeBackhaulControl(ctx context.Context, conn *quic.Conn, accessToken 
 		_ = conn.CloseWithError(1, "control stream open failed")
 		return fmt.Errorf("open quic backhaul control stream: %w", err)
 	}
+	stop := context.AfterFunc(ctx, func() { _ = conn.CloseWithError(1, "canceled") })
+	defer stop()
 	_ = stream.SetDeadline(time.Now().Add(quicBackhaulControlTimeout))
 	if err := json.NewEncoder(stream).Encode(quicBackhaulControlMessage{AccessToken: accessToken}); err != nil {
 		_ = conn.CloseWithError(1, "control write failed")
