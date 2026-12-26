@@ -25,7 +25,7 @@ Raw port transports and opt-in static caching have different boundaries below.
 endpoint with an exact per-service leaf certificate. It is advertised only after
 capability negotiation and certificate readiness. It never falls back to Keyless
 or redirects automatically; unavailable certificates fail closed. Friendly aliases
-and old one-label address-derived URLs retain their legacy Keyless behavior.
+keep Keyless TLS. One-label address-derived URLs are not served or redirected.
 Moving to a new URL requires explicit application origin and cookie migration.
 
 The relay's existing wildcard cannot cover this two-label namespace. The relay
@@ -33,7 +33,7 @@ still controls DNS/ACME validation and may obtain a new competing certificate;
 CT/CAA observations do not prevent that attack. Native channel binding signs the
 entire hostname, nonce, and current TLS Exporter. Sibling services cannot substitute
 bindings. Standard browser JavaScript cannot obtain the exporter and has no
-identical authentication proof. Legacy relay-cached sessions are outside this
+identical authentication proof. Relay-cached sessions are outside this
 live tunnel-terminated channel-binding guarantee.
 
 Local HTTP handlers support HTTP/2 with HTTP/1.1 backend translation, and retain
@@ -62,8 +62,9 @@ TLS is not restored on an already terminated connection.
 Only currently granted friendly aliases are cacheable. New canonical
 `<service>.<address>.<relay-root>` URLs never use relay static cache, retained
 snapshots, or fallback: their TLS endpoint stays in the tunnel. Friendly hostnames
-are reusable, first-come aliases, so they remain live-origin routes and do not
-serve retained content after the origin disconnects.
+are reusable, first-come aliases. Without `--cache` they are live-origin routes.
+With `--cache`, the relay keeps serving the snapshot after the origin disconnects,
+until the offline TTL ends or the alias is registered again.
 
 Use explicit `--relays` with `--discovery=false` to choose exactly which relays
 receive the files. Cache mode cannot be combined with `--ban-mitm`.
@@ -141,7 +142,7 @@ runtime does not provide.
 
 ## Keyless Signing
 
-For friendly aliases and legacy canonical names, the SDK terminates tenant TLS
+For friendly aliases, the SDK terminates tenant TLS
 1.3 with a `keyless_tls` t13server backed by the relay's `/v1/sign` endpoint. The SDK generates the
 ephemeral key material and derives the session keys; the relay supplies
 certificate signatures without receiving those traffic secrets.
@@ -249,9 +250,11 @@ timeout and is closed on cancellation.
 
 With Local TLS enabled, the probe targets the alias using its Keyless TLS
 configuration, including while the canonical certificate is unavailable. The
-legacy and alias endpoints use relay-owned certificate material; the canonical
+alias endpoint uses relay-owned certificate material; the canonical
 hostname uses the tunnel's independent local certificate. This probe samples the
-legacy connection and does not verify every alias or canonical connection.
+alias connection and does not verify every alias or canonical connection.
+With `--cache`, or without an alias, the probe targets the canonical hostname
+instead, once its local certificate is ready.
 
 It cannot establish that other clients or connections were forwarded honestly.
 In particular, selective MITM and probe distinguishability remain limitations;
@@ -264,11 +267,11 @@ Resource limits can introduce quiet intervals. Random timing does not hide the
 tunnel's source IP or Go TLS fingerprint; a malicious relay can still selectively
 forward or suppress recognizable probes.
 
-Both sides must support TLS keying material export. An explicit `--ban-mitm`
-request fails at startup when the selected tenant TLS stack lacks that
-capability. Browser/WASM exposures cannot use the native socket-based
-self-probe or request this option. Static cache mode explicitly allows relay TLS termination,
-disables probing, and cannot be combined with `--ban-mitm`.
+Both sides must support TLS keying material export, which the SDK's tenant TLS
+does. A probe that fails or times out is logged as a warning and retried; it
+does not stop the exposure, even with `--ban-mitm`. Browser/WASM exposures
+cannot use the native socket-based self-probe or request this option. Static cache mode explicitly allows relay TLS termination of the alias,
+disables probing of the alias, and cannot be combined with `--ban-mitm`.
 
 The [probe implementation](https://github.com/gosuda/portal-tunnel/blob/main/sdk/mitm.go)
 defines these verdicts and their lifecycle. A successful probe is evidence about
@@ -283,7 +286,8 @@ if the relay can retain or obtain another certificate covering the hostname; see
 ## Certificate monitoring
 
 Opt-in [CAA and certificate transparency monitoring](/keyless-tls#certificate-monitoring)
-adds warning-only observations for canonical hostnames. It queries independent
+adds warning-only observations for one hostname per lease: the canonical hostname
+with Local TLS, otherwise the friendly alias. It queries independent
 DNS and CertSpotter only when explicitly enabled; an absent operator-managed
 CAA baseline remains unconfigured. Observed DNS is never automatically accepted.
 Known local key history and explicitly approved SPKIs help identify competing

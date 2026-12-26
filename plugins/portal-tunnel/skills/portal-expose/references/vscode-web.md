@@ -28,7 +28,7 @@ Browser VS Code grants whoever passes its gate full filesystem and integrated-te
 4. **Multiple workspace tunnels and dynamic `?folder=` switching on one backend**:
    - Running multiple `code serve-web` processes wastes memory and risks `~/.vscode-server` lock contention. Instead, `vscode-gate` supervises **one** `code serve-web` instance (`127.0.0.1:18444`) and binds one or more loopback gate ports (`127.0.0.1:18443` for `/workspace`, `127.0.0.1:18453` for `/workspace/subproject` via `extra_listeners` in `state.json`), rewriting `folderUri.path` per listener and supporting `?folder=<subpath-or-abs-path>` on any tunnel URL (in addition to **File -> Open Folder...** inside the UI).
 
-Start `vscode-gate` first, confirm local health on `127.0.0.1:18443`, then expose each listener with `portal expose`:
+Start `vscode-gate` first, confirm local health on `127.0.0.1:18443`, then expose each listener with `portal expose`. Choose the random part of the name once, for example with `openssl rand -hex 4`, and reuse the same name on every run, because a new name is a new URL:
 
 ```sh
 portal expose \
@@ -36,11 +36,11 @@ portal expose \
   --relays https://<low-rtt-relay-1>,https://<low-rtt-relay-2> \
   --discovery=false \
   --hide \
-  --name vscode-$(openssl rand -hex 4) \
+  --name vscode-<8hex> \
   --identity-path /absolute/path/outside/repo/vscode-web.json
 ```
 
-When the user prefers Portal's built-in credential link, wallet, OIDC, SAML, or email sign-in (`references/application-auth.md`) instead of a password prompt, pass `--auth <provider>` on `portal expose` while keeping the local proxy in front of `code serve-web` for Gzip caching, `Keep-Alive` stripping, HTTPS CSP rewriting, and `vscode-tkn` injection.
+When the user also wants Portal's built-in credential link, wallet, OIDC, SAML, or email sign-in (`references/application-auth.md`), pass `--auth <provider>` on `portal expose`. `vscode-gate` still asks for its password after that sign-in, because it has no option that turns the prompt off. Keep it in front of `code serve-web` for Gzip caching, `Keep-Alive` stripping, HTTPS CSP rewriting, and `vscode-tkn` injection.
 
 ## Settings, workspace guardrails, and extension sync
 
@@ -53,7 +53,7 @@ VS Code Web splits configuration across two scopes:
 
 `vscode-gate` automatically reads Desktop VS Code's user folder (`~/.config/Code/User` on Linux, `~/Library/Application Support/Code/User` on macOS, `%APPDATA%\Code\User` on Windows), strips JSONC comments and trailing commas, mirrors `Machine/settings.json`, and seeds browser IndexedDB via a CSP-nonce inline script whenever the Desktop SHA-256 hash changes (or when `?resync=1` is opened).
 
-When exposing a parent directory containing dozens of nested repositories, `vscode-gate` keeps the user's Desktop `settings.json` untouched and applies web-only guardrails (`"git.autoRepositoryDetection": "openEditors"`, `"git.autofetch": false`, and `files.watcherExclude`/`search.exclude` for `**/target/**` and `**/node_modules/**`) so opening the root workspace does not spawn dozens of concurrent `git status` and `git fetch` processes.
+When exposing a parent directory containing dozens of nested repositories, `vscode-gate` keeps the user's Desktop `settings.json` untouched and applies web-only guardrails (`"git.autoRepositoryDetection": "openEditors"`, `"git.autofetch": false`, and `files.watcherExclude` for `**/target/**` and `**/node_modules/**`) so opening the root workspace does not spawn dozens of concurrent `git status` and `git fetch` processes.
 
 ### Extensions
 
@@ -89,5 +89,5 @@ On every handed-off public HTTPS host:
 1. `GET <relay>/api/state` must omit the service when `--hide` is set.
 2. Anonymous `GET https://<host>/` must return `401` (or `303` to `/_portal/auth/login` when using `--auth`). Stop the tunnel immediately if it returns `200`.
 3. Authenticated `GET https://<host>/` must return `200`, embed the expected `folderUri.path`, contain no `http://<host>` Mixed Content URLs, and omit `Keep-Alive: timeout=5`.
-4. `GET /stable-<commit>/static/out/vs/code/browser/workbench.js` with `Accept-Encoding: gzip` must return `200` with `Content-Encoding: gzip` and `Cache-Control: private, max-age=31536000, immutable`, and `304` (`0` bytes) when `If-None-Match` matches.
+4. Authenticated `GET /stable-<commit>/static/out/vs/code/browser/workbench.js` with `Accept-Encoding: gzip` must return `200` with `Content-Encoding: gzip` and `Cache-Control: private, max-age=31536000, immutable`, and `304` (`0` bytes) when `If-None-Match` matches.
 5. Authenticated `GET /_vscode-cli/mint-key` must return `200`, and a WebSocket upgrade to `/stable-<commit>?reconnectionToken=...&reconnection=false&skipWebSocketFrames=false` must return `101 Switching Protocols`.

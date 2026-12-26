@@ -27,6 +27,6 @@ Run every provider workflow in this order and do not skip a phase:
 ## Mutation rules
 
 - Account, region, zone, instance size, billing tier, opened ports, resource creation, deletion, and every DNS record change need approval before they happen.
-- Open only the ports the relay uses: `22/tcp` (restrict to the operator's address when it is known), `443/tcp`, `53/tcp`, `53/udp`, and, only when the matching lease type is enabled, `443/udp` and the `MIN_PORT`-`MAX_PORT` range. Never open the admin dashboard on a separate port; it is served on `443`.
+- Open only the ports the relay uses: `22/tcp` (restrict to the operator's address when it is known), `443/tcp`, `53/tcp`, `53/udp`, and, only when the matching lease type is enabled, `443/udp` and the `MIN_PORT`-`MAX_PORT` range. When `OVERLAY_LISTEN` sets a fixed overlay port, also open that port over TCP and UDP. Never open the admin dashboard on a separate port; it is served on `443`.
 - Never delete or replace a resource that this workflow did not create.
 - Give a rollback for each change: the delete command for each resource, and the previous value of each DNS record.
