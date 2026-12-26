@@ -165,6 +165,7 @@ type listener struct {
 	cancel             context.CancelFunc
 	doneCh             <-chan struct{}
 	closeOnce          sync.Once
+	running            sync.WaitGroup
 
 	startedAt time.Time
 
@@ -236,7 +237,7 @@ func newListener(ctx context.Context, relayURL string, cfg listenerConfig) (*lis
 	if l.udpEnabled {
 		l.datagram = transport.NewDatagramSession(256, false)
 	}
-	go l.run(listenerCtx)
+	l.running.Go(func() { l.run(listenerCtx) })
 	return l, nil
 }
 
@@ -460,9 +461,7 @@ drainLoop:
 	}
 	var unregisterErr error
 	if lease != nil && l.identity.Key() != "" && lease.accessToken != "" {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		unregisterErr = l.api.unregister(ctx, lease.accessToken)
-		cancel()
+		unregisterErr = l.api.unregister(context.Background(), lease.accessToken)
 	}
 	var tenantErr error
 	if lease != nil && lease.tenantTLS != nil {
@@ -545,7 +544,7 @@ func (l *listener) Accept() (net.Conn, error) {
 
 // admit completes the tenant handshake outside the reverse session loop: a
 // visitor that stalls its handshake must not occupy one of the few sessions.
-func (l *listener) admit(ctx context.Context, conn net.Conn, tenantTLS tenantTLSClient, binding []byte, rawTCP bool) {
+func (l *listener) admit(ctx context.Context, conn net.Conn, tenantTLS tenantTLSClient, binding []byte) {
 	defer func() { <-l.admitting }()
 
 	if len(binding) != 0 {
@@ -563,7 +562,9 @@ func (l *listener) admit(ctx context.Context, conn net.Conn, tenantTLS tenantTLS
 	}
 
 	nextConn := conn
-	if !rawTCP {
+	// A raw TCP port carries no probe, and looking for one delays a server that
+	// speaks first.
+	if !l.tcpEnabled || len(binding) != 0 {
 		var handled bool
 		var err error
 		nextConn, handled, err = l.mitmManager.maybeHandleConn(conn)
@@ -852,7 +853,7 @@ func (l *listener) claimReverseSession(ctx context.Context, conn net.Conn, tenan
 		return ctx.Err()
 	case l.admitting <- struct{}{}:
 	}
-	go l.admit(ctx, conn, tenantTLS, binding, l.tcpEnabled && len(binding) == 0)
+	go l.admit(ctx, conn, tenantTLS, binding)
 	return nil
 }
 
@@ -1272,9 +1273,7 @@ func (l *listener) registerAndConfigure(ctx context.Context) error {
 		l.enableHTTP2()
 	}
 	if l.replica && oldLease.accessToken != "" {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = l.api.unregister(cleanupCtx, oldLease.accessToken)
-		cancel()
+		_ = l.api.unregister(context.Background(), oldLease.accessToken)
 	}
 	if oldLease.tenantTLS != nil {
 		_ = oldLease.tenantTLS.Close()
@@ -1647,7 +1646,7 @@ func (t *leaseReverseTransport) openRaw(ctx context.Context) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return openRawReverseHandshake(conn, reverseURL, capability)
+	return openRawReverseHandshake(ctx, conn, reverseURL, capability)
 }
 
 func (t *leaseReverseTransport) openMux(ctx context.Context) (net.Conn, error) {
@@ -1731,7 +1730,9 @@ func (t *leaseReverseTransport) openRawReverseDial(ctx context.Context) (net.Con
 	return conn, reverseURL, capability, nil
 }
 
-func openRawReverseHandshake(conn net.Conn, reverseURL *url.URL, capability string) (net.Conn, error) {
+func openRawReverseHandshake(ctx context.Context, conn net.Conn, reverseURL *url.URL, capability string) (net.Conn, error) {
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	defer stop()
 	req := &http.Request{
 		Method: http.MethodGet,
 		URL:    reverseURL,

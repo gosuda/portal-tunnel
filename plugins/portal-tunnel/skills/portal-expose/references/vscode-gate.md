@@ -718,7 +718,7 @@ func injectClientEnhancements(htmlBody []byte, syncSettings, forceResync bool) [
 				`var r3=indexedDB.open("vscode-web-db",3);` +
 				`r3.onupgradeneeded=function(e3){var d=e3.target.result;["vscode-userdata-store","vscode-logs-store","vscode-filehandles-store"].forEach(function(s){if(!d.objectStoreNames.contains(s))d.createObjectStore(s);});};` +
 				`r3.onsuccess=function(e3){wf(e3.target.result);};}};` +
-				`r.onsuccess=function(e){wf(e3.target.result);};}catch(e){}}`
+				`r.onsuccess=function(e){wf(e.target.result);};}catch(e){}}`
 		}
 	}
 

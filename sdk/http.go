@@ -241,7 +241,9 @@ type HTTPRoutes struct {
 }
 
 // NewHTTPRoutes creates routed HTTP handling for the given route configs. Each
-// upstream gets a copy of http.DefaultTransport as it is at the time of the call.
+// upstream gets a copy of http.DefaultTransport as it is at the time of the call,
+// with more idle connections that close after a second. A remote HTTPS upstream
+// therefore costs a new handshake after a second without requests.
 func NewHTTPRoutes(routeConfigs []HTTPRouteConfig) (*HTTPRoutes, error) {
 	if len(routeConfigs) == 0 {
 		return nil, errLeastOneHTTPRouteRequired

@@ -214,7 +214,7 @@ speed = "a setting; its traffic is measured per transport"
 [[feature]]
 id = "replicas"
 name = "HTTP replicas"
-needs = ["https-tunnel"]
+needs = ["https-tunnel", "local-tls", "app-auth"]
 code = ["cmd/portal-tunnel/gateway"]
 proof = ["TestHTTPReplicaAliasSessionSurvivesJoiningAndRestarting", "TestHTTPReplicasShareURLAndSurviveOneClientStopping"]
 
@@ -419,6 +419,7 @@ code = [
   "portal/acme/gcloud",
   "portal/acme/hetzner",
   "portal/acme/internal",
+  "portal/acme/maintenance.go",
   "portal/acme/njalla",
   "portal/acme/provider.go",
   "portal/acme/public_ips.go",
@@ -434,7 +435,7 @@ speed = "answers lookups, carries no traffic"
 id = "relay-certificates"
 name = "Relay certificates"
 needs = ["relay-dns"]
-code = ["portal/acme/certificate.go", "portal/acme/maintenance.go"]
+code = ["portal/acme/certificate.go"]
 speed = "renews in the background"
 
 [[feature]]

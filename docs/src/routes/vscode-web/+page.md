@@ -28,7 +28,7 @@ Visual Studio Code ships a local browser server (`code serve-web`) that opens yo
 
 ## Expose with Portal
 
-After building and starting `vscode-gate` on `127.0.0.1:18443` (or pairing it with Portal's [application authentication](/siwe-authentication)), publish the gate through Portal:
+After building and starting `vscode-gate` on `127.0.0.1:18443` (or pairing it with Portal's [application authentication](/siwe-authentication)), publish the gate through Portal. Choose the random part of the name once, for example with `openssl rand -hex 4`, and reuse the same name on every run, because a new name is a new URL:
 
 ```sh
 portal expose \
@@ -36,7 +36,7 @@ portal expose \
   --relays https://portal.example.com \
   --discovery=false \
   --hide \
-  --name vscode-$(openssl rand -hex 4) \
+  --name vscode-<8hex> \
   --identity-path ~/.config/portal-tunnel/identities/vscode-web.json
 ```
 

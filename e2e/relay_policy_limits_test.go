@@ -72,7 +72,7 @@ func TestTunnelSourceNetworks(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		port := harnessPort(t, "127.0.0.1")
+		port := harnessPort(t, "")
 		stateDir := t.TempDir()
 		base := &url.URL{Scheme: "https", Host: net.JoinHostPort("127.0.0.1", strconv.Itoa(port))}
 		relay, err := portal.NewServer(portal.ServerConfig{
@@ -129,9 +129,11 @@ func TestRegistrationBudget(t *testing.T) {
 		// A registration costs 6 units, so a relay without any has them after 3 s.
 		ctx, base, client := startPolicyRelayBinary(t, t.TempDir(), bin, "--preauth-global-per-minute=120", "--preauth-global-burst=20")
 		var spent time.Time
-		for requestChallenge(t, client, base, id) == nil {
+		refusal := requestChallenge(t, client, base, id)
+		for ; refusal == nil; refusal = requestChallenge(t, client, base, id) {
 			spent = time.Now()
 		}
+		assertOverBudget(t, "the relay without units", refusal)
 		exposePolicyIdentities(t, ctx, base.Port(), []types.Identity{id})
 		if waited := time.Since(spent); waited < 2*time.Second {
 			t.Errorf("the tunnel registered %v after the relay ran out of units", waited)
@@ -155,7 +157,7 @@ func TestIdentityBandwidthIsShared(t *testing.T) {
 		_, _ = w.Write(make([]byte, size))
 	}))
 	t.Cleanup(service.Close)
-	port := strconv.Itoa(harnessPort(t, "127.0.0.1"))
+	port := strconv.Itoa(harnessPort(t, ""))
 	ctx, base, control := startPolicyRelay(t, t.TempDir(), "--default-identity-bps", strconv.Itoa(limit),
 		"--tcp-enabled=true", "--min-port="+port, "--max-port="+port)
 	id := generatePolicyIdentities(t, "limited")[0]
@@ -189,7 +191,8 @@ func TestIdentityBandwidthIsShared(t *testing.T) {
 	started := time.Now()
 	uploaded := make(chan error, 1)
 	go func() {
-		response, err := http.Post("http://127.0.0.1:"+port, "application/octet-stream", bytes.NewReader(make([]byte, transfer)))
+		client := &http.Client{Timeout: visitor.Timeout}
+		response, err := client.Post("http://127.0.0.1:"+port, "application/octet-stream", bytes.NewReader(make([]byte, transfer)))
 		if err == nil {
 			err = response.Body.Close()
 		}
