@@ -16,10 +16,10 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
 )
 
-// startAgentWithConfig runs an agent with one tunnel, whose ID is web.
-func startAgentWithConfig(t *testing.T, ctx context.Context, cancel context.CancelFunc, config tunnel.Config) string {
+// writeAgentConfig writes a config with one tunnel, whose ID is web, for an
+// agent that keeps its state in dir, and returns its path.
+func writeAgentConfig(t *testing.T, dir string, config tunnel.Config) string {
 	t.Helper()
-	dir := t.TempDir()
 	path := filepath.Join(dir, "config.toml")
 	cfg := agent.Config{
 		Agent:   agent.AgentConfig{StateDir: dir, ControlAddr: "127.0.0.1:0"},
@@ -32,7 +32,14 @@ func startAgentWithConfig(t *testing.T, ctx context.Context, cancel context.Canc
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	loaded, err := agent.LoadExistingConfig(path)
+	return path
+}
+
+// startAgentWithConfig runs an agent with one tunnel, whose ID is web.
+func startAgentWithConfig(t *testing.T, ctx context.Context, cancel context.CancelFunc, config tunnel.Config) string {
+	t.Helper()
+	dir := t.TempDir()
+	loaded, err := agent.LoadExistingConfig(writeAgentConfig(t, dir, config))
 	if err != nil {
 		t.Fatal(err)
 	}
