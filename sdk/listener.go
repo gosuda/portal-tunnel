@@ -561,16 +561,23 @@ func (l *listener) admit(ctx context.Context, conn net.Conn, tenantTLS tenantTLS
 		conn = tenantConn
 	}
 
-	nextConn, handled, err := l.mitmManager.maybeHandleConn(conn)
-	if err != nil {
-		log.Debug().
-			Err(err).
-			Str("relay_url", l.api.relayURL.String()).
-			Str("address", l.identity.Address).
-			Msg("admitting a self-probe or channel binding connection failed")
-	}
-	if handled {
-		return
+	nextConn := conn
+	// A raw TCP port carries no probe, and looking for one delays a server that
+	// speaks first.
+	if !l.tcpEnabled || len(binding) != 0 {
+		var handled bool
+		var err error
+		nextConn, handled, err = l.mitmManager.maybeHandleConn(conn)
+		if err != nil {
+			log.Debug().
+				Err(err).
+				Str("relay_url", l.api.relayURL.String()).
+				Str("address", l.identity.Address).
+				Msg("admitting a self-probe or channel binding connection failed")
+		}
+		if handled {
+			return
+		}
 	}
 
 	if ctx.Err() != nil {

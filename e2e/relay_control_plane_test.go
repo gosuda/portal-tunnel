@@ -15,7 +15,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
 
-func stopRelay(t *testing.T, server *portal.Server) {
+func stopRelay(t testing.TB, server *portal.Server) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()

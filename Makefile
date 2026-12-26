@@ -1,4 +1,4 @@
-.PHONY: help install install-lint fmt vet lint lint-auto test test-unit test-go-unit test-e2e tidy all run build build-frontend build-docs build-tunnel build-wasm build-server build-server-bin clean check-env-example check-charts env-reference
+.PHONY: scoreboard scoreboard-check help install install-lint fmt vet lint lint-auto test test-unit test-go-unit test-e2e tidy all run build build-frontend build-docs build-tunnel build-wasm build-server build-server-bin clean check-env-example check-charts env-reference
 
 .DEFAULT_GOAL := help
 
@@ -21,6 +21,8 @@ help:
 	@echo "  make test              - Run Go and frontend tests"
 	@echo "  make check-env-example - Fail if .env.example is missing a configuration key"
 	@echo "  make check-charts      - Lint the Helm charts and validate the Kubernetes examples"
+	@echo "  make scoreboard        - Measure every feature and rewrite docs/maintainer/scoreboard.md"
+	@echo "  make scoreboard-check  - Measure the features that changes since origin/main can affect"
 	@echo "  make env-reference     - Print every configuration key, generated from the flags"
 	@echo "  make build             - Build Go tunnel and relay server artifacts"
 	@echo "  make build-frontend    - Build React frontend (Tailwind CSS 4)"
@@ -64,6 +66,12 @@ test-go-unit:
 
 test-e2e:
 	go test -count=1 -v -parallel=4 ./e2e/...
+
+scoreboard: build-wasm
+	go run ./cmd/internal/scoreboard
+
+scoreboard-check: build-wasm
+	go run ./cmd/internal/scoreboard -since origin/main
 
 tidy:
 	go get -u ./...
@@ -166,7 +174,7 @@ build-wasm:
 	@mkdir -p cmd/relay-server/dist/tunnel
 	@test "$$(go env GOVERSION)" = "$(GO_TOOLCHAIN_VERSION)"
 	@CGO_ENABLED=0 GOOS=js GOARCH=wasm go build $(GO_BUILD_FLAGS) -o cmd/relay-server/dist/tunnel/portal-js-wasm.wasm ./cmd/portal-tunnel/wasm
-	@cp "$$(go env GOROOT)/lib/wasm/wasm_exec.js" cmd/relay-server/dist/tunnel/wasm_exec.js
+	@cp -f "$$(go env GOROOT)/lib/wasm/wasm_exec.js" cmd/relay-server/dist/tunnel/wasm_exec.js
 
 # Build portal-tunnel binaries for installer distribution
 build-tunnel: build-wasm

@@ -44,4 +44,5 @@ rejected-design history.
 ## Verification
 
 - CI commands: `make vet`, `make lint`, `make test`.
+- A change that adds or alters a feature keeps its entry in `cmd/internal/scoreboard/features.toml` true and runs `make scoreboard-check`, which also measures the features linked to it. See [the scoreboard](docs/maintainer/scoreboard.md).
 - `make tidy` is local maintenance, not a CI requirement.
