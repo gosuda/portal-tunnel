@@ -298,8 +298,8 @@ gateways. Discovery 9 and 10 peers form separate sets. Older clients with an
 explicit relay URL can continue using direct reverse transport if their tunnel
 protocol and registration contract are compatible.
 
-Keeping protocol 10 preserves main's version negotiation behavior. SDK v2.7.3
-and v2.7.4 pass that check but require the removed canonical response field,
+Keeping protocol 10 preserves main's version negotiation behavior. SDK v2.6.1
+to v2.7.4 pass that check but require the removed canonical response field,
 even when callers use only an alias. Those releases still need a relay that
 provides their original contract or an SDK upgrade. Check the pinned SDK's
 registration and lifecycle behavior before deployment; the source release
