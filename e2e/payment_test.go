@@ -2,10 +2,13 @@ package e2e_test
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,7 +16,10 @@ import (
 	"testing"
 
 	x402http "github.com/gosuda/x402-facilitator/resource/http"
+	"github.com/gosuda/x402-facilitator/scheme/sui"
+	suirpc "github.com/gosuda/x402-facilitator/scheme/sui/grpc/pb/sui/rpc/v2"
 	x402types "github.com/gosuda/x402-facilitator/types"
+	"google.golang.org/grpc"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gateway"
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
@@ -114,6 +120,118 @@ func testCasperPayment(t *testing.T, start startTunnel) {
 			{"a transfer that the facilitator refuses", map[string]any{"signature": "bad"}, false},
 			{"a transfer that the facilitator settles", map[string]any{"signature": "good"}, true},
 		})
+}
+
+func TestSuiPayment(t *testing.T) {
+	t.Parallel()
+	testSuiPayment(t, exposeTunnel)
+}
+
+func TestAgentSuiPayment(t *testing.T) {
+	t.Parallel()
+	testSuiPayment(t, exposeAgentTunnel)
+}
+
+func testSuiPayment(t *testing.T, start startTunnel) {
+	t.Helper()
+	price := x402types.PaymentRequirements{
+		Network: "sui:testnet", Asset: sui.TestnetUSDCType, Amount: "10000", PayTo: "0x" + strings.Repeat("a", 64), // 0.01 USDC
+	}
+	node := suiNode{ledger: map[string]suiTransfer{}}
+	pay := func(transfer suiTransfer) map[string]any {
+		t.Helper()
+		return node.sign(t, price.Network, transfer)
+	}
+	forged := pay(suiTransfer{payTo: price.PayTo, amount: price.Amount})
+	transaction, err := base64.StdEncoding.DecodeString(forged["transaction"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if forged["signature"], err = newSuiSigner(t).SignTransaction(transaction); err != nil {
+		t.Fatal(err)
+	}
+	payments := []payment{
+		{"a transfer that someone else signed", forged, false},
+		{"a transfer that sends too little", pay(suiTransfer{payTo: price.PayTo, amount: "9999"}), false},
+		{"a transfer to someone else", pay(suiTransfer{payTo: "0x" + strings.Repeat("b", 64), amount: price.Amount}), false},
+		{"a transfer that fails on the chain", pay(suiTransfer{payTo: price.PayTo, amount: price.Amount, fails: true}), false},
+		{"a settled transfer", pay(suiTransfer{payTo: price.PayTo, amount: price.Amount}), true},
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := grpc.NewServer()
+	suirpc.RegisterTransactionExecutionServiceServer(server, node)
+	go func() { _ = server.Serve(listener) }()
+	t.Cleanup(server.Stop)
+	testPayment(t, start, gateway.X402Config{Network: price.Network, PayTo: price.PayTo, Endpoints: []string{"http://" + listener.Addr().String()}}, price, payments)
+}
+
+type suiTransfer struct {
+	payTo, amount string
+	fails         bool // only when it is executed
+}
+
+// suiNode is a Sui RPC node that knows what the transactions in ledger do, by
+// their bytes. It never answers with an RPC error, because the tunnel would then
+// ask the public node.
+type suiNode struct {
+	suirpc.UnimplementedTransactionExecutionServiceServer
+	ledger map[string]suiTransfer
+}
+
+func newSuiSigner(t *testing.T) *sui.Ed25519Signer {
+	t.Helper()
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := sui.NewEd25519SignerFromPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return signer
+}
+
+// sign adds a transfer from a new account to the ledger and returns its proof.
+func (n suiNode) sign(t *testing.T, network string, transfer suiTransfer) map[string]any {
+	t.Helper()
+	signer := newSuiSigner(t)
+	expiration, err := sui.TransactionExpirationValidDuring(sui.GetNetworkInfo(network).ChainDigest, 1, 2, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	transaction, err := sui.BuildGaslessStablecoinTransferTransaction(t.Context(), sui.GaslessStablecoinTransfer{
+		Sender: signer.Address(), Recipient: transfer.payTo, Network: network, Asset: "USDC", Amount: transfer.amount, Expiration: expiration,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	payload, err := sui.NewSignedPayload(transaction, signer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n.ledger[string(transaction)] = transfer
+	return map[string]any{"signature": payload.Signature, "transaction": payload.Transaction}
+}
+
+func (n suiNode) SimulateTransaction(_ context.Context, request *suirpc.SimulateTransactionRequest) (*suirpc.SimulateTransactionResponse, error) {
+	return &suirpc.SimulateTransactionResponse{Transaction: n.run(request.GetTransaction(), false)}, nil
+}
+
+func (n suiNode) ExecuteTransaction(_ context.Context, request *suirpc.ExecuteTransactionRequest) (*suirpc.ExecuteTransactionResponse, error) {
+	return &suirpc.ExecuteTransactionResponse{Transaction: n.run(request.GetTransaction(), true)}, nil
+}
+
+func (n suiNode) run(transaction *suirpc.Transaction, execute bool) *suirpc.ExecutedTransaction {
+	transfer, known := n.ledger[string(transaction.GetBcs().GetValue())]
+	return &suirpc.ExecutedTransaction{
+		Effects: &suirpc.TransactionEffects{Status: &suirpc.ExecutionStatus{Success: new(known && (!execute || !transfer.fails))}},
+		BalanceChanges: []*suirpc.BalanceChange{
+			{Address: &transfer.payTo, CoinType: new(sui.TestnetUSDCType), Amount: &transfer.amount},
+		},
+	}
 }
 
 type payment struct {

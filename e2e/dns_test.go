@@ -1,15 +1,10 @@
 package e2e_test
 
 import (
-	"bytes"
 	"context"
 	"errors"
-	"io"
-	"net"
 	"net/http"
-	"net/http/httptest"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -160,35 +155,17 @@ func TestRelayDNS(t *testing.T) {
 
 func TestENSNames(t *testing.T) {
 	t.Parallel()
-	testENSNames(t, func(t *testing.T, config tunnel.Config) []string {
-		return []string{
-			"expose", "--name", config.Name, "--identity-path", config.IdentityPath, "--relays", config.RelayURLs[0], "--discovery=false",
-			"--tls-cert", config.TLSCert, "--tls-key", config.TLSKey, config.TargetAddr,
-		}
-	})
+	testENSNames(t, exposeArgs)
 }
 
 func TestAgentENSNames(t *testing.T) {
 	t.Parallel()
-	testENSNames(t, func(t *testing.T, config tunnel.Config) []string {
-		return []string{"agent", "run", "--foreground", "--config", writeAgentConfig(t, t.TempDir(), config)}
-	})
+	testENSNames(t, agentArgs)
 }
 
 func testENSNames(t *testing.T, command func(*testing.T, tunnel.Config) []string) {
 	t.Helper()
-	owner, err := identity.Generate("web")
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, err := identity.Marshal(owner)
-	if err != nil {
-		t.Fatal(err)
-	}
-	identityPath := filepath.Join(t.TempDir(), "identity.json")
-	if err := os.WriteFile(identityPath, data, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	owner, identityPath := writeIdentity(t, "web")
 	canonical, err := namespace.LocalTLSHostname(owner.Name, owner.Address, dnsZone)
 	if err != nil {
 		t.Fatal(err)
@@ -200,7 +177,10 @@ func testENSNames(t *testing.T, command func(*testing.T, tunnel.Config) []string
 
 	// The command stops at the end of this part.
 	t.Run("published", func(t *testing.T) {
-		relay.runPortal(t, portalBin, command(t, tunnel.Config{
+		// Only the relay knows its own address, so the command registers through
+		// a proxy. Its reverse sessions do not use a proxy, so it holds its names
+		// without serving them.
+		runPortal(t, portalBin, relay.sniAddr, relay.certPath, command(t, tunnel.Config{
 			Name: owner.Name, IdentityPath: identityPath, TargetAddr: "127.0.0.1:1", Discovery: new(false),
 			RelayURLs: []string{relay.relayURL}, TLSCert: certFile, TLSKey: keyFile,
 		})...)
@@ -212,53 +192,6 @@ func testENSNames(t *testing.T, command func(*testing.T, tunnel.Config) []string
 		t.Fatal(err)
 	}
 	relay.waitENS(t, []string{dnsZone}, operator.Address)
-}
-
-// runPortal runs the portal command until the test ends. The command trusts the
-// relay's certificate and registers through a proxy, because only the relay
-// knows its own address. Its reverse sessions do not use a proxy, so it holds
-// its names without serving them.
-func (r zoneRelay) runPortal(t *testing.T, portalBin string, args ...string) {
-	t.Helper()
-	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		upstream, err := net.Dial("tcp", r.sniAddr)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusBadGateway)
-			return
-		}
-		defer upstream.Close()
-		client, _, err := http.NewResponseController(w).Hijack()
-		if err != nil {
-			t.Errorf("hijack proxy connection: %v", err)
-			return
-		}
-		defer client.Close()
-		_, _ = io.WriteString(client, "HTTP/1.1 200 OK\r\n\r\n")
-		go func() {
-			_, _ = io.Copy(upstream, client)
-			_ = upstream.Close()
-		}()
-		_, _ = io.Copy(client, upstream)
-	}))
-	t.Cleanup(proxy.Close)
-	var output bytes.Buffer
-	cmd := exec.Command(portalBin, args...)
-	cmd.Env = append(os.Environ(), "HTTPS_PROXY="+proxy.URL, "NO_PROXY=", "SSL_CERT_FILE="+r.certPath)
-	cmd.Stdout, cmd.Stderr = &output, &output
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		_ = cmd.Process.Signal(os.Interrupt)
-		kill := time.AfterFunc(15*time.Second, func() { _ = cmd.Process.Kill() })
-		defer kill.Stop()
-		if err := cmd.Wait(); err != nil {
-			t.Errorf("stop portal %s: %v", args[0], err)
-		}
-		if t.Failed() {
-			t.Log(output.String())
-		}
-	})
 }
 
 // waitENS waits until each name has the ENS record of address, or none if
