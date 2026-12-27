@@ -39,6 +39,7 @@ var (
 	errDatagramFrameTargetsStaleAddress           = errors.New("datagram frame targets stale address")
 	errBrowserSDKCannotVerifyResolvedAddresses    = errors.New("browser SDK cannot verify resolved addresses for relay-selected gateways; use a direct relay with overlay disabled")
 	errRelayReturnedOverlayReverseEndpointBut     = errors.New("relay returned an overlay reverse endpoint but overlay is disabled")
+	errOverlayNotAdvertised                       = fmt.Errorf("%w: relay does not advertise overlay support", errRelayIncompatible)
 	errOverlayRequiredButRelayServedDirect        = fmt.Errorf("%w: overlay is required but the relay returned a direct reverse endpoint", errRelayIncompatible)
 	errRelayReturnedGatewayMetadataDirectReverse  = errors.New("relay returned gateway metadata for a direct reverse endpoint")
 	errRelayReturnedOverlayReverseEndpointWithout = errors.New("relay returned an overlay reverse endpoint without a signed gateway descriptor")
@@ -60,6 +61,7 @@ const (
 	defaultRenewBefore      = 30 * time.Second
 	defaultReadyTarget      = 8
 	defaultRetryWait        = 3 * time.Second
+	maxOverlayRetryWait     = time.Minute
 
 	defaultChainCheckInterval = time.Hour
 
@@ -79,6 +81,7 @@ type listenerConfig struct {
 	Identity           types.Identity
 	Overlay            bool
 	OverlayRequire     bool
+	Discovery          bool // another relay can replace this one after a failure
 	UDPEnabled         bool
 	TCPEnabled         bool
 	BanMITM            bool
@@ -142,8 +145,20 @@ func staleLeaseError(err error) bool {
 		errors.Is(err, &types.APIRequestError{Code: types.APIErrorCodeUnauthorized})
 }
 
+// isTerminalError keeps a strict overlay listener alive through an outage. Once
+// the relay has served the overlay, losing it means that the relay or its
+// gateway is restarting, not that the relay lacks the feature. With discovery
+// the failure stays terminal, so that another relay takes over.
+func (l *listener) isTerminalError(err error) bool {
+	if l.overlayRequire && l.served.Load() && !l.discovery &&
+		(errors.Is(err, errOverlayNotAdvertised) || errors.Is(err, &types.APIRequestError{Code: types.APIErrorCodeFeatureUnavailable})) {
+		return false
+	}
+	return isTerminalRelayError(err)
+}
+
 func (l *listener) closeForTerminalRelayError(err error) bool {
-	if !isTerminalRelayError(err) {
+	if !l.isTerminalError(err) {
 		return false
 	}
 	log.Error().
@@ -175,6 +190,8 @@ type listener struct {
 	replica           bool
 	overlay           bool
 	overlayRequire    bool
+	served            atomic.Bool // a reverse session was open
+	discovery         bool
 	warnOverlayDirect sync.Once
 	udpEnabled        bool
 	tcpEnabled        bool
@@ -185,6 +202,7 @@ type listener struct {
 	datagram      *transport.DatagramSession
 	mitmManager   *mitmManager
 	statusUpdates chan listenerStatus
+	reportMu      sync.Mutex
 	readySessions atomic.Int32
 	http2Enabled  atomic.Bool
 
@@ -218,6 +236,7 @@ func newListener(ctx context.Context, relayURL string, cfg listenerConfig) (*lis
 		replica:            cfg.Replica,
 		overlay:            cfg.Overlay || cfg.OverlayRequire,
 		overlayRequire:     cfg.OverlayRequire,
+		discovery:          cfg.Discovery,
 		statusUpdates:      make(chan listenerStatus),
 		udpEnabled:         cfg.UDPEnabled,
 		tcpEnabled:         cfg.TCPEnabled,
@@ -270,6 +289,7 @@ func (l *listener) UpdateMetadata(metadata types.LeaseMetadata) {
 }
 
 func (l *listener) reportStreamReady() {
+	l.served.Store(true)
 	l.readySessions.Add(1)
 	l.setApproval("")
 	l.reportAvailable()
@@ -332,7 +352,11 @@ func (l *listener) reportStreamClosed() {
 	}
 }
 
+// reportAvailable reads and reports under one lock. Without it a caller that
+// read the older state could report last, and that state would stay visible.
 func (l *listener) reportAvailable() {
+	l.reportMu.Lock()
+	defer l.reportMu.Unlock()
 	lease, ok := l.leaseSnapshot()
 	if !ok {
 		return
@@ -361,7 +385,7 @@ func (l *listener) reportAvailable() {
 }
 
 func (l *listener) run(ctx context.Context) {
-	var retries int
+	var retries, refusals int
 	for {
 		if retries == 0 {
 			l.report(listenerStatus{state: RelayConnecting})
@@ -378,6 +402,12 @@ func (l *listener) run(ctx context.Context) {
 				l.report(listenerStatus{state: RelayConnecting, approval: approval, version: l.api.relayReleaseVersion()})
 			}
 			retries++
+			// Each refusal spends the registration budget of this address, which
+			// other tunnels share, so wait longer after each one.
+			if apiErr, ok := errors.AsType[*types.APIRequestError](err); ok && apiErr.Code == types.APIErrorCodeFeatureUnavailable {
+				refusals++
+				apiErr.RetryAfter = max(apiErr.RetryAfter, min(time.Duration(refusals)*defaultRetryWait, maxOverlayRetryWait))
+			}
 			if !l.waitRetry(ctx, "lease registration", err, retries, 0) {
 				if ctx.Err() == nil {
 					l.report(listenerStatus{state: RelayFailed, failure: RelayFailureRuntime, err: err})
@@ -387,7 +417,7 @@ func (l *listener) run(ctx context.Context) {
 			}
 			continue
 		}
-		retries = 0
+		retries, refusals = 0, 0
 		lease, ok := l.leaseSnapshot()
 		if !ok || (l.publicURLForLease(lease) == "" && !lease.hasRawEndpoint()) {
 			log.Info().Str("address", l.identity.Address).Msg("relay listener registered")
@@ -1075,7 +1105,7 @@ func (l *listener) renewLeaseWithRetry(ctx context.Context) error {
 		if errors.Is(err, errLeaseRefreshRequired) {
 			return err
 		}
-		if isTerminalRelayError(err) {
+		if l.isTerminalError(err) {
 			return err
 		}
 
@@ -1501,13 +1531,13 @@ func (l *listener) refreshReverseEndpointAfterFailure(ctx context.Context, faile
 		if staleLeaseError(err) {
 			return errLeaseRefreshRequired
 		}
-		if isTerminalRelayError(err) {
+		if l.isTerminalError(err) {
 			return err
 		}
 		return nil
 	}
 	if err := l.validateReverseEndpointTransport(next); err != nil {
-		if isTerminalRelayError(err) {
+		if l.isTerminalError(err) {
 			return err
 		}
 		log.Debug().

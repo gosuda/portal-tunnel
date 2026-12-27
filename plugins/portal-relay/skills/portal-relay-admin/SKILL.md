@@ -34,7 +34,7 @@ The admin surface is the relay's own API on its public `443` listener: `/api/adm
 
 ## Write
 
-- **One identity**: `POST /api/policy/leases` with `identity_key` and only the fields that change: `is_approved`, `is_denied` (`true` also revokes approval), `is_banned`, or `bps` (`0` removes the limit). Pre-approve a public `name:address` even without a live lease. Manual revocation evicts existing leases and invalidates port and offline-cache reservations. Waiting publishers retry automatically. Denial or ban ends registration attempts.
+- **One identity**: `POST /api/policy/leases` with `identity_key` and only the fields that change: `is_approved`, `is_denied` (`true` also revokes approval), `is_banned`, `bps` (`0` sets an explicit unlimited override for this identity), or `reset_bps` (`true` removes the per-identity override and restores `DEFAULT_IDENTITY_BPS`; mutually exclusive with `bps`). Pre-approve a public `name:address` even without a live lease. Manual revocation evicts existing leases and invalidates port and offline-cache reservations. Waiting publishers retry automatically. Denial or ban ends registration attempts.
 
 - **Relay policy**: `POST /api/policy` takes the whole `PolicySettings` object. Read it first, change only the requested field, and send the full object back so the other fields keep their values. `approval_mode` is `auto` or `manual`; `max_leases` is non-negative and `0` means unlimited.
 - Switching to `manual` evicts every lease without explicit approval and all denied/banned leases. Count `explicitly_approved` separately from effective auto approval. Say how many active leases that affects before asking for approval.

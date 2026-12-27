@@ -15,18 +15,17 @@ solely because of a new protocol label.
 
 | SDK source or release | Tunnel protocol | Current relay behavior |
 | --- | --- | --- |
-| `v2.7.3` | `10` | Passes version negotiation; registration requires the removed nonempty `canonical_hostname` and remains incompatible |
-| `v2.7.4` | `10` | Same as `v2.7.3` |
+| `v2.6.1` to `v2.7.4` | `10` | Passes version negotiation; registration requires the removed nonempty `canonical_hostname` and remains incompatible |
 | `v2.8.0` | `10` | Registers and serves over relay URLs that are named or built in; its discovery protocol `9` does not find current relays |
 | Current SDK source | `10` | Named friendly aliases; identity-bound canonical URLs require explicit `local-tls-v1`; replicas and cache require their own advertised capabilities |
 
 The legacy canonical removal in #790 changed registration-response behavior
 while retaining protocol 10. This existing limitation remains. Keeping the
 protocol label does not establish lifecycle compatibility for every SDK that
-reports 10. Released v2.7.3 and v2.7.4 require a nonempty canonical field even
+reports 10. Releases v2.6.1 to v2.7.4 require a nonempty canonical field even
 when their caller intends to use only an alias.
 
-The source manifest carries release label `v2.8.0`. Pin the actual SDK module
+The source manifest carries release label `v2.9.0`. Pin the actual SDK module
 or binary used in a deployment; a release label alone does not establish its
 registration behavior. Current-source lifecycle behavior is covered by the
 existing registration, renewal, restart, TLS, cache, and replica tests and E2Es.
@@ -100,7 +99,7 @@ creates P-384 only for a new local development certificate.
 Upgrade the relay before its clients. A current client can ask an older relay for
 more signatures at the same time than that relay accepts.
 
-For SDK v2.7.3/v2.7.4 deployments, retain a relay that provides their required
+For SDK v2.6.1 to v2.7.4 deployments, retain a relay that provides their required
 canonical response and routing behavior until the clients can be upgraded.
 Named HTTP services can use a granted friendly alias with the current SDK;
 default HTTP exposures use a randomly generated ordinary service name.
