@@ -111,6 +111,12 @@ OVERLAY_ADVERTISE=<public IP>:4242
 
 Other settings, all optional: `CACHE_ENABLED` (default `true`), `CACHE_MAX_BYTES` (default `1073741824`, 1 GiB), and `CACHE_MAX_TTL` (default `24h`) bound the relay disk cache that `portal expose --cache` opts into. `X402_ENABLED`, `X402_TESTNET`, and `X402_PAY_TO` turn on relay-owned `/api/x402/*` endpoints. Relay x402 is Sui-only and control-plane only; it never configures tunnel paid routes.
 
+Let's Encrypt is the default. If you expect high tenant certificate volume, you can choose Google Trust Services (GTS) Public CA. GTS has its own quotas. The relay never switches CAs automatically.
+
+Follow the [GTS deployment procedure](https://gosuda.github.io/portal-tunnel/deployment#google-trust-services-with-external-account-binding) to set `ACME_CA_DIR_URL`. Only initial registration needs External Account Binding (EAB). Keep `ACME_EAB_KID` and `ACME_EAB_HMAC` secret. Never log them, commit them, or pass them on the command line. Preserve the identity volume, including each CA's account and certificates, even when switching CAs.
+
+Choosing GTS does not enable public tenant issuance. Leave `TENANT_CERTIFICATES` off (the default) unless the operator approves issuance. Enabling it requires durable accounting in `TENANT_ISSUANCE_STATE_DIR` and compliance with both Portal and CA quotas.
+
 The bundled `docker-compose.yml` in the repository already includes:
 - `cap_add: NET_BIND_SERVICE` (for binding port 53 as a nonroot container)
 - Published ports: `443/tcp`, `53/tcp`, `53/udp`
