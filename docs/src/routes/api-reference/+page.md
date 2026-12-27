@@ -78,6 +78,10 @@ configured admin token.
 | `GET` | `/api/state` | None | `PublicStateResponse` |
 | `GET` | `/api/services` | None | `ServiceDiscoveryResponse`, optional identity filter |
 | `GET` | `/api/services/comments?address=0x...&name=...` | None | Bounded, read-only remote comments |
+| `GET` | `/api/comments?hostname=...` | None | `CommentListResponse` (optional `address` and `name` checks) |
+| `POST` | `/api/comments` | None | `CommentListResponse` |
+| `POST` | `/api/comments/vote` | None | `CommentListResponse` |
+| `POST` | `/api/comments/delete` | None | `CommentListResponse` |
 | `POST` | `/api/reputation/vote` | None | reputation summary |
 | `GET`/`HEAD` | `/api/install.sh`, `/api/install.ps1` | None | install script |
 | `GET`/`HEAD` | `/api/install/bin/{slug}` | None | install binary or redirect |
@@ -85,6 +89,11 @@ configured admin token.
 The reputation vote body is `{ "hostname": "...", "vote": "up" | "down" | "clear" }`.
 `clear` removes the caller's vote; repeating the same action is idempotent.
 The response includes vote counts and the caller's `viewer_vote`.
+Local comment writes target a live public `hostname`: `POST /api/comments` takes
+`{ "hostname": "...", "text": "..." }` and mints an HttpOnly author cookie when
+absent; `POST /api/comments/vote` takes `{ "hostname": "...", "id": "...", "vote": "up" | "down" | "clear" }`;
+`POST /api/comments/delete` takes `{ "hostname": "...", "id": "..." }` and
+requires the matching author cookie.
 
 Detailed contracts: [SDK API](/api-reference/sdk) and
 [Admin and Policy API](/api-reference/admin).
@@ -280,7 +289,7 @@ Timestamps are JSON-encoded Go `time.Time` values.
 | `namespace` | `string`, optional; `local-tls-v1` selects the new canonical policy |
 | `canonical_ready` | `boolean`, optional; Local TLS material availability, not reverse transport count |
 | `udp_enabled`, `tcp_enabled` | `boolean` |
-| `tcp_addr` | `string` |
+| `udp_addr`, `tcp_addr` | `string` |
 | `metadata` | `LeaseMetadata` |
 | `ready` | `number` |
 
@@ -306,6 +315,7 @@ their endpoints are unavailable.
 | Field | Type |
 |-------|------|
 | `leases` | `Lease[]` |
+| `reputation` | `ReputationSummary[]`, optional (`hostname`, `comments`, `up`, `down`, `total`, `viewer_vote`) |
 
 `PolicyStateResponse`:
 
