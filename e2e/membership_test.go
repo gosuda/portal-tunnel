@@ -177,12 +177,24 @@ func startMembershipRelayServer(t *testing.T, ctx context.Context) (membershipRe
 	sniAddr := "127.0.0.1:" + strconv.Itoa(sniPort)
 	relayURL := "https://" + sniAddr
 	stateDir := t.TempDir()
-	relay, err := portal.NewServer(portal.ServerConfig{
+	relay := startRelayServer(t, ctx, portal.ServerConfig{
 		PortalURL:     relayURL,
 		StateDir:      stateDir,
 		SNIListenAddr: sniAddr,
 		SNIPort:       sniPort,
 	})
+	return membershipRelay{
+		relayURL: relayURL,
+		sniAddr:  sniAddr,
+		sniPort:  sniPort,
+		certPath: filepath.Join(stateDir, "fullchain.pem"),
+		stateDir: stateDir,
+	}, relay
+}
+
+func startRelayServer(t *testing.T, ctx context.Context, config portal.ServerConfig) *portal.Server {
+	t.Helper()
+	relay, err := portal.NewServer(config)
 	if err != nil {
 		t.Fatalf("create relay: %v", err)
 	}
@@ -193,13 +205,7 @@ func startMembershipRelayServer(t *testing.T, ctx context.Context) (membershipRe
 		_ = relay.Shutdown(context.Background())
 		_ = relay.Wait()
 	})
-	return membershipRelay{
-		relayURL: relayURL,
-		sniAddr:  sniAddr,
-		sniPort:  sniPort,
-		certPath: filepath.Join(stateDir, "fullchain.pem"),
-		stateDir: stateDir,
-	}, relay
+	return relay
 }
 
 func relayStatusOnPort(relays []sdk.RelayStatus, sniPort int) (sdk.RelayStatus, bool) {
