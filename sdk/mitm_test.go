@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/url"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -200,6 +201,41 @@ func TestMITMProbeDetectionBansListener(t *testing.T) {
 	case <-listener.doneCh:
 	default:
 		t.Fatal("listener.doneCh is open, want closed")
+	}
+}
+
+// The failure is the reason people see for a banned relay. Sessions still open
+// and close at that moment, and none of their reports may replace it.
+func TestMITMBanIsTheLastReport(t *testing.T) {
+	for range 200 {
+		l, _, _ := newRefusalListener(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		l.cancel, l.doneCh = cancel, ctx.Done()
+		l.statusUpdates = make(chan listenerStatus)
+		var last listenerStatus
+		var running sync.WaitGroup
+		running.Go(func() {
+			for {
+				select {
+				case last = <-l.statusUpdates:
+				case <-l.doneCh:
+					return
+				}
+			}
+		})
+		for range 8 {
+			running.Go(func() {
+				for ctx.Err() == nil {
+					l.reportStreamReady()
+					l.reportStreamClosed()
+				}
+			})
+		}
+		newMITMManager(l, true).logResult(mitmProbeReport{Detected: true}, nil)
+		running.Wait()
+		if last.state != RelayFailed || !errors.Is(last.err, errMITMDetected) {
+			t.Fatalf("last report = %+v, want the ban", last)
+		}
 	}
 }
 
