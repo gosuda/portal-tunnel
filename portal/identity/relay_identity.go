@@ -12,13 +12,20 @@ import (
 
 var errIdentityPathIsRequired = errors.New("identity path is required")
 
+// RelayIdentity preserves the v2 relay identity result.
+//
+// Deprecated: Use the embedded types.Identity in new code.
+type RelayIdentity struct {
+	types.Identity
+}
+
 // LoadOrCreateRelayIdentity loads the relay identity from path or creates it
 // during relay startup. It validates existing key material and persists
 // derived fields and hostname changes in the canonical file format.
-func LoadOrCreateRelayIdentity(path, rootHost string) (types.Identity, error) {
+func LoadOrCreateRelayIdentity(path, rootHost string) (RelayIdentity, error) {
 	path = strings.TrimSpace(path)
 	if path == "" {
-		return types.Identity{}, errIdentityPathIsRequired
+		return RelayIdentity{}, errIdentityPathIsRequired
 	}
 	relay, err := loadRelayIdentityFile(path)
 	changed := errors.Is(err, os.ErrNotExist)
@@ -27,16 +34,16 @@ func LoadOrCreateRelayIdentity(path, rootHost string) (types.Identity, error) {
 		stored := storedIdentity(relay)
 		relay, err = resolveKeyMaterial(relay)
 		if err != nil {
-			return types.Identity{}, fmt.Errorf("load identity: %w", err)
+			return RelayIdentity{}, fmt.Errorf("load identity: %w", err)
 		}
 		changed = storedIdentityFromIdentity(relay) != stored
 	case changed:
 		relay, err = Generate("relay")
 		if err != nil {
-			return types.Identity{}, fmt.Errorf("generate relay identity: %w", err)
+			return RelayIdentity{}, fmt.Errorf("generate relay identity: %w", err)
 		}
 	default:
-		return types.Identity{}, fmt.Errorf("load identity: %w", err)
+		return RelayIdentity{}, fmt.Errorf("load identity: %w", err)
 	}
 	trimmedRootHost := strings.TrimSpace(rootHost)
 	rootHostname := utils.NormalizeHostname(trimmedRootHost)
@@ -49,10 +56,10 @@ func LoadOrCreateRelayIdentity(path, rootHost string) (types.Identity, error) {
 	}
 	if changed {
 		if err := saveRelayIdentity(path, relay); err != nil {
-			return types.Identity{}, fmt.Errorf("persist identity: %w", err)
+			return RelayIdentity{}, fmt.Errorf("persist identity: %w", err)
 		}
 	}
-	return relay, nil
+	return RelayIdentity{Identity: relay}, nil
 }
 
 func loadRelayIdentityFile(path string) (types.Identity, error) {

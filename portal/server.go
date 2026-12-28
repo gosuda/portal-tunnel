@@ -337,7 +337,7 @@ type Server struct {
 	ingressWorkers     sync.WaitGroup
 
 	cfg         *utils.Snapshot[ServerConfig]
-	identity    types.Identity
+	identity    identity.RelayIdentity
 	authority   identity.Authority
 	acmeManager *acme.Manager
 	proxy       proxy
@@ -595,7 +595,7 @@ func attachOverlay(server *Server, cfg ServerConfig, relayAuthority identity.Aut
 	return nil
 }
 
-func completeNewServer(cfg ServerConfig, registry *leaseRegistry, relayIdentity types.Identity, relayAuthority identity.Authority) (*Server, error) {
+func completeNewServer(cfg ServerConfig, registry *leaseRegistry, relayIdentity identity.RelayIdentity, relayAuthority identity.Authority) (*Server, error) {
 	resolved, relaySet, err := resolveRelaySet(cfg)
 	if err != nil {
 		return nil, err
@@ -624,7 +624,7 @@ func NewServer(cfg ServerConfig) (*Server, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load relay identity: %w", err)
 	}
-	relayAuthority := identity.NewLocalAuthority(relayIdentity)
+	relayAuthority := identity.NewLocalAuthority(relayIdentity.Identity)
 	registry, err := newLeaseRegistry(validated.MinPort, validated.MaxPort, relayIdentity.Name, relayAuthority, validated.PortalURL, int64(validated.DefaultIdentityBPS))
 	if err != nil {
 		return nil, err
@@ -1278,9 +1278,9 @@ func (s *Server) AccessProjectionKeys() []types.ServiceIdentityKey {
 	return out
 }
 
-func (s *Server) RelayIdentity() types.Identity {
+func (s *Server) RelayIdentity() identity.RelayIdentity {
 	if s == nil {
-		return types.Identity{}
+		return identity.RelayIdentity{}
 	}
 	return s.identity
 }

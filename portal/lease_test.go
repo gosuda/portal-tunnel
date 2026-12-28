@@ -221,7 +221,7 @@ func TestMissingLeaseRecordReportsLeaseNotFound(t *testing.T) {
 	if err != nil {
 		t.Fatalf("LoadOrCreateRelayIdentity() error = %v", err)
 	}
-	relayAuthority := identity.NewLocalAuthority(relay)
+	relayAuthority := identity.NewLocalAuthority(relay.Identity)
 	newRegistry := func() *leaseRegistry {
 		t.Helper()
 		registry, registryErr := newLeaseRegistry(0, 0, relay.Name, relayAuthority, "https://example.com", 0)
@@ -2018,7 +2018,7 @@ func newTestRegistry(t *testing.T, udpEnabled, tcpPortEnabled bool) *leaseRegist
 	if err != nil {
 		t.Fatalf("LoadOrCreateRelayIdentity() error = %v", err)
 	}
-	relayAuthority := identity.NewLocalAuthority(relay)
+	relayAuthority := identity.NewLocalAuthority(relay.Identity)
 	registry, err := newLeaseRegistry(minPort, maxPort, relay.Name, relayAuthority, "https://example.com", 0)
 	if err != nil {
 		t.Fatalf("newLeaseRegistry() error = %v", err)
