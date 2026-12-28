@@ -19,10 +19,12 @@
     const seen = new Set();
     const add = (value) => {
       if (typeof value !== "string") return;
-      const trimmed = value.trim();
-      if (trimmed === "" || seen.has(trimmed)) return;
-      seen.add(trimmed);
-      out.push(trimmed);
+      for (const part of value.split(",")) {
+        const trimmed = part.trim();
+        if (trimmed === "" || seen.has(trimmed)) continue;
+        seen.add(trimmed);
+        out.push(trimmed);
+      }
     };
     add(options.relayURL);
     if (Array.isArray(options.relays)) {
@@ -78,6 +80,9 @@
               const chunk = this._readQueue.shift();
               controller.enqueue(chunk);
               this._bridge.readCredit(this.id, chunk.byteLength);
+              if (this._readQueue.length === 0 && this._readEnded && !this._error) {
+                this._settleRead(null);
+              }
               return;
             }
             if (this._error) {
@@ -109,18 +114,17 @@
           write: async (chunk) => {
             if (this._closed) throw this._error || new Error("Socket is closed");
             if (this._writeEnded) throw new Error("Socket write side is closed");
-            const bytes = toUint8Array(chunk);
-            if (bytes.byteLength === 0) return;
             try {
+              const bytes = toUint8Array(chunk);
+              if (bytes.byteLength === 0) return;
               for (let offset = 0; offset < bytes.byteLength; offset += MAX_WRITE_CHUNK) {
                 const end = Math.min(offset + MAX_WRITE_CHUNK, bytes.byteLength);
                 const slice = offset === 0 && end === bytes.byteLength ? bytes : bytes.subarray(offset, end);
                 await this._bridge.writeConn(this.id, slice);
               }
             } catch (err) {
-              if (this._readEnded || this._readSettled) {
-                this._terminate(err, true);
-              }
+              this._writeCloseSettled = true;
+              this._maybeTerminateWhenDrained();
               throw err;
             }
           },
@@ -175,6 +179,9 @@
         this._pullPending = false;
         this._readController.enqueue(chunk);
         this._bridge.readCredit(this.id, chunk.byteLength);
+        if (this._readEnded && !this._error) {
+          this._settleRead(null);
+        }
         return;
       }
       this._readQueue.push(chunk);
@@ -236,9 +243,8 @@
         this._writeCloseSettled = true;
         this._maybeTerminateWhenDrained();
       } catch (err) {
-        if (this._readEnded || this._readSettled) {
-          this._terminate(err, true);
-        }
+        this._writeCloseSettled = true;
+        this._maybeTerminateWhenDrained();
         throw err;
       }
     }

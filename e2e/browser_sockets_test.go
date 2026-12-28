@@ -27,6 +27,11 @@ const browserSocketsPage = `<!doctype html>
 <script src="/wasm_exec.js"></script>
 <script src="/browser-sockets-app.js"></script>`
 
+const browserSocketsStrictCSPPage = `<!doctype html>
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src 'self' https: wss:; script-src 'self' 'wasm-unsafe-eval'">
+<script src="/wasm_exec.js"></script>
+<script src="/browser-sockets-app.js"></script>`
+
 const browserSocketsAppJS = `"use strict";
 
 window.addEventListener("error", (event) => {
@@ -76,6 +81,29 @@ async function readAll(readable) {
   return out;
 }
 
+async function runStrictCSPMode() {
+  assert(typeof window.portalTunnel.start === "function", "portalTunnel.start must be a function under strict CSP");
+  assert(typeof window.portalTunnel.stop === "function", "portalTunnel.stop must be a function under strict CSP");
+  assert(
+    Array.isArray(window.portalTunnel.listeners()) && window.portalTunnel.listeners().length === 0,
+    "listeners() must return an empty array under strict CSP",
+  );
+  let strictCSPError = null;
+  try {
+    await window.portalTunnel.listen({ name: "strict-csp" });
+  } catch (err) {
+    strictCSPError = err;
+  }
+  const strictCSPMessage = String(strictCSPError?.message ?? strictCSPError);
+  assert(/strict CSP/.test(strictCSPMessage), "listen under strict CSP must reject with strict CSP error: " + strictCSPMessage);
+  await fetch("/socket-ready", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ mode: "strict-csp" }),
+  });
+  await fetch("/socket-done", { method: "POST" });
+}
+
 async function runCoreTCPMode() {
   // Verify local-only bind options are explicitly rejected rather than silently exposed publicly.
   for (const forbidden of [{ host: "127.0.0.1" }, { localAddress: "::1" }, { hostname: "localhost" }]) {
@@ -88,13 +116,16 @@ async function runCoreTCPMode() {
     assert(rejected, "local-only bind option must reject with TypeError: " + JSON.stringify(forbidden));
   }
 
-  let multiRelayRejected = false;
-  try {
-    await window.portalTunnel.listen({ relayURL: new URLSearchParams(window.location.search).get("relay") || window.location.origin, relays: [new URLSearchParams(window.location.search).get("relay") || window.location.origin, (new URLSearchParams(window.location.search).get("relay") || window.location.origin) + "/other"] });
-  } catch (err) {
-    multiRelayRejected = /exactly one relay/.test(String(err && err.message ? err.message : err));
+  const relayBase = new URLSearchParams(window.location.search).get("relay") || window.location.origin;
+  for (const multiRelayOpts of [{relays:[relayBase, relayBase+"/other"]}, {relayURL: relayBase+","+relayBase+"/other"}, {relays:[relayBase+","+relayBase+"/other"]}, {relayURL: relayBase, relays:[relayBase+"/other"]}]) {
+    let multiRelayRejected = false;
+    try {
+      await window.portalTunnel.listen(multiRelayOpts);
+    } catch (err) {
+      multiRelayRejected = /exactly one relay/.test(String(err && err.message ? err.message : err));
+    }
+    assert(multiRelayRejected, "multi-relay socket listener must reject because endpoint metadata would be ambiguous");
   }
-  assert(multiRelayRejected, "multi-relay socket listener must reject because endpoint metadata would be ambiguous");
 
   const events = [];
   const unsub = window.portalTunnel.onListener((type, meta) => {
@@ -159,6 +190,71 @@ async function runCoreTCPMode() {
   await cancelWriter.close();
   cancelWriter.releaseLock();
   await cancelConn.close();
+
+  // 5. Buffered payload is drained after a delay, then writable close fully closes the connection.
+  const drainConn = await listener.accept();
+  assert(drainConn !== null, "expected drain-eof connection");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  const drainReader = drainConn.readable.getReader();
+  const drainDecoder = new TextDecoder();
+  let drainText = "";
+  while (drainText !== "drain-eof-payload") {
+    const { value, done } = await drainReader.read();
+    if (done) break;
+    drainText += drainDecoder.decode(value, { stream: true });
+  }
+  assert(drainText === "drain-eof-payload", "drain-eof payload mismatch: " + drainText);
+  const drainWriter = drainConn.writable.getWriter();
+  await drainWriter.write(new TextEncoder().encode("drain-eof-ok"));
+  await drainWriter.close();
+  drainWriter.releaseLock();
+  const drainClosed = Promise.all([drainReader.closed, drainConn.closed]).then(() => "settled");
+  const drainOutcome = await Promise.race([
+    drainClosed,
+    new Promise((resolve) => setTimeout(() => resolve("timed-out"), 3000)),
+  ]);
+  assert(drainOutcome === "settled", "drain-eof streams must settle after writable close");
+  assert(drainConn.isClosed === true, "drain-eof connection must transition to closed after writable close");
+  drainReader.releaseLock();
+
+  // 6. A failed non-bytes write rejects with TypeError without dropping buffered payload.
+  const failedWriteConn = await listener.accept();
+  assert(failedWriteConn !== null, "expected write-fail connection");
+  const failedWriteReader = failedWriteConn.readable.getReader();
+  const failedWriteDecoder = new TextDecoder();
+  let failedWriteFirstText = "";
+  while (failedWriteFirstText !== "write-fail-one|") {
+    const { value, done } = await failedWriteReader.read();
+    if (done) break;
+    failedWriteFirstText += failedWriteDecoder.decode(value, { stream: true });
+  }
+  assert(failedWriteFirstText === "write-fail-one|", "write-fail first payload mismatch: " + failedWriteFirstText);
+  const failedWriteWriter = failedWriteConn.writable.getWriter();
+  let failedWriteRejected = false;
+  try {
+    await failedWriteWriter.write("not-bytes");
+  } catch (err) {
+    failedWriteRejected = err instanceof TypeError;
+  }
+  assert(failedWriteRejected, "writer.write(string) must reject with TypeError");
+  let failedWriteSecondText = "";
+  while (failedWriteSecondText !== "write-fail-two") {
+    const { value, done } = await failedWriteReader.read();
+    if (done) break;
+    failedWriteSecondText += failedWriteDecoder.decode(value, { stream: true });
+  }
+  assert(failedWriteSecondText === "write-fail-two", "write-fail second payload mismatch: " + failedWriteSecondText);
+  const failedWriteClosed = Promise.all([failedWriteReader.closed, failedWriteConn.closed]).then(
+    () => "settled",
+    () => "settled",
+  );
+  const failedWriteOutcome = await Promise.race([
+    failedWriteClosed,
+    new Promise((resolve) => setTimeout(() => resolve("timed-out"), 3000)),
+  ]);
+  assert(failedWriteOutcome === "settled", "write-fail streams must settle without writer close");
+  assert(failedWriteConn.isClosed === true, "write-fail connection must transition to closed");
+  failedWriteReader.releaseLock();
 
   await fetch("/wait-client-done");
   await listener.close();
@@ -283,8 +379,6 @@ async function runKeylessTLSMode() {
     if (done) break;
     headerText += decoder.decode(value, { stream: true });
   }
-  await reader.cancel();
-  reader.releaseLock();
 
   const body = "portal-core-tls-ok";
   const response =
@@ -295,8 +389,51 @@ async function runKeylessTLSMode() {
     body;
   const writer = conn.writable.getWriter();
   await writer.write(new TextEncoder().encode(response));
-  writer.releaseLock();
-  await conn.close();
+  let tlsWriterCloseError = null;
+  try {
+    await writer.close();
+  } catch (err) {
+    tlsWriterCloseError = err;
+  }
+  assert(/half-close is unsupported/.test(String(tlsWriterCloseError?.message ?? tlsWriterCloseError)), "TLS writer.close() must reject because half-close is unsupported: " + String(tlsWriterCloseError));
+  await reader.cancel();
+  reader.releaseLock();
+  const tlsClosed = conn.closed.then(() => "settled", () => "settled");
+  const tlsOutcome = await Promise.race([
+    tlsClosed,
+    new Promise((resolve) => setTimeout(() => resolve("timed-out"), 3000)),
+  ]);
+  assert(tlsOutcome === "settled", "TLS connection must settle after rejected writer half-close");
+  assert(conn.isClosed === true, "TLS connection must transition to closed without explicit close");
+
+  const secondConn = await listener.accept();
+  assert(secondConn !== null, "expected second TLS connection");
+  const secondReader = secondConn.readable.getReader();
+  let secondRequestText = "";
+  while (!secondRequestText.includes("\r\n\r\n")) {
+    const { value, done } = await secondReader.read();
+    assert(!done, "missing second request headers");
+    secondRequestText += decoder.decode(value, { stream: true });
+  }
+  await secondReader.cancel();
+  secondReader.releaseLock();
+  assert(secondRequestText.includes("GET /marker"), "second TLS connection must request GET /marker: " + secondRequestText);
+  const secondWriter = secondConn.writable.getWriter();
+  await secondWriter.write(new TextEncoder().encode(response));
+  let secondTlsWriterCloseError = null;
+  try {
+    await secondWriter.close();
+  } catch (err) {
+    secondTlsWriterCloseError = err;
+  }
+  assert(/half-close is unsupported/.test(String(secondTlsWriterCloseError?.message ?? secondTlsWriterCloseError)), "second TLS writer.close() must reject because half-close is unsupported: " + String(secondTlsWriterCloseError));
+  const secondTlsClosed = secondConn.closed.then(() => "settled", () => "settled");
+  const secondTlsOutcome = await Promise.race([
+    secondTlsClosed,
+    new Promise((resolve) => setTimeout(() => resolve("timed-out"), 3000)),
+  ]);
+  assert(secondTlsOutcome === "settled", "second TLS connection must settle after rejected writer half-close");
+  assert(secondConn.isClosed === true, "second TLS connection must transition to closed without explicit close");
 
   await fetch("/wait-client-done");
   await listener.close();
@@ -315,6 +452,8 @@ async function runKeylessTLSMode() {
     await runBackpressureMode();
   } else if (mode === "lease-loss") {
     await runLeaseLossMode();
+  } else if (mode === "strict-csp") {
+    await runStrictCSPMode();
   } else if (mode === "keyless-tls") {
     await runKeylessTLSMode();
   } else {
@@ -416,6 +555,16 @@ func TestBrowserWASMSocketCore(t *testing.T) {
 			t.Fatalf("cancelled-read reply = %q, want %q", gotCancel, "cancelled-read-ok")
 		}
 
+		gotDrain := exchangeHalfClosedTCPBytes(t, h.ready.TCPAddr, [][]byte{[]byte("drain-eof-payload")})
+		if string(gotDrain) != "drain-eof-ok" {
+			t.Fatalf("drain-eof reply = %q, want %q", string(gotDrain), "drain-eof-ok")
+		}
+
+		gotFailedWrite := exchangeFailedWriteThenEOFTCP(t, h.ready.TCPAddr, []byte("write-fail-one|"), []byte("write-fail-two"))
+		if len(gotFailedWrite) != 0 {
+			t.Fatalf("failed-write reply = %q, want empty", string(gotFailedWrite))
+		}
+
 		h.finish()
 	})
 
@@ -487,7 +636,19 @@ func TestBrowserWASMSocketCore(t *testing.T) {
 		if !ok || body != "portal-core-tls-ok" {
 			t.Fatalf("keyless TLS stream response = %q, ok=%v, want %q", body, ok, "portal-core-tls-ok")
 		}
+
+		body, ok = tenantGet(h.sniAddr, h.certPath, h.ready.PublicURL)
+		if !ok || body != "portal-core-tls-ok" {
+			t.Fatalf("response after TLS read cancellation = %q, ok=%v", body, ok)
+		}
 		h.finish()
+	})
+
+	t.Run("strict_csp_two_script_boot", func(t *testing.T) {
+		for range 2 {
+			h := startBrowserSocketHarness(t, browser, wasmPath, socketsJSPath, wasmExecPath, "strict-csp", true)
+			h.finish()
+		}
 	})
 }
 
@@ -522,9 +683,13 @@ func startBrowserSocketHarness(
 		case <-r.Context().Done():
 		}
 	})
-	controlMux.HandleFunc("GET /browser-sockets", func(w http.ResponseWriter, _ *http.Request) {
+	controlMux.HandleFunc("GET /browser-sockets", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_, _ = w.Write([]byte(browserSocketsPage))
+		if r.URL.Query().Get("mode") == "strict-csp" {
+			_, _ = w.Write([]byte(browserSocketsStrictCSPPage))
+		} else {
+			_, _ = w.Write([]byte(browserSocketsPage))
+		}
 	})
 	controlMux.HandleFunc("GET /browser-sockets-app.js", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
@@ -719,6 +884,35 @@ func exchangeCancelledReadTCP(t *testing.T, addr string, payload []byte) string 
 	}
 	<-writeDone
 	return string(reply)
+}
+
+func exchangeFailedWriteThenEOFTCP(t *testing.T, addr string, payload1, payload2 []byte) []byte {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
+	if err != nil {
+		t.Fatalf("dial relay TCP %s: %v", addr, err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	if _, err := conn.Write(payload1); err != nil {
+		t.Fatalf("write first failed-write TCP chunk to %s: %v", addr, err)
+	}
+	time.Sleep(600 * time.Millisecond)
+	if _, err := conn.Write(payload2); err != nil {
+		t.Fatalf("write second failed-write TCP chunk to %s: %v", addr, err)
+	}
+	tcpConn, ok := conn.(*net.TCPConn)
+	if !ok {
+		t.Fatalf("expected *net.TCPConn, got %T", conn)
+	}
+	if err := tcpConn.CloseWrite(); err != nil {
+		t.Fatalf("half-close TCP write to %s: %v", addr, err)
+	}
+	reply, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read failed-write TCP reply from %s: %v", addr, err)
+	}
+	return reply
 }
 
 func awaitBrowserSocketDone(t *testing.T, done <-chan error, progress <-chan string) {

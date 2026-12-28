@@ -17,6 +17,7 @@ import (
 
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/sdk"
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 //go:embed portal-sockets.js
@@ -142,10 +143,12 @@ func installPortalSockets(bridge map[string]any) {
 func evaluatePortalSockets() (installFn js.Value) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			if _, ok := recovered.(*js.Error); !ok {
+			switch recovered.(type) {
+			case js.Error, *js.Error:
+				installFn = js.Undefined()
+			default:
 				panic(recovered)
 			}
-			installFn = js.Undefined()
 		}
 	}()
 	js.Global().Get("Function").New("globalThis", portalSocketsJS).Invoke(js.Global())
@@ -311,6 +314,12 @@ func (c *browserConnector) openListener(_ js.Value, args []js.Value) any {
 	}
 
 	return promise(func() (any, error) {
+		normalizedRelays, err := utils.NormalizeRelayURLs(relays...)
+		if err != nil {
+			c.removeListener(listener)
+			return nil, err
+		}
+		relays = normalizedRelays
 		if len(relays) == 0 {
 			c.removeListener(listener)
 			return nil, errRelayURLIsRequired
