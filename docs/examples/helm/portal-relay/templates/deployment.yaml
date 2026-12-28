@@ -1,5 +1,5 @@
 {{- include "portal-relay.validate" . }}
-{{- $hostNetwork := .Values.hostNetwork }}
+{{- $hostNetwork := .Values.hostNetwork | default false }}
 {{- $httpsPort := ternary (include "portal-relay.httpsPort" . | int) 8443 $hostNetwork }}
 {{- $dnsPort := ternary 53 5353 $hostNetwork }}
 {{- $httpPort := ternary 80 8080 $hostNetwork }}

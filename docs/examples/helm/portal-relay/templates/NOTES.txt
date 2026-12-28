@@ -1,6 +1,6 @@
 The Portal relay for {{ .Values.env.PORTAL_URL }} is starting.
 {{- $publicIPs := nospace (toString (.Values.env.PUBLIC_IPS | default "")) }}
-{{- $where := ternary "node" "Service" .Values.hostNetwork }}
+{{- $where := ternary "node" "Service" (.Values.hostNetwork | default false) }}
 
 1. Find the {{ $where }} address:
 {{- if .Values.hostNetwork }}

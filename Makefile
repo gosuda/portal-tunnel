@@ -131,6 +131,10 @@ check-charts:
 	helm template example $(HELM_CHARTS_DIR)/portal-relay -f $(K8S_EXAMPLES_DIR)/relay-embedded-dns.values.yaml \
 		--set hostNetwork=false,env.TCP_ENABLED=true,env.UDP_ENABLED=true,env.MIN_PORT=40000,env.MAX_PORT=40009 \
 		| kubeconform -strict -summary; \
+	echo "[charts] portal-relay upgrade with reused values that lack hostNetwork"; \
+	helm template example $(HELM_CHARTS_DIR)/portal-relay --is-upgrade -f $(K8S_EXAMPLES_DIR)/relay-embedded-dns.values.yaml \
+		--set hostNetwork=null,env.TCP_ENABLED=true,env.UDP_ENABLED=true,env.MIN_PORT=40000,env.MAX_PORT=40009 \
+		| grep -F 'name: udp-40009'; \
 	echo "[charts] portal-tunnel with PodMonitor"; \
 	helm template example $(HELM_CHARTS_DIR)/portal-tunnel -f $(K8S_EXAMPLES_DIR)/tunnel.values.yaml \
 		--set metrics.podMonitor.enabled=true \
