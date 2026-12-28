@@ -477,7 +477,7 @@ Common fields:
 | `direct`, `direct_relayed_only`, `direct_lan`, `direct_listen`, `direct_state_dir`, `direct_participation`, `direct_mesh_config` | Direct Connect listener for [`portal connect`](/cli-reference#portal-connect); see the [field reference](/configuration#configtoml) |
 | `identity_path` | Tunnel identity JSON path |
 | `identity_json` | In-memory identity JSON; takes precedence over `identity_path` without reading or writing that file |
-| `tls_auto`, `tls_state_dir`, `tls_require_local` | Automatic canonical Local TLS, persistent material, and strict namespace/readiness selection; see [Local TLS configuration](/configuration#local-tls-services) |
+| `tls_auto`, `tls_state_dir`, `tls_require_local` | Automatic canonical Local TLS, persistent material, and required relay support for the Local TLS namespace; see [Local TLS configuration](/configuration#local-tls-services) |
 | `tls_cert`, `tls_key` | Manual exact canonical certificate/key pair, instead of automatic issuance |
 | `tls_monitor_state_dir`, `tls_monitor_baseline`, `tls_monitor_dns_resolver` | Optional warning-only CT/CAA observation; see [monitoring](/keyless-tls#certificate-monitoring) |
 | `udp`, `udp_addr` | UDP transport settings |

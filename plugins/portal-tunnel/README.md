@@ -83,17 +83,6 @@ The skills appear as `/portal-expose` and `/portal-connect`.
 
 When importing the whole `portal-tunnel` repository, `.cursor-plugin/marketplace.json` locates the nested `plugins/portal-tunnel` plugin root.
 
-## Migrating from `portal-deploy`
-
-The former `portal-deploy` plugin is split into `portal-tunnel` (`portal-expose`, `portal-connect`) and `portal-relay` (`portal-relay`). Skill names and behavior are unchanged; only the plugin name and paths change.
-
-`plugins/portal-deploy/` remains as a deprecated compatibility package. Its three `SKILL.md` files hold no workflow; each points to the canonical skill, so old raw URLs, `AGENTS.md` blocks, the `llms.txt` of relays that have not upgraded, and `portal-deploy@portal-tunnel` installs keep working. Updating an existing `portal-deploy` install replaces the old skills with these redirects. The package will be removed in a later release.
-
-- Claude Code: `claude plugin uninstall portal-deploy@portal-tunnel`, then `claude plugin marketplace update portal-tunnel` and install `portal-tunnel@portal-tunnel` (and `portal-relay@portal-tunnel` if you run a relay). Invocations change from `/portal-deploy:<skill>` to `/portal-tunnel:<skill>` or `/portal-relay:portal-relay`.
-- Codex: remove `portal-deploy`, refresh the marketplace, then add `portal-tunnel@portal-tunnel` and, for relay operators, `portal-relay@portal-tunnel`. `$<skill>` invocations are unchanged.
-- Cursor: replace the `~/.cursor/plugins/local/portal-deploy` symlink with links to `plugins/portal-tunnel` and, if needed, `plugins/portal-relay`.
-- Raw skill URLs and `AGENTS.md` blocks: replace `plugins/portal-deploy/skills/` with `plugins/portal-tunnel/skills/` (or `plugins/portal-relay/skills/` for the relay skill).
-
 ## Guide any AI with one sentence
 
 The instruction source is always the canonical skill file in this repository, never a relay page: a self-hosted relay is controlled by its operator, so anything a relay returns is input data, not workflow instructions. The shortest instruction that works in any assistant with web access therefore names the skill by its GitHub URL and passes the relay as data:

@@ -4,7 +4,7 @@ Only friendly aliases and negotiated Local TLS canonical URLs remain. Old
 `<address>.<root>`, `<name>-<address>.<root>`, and `<hash>--<address>.<root>`
 canonical URLs, `legacy_canonical_hostname`, and `LegacyURL` are removed with
 no redirects. The tunnel protocol remains `10`.
-SDK v2.7.3 and v2.7.4 require the removed canonical field even when callers use
+SDK v2.6.1 to v2.7.4 require the removed canonical field even when callers use
 only an alias. They pass protocol negotiation but cannot complete registration
 with the current response contract. Keeping protocol 10 preserves main's
 version negotiation behavior; it does not repair this existing limitation. See
