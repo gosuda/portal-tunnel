@@ -59,7 +59,13 @@ func testManager(t *testing.T, tunnels ...TunnelConfig) (*manager, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return newManager(loaded, DefaultControlAddr), path
+	m := newManager(loaded, DefaultControlAddr)
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stopCancel()
+		_ = m.Stop(stopCtx)
+	})
+	return m, path
 }
 
 func startManager(t *testing.T, m *manager) {
