@@ -342,16 +342,12 @@ func (m *model) stopAgent(u ggui.UI, port ggui.Port, controlAddr, target string)
 	var warning bool
 	m.request(u, port, stopTimeout, func(ctx context.Context) error {
 		// The endpoint or config may have changed during confirmation.
-		status, err := agent.Status(ctx, m.stateDir)
-		if err != nil {
-			return err
-		}
 		cfg, err := m.cliConfig()
 		if err != nil {
 			return err
 		}
-		if !m.canStop(status) || status.ControlAddr != controlAddr || cfg.StopTarget(status.ControlAddr) != target {
-			return agent.ErrStopTargetChanged
+		if err := cfg.CheckStopTarget(ctx, target); err != nil {
+			return err
 		}
 		err = m.runCLI(ctx, "stop", target)
 		if errors.Is(err, errServiceCleanup) {
@@ -403,8 +399,10 @@ func (m *model) runCLI(ctx context.Context, action, target string) error {
 			if strings.Contains(stderr.String(), "flag provided but not defined: -if-target") {
 				return errors.New("this portal CLI cannot verify the stop target. Update the CLI and Portal Desktop together")
 			}
-			if strings.Contains(stderr.String(), agent.ErrStopTargetChanged.Error()) {
-				return agent.ErrStopTargetChanged
+			for _, reason := range []error{agent.ErrStopTargetChanged, agent.ErrStopTargetUnknown} {
+				if strings.Contains(stderr.String(), reason.Error()) {
+					return reason
+				}
 			}
 			return fmt.Errorf("portal agent stop failed: %w", err)
 		}

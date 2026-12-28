@@ -134,7 +134,10 @@ agent reports the config selected at launch. Portal Desktop and the CLI
 recheck the service name, state directory, config path and control address.
 If the target changed, check the config against the running service before
 trying again. If the CLI is too old to check the target, update the CLI and
-Portal Desktop together.
+Portal Desktop together. If the running agent did not record its service
+settings at startup, Portal Desktop leaves it running. Check the service
+name in the config and restart the agent with the updated CLI before
+using "Stop agent".
 
 On macOS and Linux, Portal Desktop looks for the `portal` CLI in its own
 directory, on `PATH`, and in `~/.local/bin` and `~/bin`. On Windows, Portal

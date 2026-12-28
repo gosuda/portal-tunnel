@@ -34,6 +34,7 @@ const (
 var (
 	ErrNotRunning        = errors.New("portal agent is not running")
 	ErrStopTargetChanged = errors.New("the agent or its service changed. Check the config and confirm again")
+	ErrStopTargetUnknown = errors.New("the service name at startup is unknown. Restart the agent with the updated CLI after checking the config")
 	controlHTTPClient    = utils.NewHTTPClient(utils.WithHTTPTimeout(5 * time.Second))
 )
 
@@ -182,24 +183,42 @@ func (cfg Config) StopTarget(controlAddr string) string {
 	return fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%q", fields)))
 }
 
-// ShutdownIfTarget uses one endpoint for both requests. A replacement
-// endpoint file between the status check and shutdown cannot redirect it.
-func (cfg Config) ShutdownIfTarget(ctx context.Context, target string) error {
+// CheckStopTarget lets Portal Desktop reject an unverifiable stop even
+// when paired with a CLI that only checks the current config.
+func (cfg Config) CheckStopTarget(ctx context.Context, target string) error {
+	_, err := cfg.stopEndpoint(ctx, target)
+	return err
+}
+
+func (cfg Config) stopEndpoint(ctx context.Context, target string) (endpoint, error) {
 	ep, err := readEndpoint(cfg.Agent.StateDir)
 	if err != nil {
-		return err
+		return endpoint{}, err
 	}
-	// A matching file is insufficient if the service changed before the
-	// dialog opened. Older agents did not record their startup target.
-	if cfg.StopTarget(ep.ControlAddr) != target || (ep.StopTarget != "" && ep.StopTarget != target) {
-		return ErrStopTargetChanged
+	// Reopening the dialog can confirm an edited config. Only the startup
+	// settings identify the service that actually launched this agent.
+	if ep.StopTarget == "" {
+		return endpoint{}, ErrStopTargetUnknown
+	}
+	if ep.StopTarget != target || cfg.StopTarget(ep.ControlAddr) != target {
+		return endpoint{}, ErrStopTargetChanged
 	}
 	var status AgentStatusResponse
 	if err := ep.request(ctx, http.MethodGet, types.PathAgentStatus, nil, &status); err != nil {
-		return err
+		return endpoint{}, err
 	}
 	if status.ConfigPath != cfg.sourcePath || status.ControlAddr != ep.ControlAddr {
-		return ErrStopTargetChanged
+		return endpoint{}, ErrStopTargetChanged
+	}
+	return ep, nil
+}
+
+// ShutdownIfTarget uses one endpoint for both requests. A replacement
+// endpoint file between the status check and shutdown cannot redirect it.
+func (cfg Config) ShutdownIfTarget(ctx context.Context, target string) error {
+	ep, err := cfg.stopEndpoint(ctx, target)
+	if err != nil {
+		return err
 	}
 	return ep.request(ctx, http.MethodPost, types.PathAgentShutdown, nil, nil)
 }

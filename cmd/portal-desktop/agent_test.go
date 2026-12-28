@@ -15,6 +15,7 @@ import (
 	uitheme "github.com/ironpark/ggui/ui/theme"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/agent"
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 func TestDesktopRequiresTheConnectedAgentsConfigToStop(t *testing.T) {
@@ -155,6 +156,17 @@ func waitForAgent(t *testing.T, p *ggui.Probe, dir string) agent.AgentStatusResp
 	return status
 }
 
+func changeServiceName(t *testing.T, path string) {
+	t.Helper()
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, append(original, []byte("service_name = 'other-service'\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDesktopRejectsAChangedServiceAtConfirmation(t *testing.T) {
 	dir := startAgent(t)
 	path := filepath.Join(dir, "config.toml")
@@ -162,10 +174,6 @@ func TestDesktopRejectsAChangedServiceAtConfirmation(t *testing.T) {
 	m := newModel(dir, path, cli)
 	p := newProbe(t, m)
 	answer(p, m, waitForAgent(t, p, dir), nil)
-	original, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatal(err)
-	}
 	openStopDialog(t, p, m)
 	named := false
 	for _, n := range p.Semantics().All() {
@@ -176,9 +184,7 @@ func TestDesktopRejectsAChangedServiceAtConfirmation(t *testing.T) {
 	if !named {
 		t.Fatal("the confirmation did not name the service")
 	}
-	if err := os.WriteFile(path, append(original, []byte("service_name = 'other-service'\n")...), 0o600); err != nil {
-		t.Fatal(err)
-	}
+	changeServiceName(t, path)
 	p.Tap("Stop and disable")
 	waitFor(t, p, "the identity check", func() bool { return !p.Read(m.Busy) })
 	if _, err := os.Stat(filepath.Join(dir, "calls")); !os.IsNotExist(err) {
@@ -186,6 +192,45 @@ func TestDesktopRejectsAChangedServiceAtConfirmation(t *testing.T) {
 	}
 	if p.Read(m.Connection) != connected || !strings.Contains(p.Read(m.Problem), "changed") {
 		t.Fatal("a stale confirmation did not ask the user to check the new service")
+	}
+}
+
+func TestDesktopRefusesStopWithoutStartupSettings(t *testing.T) {
+	dir := startAgent(t)
+	path := filepath.Join(dir, "config.toml")
+	m := newModel(dir, path, fakeCLI(t, dir, "exit 0"))
+	p := ggui.NewProbe(window(m), ggui.Sz(minWidth, minHeight))
+	t.Cleanup(p.Close)
+	answer(p, m, waitForAgent(t, p, dir), nil)
+
+	// Older agents publish the address and token but no startup settings.
+	endpoint := filepath.Join(dir, "agent-endpoint.json")
+	var fields map[string]string
+	if err := utils.ReadJSONFile(endpoint, &fields); err != nil {
+		t.Fatal(err)
+	}
+	delete(fields, "stop_target")
+	if err := utils.WriteJSONFile(endpoint, fields, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for attempt := range 2 {
+		openStopDialog(t, p, m)
+		if attempt == 0 {
+			// The second dialog will now name the edited service.
+			changeServiceName(t, path)
+		}
+		p.Tap("Stop and disable")
+		waitFor(t, p, "the startup check", func() bool { return !p.Read(m.Busy) })
+		p.Advance(time.Second)
+		if _, err := os.Stat(filepath.Join(dir, "calls")); !os.IsNotExist(err) {
+			t.Fatal("the desktop handed an unverifiable service to the CLI")
+		}
+		msg := p.Read(m.Problem)
+		notice, ok := p.FindText(msg)
+		if !strings.Contains(msg, "Restart the agent") || !ok || notice.Rect.Size.H == 0 ||
+			p.Read(m.Connection) != connected || len(p.Notifications()) != 0 {
+			t.Fatal("missing restart guidance or unexpected disconnection")
+		}
 	}
 }
 

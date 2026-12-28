@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/agent"
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 // The file can change between the desktop's final check and the CLI's
@@ -77,16 +78,9 @@ func TestAgentStopChecksTheConfirmedTarget(t *testing.T) {
 		return command("stop", "--config", path, "--if-target", target).Run()
 	}
 	calls := filepath.Join(dir, "calls")
-	for _, changed := range []struct{ name, state, control, target string }{
-		{"another", ".", listen, target},
-		{"another", ".", listen, other.StopTarget(status.ControlAddr)},
-		{"selected", "other-state", listen, target},
-		{"selected", ".", "127.0.0.1:1", target},
-		{"selected", ".", listen, cfg.StopTarget("127.0.0.1:1")},
-		{"selected", ".", listen, ""},
-	} {
-		writeConfig(changed.name, changed.state, changed.control)
-		if err := stop(changed.target); err == nil {
+	refuse := func(target string) {
+		t.Helper()
+		if err := stop(target); err == nil {
 			t.Fatal("an unconfirmed stop succeeded")
 		}
 		if _, err := os.Stat(calls); !os.IsNotExist(err) {
@@ -95,6 +89,37 @@ func TestAgentStopChecksTheConfirmedTarget(t *testing.T) {
 		if _, err := agent.Status(ctx, dir); err != nil {
 			t.Fatal("an unconfirmed stop shut down the original agent")
 		}
+	}
+	writeConfig("another", ".", listen)
+	refuse(target)
+	refuse(other.StopTarget(status.ControlAddr))
+	writeConfig("selected", "other-state", listen)
+	refuse(target)
+	writeConfig("selected", ".", "127.0.0.1:1")
+	refuse(target)
+	writeConfig("selected", ".", listen)
+	refuse(cfg.StopTarget("127.0.0.1:1"))
+	refuse("")
+
+	// Even after reconfirmation, a legacy endpoint cannot prove which
+	// service started this agent. Status must still work in both cases.
+	endpoint := filepath.Join(dir, "agent-endpoint.json")
+	var fields map[string]string
+	if err := utils.ReadJSONFile(endpoint, &fields); err != nil {
+		t.Fatal(err)
+	}
+	startup := fields["stop_target"]
+	delete(fields, "stop_target")
+	if err := utils.WriteJSONFile(endpoint, fields, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeConfig("another", ".", listen)
+	refuse(other.StopTarget(status.ControlAddr))
+	writeConfig("selected", ".", listen)
+	refuse(target)
+	fields["stop_target"] = startup
+	if err := utils.WriteJSONFile(endpoint, fields, 0o600); err != nil {
+		t.Fatal(err)
 	}
 	if err := stop(target); err != nil {
 		t.Fatalf("confirmed stop: %v", err)
