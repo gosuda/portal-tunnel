@@ -61,7 +61,7 @@ func TestInspectionsPerSourceConfiguration(t *testing.T) {
 		environ []string
 		want    int
 	}{
-		{nil, 16},
+		{nil, 32},
 		{[]string{"INSPECTIONS_PER_SOURCE=64"}, 64},
 		{[]string{"INSPECTIONS_PER_SOURCE=0"}, 0},
 	} {

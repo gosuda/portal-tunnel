@@ -32,7 +32,14 @@ services:
       # - "443:443/udp"
       # - "${MIN_PORT:-40000}-${MAX_PORT:-40009}:${MIN_PORT:-40000}-${MAX_PORT:-40009}/udp"
       # - "${MIN_PORT:-40000}-${MAX_PORT:-40009}:${MIN_PORT:-40000}-${MAX_PORT:-40009}"
+      # - "4242:4242/tcp"
+      # - "4242:4242/udp"
       # - "${PPROF_PORT:-6060}:${PPROF_PORT:-6060}"
+    environment:
+      # Portal sees every visitor at nginx's address, so its limits per source
+      # address would count them as one. Limit clients in nginx instead, and in a
+      # firewall for raw TCP lease ports, which do not pass through nginx.
+      INSPECTIONS_PER_SOURCE: 0
     networks: [edge]
 
 volumes:

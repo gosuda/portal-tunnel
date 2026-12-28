@@ -92,15 +92,21 @@ func evaluateRenewal(cert *x509.Certificate, domains []string, ari *certificate.
 		}
 		return true, certID, recheck
 	}
-	remaining := cert.NotAfter.Sub(now)
+	remaining, lifetime := cert.NotAfter.Sub(now), cert.NotAfter.Sub(cert.NotBefore)
 	if ari == nil || ari.SuggestedWindow.Start.IsZero() || !ari.SuggestedWindow.End.After(ari.SuggestedWindow.Start) {
-		return remaining < defaultRenewThreshold, "", recheck
+		threshold := min(defaultRenewThreshold, lifetime/3)
+		if remaining < threshold {
+			return true, "", recheck
+		}
+		return false, "", min(recheck, remaining-threshold)
 	}
 
 	certID, _ := certificate.MakeARICertID(cert)
 	if ari.RetryAfter > 0 {
 		recheck = min(max(ari.RetryAfter, minARIRecheckDelay), defaultRenewInterval)
 	}
+	// Looking further ahead would find a new one-day certificate due at once.
+	recheck = min(recheck, lifetime/3)
 	floor := renewExpiryFloor(cert)
 	if remaining < floor || ari.ShouldRenewAt(now, recheck) != nil {
 		return true, certID, recheck

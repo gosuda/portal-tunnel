@@ -102,8 +102,9 @@ type ServerConfig struct {
 	UnapprovedLeasesPerSource int
 	// InspectionsPerSource bounds the public sockets one IPv4 address or IPv6
 	// /64 can hold while the relay waits for their ClientHello. Zero leaves
-	// only the server-wide inspection budget, for relays behind a TCP proxy
-	// where every visitor shares the proxy's address.
+	// only the server-wide inspection budget and lifts the per-source shares of
+	// a lease and of the relay, for relays behind a TCP proxy where every visitor
+	// shares the proxy's address.
 	InspectionsPerSource int
 	// DefaultIdentityBPS is the stream budget in bytes/second for identities
 	// without an operator override. Zero permits unlimited traffic.
@@ -332,6 +333,8 @@ type Server struct {
 	ingressInspectWarn time.Time
 	ingressInspecting  int
 	ingressTenants     int
+	tenantSources      map[netip.Prefix]int
+	tenantSourceWarn   time.Time
 	ingressWorkers     sync.WaitGroup
 
 	cfg         *utils.Snapshot[ServerConfig]
@@ -680,6 +683,7 @@ const (
 	quicBackhaulAuthTimeout      = 3 * time.Second
 	quicBackhaulPerSourceLimit   = 4
 	publicIngressLimit           = 1024
+	publicIngressPerSource       = publicIngressLimit / 2
 	publicInspectionLimit        = 128
 )
 
@@ -1418,7 +1422,7 @@ func (s *Server) serveTCP(record *leaseRecord) {
 			_ = inbound.Close()
 			continue
 		}
-		bridge, err := s.registry.admitBridge(s.ingressCtx, record, inbound)
+		bridge, err := s.registry.admitBridge(s.ingressCtx, record, s.visitorSource(inbound), inbound)
 		if err != nil {
 			_ = inbound.Close()
 			s.releaseIngress(inbound, false)
@@ -1464,9 +1468,8 @@ func (s *Server) admitIngress(conn net.Conn, inspecting bool) bool {
 	if s.ingressClosed {
 		return false
 	}
-	source := netip.Prefix{}
+	source, _ := remoteSourcePrefix(conn.RemoteAddr())
 	if inspecting {
-		source, _ = remoteSourcePrefix(conn.RemoteAddr())
 		if s.ingressInspecting >= publicInspectionLimit {
 			if now := time.Now(); now.Sub(s.ingressInspectWarn) >= time.Minute {
 				s.ingressInspectWarn = now
@@ -1483,35 +1486,62 @@ func (s *Server) admitIngress(conn net.Conn, inspecting bool) bool {
 			}
 			return false
 		}
-	} else if s.ingressTenants >= publicIngressLimit {
+		if s.ingressSources == nil {
+			s.ingressSources = make(map[netip.Prefix]int)
+		}
+		s.ingressSources[source]++
+		s.ingressInspecting++
+	} else if !s.admitTenantLocked(source) {
 		return false
 	}
 	if s.ingressConns == nil {
 		s.ingressConns = make(map[net.Conn]netip.Prefix)
 	}
 	s.ingressConns[conn] = source
-	if inspecting {
-		if s.ingressSources == nil {
-			s.ingressSources = make(map[netip.Prefix]int)
-		}
-		s.ingressSources[source]++
-		s.ingressInspecting++
-	} else {
-		s.ingressTenants++
-	}
 	s.ingressWorkers.Add(1)
 	return true
+}
+
+// admitTenantLocked takes one of the relay's tenant places. One source gets at
+// most half of them, or it could shut out the visitors of every tunnel.
+func (s *Server) admitTenantLocked(source netip.Prefix) bool {
+	if s.ingressTenants >= publicIngressLimit {
+		return false
+	}
+	if source.IsValid() && s.tenantSources[source] >= publicIngressPerSource && s.config().InspectionsPerSource > 0 {
+		if now := time.Now(); now.Sub(s.tenantSourceWarn) >= time.Minute {
+			s.tenantSourceWarn = now
+			log.Warn().Str("source", source.String()).Int("limit", publicIngressPerSource).
+				Msg("one visitor source reached its share of the relay's tunnel connections; refusing it new ones until others finish")
+		}
+		return false
+	}
+	if s.tenantSources == nil {
+		s.tenantSources = make(map[netip.Prefix]int)
+	}
+	s.tenantSources[source]++
+	s.ingressTenants++
+	return true
+}
+
+// visitorSource is the address that a lease holds to its share. It is zero, and
+// has no share, where all visitors have the address of a proxy.
+func (s *Server) visitorSource(conn net.Conn) netip.Prefix {
+	if s.config().InspectionsPerSource == 0 {
+		return netip.Prefix{}
+	}
+	source, _ := remoteSourcePrefix(conn.RemoteAddr())
+	return source
 }
 
 func (s *Server) promoteIngress(conn net.Conn) bool {
 	s.ingressMu.Lock()
 	defer s.ingressMu.Unlock()
-	if s.ingressClosed || s.ingressTenants >= publicIngressLimit {
+	source := s.ingressConns[conn]
+	if s.ingressClosed || !s.admitTenantLocked(source) {
 		return false
 	}
-	s.releaseInspectionLocked(s.ingressConns[conn])
-	s.ingressConns[conn] = netip.Prefix{}
-	s.ingressTenants++
+	s.releaseInspectionLocked(source)
 	return true
 }
 
@@ -1523,6 +1553,9 @@ func (s *Server) releaseIngress(conn net.Conn, inspecting bool) {
 		s.releaseInspectionLocked(source)
 	} else {
 		s.ingressTenants--
+		if s.tenantSources[source]--; s.tenantSources[source] <= 0 {
+			delete(s.tenantSources, source)
+		}
 	}
 	s.ingressMu.Unlock()
 	s.ingressWorkers.Done()
@@ -1551,12 +1584,15 @@ func (s *Server) closeIngress() {
 	}
 }
 
-func (s *Server) bridgeLeaseConn(ctx context.Context, conn net.Conn, record *leaseRecord, helloSpan []byte) error {
+func (s *Server) bridgeLeaseConn(ctx context.Context, conn net.Conn, source netip.Prefix, record *leaseRecord, helloSpan []byte) error {
 	deadline := time.Now().Add(defaultClaimTimeout)
 	key, namespace, replica := record.ServiceKey(), record.Namespace, record.replica
-	var tried map[string]bool
+	// full holds the replicas without a place for this connection, and refusal
+	// the last reason.
+	var tried, full map[string]bool
+	var refusal error
 	if replica {
-		tried = make(map[string]bool)
+		tried, full = make(map[string]bool), make(map[string]bool)
 	}
 	for {
 		if err := ctx.Err(); err != nil {
@@ -1573,7 +1609,10 @@ func (s *Server) bridgeLeaseConn(ctx context.Context, conn net.Conn, record *lea
 				// No untried replica is ready. Wait one slice on a live replica,
 				// then rescan all of them: a crashed client keeps its lease until
 				// expiry, so one wait target must not hold the whole deadline.
-				if next = s.registry.selectReplica(key, namespace, nil, false); next == nil {
+				if next = s.registry.selectReplica(key, namespace, full, false); next == nil {
+					if refusal != nil {
+						return refusal
+					}
 					return errLeaseNotFound
 				}
 				clear(tried)
@@ -1587,10 +1626,14 @@ func (s *Server) bridgeLeaseConn(ctx context.Context, conn net.Conn, record *lea
 		}
 		// Until framing succeeds, only this function owns the inbound connection.
 		// Losing one candidate must leave it available to another replica.
-		bridge, err := s.registry.admitBridge(ctx, record, nil)
+		bridge, err := s.registry.admitBridge(ctx, record, source, nil)
 		if err != nil {
 			if !replica {
 				return err
+			}
+			if errors.Is(err, errLeaseSourceLimit) || errors.Is(err, errLeaseRejected) {
+				full[record.id], refusal = true, err
+				continue
 			}
 			// A failed wait still lasts its slice, so an unusable wait
 			// target cannot turn the rescan into a busy loop.
@@ -1599,6 +1642,7 @@ func (s *Server) bridgeLeaseConn(ctx context.Context, conn net.Conn, record *lea
 			}
 			continue
 		}
+		delete(full, record.id)
 		claimDeadline := deadline
 		if attempt := time.Now().Add(replicaWaitSlice); replica && attempt.Before(claimDeadline) {
 			claimDeadline = attempt
@@ -1825,8 +1869,10 @@ func (s *Server) servePublicIngressConn(ctx context.Context, conn net.Conn) {
 		_ = wrappedConn.Close()
 		return
 	}
-	if err := s.bridgeLeaseConn(ctx, wrappedConn, record, helloSpan); err != nil {
-		log.Warn().Err(err).Msg("bridge public ingress")
+	if err := s.bridgeLeaseConn(ctx, wrappedConn, s.visitorSource(conn), record, helloSpan); err != nil {
+		if !errors.Is(err, errLeaseSourceLimit) {
+			log.Warn().Err(err).Msg("bridge public ingress")
+		}
 		_ = wrappedConn.Close()
 		return
 	}

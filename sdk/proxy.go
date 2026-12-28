@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -23,9 +25,93 @@ var (
 	errUDPFlowCapacityReached       = errors.New("UDP flow capacity reached")
 )
 
-// maxTCPConnections bounds local TCP proxy sockets and workers independently
-// of relay admission limits.
-const maxTCPConnections = 128
+// maxTCPConnectionsPerRelay bounds local TCP proxy sockets and workers
+// independently of relay admission limits.
+const maxTCPConnectionsPerRelay = 128
+
+// stalledRequestLimit is how long a connection may be stuck passing a request
+// to the local service before a full proxy may end it for a new visitor.
+const stalledRequestLimit = time.Second
+
+// relayEnded sorts a connection whose relay side has ended before all others.
+const relayEnded = math.MinInt64 / 2
+
+// proxyStart makes the times in proxiedConn independent of wall clock changes.
+var proxyStart = time.Now()
+
+// proxiedConn is a relay connection that knows whether it waits on the relay.
+type proxiedConn struct {
+	net.Conn
+	end context.CancelFunc
+	// awaySince is when the last Read returned, in nanoseconds after
+	// proxyStart, plus relayEnded if it failed. It is zero while a Read waits.
+	awaySince atomic.Int64
+}
+
+func newProxiedConn(conn net.Conn, end context.CancelFunc) *proxiedConn {
+	c := &proxiedConn{Conn: conn, end: end}
+	c.awaySince.Store(int64(time.Since(proxyStart)))
+	return c
+}
+
+func (c *proxiedConn) Read(p []byte) (int, error) {
+	c.awaySince.Store(0)
+	n, err := c.Conn.Read(p)
+	away := int64(time.Since(proxyStart))
+	if err != nil {
+		away += relayEnded
+	}
+	c.awaySince.Store(away)
+	return n, err
+}
+
+func (c *proxiedConn) CloseWrite() error {
+	if half, ok := c.Conn.(interface{ CloseWrite() error }); ok {
+		return half.CloseWrite()
+	}
+	return nil
+}
+
+// proxiedConns are the connections that hold a place in the proxy.
+type proxiedConns struct {
+	mu    sync.Mutex
+	conns map[*proxiedConn]struct{}
+}
+
+// add gives conn a place. The relay frees a visitor's place as soon as the
+// visitor is gone, but the local service may still be working on the request.
+// So a full proxy first ends the connection whose relay side ended the longest
+// ago, or else whose request has been stuck the longest. It reports false when
+// there is neither.
+func (p *proxiedConns) add(conn *proxiedConn, limit int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if len(p.conns) >= limit {
+		var oldest *proxiedConn
+		earliest := int64(time.Since(proxyStart) - stalledRequestLimit)
+		for candidate := range p.conns {
+			if since := candidate.awaySince.Load(); since != 0 && since < earliest {
+				oldest, earliest = candidate, since
+			}
+		}
+		if oldest == nil {
+			return false
+		}
+		delete(p.conns, oldest)
+		oldest.end()
+	}
+	if p.conns == nil {
+		p.conns = make(map[*proxiedConn]struct{})
+	}
+	p.conns[conn] = struct{}{}
+	return true
+}
+
+func (p *proxiedConns) remove(conn *proxiedConn) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	delete(p.conns, conn)
+}
 
 // ProxyConfig selects local TCP and UDP targets.
 type ProxyConfig struct {
@@ -159,7 +245,7 @@ func proxyRelayConnections(ctx context.Context, exposure *Exposure, localAddr st
 	var workers sync.WaitGroup
 	defer func() { cancel(); workers.Wait() }()
 
-	slots := make(chan struct{}, maxTCPConnections)
+	var active proxiedConns
 	var connCount int64
 	for {
 		relayConn, err := exposure.Accept()
@@ -178,9 +264,10 @@ func proxyRelayConnections(ctx context.Context, exposure *Exposure, localAddr st
 				return err
 			}
 		}
-		select {
-		case slots <- struct{}{}:
-		default:
+		connCtx, end := context.WithCancel(ctx)
+		proxied := newProxiedConn(relayConn, end)
+		if !active.add(proxied, maxTCPConnectionsPerRelay*max(1, len(exposure.listenerRelayURLs()))) {
+			end()
 			_ = relayConn.Close()
 			continue
 		}
@@ -191,14 +278,15 @@ func proxyRelayConnections(ctx context.Context, exposure *Exposure, localAddr st
 			Str("remote_addr", relayConn.RemoteAddr().String()).
 			Msg("accepted relay connection")
 		workers.Add(1)
-		go func(connID int64, relayConn net.Conn) {
+		go func() {
 			defer workers.Done()
-			defer func() { <-slots }()
-			if err := proxyConnection(ctx, localAddr, relayConn); err != nil {
+			defer end()
+			defer active.remove(proxied)
+			if err := proxyConnection(connCtx, localAddr, proxied); err != nil {
 				log.Debug().Err(err).Int64("conn_id", connID).Msg("proxy connection closed with an I/O error")
 			}
 			log.Debug().Int64("conn_id", connID).Msg("proxy connection closed")
-		}(connID, relayConn)
+		}()
 	}
 }
 

@@ -2,6 +2,7 @@ package portal
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -170,6 +171,56 @@ func TestPublicIngressInspectionRetainsAggregateLimit(t *testing.T) {
 		server.releaseIngress(conn, true)
 	}
 	server.ingressWorkers.Wait()
+}
+
+func TestOneSourceCannotTakeEveryTenantPlace(t *testing.T) {
+	visitor := net.IPv4(192, 0, 2, 1)
+	for _, tc := range []struct {
+		name                string
+		perSource, admitted int
+	}{
+		{"visitor addresses", 16, publicIngressPerSource},
+		{"shared proxy address", 0, publicIngressLimit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := newInspectionTestServer(tc.perSource)
+			var held []net.Conn
+			for i := range publicIngressLimit + 1 {
+				// Raw TCP ports and TLS ingress share the places.
+				conn := newPublicIngressTestConn(t, visitor, 10000+i)
+				if i%2 == 0 {
+					if !server.admitIngress(conn, true) {
+						t.Fatal("tenant connections used up the inspection budget")
+					}
+					if !server.promoteIngress(conn) {
+						server.releaseIngress(conn, true)
+						continue
+					}
+				} else if !server.admitIngress(conn, false) {
+					continue
+				}
+				held = append(held, conn)
+			}
+			if len(held) != tc.admitted {
+				t.Fatalf("one address holds %d tenant places, want %d", len(held), tc.admitted)
+			}
+			server.releaseIngress(held[0], false)
+			held[0] = newPublicIngressTestConn(t, visitor, 20000)
+			if !server.admitIngress(held[0], false) {
+				t.Fatal("a released place was not reusable")
+			}
+			if other := newPublicIngressTestConn(t, net.IPv4(192, 0, 2, 2), 20001); tc.admitted < publicIngressLimit {
+				if !server.admitIngress(other, false) {
+					t.Fatal("one address shut out another")
+				}
+				held = append(held, other)
+			}
+			for _, conn := range held {
+				server.releaseIngress(conn, false)
+			}
+			server.ingressWorkers.Wait()
+		})
+	}
 }
 
 func TestRemoteSourcePrefixGroupsAddressAliases(t *testing.T) {
@@ -1000,6 +1051,101 @@ func wsURL(relayURL *url.URL) string {
 	return strings.Replace(relayURL.String(), "http://", "ws://", 1)
 }
 
+// A visitor over its share on one replica may use a sibling. Over its share on
+// all of them it is refused at once instead of holding relay-wide capacity.
+func TestReplicaSourceLimitTriesSiblingsThenRefuses(t *testing.T) {
+	registry := newTestRegistry(t, false, false)
+	server := &Server{registry: registry}
+	identity := newTestLeaseIdentity(t, "shares")
+	full, _ := registerHTTPReplica(t, registry, identity)
+	sibling, _ := registerHTTPReplica(t, registry, identity)
+	source := netip.MustParsePrefix("192.0.2.1/32")
+	exhaust := func(record *leaseRecord) {
+		for range defaultLeaseWaitersPerSource {
+			if _, err := registry.admitBridge(t.Context(), record, source, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	offer := func(record *leaseRecord) net.Conn {
+		stream, origin := net.Pipe()
+		t.Cleanup(func() { _ = origin.Close() })
+		if err := record.reverse.Offer(stream); err != nil {
+			t.Fatal(err)
+		}
+		return origin
+	}
+	connect := func() (net.Conn, chan error) {
+		inbound, client := net.Pipe()
+		t.Cleanup(func() { _ = client.Close() })
+		result := make(chan error, 1)
+		go func() { result <- server.bridgeLeaseConn(t.Context(), inbound, source, full, nil) }()
+		return client, result
+	}
+
+	exhaust(full)
+	offer(full)
+	// The exhausted replica is the least recently selected, so it is tried first.
+	// Its sibling has room but gets a ready stream only later.
+	sibling.lastSelected = 1
+	client, result := connect()
+	<-time.After(50 * time.Millisecond)
+	origin := offer(sibling)
+	_ = origin.SetReadDeadline(time.Now().Add(3 * time.Second))
+	frame := make([]byte, 1+types.TLSBindingSize)
+	if _, err := io.ReadFull(origin, frame); err != nil || frame[0] != types.ReverseMarkerTLSStart {
+		t.Fatalf("connection did not move to the sibling with room: %v", err)
+	}
+	_ = origin.Close()
+	_ = client.Close()
+	if err := <-result; err != nil {
+		t.Fatalf("bridge through the sibling = %v", err)
+	}
+
+	exhaust(sibling)
+	offer(sibling)
+	_, result = connect()
+	select {
+	case err := <-result:
+		if !errors.Is(err, errLeaseSourceLimit) {
+			t.Fatalf("connection over every share = %v, want %v", err, errLeaseSourceLimit)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("connection over every share was held instead of refused")
+	}
+}
+
+// A held connection takes one of the relay's tenant places, which no visitor
+// limit covers, so a tunnel whose replicas are all full must refuse at once.
+func TestFullReplicasRefuseInsteadOfHolding(t *testing.T) {
+	registry := newTestRegistry(t, false, false)
+	server := &Server{registry: registry}
+	identity := newTestLeaseIdentity(t, "full")
+	first, _ := registerHTTPReplica(t, registry, identity)
+	second, _ := registerHTTPReplica(t, registry, identity)
+	for _, record := range []*leaseRecord{first, second} {
+		for range defaultLeaseBridgeLimit {
+			if _, err := registry.admitBridge(t.Context(), record, netip.Prefix{}, nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	inbound, client := net.Pipe()
+	t.Cleanup(func() { _ = client.Close() })
+	result := make(chan error, 1)
+	go func() {
+		result <- server.bridgeLeaseConn(t.Context(), inbound, netip.MustParsePrefix("192.0.2.1/32"), first, nil)
+	}()
+	select {
+	case err := <-result:
+		if !errors.Is(err, errLeaseRejected) {
+			t.Fatalf("connection to full replicas = %v, want %v", err, errLeaseRejected)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("connection to full replicas was held instead of refused")
+	}
+}
+
 // A crashed client keeps its replica lease until expiry. Waiting on it must
 // not hold an incoming connection while a sibling refills a stream.
 func TestReplicaWaitMovesToSiblingThatRefills(t *testing.T) {
@@ -1013,7 +1159,7 @@ func TestReplicaWaitMovesToSiblingThatRefills(t *testing.T) {
 	inbound, client := net.Pipe()
 	t.Cleanup(func() { _ = client.Close() })
 	result := make(chan error, 1)
-	go func() { result <- server.bridgeLeaseConn(t.Context(), inbound, dead, nil) }()
+	go func() { result <- server.bridgeLeaseConn(t.Context(), inbound, netip.Prefix{}, dead, nil) }()
 
 	<-time.After(50 * time.Millisecond)
 	stream, origin := net.Pipe()
