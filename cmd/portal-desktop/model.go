@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"log"
 	"os/exec"
+	"path/filepath"
 	"reflect"
 	"runtime"
 	"strconv"
@@ -27,6 +28,8 @@ const (
 	// setupTimeout covers portal agent run, which waits up to 30 s for the
 	// agent that it starts to answer.
 	setupTimeout = 45 * time.Second
+	// portal agent stop allows 45 s for shutdown and service cleanup.
+	stopTimeout  = 50 * time.Second
 	startCommand = "portal agent run"
 )
 
@@ -37,6 +40,8 @@ const (
 	connecting connection = iota
 	connected
 	unreachable
+	stopping
+	stopped
 )
 
 // model is the desktop's state. The agent owns every tunnel: the model only
@@ -50,12 +55,15 @@ type model struct {
 	// an agent that the config does not describe, which the desktop cannot
 	// set up.
 	configPath string
-	// cli is the portal CLI that starts the agent, or "" when the desktop
+	// cli is the portal CLI that starts and stops the agent, or "" when the desktop
 	// found none.
 	cli string
 	// answered is whether the agent answered once, so that the window has a
 	// last state to show while the agent is away. The UI thread owns it.
 	answered bool
+	// The UI drops polls that predate the last request's own status read.
+	lastRequest   time.Time
+	cancelRequest context.CancelFunc
 
 	Status     *ggui.StateValue[agent.AgentStatusResponse]
 	Connection *ggui.StateValue[connection]
@@ -106,8 +114,13 @@ func (m *model) poll(port ggui.Port) {
 	ticker := time.NewTicker(pollInterval)
 	defer ticker.Stop()
 	for {
+		started := time.Now()
 		status, err := agent.Status(context.Background(), m.stateDir)
-		if !port.Post(func(u ggui.UI) { m.apply(u, status, err) }) {
+		if !port.Post(func(u ggui.UI) {
+			if !u.Peek(m.Busy) && started.After(m.lastRequest) {
+				m.apply(u, status, err)
+			}
+		}) {
 			return
 		}
 		<-ticker.C
@@ -120,6 +133,11 @@ func (m *model) poll(port ggui.Port) {
 func (m *model) apply(u ggui.UI, status agent.AgentStatusResponse, err error) {
 	previous := u.Peek(m.Connection)
 	if err != nil {
+		if (previous == stopping || previous == stopped) && errors.Is(err, agent.ErrNotRunning) {
+			u.Set(m.Connection, stopped)
+			u.Set(m.AgentError, stoppedText)
+			return
+		}
 		u.Set(m.Connection, unreachable)
 		u.Set(m.AgentError, agentErrorText(err))
 		if previous == connected {
@@ -130,9 +148,13 @@ func (m *model) apply(u ggui.UI, status agent.AgentStatusResponse, err error) {
 	last := u.Peek(m.Status)
 	m.answered = true
 	u.Set(m.Connection, connected)
+	u.Set(m.SettingUp, false)
 	u.Set(m.AgentError, "")
 	u.Set(m.Status, status)
-	if previous == connecting {
+	if previous == stopping {
+		u.Set(m.Problem, "The agent is still running after portal agent stop. Check the service manager.")
+	}
+	if previous == connecting || previous == stopped || previous == stopping {
 		return
 	}
 	if previous == unreachable {
@@ -147,7 +169,7 @@ func (m *model) apply(u ggui.UI, status agent.AgentStatusResponse, err error) {
 // already shows the same state.
 func notify(n ggui.Notification) {
 	if err := ggui.CurrentHost().Notify(n); err != nil && !errors.Is(err, ggui.ErrNotificationsUnavailable) && !errors.Is(err, ggui.ErrNotificationsDenied) {
-		log.Printf("notification %q: %v", n.ID, err)
+		log.Printf("notification: %s", diagnostic(err.Error()))
 	}
 }
 
@@ -158,7 +180,7 @@ func agentErrorText(err error) string {
 	if runtime.GOOS == "windows" && errors.Is(err, fs.ErrPermission) {
 		return adminText
 	}
-	return err.Error()
+	return diagnostic(err.Error())
 }
 
 // statusNotifications are the changes between two answers of the agent that
@@ -172,7 +194,7 @@ func statusNotifications(before, after agent.AgentStatusResponse) []ggui.Notific
 		label := tunnel.Label()
 		switch {
 		case tunnel.State == "error" && (!known || old.State != "error"):
-			out = append(out, ggui.Notification{ID: "tunnel/" + tunnel.ID, Title: label + " stopped", Body: tunnel.LastError, Data: tunnel.ID})
+			out = append(out, ggui.Notification{ID: "tunnel/" + tunnel.ID, Title: label + " stopped", Body: diagnostic(tunnel.LastError), Data: tunnel.ID})
 		case known && old.State == "error" && tunnel.State == "running":
 			out = append(out, ggui.Notification{ID: "tunnel/" + tunnel.ID, Title: label + " is running again", Data: tunnel.ID})
 		}
@@ -181,12 +203,13 @@ func statusNotifications(before, after agent.AgentStatusResponse) []ggui.Notific
 			if relay.Approval == oldRelay.Approval {
 				continue
 			}
-			id := "relay/" + tunnel.ID + "/" + relay.RelayURL
+			address := displayAddress(relay.RelayURL)
+			id := "relay/" + tunnel.ID + "/" + address
 			switch relay.Approval {
 			case sdk.RelayApprovalPending:
-				out = append(out, ggui.Notification{ID: id, Title: label + " waits for approval", Body: relay.RelayURL + " carries the tunnel once its operator approves it.", Data: tunnel.ID})
+				out = append(out, ggui.Notification{ID: id, Title: label + " waits for approval", Body: address + " carries the tunnel once its operator approves it.", Data: tunnel.ID})
 			case sdk.RelayApprovalRefused:
-				out = append(out, ggui.Notification{ID: id, Title: relay.RelayURL + " refused " + label, Data: tunnel.ID})
+				out = append(out, ggui.Notification{ID: id, Title: address + " refused " + label, Data: tunnel.ID})
 			}
 		}
 	}
@@ -222,8 +245,9 @@ func (m *model) request(u ggui.UI, port ggui.Port, timeout time.Duration, call f
 		return
 	}
 	u.Set(m.Busy, true)
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	m.cancelRequest = cancel
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
 		err := call(ctx)
 		var status agent.AgentStatusResponse
@@ -232,6 +256,8 @@ func (m *model) request(u ggui.UI, port ggui.Port, timeout time.Duration, call f
 			status, statusErr = agent.Status(ctx, m.stateDir)
 		}
 		port.Post(func(u ggui.UI) {
+			m.cancelRequest = nil
+			m.lastRequest = time.Now()
 			u.Set(m.Busy, false)
 			if err != nil {
 				failed(u, err)
@@ -262,34 +288,116 @@ func (m *model) openSetup(u ggui.UI) {
 // until it answers. The service runs the agent, so the agent and its tunnels
 // outlive the desktop.
 func (m *model) startAgent(u ggui.UI, port ggui.Port) {
+	if !u.Peek(m.SettingUp) || m.cli == "" || m.configPath == "" {
+		return
+	}
 	u.Set(m.FormError, "")
+	u.Set(m.Problem, "")
 	m.request(u, port, setupTimeout, func(ctx context.Context) error {
+		// A service can come back between the last poll and confirmation.
+		// Only a missing agent calls for installation.
+		if _, err := agent.Status(ctx, m.stateDir); !errors.Is(err, agent.ErrNotRunning) {
+			return err
+		}
 		if err := agent.CreateConfig(m.configPath); err != nil {
 			return fmt.Errorf("create the agent config: %w", err)
 		}
-		cmd := exec.CommandContext(ctx, m.cli, "agent", "run", "--config", m.configPath)
-		hideConsole(cmd)
-		out, err := cmd.CombinedOutput()
-		switch {
-		case err == nil:
-			return nil
-		case ctx.Err() != nil:
-			return fmt.Errorf("%s did not finish within %s", startCommand, setupTimeout)
+		return m.runCLI(ctx, "run")
+	}, m.failForm, func(u ggui.UI) {
+		if u.Peek(m.Connection) != connected {
+			u.Set(m.FormError, "The agent did not answer after startup. Check the service and try again.")
 		}
-		return fmt.Errorf("%s failed: %s. The agent config stays at %s. If %s wrote a service file before it failed, that file stays too. The next try uses both",
-			startCommand, strings.TrimSuffix(cmp.Or(cliError(string(out)), err.Error()), "."), m.configPath, startCommand)
-	}, m.failForm, ggui.SetTo(m.SettingUp, false))
+	})
 }
 
-// cliError is the error that the portal CLI logged last in out, without the
-// time and the level of its log line, or all of out when the last line holds
-// no error field.
+// A state directory alone does not identify a service. Use only the local
+// config selected at launch, never a CLI argument supplied by the agent.
+func (m *model) canStop(status agent.AgentStatusResponse) bool {
+	return m.cli != "" && filepath.IsAbs(m.configPath) && filepath.IsAbs(status.ConfigPath) &&
+		filepath.Clean(status.ConfigPath) == filepath.Clean(m.configPath)
+}
+
+var errServiceCleanup = errors.New("the service manager could not disable automatic startup")
+
+func (m *model) stopAgent(u ggui.UI, port ggui.Port, controlAddr string) {
+	if u.Peek(m.Busy) {
+		return
+	}
+	current := u.Peek(m.Status)
+	if u.Peek(m.Connection) != connected || !m.canStop(current) || current.ControlAddr != controlAddr {
+		u.Set(m.Problem, "The connected agent changed. Check the config and try again.")
+		return
+	}
+	u.Set(m.Problem, "")
+	u.Set(m.Connection, stopping)
+	var warning bool
+	m.request(u, port, stopTimeout, func(ctx context.Context) error {
+		// The endpoint or config may have changed during confirmation.
+		status, err := agent.Status(ctx, m.stateDir)
+		if err != nil {
+			return err
+		}
+		if !m.canStop(status) || status.ControlAddr != controlAddr {
+			return errors.New("the connected agent changed. Check the config and try again")
+		}
+		err = m.runCLI(ctx, "stop")
+		if errors.Is(err, errServiceCleanup) {
+			warning = true
+			return nil
+		}
+		return err
+	}, func(u ggui.UI, err error) {
+		u.Set(m.Connection, connected)
+		u.Set(m.Problem, "Could not stop the agent: "+agentErrorText(err))
+	}, func(u ggui.UI) {
+		if warning {
+			u.Set(m.Problem, "Check the agent service: "+errServiceCleanup.Error()+".")
+		}
+	})
+}
+
+func (m *model) runCLI(ctx context.Context, action string) error {
+	cfg, err := agent.LoadExistingConfig(m.configPath)
+	if err != nil {
+		return fmt.Errorf("read the agent config: %w", err)
+	}
+	if filepath.Clean(cfg.Agent.StateDir) != filepath.Clean(m.stateDir) {
+		return errors.New("the config now names another state directory. Quit and reopen Portal Desktop")
+	}
+	cmd := exec.CommandContext(ctx, m.cli, "agent", action, "--config", m.configPath)
+	hideConsole(cmd)
+	cmd.WaitDelay = 2 * time.Second
+	var stderr strings.Builder
+	cmd.Stderr = &stderr
+	err = cmd.Run()
+	if ctx.Err() != nil {
+		return fmt.Errorf("portal agent %s: %w", action, ctx.Err())
+	}
+	if action == "stop" {
+		if err != nil {
+			return fmt.Errorf("portal agent stop failed: %w", err)
+		}
+		// The CLI exits successfully when the agent stopped but disabling
+		// the service failed. Never echo command output into the window.
+		if strings.Contains(stderr.String(), "Warning:") {
+			return errServiceCleanup
+		}
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("%s failed: %s. The agent config stays at %s. If %s wrote a service file before it failed, that file stays too. The next try uses both",
+			startCommand, strings.TrimSuffix(cmp.Or(cliError(stderr.String()), err.Error()), "."), m.configPath, startCommand)
+	}
+	return nil
+}
+
+// cliError extracts just the final structured error, never the command log.
 func cliError(out string) string {
 	out = strings.TrimSpace(out)
 	last := out[strings.LastIndexByte(out, '\n')+1:]
 	_, value, ok := strings.Cut(last, " error=")
 	if !ok {
-		return out
+		return ""
 	}
 	if msg, err := strconv.Unquote(value); err == nil {
 		return msg
@@ -337,11 +445,11 @@ func (m *model) deleteTunnel(u ggui.UI, port ggui.Port, tunnel agent.AgentTunnel
 }
 
 func (m *model) connectRelay(u ggui.UI, port ggui.Port, id, relayURL string) {
-	m.request(u, port, requestTimeout, func(ctx context.Context) error { return agent.ConnectRelay(ctx, m.stateDir, id, relayURL) }, m.fail("Could not connect "+relayURL), nil)
+	m.request(u, port, requestTimeout, func(ctx context.Context) error { return agent.ConnectRelay(ctx, m.stateDir, id, relayURL) }, m.fail("Could not connect "+displayAddress(relayURL)), nil)
 }
 
 func (m *model) disconnectRelay(u ggui.UI, port ggui.Port, id, relayURL string) {
-	m.request(u, port, requestTimeout, func(ctx context.Context) error { return agent.DisconnectRelay(ctx, m.stateDir, id, relayURL) }, m.fail("Could not disconnect "+relayURL), nil)
+	m.request(u, port, requestTimeout, func(ctx context.Context) error { return agent.DisconnectRelay(ctx, m.stateDir, id, relayURL) }, m.fail("Could not disconnect "+displayAddress(relayURL)), nil)
 }
 
 // tunnelDraft is the form that exposes a local service.
@@ -381,16 +489,20 @@ func (d tunnelDraft) request() (agent.AgentTunnelRequest, error) {
 type settingsDraft struct {
 	MaxRelays   string
 	Description string
+	Owner       string
+	Thumbnail   string
 	Tags        string
 	Hide        bool
-	// maxRelaysWas is MaxRelays as the form opened with it, so that a save
-	// sends the relay count only when the user changed it.
-	maxRelaysWas string
+	// Omit unchanged fields so a save keeps an implicit relay limit and
+	// never replaces a stored URL with its display form.
+	maxRelaysWas, ownerWas, thumbnailWas string
 }
 
 func settingsOf(tunnel agent.AgentTunnelStatus) settingsDraft {
 	draft := settingsDraft{
 		Description: tunnel.Metadata.Description,
+		Owner:       tunnel.Metadata.Owner,
+		Thumbnail:   displayAddress(tunnel.Metadata.Thumbnail),
 		Tags:        strings.Join(tunnel.Metadata.Tags, ", "),
 		Hide:        tunnel.Metadata.Hide,
 	}
@@ -398,14 +510,12 @@ func settingsOf(tunnel agent.AgentTunnelStatus) settingsDraft {
 		draft.MaxRelays = strconv.Itoa(tunnel.MaxActiveRelays)
 	}
 	draft.maxRelaysWas = draft.MaxRelays
+	draft.ownerWas, draft.thumbnailWas = draft.Owner, draft.Thumbnail
 	return draft
 }
 
-// request changes the fields the form shows and leaves the others, such as
-// the owner and the thumbnail, as the agent has them. It sends the relay
-// count only when the user changed it, so that a save does not write the
-// agent's default into the config. The agent cannot go back to its default,
-// so an emptied count is refused.
+// An empty owner or thumbnail clears it. The agent cannot reset the relay
+// count to its default, so an emptied count is refused.
 func (d settingsDraft) request() (agent.AgentTunnelUpdateRequest, error) {
 	var maxRelays *int
 	if raw := strings.TrimSpace(d.MaxRelays); raw != d.maxRelaysWas {
@@ -425,10 +535,16 @@ func (d settingsDraft) request() (agent.AgentTunnelUpdateRequest, error) {
 	if tags == nil {
 		tags = []string{}
 	}
-	hide := d.Hide
+	metadata := &agent.AgentMetadataRequest{Description: &description, Tags: &tags, Hide: &d.Hide}
+	if owner := strings.TrimSpace(d.Owner); owner != d.ownerWas {
+		metadata.Owner = &owner
+	}
+	if thumbnail := strings.TrimSpace(d.Thumbnail); thumbnail != d.thumbnailWas {
+		metadata.Thumbnail = &thumbnail
+	}
 	return agent.AgentTunnelUpdateRequest{
 		MaxActiveRelays: maxRelays,
-		Metadata:        &agent.AgentMetadataRequest{Description: &description, Tags: &tags, Hide: &hide},
+		Metadata:        metadata,
 	}, nil
 }
 

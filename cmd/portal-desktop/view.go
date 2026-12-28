@@ -19,6 +19,7 @@ import (
 
 const (
 	notRunningText = "The Portal agent is not running."
+	stoppedText    = "The Portal agent and its tunnels have stopped."
 	// adminText is why a desktop that is not elevated cannot read the control
 	// endpoint of an agent that runs as a Windows service.
 	adminText     = "Only administrators can connect to the Portal agent when it runs as a Windows service. Run Portal Desktop as an administrator."
@@ -41,17 +42,22 @@ type view struct {
 
 func build(b ggui.Build, m *model) ggui.Widget {
 	v := &view{m: m, port: b.Port()}
+	b.OnCleanup(func() {
+		if m.cancelRequest != nil {
+			m.cancelRequest()
+		}
+	})
 	v.blocked = ggui.Derived(func(r ggui.Read) bool { return r.Get(m.Connection) != connected || r.Get(m.Busy) })
 	v.presentSetup(b)
 	v.presentAdd(b)
 	v.presentSettings(b)
-	page := widget.Column(
-		v.header(),
+	content := widget.Column(
 		ggui.View(m.AgentError, v.agentNotice),
 		ggui.View(m.OtherConfig, v.otherConfigNotice),
 		ggui.View(m.Problem, v.problemNotice),
-		widget.Expanded(scroll(ggui.View(m.Status, v.tunnels))),
+		ggui.View(m.Status, v.tunnels),
 	).Space(1.5).Stretch()
+	page := widget.Column(v.header(), widget.Expanded(scroll(content))).Space(1.5).Stretch()
 	return widget.Box(page).Pad(24)
 }
 
@@ -68,6 +74,10 @@ func connectionBadge(c connection) ggui.Widget {
 	switch c {
 	case connected:
 		return ui.Badge("Agent connected")
+	case stopping:
+		return ui.Badge("Stopping agent…").Secondary()
+	case stopped:
+		return ui.Badge("Agent stopped").Secondary()
 	case unreachable:
 		return ui.Badge("Agent unavailable").Destructive()
 	default:
@@ -84,7 +94,9 @@ func (v *view) agentNotice(msg string) ggui.Widget {
 		text += " The list shows the last state the agent reported."
 	}
 	alert := ui.Alert("Portal agent unavailable", text).Destructive()
-	if msg != notRunningText {
+	if msg == stoppedText {
+		alert = ui.Alert("Portal agent stopped", text)
+	} else if msg != notRunningText {
 		return alert
 	}
 	var actions []ggui.Widget
@@ -148,7 +160,7 @@ func (v *view) setupSteps(open bool) ggui.Widget {
 	return widget.Column(
 		widget.Text(config),
 		widget.Text("Then Portal Desktop runs "+startCommand+". "+serviceScope()),
-		widget.Text("The agent and its tunnels keep running after you quit Portal Desktop. To stop the agent and keep it from starting again, run portal agent stop."),
+		widget.Text("The agent and its tunnels keep running after you quit Portal Desktop. Choose Stop agent to end all tunnels and turn off automatic startup."),
 		ggui.View(v.m.FormError, formError),
 	).Space(1).Stretch()
 }
@@ -182,14 +194,26 @@ func (v *view) problemNotice(msg string) ggui.Widget {
 		return widget.EmptyBox()
 	}
 	dismiss := ui.Button("Dismiss", ggui.SetTo(v.m.Problem, "")).Outline().Size(ui.ButtonSmall)
-	return ui.Alert("The agent refused a request", msg).Destructive().Action(dismiss)
+	return ui.Alert("Agent action failed", msg).Destructive().Action(dismiss)
 }
 
 func (v *view) tunnels(status agent.AgentStatusResponse) ggui.Widget {
-	if len(status.Tunnels) == 0 {
-		return ui.EmptyState("No tunnels", "Expose a local service to publish it through Portal relays.")
+	cards := make([]ggui.Widget, 0, len(status.Tunnels)+1)
+	if status.ConfigPath != "" {
+		config := ui.Caption("Agent config: " + status.ConfigPath).Selectable()
+		cards = append(cards, widget.Row(widget.Expanded(config), ggui.View(v.m.Connection, func(c connection) ggui.Widget {
+			if c != connected || !v.m.canStop(status) {
+				return widget.EmptyBox()
+			}
+			return ui.Button("Stop agent", func(u ggui.UI) {
+				u.Present(ui.AlertDialog("Stop the Portal agent?", "This ends all its tunnels and turns off automatic startup. Your config is kept. Choose Set up and start to run the agent again.").
+					Confirm("Stop and disable", func(u ggui.UI) { v.m.stopAgent(u, v.port, status.ControlAddr) }).Destructive())
+			}).Outline().Size(ui.ButtonSmall).BindDisabled(v.m.Busy)
+		})).Space(1).Align(widget.AlignCenter))
 	}
-	cards := make([]ggui.Widget, 0, len(status.Tunnels))
+	if len(status.Tunnels) == 0 {
+		cards = append(cards, ui.EmptyState("No tunnels", "Expose a local service to publish it through Portal relays."))
+	}
 	for _, tunnel := range status.Tunnels {
 		cards = append(cards, v.tunnelCard(tunnel))
 	}
@@ -210,11 +234,27 @@ func (v *view) tunnelCard(tunnel agent.AgentTunnelStatus) ggui.Widget {
 		).Space(1).Align(widget.AlignCenter),
 		ui.Caption(tunnelDetails(tunnel)),
 	}
+	for _, line := range tunnelSettings(tunnel) {
+		rows = append(rows, ui.Caption(line).Selectable())
+	}
+	if inspector := inspectorURL(tunnel.InspectorURL); inspector != "" {
+		rows = append(rows, addressRow("Inspector", inspector, true))
+	}
+	if tunnel.DirectDestination != "" {
+		rows = append(rows, addressRow("Direct destination", tunnel.DirectDestination, false))
+	}
+	if tunnel.DirectStatement != "" {
+		// Keep the signed token out of visible text, action names and toasts.
+		rows = append(rows, widget.Row(
+			widget.Expanded(ui.Caption("Direct statement")),
+			ui.Button("Copy", copyText(tunnel.DirectStatement)).Ghost().Size(ui.ButtonSmall).Name("Copy Direct statement for "+label),
+		).Space(1).Align(widget.AlignCenter))
+	}
 	if tunnel.LastError != "" {
-		rows = append(rows, ui.Caption("Tunnel error: "+tunnel.LastError).Color(uitheme.Destructive))
+		rows = append(rows, ui.Caption("Tunnel error: "+diagnostic(tunnel.LastError)).Color(uitheme.Destructive))
 	}
 	if tunnel.AuthProviderError != "" {
-		rows = append(rows, ui.Caption("Sign-in provider check failed: "+tunnel.AuthProviderError).Color(uitheme.Destructive))
+		rows = append(rows, ui.Caption("Sign-in provider check failed: "+diagnostic(tunnel.AuthProviderError)).Color(uitheme.Destructive))
 	}
 	if len(tunnel.Relays) == 0 {
 		rows = append(rows, ui.Caption("No relay carries this tunnel yet."))
@@ -230,7 +270,11 @@ func tunnelDetails(tunnel agent.AgentTunnelStatus) string {
 	if tunnel.Discovery {
 		discovery = "discovery on"
 	}
-	details := fmt.Sprintf("Forwards to %s · %s", tunnel.TargetSummary(), discovery)
+	target := "Forwards to " + displayAddress(tunnel.TargetSummary())
+	if tunnel.Serve != "" {
+		target = "Serves " + tunnel.Serve
+	}
+	details := target + " · " + discovery
 	if tunnel.MaxActiveRelays > 0 {
 		details += fmt.Sprintf(" · up to %d relays", tunnel.MaxActiveRelays)
 	}
@@ -269,35 +313,49 @@ func modeBadge(relay agent.AgentRelayStatus) ggui.Widget {
 // can be opened in a browser; a TCP one is an address to connect to.
 func (v *view) relayRow(tunnel agent.AgentTunnelStatus, relay agent.AgentRelayStatus) ggui.Widget {
 	running := tunnel.State == "running"
+	address := displayAddress(relay.RelayURL)
 	connect := ui.Button("Connect", func(u ggui.UI) { v.m.connectRelay(u, v.port, tunnel.ID, relay.RelayURL) }).
-		Outline().Size(ui.ButtonSmall).Name("Connect " + relay.RelayURL)
+		Outline().Size(ui.ButtonSmall).Name("Connect " + address)
 	v.allowWhen(connect, running && relay.State != sdk.RelayReady && relay.State != sdk.RelayConnecting)
 	disconnect := ui.Button("Disconnect", func(u ggui.UI) { v.m.disconnectRelay(u, v.port, tunnel.ID, relay.RelayURL) }).
-		Outline().Size(ui.ButtonSmall).Name("Disconnect " + relay.RelayURL)
+		Outline().Size(ui.ButtonSmall).Name("Disconnect " + address)
 	v.allowWhen(disconnect, running && relay.State != agent.RelayDisconnected)
 	rows := []ggui.Widget{
-		widget.Row(modeBadge(relay), widget.Expanded(ui.Mono(relay.RelayURL).Ellipsis()), connect, disconnect).Space(1).Align(widget.AlignCenter),
+		widget.Row(modeBadge(relay), widget.Expanded(ui.Mono(address).Ellipsis()), connect, disconnect).Space(1).Align(widget.AlignCenter),
+	}
+	if relay.Version != "" {
+		rows = append(rows, ui.Caption("Relay version "+relay.Version))
 	}
 	if relay.State == sdk.RelayReady {
-		if publicURL := relay.URL(); publicURL != "" {
-			rows = append(rows, widget.Row(
-				widget.Expanded(ui.Mono(publicURL).Selectable()),
-				ui.Button("Copy", copyText(publicURL)).Ghost().Size(ui.ButtonSmall).Name("Copy "+publicURL),
-				ui.Button("Open", openURL(publicURL)).Ghost().Size(ui.ButtonSmall).Name("Open "+publicURL),
-			).Space(1).Align(widget.AlignCenter))
+		preferred := relay.URL()
+		if preferred != "" {
+			rows = append(rows, addressRow("", preferred, true))
+		}
+		if public := (agent.AgentRelayStatus{PublicURL: relay.PublicURL}).URL(); public != "" && public != preferred {
+			rows = append(rows, addressRow("Identity URL", public, true))
 		}
 		if relay.TCPAddr != "" {
-			rows = append(rows, widget.Row(
-				ui.Caption("TCP"),
-				widget.Expanded(ui.Mono(relay.TCPAddr).Selectable()),
-				ui.Button("Copy", copyText(relay.TCPAddr)).Ghost().Size(ui.ButtonSmall).Name("Copy "+relay.TCPAddr),
-			).Space(1).Align(widget.AlignCenter))
+			rows = append(rows, addressRow("TCP", relay.TCPAddr, false))
 		}
 	}
 	for _, note := range relayNotes(relay) {
 		rows = append(rows, ui.Caption(note))
 	}
 	return widget.Column(rows...).Space(1).Stretch()
+}
+
+// Only validated HTTP(S) links get an Open action.
+func addressRow(label, address string, canOpen bool) ggui.Widget {
+	var row []ggui.Widget
+	if label != "" {
+		row = append(row, ui.Caption(label))
+	}
+	row = append(row, widget.Expanded(ui.Mono(address).Selectable()),
+		ui.Button("Copy", copyText(address)).Ghost().Size(ui.ButtonSmall).Name("Copy "+address))
+	if canOpen {
+		row = append(row, ui.Button("Open", openURL(address)).Ghost().Size(ui.ButtonSmall).Name("Open "+address))
+	}
+	return widget.Row(row...).Space(1).Align(widget.AlignCenter)
 }
 
 // relayNotes say why a relay does not carry the tunnel, in the agent's own
@@ -314,7 +372,7 @@ func relayNotes(relay agent.AgentRelayStatus) []string {
 		notes = append(notes, "Relay failure: "+string(relay.Failure))
 	}
 	if relay.CertificateError != "" {
-		notes = append(notes, "Certificate: "+relay.CertificateError)
+		notes = append(notes, "Certificate: "+diagnostic(relay.CertificateError))
 	}
 	return notes
 }
@@ -333,12 +391,11 @@ func (v *view) allowWhen(button *ui.ButtonWidget, allowed bool) {
 func copyText(text string) ggui.Action {
 	return func(u ggui.UI) {
 		ggui.CurrentHost().Clipboard().Write(text)
-		ui.Toast("Copied", text).Success().Show(u)
+		ui.Toast("Copied", "").Success().Show(u)
 	}
 }
 
-// openURL hands an http or https URL, as AgentRelayStatus.URL gives it, to
-// the system browser.
+// openURL hands a validated HTTP(S) URL to the system browser.
 func openURL(publicURL string) ggui.Action {
 	return func(u ggui.UI) {
 		if err := platform.OpenURL(publicURL); err != nil {
@@ -380,6 +437,8 @@ func (v *view) presentSettings(b ggui.Build) {
 	s := v.m.Settings
 	maxRelays := s.Field(func(d *settingsDraft) *string { return &d.MaxRelays })
 	description := s.Field(func(d *settingsDraft) *string { return &d.Description })
+	owner := s.Field(func(d *settingsDraft) *string { return &d.Owner })
+	thumbnail := s.Field(func(d *settingsDraft) *string { return &d.Thumbnail })
 	tags := s.Field(func(d *settingsDraft) *string { return &d.Tags })
 	hide := s.Field(func(d *settingsDraft) *bool { return &d.Hide })
 	open := ggui.Bind(func(r ggui.Read) bool { return r.Get(v.m.Editing) != "" }, func(u ggui.UI, open bool) {
@@ -392,6 +451,9 @@ func (v *view) presentSettings(b ggui.Build) {
 			Help("How many relays carry the tunnel at once."),
 		ui.Field("Description", ui.TextField(description).Name("Description")).
 			Help("Shown in the relay's service list."),
+		ui.Field("Owner", ui.TextField(owner).Name("Owner")),
+		ui.Field("Thumbnail", ui.TextField(thumbnail).Placeholder("https://example.com/logo.png").Name("Thumbnail")).
+			Help("Public image URL for the relay's service list."),
 		ui.Field("Tags", ui.TextField(tags).Name("Tags")).
 			Help("Separated by commas."),
 		ui.Switch(hide, "Hide from relay service lists"),

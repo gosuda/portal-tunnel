@@ -121,9 +121,16 @@ will do. Nothing changes until you select "Install and start".
 | Linux | A systemd service of your user, which starts when you log in. As root, a system service. |
 | Windows | A Windows service that starts with Windows. It needs administrator rights. |
 
-The service runs the agent, not Portal Desktop. The agent and its tunnels keep
-running after you quit Portal Desktop. To stop the agent and keep it from
-starting again, run `portal agent stop`.
+The agent and its tunnels keep running after you quit Portal Desktop.
+The window shows the config path reported by the connected agent. To stop
+all its tunnels and turn off automatic startup, select "Stop agent" beside
+that path, then "Stop and disable". Portal Desktop runs
+`portal agent stop --config <path>`. This keeps your config. Use "Set up and
+start" to start the same agent again.
+
+"Stop agent" appears only when Portal Desktop finds the CLI and the connected
+agent reports the config selected at launch. The desktop checks the agent
+and the config's state directory again before it runs the command.
 
 On macOS and Linux, Portal Desktop looks for the `portal` CLI in its own
 directory, on `PATH`, and in `~/.local/bin` and `~/bin`. On Windows, Portal
@@ -152,14 +159,23 @@ To add a tunnel, select "Expose a service". Enter a local port, such as
 `3000`, or a `host:port`. You can also give a name, relay URLs, relay discovery,
 and the number of relays that carry the tunnel at the same time.
 
-Each tunnel shows its state, its target, and its errors. "Settings" changes the
-relay count, the description, the tags, and whether relay service lists show
-the tunnel. Portal Desktop sends the relay count only if you change it, and the
+Each tunnel shows its state, target or folder, identity address, and errors.
+For routed services, it lists each path and upstream, with the methods and
+price of paid routes. The card also shows configured payments, sign-in
+options, provider checks, overlay, replicas, inspection, and Direct Connect.
+It shows whether a client secret or SMTP password is set, without displaying
+its value. These details are read-only.
+
+"Settings" changes the relay count, description, owner, thumbnail URL, tags,
+and whether relay service lists show the tunnel. The owner and thumbnail
+are public service metadata. Use a public image URL without credentials.
+Portal Desktop sends the relay count only if you change it, and the
 count cannot be empty, because the agent cannot go back to its default. "Delete"
 asks first, then removes the tunnel.
 
-Each relay shows how it carries the tunnel: `direct`, `connecting...`,
-`waiting` for approval, `refused`, `failed`, `legacy TLS`, or `disconnected`.
+Each relay shows its version when available. Its state can be `direct`,
+`connecting...`, `waiting` for approval, `refused`, `failed`, `legacy TLS`,
+or `disconnected`.
 "Connect" and "Disconnect" change the relays of a running tunnel, and the agent
 config stays as it is. A relay from the config, such as one that you gave in
 "Relays" when you exposed the service, stays on the tunnel as `disconnected`, so
@@ -168,8 +184,11 @@ you disconnect it, and discovery can select it again after about a minute. A
 relay that waits for approval or refused the tunnel says so. Relay failures and
 certificate errors show the words of the agent.
 
-When a relay carries an HTTP tunnel, Portal Desktop shows its URL with "Copy"
-and "Open". "Open" gives only `http` and `https` URLs to the browser. A TCP
+When a relay carries an HTTP tunnel, Portal Desktop shows its identity URL
+and any friendly alias with "Copy" and "Open". You can also copy or open the
+local traffic inspector URL. "Open" gives only `http` and `https` URLs to the
+browser. Direct Connect destinations and signed statements have "Copy" only.
+The signed statement goes to the clipboard without appearing on screen. A TCP
 tunnel shows its address with "Copy" only, because a browser cannot open it. If
 the relay also gives a TCP tunnel a URL, Portal Desktop shows both.
 
@@ -180,7 +199,8 @@ Desktop offers to start it. See [Start The Agent](#start-the-agent).
 
 Portal Desktop sends a desktop notification when a tunnel fails or recovers,
 when a relay waits for approval or refuses a tunnel, and when the agent stops
-answering.
+answering unexpectedly. Stopping the agent from the window does not trigger
+an outage notification.
 
 On macOS and Windows, Portal Desktop keeps an icon in the menu bar or the
 notification area. Closing the window hides Portal Desktop there, so that

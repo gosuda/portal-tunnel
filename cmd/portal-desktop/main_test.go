@@ -68,7 +68,11 @@ func TestDesktopShowsEndpointsByTransport(t *testing.T) {
 	p := newProbe(t, m)
 	answer(p, m, sampleStatus(), nil)
 
-	for _, label := range []string{"Copy https://web.relay-one.example.com/", "Open https://web.relay-one.example.com/", "Copy relay-one.example.com:40001", "Copy https://game.relay-one.example.com/"} {
+	for _, label := range []string{
+		"Copy https://web.relay-one.example.com/", "Open https://web.relay-one.example.com/",
+		"Copy https://web-0x12.relay-one.example.com/", "Open https://web-0x12.relay-one.example.com/",
+		"Copy relay-one.example.com:40001", "Copy https://game.relay-one.example.com/",
+	} {
 		if _, ok := p.Find(label); !ok {
 			t.Fatalf("%q is missing", label)
 		}
