@@ -160,7 +160,9 @@ func (c *apiClient) register(ctx context.Context, registerReq types.RegisterChal
 		return types.RegisterResponse{}, fmt.Errorf("%w: relay does not support HTTP replicas", errRelayIncompatible)
 	}
 	if registerReq.OverlayRequire && !hasOverlay {
-		return types.RegisterResponse{}, fmt.Errorf("%w: relay does not advertise overlay support", errRelayIncompatible)
+		// A relay advertises its overlay once it is ready: ask again next time.
+		c.resetTransport()
+		return types.RegisterResponse{}, errOverlayNotAdvertised
 	}
 	if registerReq.Namespace != "" && !supported {
 		return types.RegisterResponse{}, fmt.Errorf("%w: relay does not support namespace %q; choose a relay advertising it or explicitly configure a supported TLS mode", errRelayIncompatible, registerReq.Namespace)
@@ -335,7 +337,11 @@ func validateReverseEndpoint(endpoint types.ReverseEndpoint, leaseExpiresAt time
 	return endpoint, nil
 }
 
+// unregister is best-effort cleanup that a closing exposure waits for, so an
+// unresponsive relay must not hold it for the full request timeout.
 func (c *apiClient) unregister(ctx context.Context, accessToken string) error {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	err := utils.HTTPDoAPIPath(ctx, c.httpClient(), c.relayURL, http.MethodPost, types.PathSDKUnregister, types.UnregisterRequest{
 		AccessToken: accessToken,
 	}, nil, nil)

@@ -88,7 +88,7 @@ spec:
             {{- end }}
             {{- range $name, $value := .Values.env }}
             - name: {{ $name }}
-              value: {{ toString $value | quote }}
+              value: {{ ternary (toJson $value) (toString $value) (kindIs "float64" $value) | quote }}
             {{- end }}
           {{- end }}
           {{- if or .Values.secretEnv .Values.existingSecret }}

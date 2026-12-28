@@ -116,6 +116,7 @@ func TestAutoRefusesDeniedPublishersBeforeAllocatingResources(t *testing.T) {
 }
 
 func TestAutoBlockingReleasesRegisteredResources(t *testing.T) {
+	t.Parallel()
 	for _, action := range []string{"ban", "deny"} {
 		t.Run(action, func(t *testing.T) {
 			port := strconv.Itoa(harnessPort(t, "127.0.0.1"))
@@ -218,6 +219,7 @@ func assertApprovedTenantServed(t *testing.T, tenantClient *http.Client, publicU
 }
 
 func TestManualRelayApprovalLifecycle(t *testing.T) {
+	t.Parallel()
 	ctx, base, client := startPolicyRelay(t, t.TempDir(), "--approval-mode", "manual")
 	exposure, key := startManualApprovalExposure(t, ctx, base, client)
 
@@ -436,6 +438,7 @@ func assertInvalidApprovalModeRejected(t *testing.T, bin, value string) {
 }
 
 func TestRelayInitialApprovalMode(t *testing.T) {
+	t.Parallel()
 	t.Run("manual routes nothing before an admin call", func(t *testing.T) {
 		checkManualLeaseNeedsApproval(t)
 	})

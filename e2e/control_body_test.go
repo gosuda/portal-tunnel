@@ -109,6 +109,7 @@ func checkTrickledBodyDeadline(t *testing.T, base *url.URL, transport *http.Tran
 }
 
 func TestRelayClosesUnreadControlBodies(t *testing.T) {
+	t.Parallel()
 	_, base, client := startPolicyRelay(t, t.TempDir(), "--cache-enabled=false")
 	transport := client.Transport.(*http.Transport)
 	for _, route := range []controlRoute{

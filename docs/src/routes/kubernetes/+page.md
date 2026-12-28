@@ -33,8 +33,7 @@ run. From a checkout, install `docs/examples/helm/portal-relay` or
 
 - Kubernetes 1.26 or later, and Helm 3.8 or later for OCI charts.
 - Portal v2.8.0 or later. Earlier clients ignore `--name` for an identity
-  from a Secret and lack `--replica`. Until v2.8.0 is published, the `2` image
-  tag that charts from a checkout use points at an earlier release.
+  from a Secret and lack `--replica`.
 - For the relay:
   - A `LoadBalancer` Service that can publish TCP and UDP on one address. The
     embedded DNS needs `53/tcp` and `53/udp` on the address its NS delegation
@@ -137,6 +136,11 @@ The Service publishes only what the relay serves, judged from `env`:
 | `UDP_ENABLED` | the HTTPS port over UDP for the QUIC backhaul, and each UDP lease port |
 | `TCP_ENABLED` | each TCP lease port |
 
+The Service does not publish an IVNP overlay port. With `DISCOVERY: "true"`, set
+`OVERLAY_MODE: "off"`, or set a fixed `OVERLAY_LISTEN` such as `:4242` and a
+public `OVERLAY_ADVERTISE`, and publish that port over TCP and UDP with your own
+Service.
+
 Lease ports keep their numbers end to end, because the relay announces them to
 clients. A Service cannot declare a port range, so the chart lists each port
 from `MIN_PORT` to `MAX_PORT`. Keep the range small: many load balancers limit
@@ -144,9 +148,10 @@ the ports one Service can publish. Turn UDP and raw TCP on in `env`, not in
 the admin dashboard, so that the Service publishes the ports.
 
 The Service uses `externalTrafficPolicy: Local` so the relay sees visitor and
-tunnel source addresses, which pre-auth limits and `TUNNEL_SOURCE_CIDRS`
-depend on. The relay does not read the PROXY protocol; a load balancer that
-rewrites source addresses hides them from the relay.
+tunnel source addresses, which pre-auth limits, `INSPECTIONS_PER_SOURCE`, the
+share of a tunnel's connections that one visitor can hold, and
+`TUNNEL_SOURCE_CIDRS` depend on. The relay does not read the PROXY protocol; a
+load balancer that rewrites source addresses hides them from the relay.
 
 The persistent volume holds the relay identity, the ACME account and
 certificates, the DNSSEC key, `policy.json`, and the static cache. Its default
@@ -268,7 +273,7 @@ it; the client logs `waiting for relay approval` meanwhile. A relay with
 ## Operations
 
 **Upgrades.** Relays and tunnel clients must speak the same tunnel protocol
-version, so upgrade both charts to the same release together; see
+version, so upgrade both charts to the same release, the relay first; see
 [Upgrading](/deployment#upgrading). Each chart version installs the matching
 image tag. The relay runs one pod on a `ReadWriteOnce` volume, so
 `helm upgrade` stops it before the new pod starts, and tunnels reconnect once
@@ -322,7 +327,8 @@ cannot mix TCP and UDP on one Service, or need an annotation for it. Check
 
 **The relay sees node addresses instead of visitor addresses.** Keep
 `externalTrafficPolicy: Local`, and use a load balancer that passes source
-addresses through.
+addresses through. If you cannot, set `INSPECTIONS_PER_SOURCE` to `0` in `env`,
+or the relay treats all visitors as one.
 
 **Lease ports are unreachable.** Check that the load balancer accepted every
 port of the range, and that UDP and TCP are on in `env`.

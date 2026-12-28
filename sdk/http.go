@@ -361,6 +361,9 @@ func (r *httpRoute) baseHandler() http.Handler {
 
 func (r *httpRoute) rewriteProxyRequest(pr *httputil.ProxyRequest) {
 	path := utils.NormalizeURLPath(pr.In.URL.Path)
+	if path != "/" && strings.HasSuffix(pr.In.URL.Path, "/") {
+		path += "/"
+	}
 	rawPath := pr.In.URL.RawPath
 	if r.prefix != "/" {
 		switch path {
@@ -419,7 +422,11 @@ func (r *httpRoute) rewriteProxyResponse(resp *http.Response) error {
 }
 
 func (r *httpRoute) mapPublicPath(raw string) string {
+	trailingSlash := strings.HasSuffix(raw, "/")
 	raw = utils.NormalizeURLPath(raw)
+	if trailingSlash && raw != "/" {
+		raw += "/"
+	}
 	if r.prefix != "/" && (raw == r.prefix || strings.HasPrefix(raw, r.prefix+"/")) {
 		return raw
 	}

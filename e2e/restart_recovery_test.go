@@ -84,6 +84,7 @@ func awaitExposureRouted(t *testing.T, h *harness, publicURL string) bool {
 }
 
 func TestExposureReRegistersAfterRelayRestart(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	publicURL := h.waitForPublicURL()
 	if got := h.get(publicURL); got != marker {
@@ -99,6 +100,7 @@ func TestExposureReRegistersAfterRelayRestart(t *testing.T) {
 }
 
 func TestExposureReRegistersAfterAuthorityRotation(t *testing.T) {
+	t.Parallel()
 	h := newHarness(t)
 	publicURL := h.waitForPublicURL()
 	if got := h.get(publicURL); got != marker {

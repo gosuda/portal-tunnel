@@ -18,7 +18,7 @@ Say which place each result came from.
 ## 1. Process and container (host)
 
 - `docker compose ps portal` is running and not restarting.
-- `docker compose logs portal --tail 200`: look for bind errors (`address already in use` on `443` or `53`), `permission denied` on `IDENTITY_PATH` (the image runs as uid/gid `65532`), embedded DNS start failures, and the `ds_record` line.
+- `docker compose logs portal --tail 200`: look for bind errors (`address already in use` on `443` or `53`), `permission denied` on `IDENTITY_PATH` (the image runs as uid/gid `65532`), embedded DNS start failures, `IVNP_CONFIG was removed` (the relay does not start while that variable is set), and the `ds_record` line.
 - `sudo ss -tulpn | grep -E ':(443|53) '`: the relay owns `443/tcp`, `53/tcp`, `53/udp`, and `443/udp` when UDP leases are on. Another process on `53` is often `systemd-resolved`.
 
 ## 2. Ports (outside)

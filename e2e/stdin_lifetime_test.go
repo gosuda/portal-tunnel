@@ -58,6 +58,7 @@ func TestPortalStdinOwnerProcess(t *testing.T) {
 }
 
 func TestPortalExposeStdinLifetime(t *testing.T) {
+	t.Parallel()
 	if testing.Short() {
 		t.Skip("builds and runs portal and its owning application")
 	}

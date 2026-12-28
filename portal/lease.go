@@ -34,6 +34,7 @@ var (
 	errLeaseTokenAuthorityIsRequired        = errors.New("lease token authority is required")
 	errLeaseTokenAuthorityPublicKeyRequired = errors.New("lease token authority public key is required")
 	errLeaseTokenIssuerMustAbsoluteURL      = errors.New("lease token issuer must be an absolute URL")
+	errLeaseSourceLimit                     = errors.New("visitor source reached its share of the lease")
 )
 
 const (
@@ -47,6 +48,8 @@ const (
 	maxClaimedStartedAge                         = 7 * 24 * time.Hour
 	defaultReadyQueueLimit                       = 8
 	defaultLeaseBridgeLimit                      = 128
+	defaultLeaseBridgesPerSource                 = 96
+	defaultLeaseWaitersPerSource                 = 32
 	defaultReplicaLimit                          = 16
 )
 
@@ -236,7 +239,9 @@ func (r *leaseRegistry) isRoutableLocked(key types.ServiceIdentityKey) bool {
 	return !blocked
 }
 
-func (r *leaseRegistry) admitBridge(ctx context.Context, record *leaseRecord, inbound net.Conn) (*leaseBridge, error) {
+// admitBridge reserves lease capacity. A valid source is also held to its share,
+// so one visitor cannot take all of it; a zero source is not.
+func (r *leaseRegistry) admitBridge(ctx context.Context, record *leaseRecord, source netip.Prefix, inbound net.Conn) (*leaseBridge, error) {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
 	if record == nil || r.recordByLease(record.ServiceKey(), record.id, time.Now()) != record {
@@ -250,11 +255,19 @@ func (r *leaseRegistry) admitBridge(ctx context.Context, record *leaseRecord, in
 	if record.closed || ctx.Err() != nil {
 		return nil, net.ErrClosed
 	}
+	if record.sourceAtLimitLocked(source) {
+		if now := time.Now(); now.Sub(record.sourceWarn) >= time.Minute {
+			record.sourceWarn = now
+			log.Warn().Str("source", source.String()).Str("lease_id", record.id).
+				Msg("one visitor source reached its share of a tunnel's connections; refusing it new ones on this lease until others finish")
+		}
+		return nil, errLeaseSourceLimit
+	}
 	if len(record.bridges) >= defaultLeaseBridgeLimit {
 		return nil, errLeaseRejected
 	}
 	ctx, cancel := context.WithCancel(ctx)
-	bridge := &leaseBridge{ctx: ctx, cancel: cancel, inbound: inbound}
+	bridge := &leaseBridge{ctx: ctx, cancel: cancel, source: source, inbound: inbound}
 	if record.bridges == nil {
 		record.bridges = make(map[*leaseBridge]struct{})
 	}

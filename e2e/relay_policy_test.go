@@ -265,6 +265,7 @@ func checkBandwidthInheritance(t *testing.T, stateDir string, identities []types
 }
 
 func TestRelayIdentityBandwidthDefaultsAndOverrides(t *testing.T) {
+	t.Parallel()
 	stateDir := t.TempDir()
 	identities := generatePolicyIdentities(t, "upgraded", "unlimited", "inherited")
 	t.Run("initial defaults and overrides", func(t *testing.T) {

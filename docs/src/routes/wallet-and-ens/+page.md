@@ -58,47 +58,41 @@ portal expose 3000 \
   --identity-path ~/.config/portal/myapp.identity.json
 ```
 
-When `--name` is omitted, the service publishes an address-only canonical
-hostname (`<40-lowercase-address-hex>.<relay-host>`) and claims no friendly alias:
+When `--name` is omitted and the identity file has no legacy saved name, a default
+HTTPS service gets a random friendly alias that changes on every run:
 
 ```text
-7a3b2c4d5e6f708192a3b4c5d6e7f8091a2b3c4d.portal.example
+sunny-otter-k7m2q6rt3vx5z4ab.portal.example
 ```
 
 When `--name` is provided, it is normalized to a single DNS label whose ASCII
-form is at most 63 characters, such as `myapp`. Named registrations expose both
-a friendly alias and an identity-bound canonical hostname:
+form is at most 63 characters, such as `myapp`. A default HTTPS service has only
+the friendly alias. [Local TLS](/cli-reference#tunnel-owned-local-tls) adds an
+identity-bound canonical hostname:
 
 ```text
 myapp.portal.example
-myapp-7a3b2c4d5e6f708192a3b4c5d6e7f8091a2b3c4d.portal.example
+myapp.7a3b2c4d5e6f708192a3b4c5d6e7f8091a2b3c4d.portal.example
 ```
 
 Share the short `https://myapp.portal.example/` URL when the relay grants it;
 it does not contain the Ethereum address. The CLI labels it `short URL` in
 readiness messages (`alias_url` in JSON logs), and the directory and Agent
 dashboard prefer it for opening services. The short name belongs to the lease
-and can be assigned to another identity after release. Use the identity-bound
-URL when the browser origin must stay tied to your identity or for opt-in relay
-caching. If another identity owns the short name, the CLI continues with only
-the identity-bound URL; it does not publish the other identity's short URL.
+and can be assigned to another identity after release. Use the Local TLS
+canonical URL when the browser origin must stay tied to your identity. Opt-in
+relay caching serves only the short URL. If another identity owns the short name,
+default HTTPS registration on that relay fails with `hostname_conflict`; a Local
+TLS service continues with only its canonical URL.
 
 The relay derives the canonical hostname from the address proven by SIWE. Portal
 defines the relay-independent service identity as `(normalized name, address)`
 (or `("", address)` when unnamed); each relay domain supplies a distinct browser
-origin for that same identity. The full lowercase 40-character address suffix
+origin for that same identity. The full lowercase 40-character address label
 makes each relay-local origin stable without stored ownership state. It also
 makes services published by the same Ethereum address publicly correlatable
-across relay domains. Protocol 10 clients receive a hostname conflict when
-their friendly alias is unavailable unless they allow canonical fallback.
-A name longer than 22 characters does not fit beside the address in one DNS
-label, so its canonical label uses a 21-character hash of the name and a double
-hyphen, keeping the full address:
-
-```text
-internal-metrics-dashboard-production.portal.example
-okm4rhbie4a4gidozw5r5--7a3b2c4d5e6f708192a3b4c5d6e7f8091a2b3c4d.portal.example
-```
+across relay domains. An unnamed Local TLS service uses the reserved label
+`default`.
 
 Names shaped like a canonical label (40 hexadecimal characters, alone or after
 a hyphen) are rejected so a friendly alias never takes a canonical origin.

@@ -19,8 +19,8 @@ portal expose 3000 --name discord-bot \
   --relays https://portal.example.com --discovery=false
 ```
 
-- The identity file holds a private key. Keep it outside the repository and reuse it; a new file gets a new address.
-- Reuse the same explicit `--name`: it selects a service without rewriting the identity file. Omitting it uses a legacy saved name, or an unnamed service when no saved name exists.
+- The identity file holds a private key. Keep it outside the repository and reuse it; a new identity cannot take the name while the old one holds it.
+- Reuse the same explicit `--name`: it selects a service without rewriting the identity file. Omitting it uses a legacy saved name. Without one, Portal picks a random name and the URL changes on every run.
 - Register the short URL that the CLI prints (`https://discord-bot.portal.example.com`) plus the path your app serves.
 - For an endpoint that must stay up, run the tunnel as a [Portal Agent](/portal-agent) service instead of a terminal session.
 

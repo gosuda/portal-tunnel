@@ -2,6 +2,7 @@ package sdk
 
 import (
 	"context"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -188,6 +189,40 @@ func TestHTTPRoutesRewriteRedirectsToThePublicAuthority(t *testing.T) {
 				t.Fatalf("Location = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestHTTPRoutesKeepTrailingSlash(t *testing.T) {
+	t.Parallel()
+
+	// ServeMux redirects /docs to /docs/ and serves only the latter.
+	mux := http.NewServeMux()
+	mux.HandleFunc("/docs/", func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, r.URL.Path)
+	})
+	upstream := httptest.NewServer(mux)
+	defer upstream.Close()
+
+	for prefix, publicPath := range map[string]string{"/": "/docs", "/app": "/app/docs"} {
+		handler, err := NewHTTPRoutes([]HTTPRouteConfig{{Prefix: prefix, Upstream: upstream.URL}})
+		if err != nil {
+			t.Fatalf("NewHTTPRoutes() error = %v", err)
+		}
+		public := httptest.NewServer(handler)
+		defer public.Close()
+
+		resp, err := public.Client().Get(public.URL + publicPath)
+		if err != nil {
+			t.Fatalf("route %q: GET %s error = %v", prefix, publicPath, err)
+		}
+		body, _ := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK || string(body) != "/docs/" {
+			t.Fatalf("route %q: status = %d, upstream path = %q, want 200 and /docs/", prefix, resp.StatusCode, body)
+		}
+		if got := resp.Request.URL.Path; got != publicPath+"/" {
+			t.Fatalf("route %q: final public path = %q, want %q", prefix, got, publicPath+"/")
+		}
 	}
 }
 

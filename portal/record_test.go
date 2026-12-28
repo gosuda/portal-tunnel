@@ -19,7 +19,7 @@ func TestRawTCPRejectsConnectionWhileNotRoutable(t *testing.T) {
 	client, inbound := net.Pipe()
 	defer client.Close()
 	defer inbound.Close()
-	if _, err := registry.admitBridge(t.Context(), record, inbound); !errors.Is(err, errLeaseRejected) {
+	if _, err := registry.admitBridge(t.Context(), record, netip.Prefix{}, inbound); !errors.Is(err, errLeaseRejected) {
 		t.Fatalf("blocked TCP admission = %v", err)
 	}
 }
@@ -45,7 +45,7 @@ func TestLeaseCloseRejectsRawTCPStillStarting(t *testing.T) {
 
 func admitClosingLeaseBridge(t *testing.T, registry *leaseRegistry, record *leaseRecord, inbound net.Conn) *leaseBridge {
 	t.Helper()
-	bridge, err := registry.admitBridge(t.Context(), record, inbound)
+	bridge, err := registry.admitBridge(t.Context(), record, netip.Prefix{}, inbound)
 	if err != nil {
 		t.Fatal(err)
 	}
