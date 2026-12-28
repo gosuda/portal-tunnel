@@ -6,6 +6,11 @@ The Portal relay for {{ .Values.env.PORTAL_URL }} is starting.
 {{- if .Values.hostNetwork }}
 
    kubectl get pods --namespace {{ .Release.Namespace }} -l app.kubernetes.io/instance={{ .Release.Name }} -o wide
+   kubectl get nodes -o wide
+
+   Use the EXTERNAL-IP of the node in the pod's NODE column, not its
+   INTERNAL-IP, which is usually private. A node without an EXTERNAL-IP needs
+   the public address that reaches it.
 {{- else }}
 
    kubectl get service {{ include "portal-relay.fullname" . }} --namespace {{ .Release.Namespace }}

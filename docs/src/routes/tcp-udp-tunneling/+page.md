@@ -47,8 +47,8 @@ range for each protocol you enable.
 
 ### Run the Relay on the Host Network
 
-If the relay runs in Docker with TCP or UDP leases, use host networking. Do not
-publish the lease range with `ports:`.
+If the relay runs in Docker with a large TCP or UDP lease range, use host
+networking. Do not publish a large lease range with `ports:`.
 
 Docker writes NAT rules for each published port, one rule at a time. With
 thousands of ports, the relay container needs many minutes to start, and Docker
@@ -56,8 +56,23 @@ repeats this work at every restart. On the host network, the relay binds 443, 53
 and each lease port itself. Docker writes no port rules, and the relay starts in
 seconds.
 
-Remove `ports:` from the relay service. Run the relay as root with only the
-capability that it needs:
+A small range, such as 10 ports, can stay in `ports:`. Publish the same port
+numbers on both sides, and set `MIN_PORT` and `MAX_PORT` to the same range. The
+relay hands out every port in its range, so a port that Docker does not publish
+gives a lease that visitors cannot reach. UDP leases also need `443/udp`. The
+bundled `docker-compose.yml` has these lines commented out:
+
+```yaml
+services:
+  portal:
+    ports:
+      - "443:443/udp"
+      - "40000-40009:40000-40009/udp"
+      - "40000-40009:40000-40009"
+```
+
+For the host network, remove `ports:` from the relay service. Run the relay as
+root with only the capability that it needs:
 
 ```yaml
 services:
@@ -80,16 +95,25 @@ network, only root can bind 443 and 53. Root keeps only `NET_BIND_SERVICE`, and
 
 Without other capabilities, root cannot read files that another user owns. A
 relay that ran as the image user wrote its state as UID 65532. The root relay
-then fails with `open /portal-certs/identity.json: permission denied`. Before
-the first start on the host network, give the state folder to root:
+then fails with `open /portal-certs/identity.json: permission denied`. After
+you change the compose file, stop the relay, give the state folder to root, and
+start the relay again. A running relay can still write state as UID 65532 while
+`chown` runs:
 
 ```bash
+docker compose stop portal
 sudo chown -R 0:0 ./.portal-certs
+docker compose up -d portal
 ```
 
 Replace `./.portal-certs` with the folder that your compose file mounts. If you
-go back to the bridge network, give the folder back to the image user with
+go back to the bridge network, use the same steps with
 `sudo chown -R 65532:65532 ./.portal-certs`.
+
+The relay listens on `SNI_PORT`, which the bundled `docker-compose.yml` sets to
+`443`. With `ports:`, a mapping such as `8443:443` can publish another public
+port. On the host network there is no mapping, so if `PORTAL_URL` names a public
+port other than 443, set `SNI_PORT` to that port.
 
 If the relay uses the embedded DNS server on port 53, it binds port 53 on all
 host addresses. The embedded server is the default when `ACME_DNS_PROVIDER` is
@@ -141,8 +165,20 @@ another file in the `grep` output sets the key, put the combined value in one
 file and remove the key from the other file. At boot, the last file that the
 system reads sets the value.
 
-On the host network, the relay listens on all host addresses. Use the host
-firewall to limit which networks reach the relay ports.
+On the host network, the relay listens on all host addresses, and Docker no
+longer opens ports for you. Ports that Docker publishes bypass a host firewall
+such as `ufw`, but listeners on the host network do not. In the host firewall,
+allow `443/tcp`, `53/tcp` and `53/udp` for embedded DNS, `443/udp` for UDP
+leases, and the lease range. Use the same firewall to limit which networks reach
+the relay ports.
+
+Other services that share the relay's network move to the host network too. The
+[observability example](https://github.com/gosuda/portal-tunnel/blob/main/docs/examples/observability/README.md)
+runs Prometheus with `network_mode: service:portal`, so Prometheus then listens
+on port 9090 on all host addresses, without a login. Its README describes the
+changes for the host network. Keep `PPROF_ADDR` at its default
+`127.0.0.1:6060`. The host reaches that address, and `:6060` is public on the
+host network.
 
 On Kubernetes, set `hostNetwork: true` in the relay chart. See
 [Run the relay on the node network](/kubernetes#run-the-relay-on-the-node-network).
@@ -208,7 +244,8 @@ is still used for stream traffic on the same lease.
 
 The relay also needs its QUIC backhaul reachable over UDP on the public
 `PORTAL_URL` port (normally `443/udp`), in addition to the lease port range.
-On the [host network](#run-the-relay-on-the-host-network), the relay binds both
+With `ports:`, publish both. On the
+[host network](#run-the-relay-on-the-host-network), the relay binds both
 directly. Allow both through the firewall.
 
 ## Minecraft Server Example
@@ -232,8 +269,9 @@ services:
       MAX_PORT: "20000"
 ```
 
-The state folder must belong to root, port 53 must be free, and the lease
-range must be reserved. See
+This range has 10001 ports, so the relay runs on the host network. The state
+folder must belong to root, port 53 must be free, and the lease range must be
+reserved. See
 [Run the Relay on the Host Network](#run-the-relay-on-the-host-network).
 
 Expose the server:

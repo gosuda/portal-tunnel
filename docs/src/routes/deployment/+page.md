@@ -332,7 +332,10 @@ and [nginx configuration](/examples/reverse-proxy/nginx.conf).
 nginx runs on the same Compose network as Portal and owns the public HTTPS
 port. It reaches Portal as `portal:443` on that network. Portal still publishes
 `53/tcp` and `53/udp` for the default embedded DNS provider; retain any enabled
-UDP backhaul and lease-port mappings in the override.
+UDP backhaul and lease-port mappings in the override. Publish only a small lease
+range here. The relay cannot use the host network in this topology, because
+nginx holds port 443 and Compose refuses `network_mode` together with
+`networks`.
 
 ```text
 host :443 -> nginx container

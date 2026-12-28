@@ -158,81 +158,6 @@ the ports one Service can publish. For a large range, run the relay on the node
 network. Turn UDP and raw TCP on in `env`, not in the admin dashboard, so that
 the Service publishes the ports.
 
-### Run the relay on the node network
-
-For a large lease range, set `hostNetwork: true`. The relay then binds the
-HTTPS port, `53`, `80`, and each lease port on its node, and the chart creates
-no Service. The relay runs as root,
-because only root can bind ports below 1024 on the node network. Kubernetes
-rejects the unprivileged-port sysctl for such a pod, and capabilities do not
-reach a non-root process.
-
-```yaml
-env:
-  PORTAL_URL: https://portal.example.com
-  PUBLIC_IPS: 203.0.113.10
-  TCP_ENABLED: "true"
-  UDP_ENABLED: "true"
-  MIN_PORT: "40000"
-  MAX_PORT: "49000"
-existingSecret: portal-relay
-hostNetwork: true
-nodeSelector:
-  kubernetes.io/hostname: relay-node
-```
-
-Run one relay on the node that owns `PUBLIC_IPS`, and pin it there with
-`nodeSelector`. A DaemonSet does not work. The relay keeps its state on one
-`ReadWriteOnce` volume, and DNS publishes one address. If the node fails, the
-relay can move only when the public address and the volume can move too. For
-failover, use an address that moves between nodes, such as a floating IP, and
-select the node by a label that follows that address.
-
-Prepare the node before you install:
-
-- If the relay serves embedded DNS on port `53`, that port must be free. On
-  hosts with systemd-resolved, turn off its stub listener.
-- Reserve the lease range from the node's ephemeral ports with
-  `net.ipv4.ip_local_reserved_ports`, and keep the entries that the list
-  already has. A pod on the node network cannot set this sysctl.
-- Allow the HTTPS port, `53`, and the lease range through the node firewall.
-
-[TCP/UDP Tunneling](/tcp-udp-tunneling#run-the-relay-on-the-host-network) has
-the commands.
-
-### Move a release to the node network
-
-A release that publishes its lease range on the Service can move to the node
-network. A relay without `hostNetwork` runs as UID 65532 and writes state files
-that only this user can read. On the node network, the relay runs as root with
-only `NET_BIND_SERVICE`, so it cannot read these files.
-
-Stop the relay, and wait until its pod is deleted. `kubectl scale` returns
-before the pod stops, and two pods on one node can mount the same
-`ReadWriteOnce` volume. If the old relay still runs, it can write state while
-the owner changes. Then give the volume to root:
-
-```bash
-kubectl scale deployment/relay-portal-relay --replicas=0
-kubectl wait --for=delete pod -l app.kubernetes.io/name=portal-relay,app.kubernetes.io/instance=relay --timeout=120s
-kubectl run relay-state-owner --rm -i --restart=Never --image=busybox \
-  --overrides='{"spec":{"containers":[{"name":"chown","image":"busybox","command":["chown","-R","0:0","/state"],"volumeMounts":[{"name":"state","mountPath":"/state"}]}],"volumes":[{"name":"state","persistentVolumeClaim":{"claimName":"relay-portal-relay"}}]}}'
-```
-
-If `kubectl wait` prints `no matching resources found`, the pod is already
-deleted. If you set `persistence.existingClaim`, use that claim name. Add
-`hostNetwork: true`, `nodeSelector`, and the node's public address in
-`PUBLIC_IPS` to the values file, then upgrade and start the relay:
-
-```bash
-helm upgrade relay oci://ghcr.io/gosuda/charts/portal-relay -f relay.values.yaml
-kubectl scale deployment/relay-portal-relay --replicas=1
-```
-
-The upgrade deletes the Service and its load balancer address. Point the glue
-records of the NS delegation at the node address. To turn `hostNetwork` off
-again, run the same pod with `65532:65532` in place of `0:0`.
-
 The Service uses `externalTrafficPolicy: Local` so the relay sees visitor and
 tunnel source addresses, which pre-auth limits, `INSPECTIONS_PER_SOURCE`, the
 share of a tunnel's connections that one visitor can hold, and
@@ -264,6 +189,102 @@ extraVolumeMounts:
 ```
 
 The same pattern mounts a custom frontend for `PORTAL_FRONTEND_DIR`.
+
+### Run the relay on the node network
+
+For a large lease range, set `hostNetwork: true`. The relay then binds the
+HTTPS port, `53`, `80`, and each lease port on its node, and the chart creates
+no Service. The relay runs as root,
+because only root can bind ports below 1024 on the node network. Kubernetes
+rejects the unprivileged-port sysctl for such a pod, and capabilities do not
+reach a non-root process.
+
+Charts up to v2.9.0 have no `hostNetwork` value. They render a Service even
+when you set it, and `helm lint --strict` passes. Use a chart from a later
+release.
+
+```yaml
+env:
+  PORTAL_URL: https://portal.example.com
+  PUBLIC_IPS: 203.0.113.10
+  TCP_ENABLED: "true"
+  UDP_ENABLED: "true"
+  MIN_PORT: "40000"
+  MAX_PORT: "49000"
+existingSecret: portal-relay
+hostNetwork: true
+nodeSelector:
+  kubernetes.io/hostname: relay-node
+```
+
+Run one relay on the node that owns `PUBLIC_IPS`, and pin it there with
+`nodeSelector`. A DaemonSet does not work. The relay keeps its state on one
+`ReadWriteOnce` volume, and DNS publishes one address. If the node fails, the
+relay can move only when the public address and the volume can move too. For
+failover, use an address that moves between nodes, such as a floating IP, and
+select the node by a label that follows that address.
+
+Prepare the node and the namespace before you install:
+
+- The namespace must allow the Pod Security level `privileged`. The levels
+  `baseline` and `restricted` refuse a pod with `hostNetwork` and host ports.
+  Without `hostNetwork`, the relay pod passes both levels.
+- The HTTPS port must be free on the node, and port `80` with
+  `HTTP_REDIRECT_ENABLED`. An ingress controller often holds both.
+- If the relay serves embedded DNS on port `53`, that port must be free. On
+  hosts with systemd-resolved, turn off its stub listener.
+- Reserve the lease range from the node's ephemeral ports with
+  `net.ipv4.ip_local_reserved_ports`, and keep the entries that the list
+  already has. A pod on the node network cannot set this sysctl.
+- Allow the HTTPS port over TCP, the same port over UDP (normally `443/udp`)
+  for UDP leases, `53/tcp` and `53/udp` for embedded DNS, and the lease range
+  through the node firewall.
+
+[TCP/UDP Tunneling](/tcp-udp-tunneling#run-the-relay-on-the-host-network) has
+the commands.
+
+### Move a release to the node network
+
+A release that publishes its lease range on the Service can move to the node
+network. A relay without `hostNetwork` runs as UID 65532 and writes state files
+that only this user can read. On the node network, the relay runs as root with
+only `NET_BIND_SERVICE`, so it cannot read these files.
+
+Delete the relay Deployment, and wait until its pod is deleted. The volume
+claim stays, and `helm upgrade` creates the Deployment again in full. Do not
+scale the Deployment to 0 instead. With Helm 4, `helm upgrade` then stops on a
+conflict with `kubectl` over `.spec.replicas`. With Helm 3, the upgrade patch
+matches container ports by number only. It can then drop the UDP ports that
+share a number with a TCP port.
+
+Wait for the pod, because two pods on one node can mount the same
+`ReadWriteOnce` volume. If the old relay still runs, it can write state while
+the owner changes. Then give the volume to root:
+
+```bash
+kubectl delete deployment relay-portal-relay
+kubectl wait --for=delete pod -l app.kubernetes.io/name=portal-relay,app.kubernetes.io/instance=relay --timeout=120s
+kubectl run relay-state-owner --rm -i --restart=Never --image=busybox \
+  --overrides='{"spec":{"containers":[{"name":"chown","image":"busybox","command":["chown","-R","0:0","/state"],"volumeMounts":[{"name":"state","mountPath":"/state"}]}],"volumes":[{"name":"state","persistentVolumeClaim":{"claimName":"relay-portal-relay"}}]}}'
+```
+
+If `kubectl wait` prints `no matching resources found`, the pod is already
+deleted. If you set `persistence.existingClaim`, use that claim name. Add
+`hostNetwork: true`, `nodeSelector`, and the node's public address in
+`PUBLIC_IPS` to the values file, then upgrade:
+
+```bash
+helm upgrade relay oci://ghcr.io/gosuda/charts/portal-relay -f relay.values.yaml
+```
+
+The upgrade deletes the Service and its load balancer address. Point the glue
+records of the NS delegation at the node address.
+
+To turn `hostNetwork` off again, use the same steps. Delete the Deployment, wait
+for its pod, run the same pod with `65532:65532` in place of `0:0`, and upgrade
+with `hostNetwork: false`. The upgrade creates the Service again, and it can get
+a new load balancer address. Point `PUBLIC_IPS` and the glue records at that
+address.
 
 ## Run a tunnel client
 
