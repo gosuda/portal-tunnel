@@ -51,6 +51,19 @@ there is no separate metrics listener or exporter setting, and no public
 | `portal_relay_forwarded_stream_bytes_total` | counter | Successful stream bytes written in both directions; excludes UDP payloads. |
 | `portal_relay_http_requests_total{method,code}` | counter | Requests through the relay HTTP handler; methods outside the standard set use `unknown`. |
 | `portal_relay_http_request_duration_seconds{code}` | histogram | Time spent in the relay HTTP handler, in seconds. |
+| `portal_overlay_ready` | gauge | `1` when the IVNP overlay has converged and accepts reverse streams; `0` otherwise, including when the overlay is off. |
+| `portal_overlay_floodfill` | gauge | `1` when the overlay is configured as a NetDB floodfill; `0` when the overlay is off. |
+| `portal_overlay_network_reachable{network}` | gauge | `1` when the IVNP router reports external reachability. |
+| `portal_overlay_network_draining{network}` | gauge | `1` while transit tunnels drain. |
+| `portal_overlay_netdb_routers{network}` | gauge | Routers known in the local NetDB. |
+| `portal_overlay_netdb_floodfills{network}` | gauge | Floodfills known in the local NetDB. |
+| `portal_overlay_sessions{network,transport}` | gauge | Active transport sessions; `transport` is `vquic`, `vtls`, `ntcp2`, or `ssu2`. |
+| `portal_overlay_active_tunnels{network}` | gauge | Active local exploratory and client tunnels. |
+| `portal_overlay_participating_tunnels{network}` | gauge | Active transit tunnels carried for other routers. |
+| `portal_overlay_participating_forwarded_total{network}` | counter | Transit tunnel frames forwarded for other routers. |
+| `portal_overlay_transport_bytes_total{network,direction}` | counter | Overlay transport bytes; `direction` is `sent` or `received`. |
+
+The overlay series with a `network` label appear only while the overlay runs.
 
 The HTTP series include control API and frontend requests, but not SNI-routed
 tenant streams or raw TCP/UDP traffic. They have no URL, host, tenant, or

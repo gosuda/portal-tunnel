@@ -97,11 +97,20 @@ check-env-example:
 		for name in $$missing; do echo "  - $$name"; done; \
 		status=1; \
 	fi; \
+	missing=""; \
+	while read -r name; do \
+		grep -qE "^ +$$name:" docker-compose.yml || missing="$$missing $$name"; \
+	done < /tmp/portal-env-names.txt; \
+	if [ -n "$$missing" ]; then \
+		echo "[env] docker-compose.yml does not forward:"; \
+		for name in $$missing; do echo "  - $$name"; done; \
+		status=1; \
+	fi; \
 	if [ "$$status" -ne 0 ]; then \
 		echo "[env] run 'make env-reference' to see each key with its usage text"; \
 		exit 1; \
 	fi; \
-	echo "[env] .env.example and $(CONFIG_DOC) document every configuration key"
+	echo "[env] .env.example, $(CONFIG_DOC), and docker-compose.yml cover every configuration key"
 
 env-reference:
 	@go run ./cmd/relay-server config --format env
@@ -192,6 +201,5 @@ build-server-bin:
 
 clean:
 	rm -rf bin
-	rm -rf cmd/relay-server/dist/tunnel
-	rm -rf cmd/relay-server/dist/app
+	find cmd/relay-server/dist -mindepth 1 ! -name .gitkeep -exec rm -rf {} +
 	rm -rf frontend/dist

@@ -104,7 +104,7 @@ func TestRelayIdentityImportsKeyMaterial(t *testing.T) {
 }
 
 func TestLoadOrCreateRelayIdentityReturnsNamedWrapper(t *testing.T) {
-	var load func(string, string) (RelayIdentity, error) = LoadOrCreateRelayIdentity
+	load := LoadOrCreateRelayIdentity
 	if got, err := load("", "relay.example.com"); err == nil || got != (RelayIdentity{}) {
 		t.Fatal("load with empty path must return a zero RelayIdentity and an error")
 	}
@@ -113,14 +113,14 @@ func TestLoadOrCreateRelayIdentityReturnsNamedWrapper(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if loaded.Identity.Name != "relay.example.com" || loaded.Address == "" || loaded.PrivateKey == "" {
+	if loaded.Name != "relay.example.com" || loaded.Address == "" || loaded.PrivateKey == "" {
 		t.Fatal("relay identity is missing its normalized host or key material")
 	}
 	reloaded, err := load(path, "relay.example.com")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if reloaded.Identity != loaded.Identity {
+	if reloaded != loaded {
 		t.Fatal("reloaded relay identity mismatch")
 	}
 }

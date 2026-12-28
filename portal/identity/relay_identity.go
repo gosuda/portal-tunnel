@@ -12,9 +12,8 @@ import (
 
 var errIdentityPathIsRequired = errors.New("identity path is required")
 
-// RelayIdentity preserves the v2 relay identity result.
-//
-// Deprecated: Use the embedded types.Identity in new code.
+// RelayIdentity preserves the v2 relay identity result. New code that does
+// not need the named v2 result can use the embedded types.Identity.
 type RelayIdentity struct {
 	types.Identity
 }

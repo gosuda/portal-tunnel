@@ -31,15 +31,12 @@ func TestServerRelayIdentityReturnsNamedWrapper(t *testing.T) {
 		t.Fatal("nil server RelayIdentity() should return the zero value")
 	}
 	server := &Server{identity: identity.RelayIdentity{Identity: types.Identity{Name: "relay.example.com", Address: "0x1"}}}
-	var relay identity.RelayIdentity = server.RelayIdentity()
-	if relay.Identity.Name != "relay.example.com" {
-		t.Fatalf("RelayIdentity().Identity.Name = %q, want %q", relay.Identity.Name, "relay.example.com")
+	relay := server.RelayIdentity()
+	if relay.Name != "relay.example.com" {
+		t.Fatalf("RelayIdentity().Name = %q, want %q", relay.Name, "relay.example.com")
 	}
-	if relay.Name != relay.Identity.Name {
-		t.Fatalf("RelayIdentity().Name = %q, want %q", relay.Name, relay.Identity.Name)
-	}
-	if relay.Identity.Address != "0x1" {
-		t.Fatalf("RelayIdentity().Identity.Address = %q, want %q", relay.Identity.Address, "0x1")
+	if relay.Address != "0x1" {
+		t.Fatalf("RelayIdentity().Address = %q, want %q", relay.Address, "0x1")
 	}
 	relay.Name = "mutated.example.com"
 	if server.RelayIdentity().Name != "relay.example.com" {

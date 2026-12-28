@@ -78,6 +78,10 @@ configured admin token.
 | `GET` | `/api/state` | None | `PublicStateResponse` |
 | `GET` | `/api/services` | None | `ServiceDiscoveryResponse`, optional identity filter |
 | `GET` | `/api/services/comments?address=0x...&name=...` | None | Bounded, read-only remote comments |
+| `GET` | `/api/comments?hostname=...` | None | `CommentListResponse` (optional `address` and `name` checks) |
+| `POST` | `/api/comments` | None | `CommentListResponse` |
+| `POST` | `/api/comments/vote` | None | `CommentListResponse` |
+| `POST` | `/api/comments/delete` | None | `CommentListResponse` |
 | `POST` | `/api/reputation/vote` | None | reputation summary |
 | `GET`/`HEAD` | `/api/install.sh`, `/api/install.ps1` | None | install script |
 | `GET`/`HEAD` | `/api/install/bin/{slug}` | None | install binary or redirect |
@@ -85,6 +89,11 @@ configured admin token.
 The reputation vote body is `{ "hostname": "...", "vote": "up" | "down" | "clear" }`.
 `clear` removes the caller's vote; repeating the same action is idempotent.
 The response includes vote counts and the caller's `viewer_vote`.
+Local comment writes target a live public `hostname`: `POST /api/comments` takes
+`{ "hostname": "...", "text": "..." }` and mints an HttpOnly author cookie when
+absent; `POST /api/comments/vote` takes `{ "hostname": "...", "id": "...", "vote": "up" | "down" | "clear" }`;
+`POST /api/comments/delete` takes `{ "hostname": "...", "id": "..." }` and
+requires the matching author cookie.
 
 Detailed contracts: [SDK API](/api-reference/sdk) and
 [Admin and Policy API](/api-reference/admin).
@@ -142,7 +151,7 @@ health or block the existing local `/api/state` endpoint.
 for shipped clients with exact-version checks. The optional
 `supported_protocol_versions` array is authoritative for newer SDKs: an absent
 or null list falls back to exact equality; an empty list accepts no protocols.
-Feature support remains separate (`namespaces`, `replicas`, `cache`, and
+Feature support remains separate (`namespaces`, `replicas`, `cache`, `overlay`, and
 `tenant_certificate_issuance`). Additive fields do not change old defaults.
 
 New SDKs send their selected `protocol_version` in
@@ -151,7 +160,7 @@ Unsupported explicit selections return HTTP 426 with `protocol_incompatible`
 and instructions to upgrade the SDK or choose a compatible relay. A requested
 Local TLS namespace requires explicit support and is never silently downgraded.
 The current relay reports default `10` and supported `["10"]`, preserving
-main's protocol negotiation behavior. SDK v2.7.3 and v2.7.4 pass the version
+main's protocol negotiation behavior. SDK v2.6.1 to v2.7.4 pass the version
 check but require the removed canonical response field during registration.
 Their registration limitation remains; see
 [the rollout instructions](/deployment#upgrading).
@@ -280,7 +289,7 @@ Timestamps are JSON-encoded Go `time.Time` values.
 | `namespace` | `string`, optional; `local-tls-v1` selects the new canonical policy |
 | `canonical_ready` | `boolean`, optional; Local TLS material availability, not reverse transport count |
 | `udp_enabled`, `tcp_enabled` | `boolean` |
-| `tcp_addr` | `string` |
+| `udp_addr`, `tcp_addr` | `string` |
 | `metadata` | `LeaseMetadata` |
 | `ready` | `number` |
 
@@ -306,6 +315,7 @@ their endpoints are unavailable.
 | Field | Type |
 |-------|------|
 | `leases` | `Lease[]` |
+| `reputation` | `ReputationSummary[]`, optional (`hostname`, `comments`, `up`, `down`, `total`, `viewer_vote`) |
 
 `PolicyStateResponse`:
 
@@ -367,7 +377,7 @@ their endpoints are unavailable.
 | `tenant_issuance_disabled` | the relay does not offer automatic tenant certificate issuance |
 | `tenant_issuance_not_approved` | the service lacks explicit approval for automatic tenant certificate issuance |
 | `rate_limited` | request was throttled |
-| `hostname_conflict` | canonical hostname is inconsistently bound; routing fails closed |
+| `hostname_conflict` | another identity holds the requested hostname on this relay |
 | `replica_conflict` | a replica cannot join a live exclusive lease or retained cache entry; retryable |
 | `lease_not_found` | lease token or identity has no active lease |
 | `lease_rejected` | lease is not approved to route yet |

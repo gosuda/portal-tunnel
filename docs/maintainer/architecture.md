@@ -79,7 +79,8 @@ granted friendly alias. The Local TLS canonical origin remains tunnel-owned.
   Portal selects and authorizes the ingress and gateway and owns identity, leases,
   and delegated reverse capabilities. IVNP owns the gateway-to-ingress path,
   including routers, tunnels, and internal hop ordering. Direct reverse transport
-  remains the tunnel default and fallback. See the
+  remains the tunnel default, and the fallback unless a lease requires the overlay
+  (`overlay_require`), which fails closed. See the
   [Public Architecture Guide](https://gosuda.github.io/portal-tunnel/architecture#ivnp-backed-overlay-networking)
   for the protocol flow.
 
@@ -281,8 +282,7 @@ the published snapshot so rejected replacement uploads fall back to the origin.
 Source IP remains diagnostic metadata and an ephemeral pre-auth admission signal.
 Registration challenges, registration attempts, and discovery announces share weighted
 per-source and global budgets owned by the relay's admission limiter. The relay applies
-these before decoding and signature work, returns 429 with retry guidance, and records
-bounded rejection metrics. Authenticated lease operations do not spend the source
+these before decoding and signature work and returns 429 with retry guidance. Authenticated lease operations do not spend the source
 budget.
 
 ### UDP resource ownership

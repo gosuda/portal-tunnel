@@ -64,10 +64,10 @@ Expose your local service:
 portal expose --tcp --name myapp localhost:8080
 ```
 
-The relay returns an assigned TCP address:
+The tunnel logs the assigned TCP address:
 
 ```text
-TCP port: relay.example.com:12345
+INF raw transport endpoints allocated address=0x... tcp_addr=relay.example.com:12345
 ```
 
 Clients connect directly to that address:
@@ -148,7 +148,7 @@ portal expose --tcp --name minecraft localhost:25565
 Output:
 
 ```text
-TCP port: relay.example.com:13742
+INF raw transport endpoints allocated address=0x... tcp_addr=relay.example.com:13742
 ```
 
 In Minecraft, add a server with this address:
@@ -180,8 +180,8 @@ Both ports are drawn from the same `MIN_PORT` to `MAX_PORT` range on the relay.
 - **Port range capacity**: the relay can serve at most
   `MAX_PORT - MIN_PORT + 1` concurrent TCP leases and the same number of UDP
   leases. Plan the range accordingly.
-- **TCP connections**: a tunnel carries at most 128 connections at a time, of
-  which one visitor address can hold 96, with 32 of them waiting to be
+- **TCP connections**: a tunnel carries at most 128 connections at a time on
+  each relay, of which one visitor address can hold 96, with 32 of them waiting to be
   connected. The limits per address do not apply when the relay sets
   [`INSPECTIONS_PER_SOURCE=0`](/configuration).
 - **No TLS on raw TCP**: raw TCP mode does not add TLS. Use application-level

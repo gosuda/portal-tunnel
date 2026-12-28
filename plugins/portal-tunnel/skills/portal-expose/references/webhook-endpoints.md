@@ -8,7 +8,7 @@ Portal only carries the requests. Signature checks, challenge replies, and respo
 
 The other service stores the URL, so it must not change between runs.
 
-- Pass the same explicit `--name` and an absolute `--identity-path` outside the repository, and reuse that identity file every time. A new identity file gets a new address. An explicit name selects a service without rewriting the existing key file; omitting it uses a legacy saved name or an unnamed service.
+- Pass the same explicit `--name` and an absolute `--identity-path` outside the repository, and reuse both every time. The name sets the URL: without `--name`, a default tunnel gets a random name, and so a new URL, on every run, unless an old identity file has a saved name. A new identity file cannot take the name while the old identity holds it: registration fails with `hostname_conflict`. An explicit name selects a service without rewriting the existing key file.
 - Register the granted short URL (`alias_url`, `https://<name>.<relay-host>/...`) with the exact path the app serves, for example `/interactions`.
 - Pin the relay with `--relays <url> --discovery=false`, because the hostname belongs to one relay.
 - When the endpoint must stay reachable after the terminal closes, use the persistent `portal agent` mode in `portal-cli.md`. A temporary preview is fine for one test session.
@@ -56,4 +56,4 @@ A bot that uses only the Gateway (a WebSocket the bot opens to Discord) needs no
 
 ## Discord Activity
 
-An Activity is a web app that Discord loads through its own proxy. Expose the Activity's web server as above, then in the Developer Portal set the Activity's URL mapping for `/` to the public hostname without the scheme (`discord-activity.<relay-host>`). Keep the same identity so the mapping stays valid.
+An Activity is a web app that Discord loads through its own proxy. Expose the Activity's web server as above, then in the Developer Portal set the Activity's URL mapping for `/` to the public hostname without the scheme (`discord-activity.<relay-host>`). Keep the same name and identity so the mapping stays valid.
