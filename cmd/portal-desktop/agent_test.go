@@ -19,7 +19,7 @@ import (
 
 func TestDesktopRequiresTheConnectedAgentsConfigToStop(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
+	dir := startAgent(t)
 	path := filepath.Join(dir, "config.toml")
 	cli := filepath.Join(dir, "portal")
 	for _, tc := range []struct{ config, cli, reported string }{
@@ -42,13 +42,22 @@ func TestDesktopRequiresTheConnectedAgentsConfigToStop(t *testing.T) {
 	// A poll can switch the agent while the confirmation is open.
 	m := newModel(dir, path, cli)
 	p := newProbe(t, m)
-	answer(p, m, agent.AgentStatusResponse{ConfigPath: path, ControlAddr: "127.0.0.1:4000"}, nil)
-	p.Tap("Stop agent")
-	p.Advance(time.Second)
+	answer(p, m, waitForAgent(t, p, dir), nil)
+	openStopDialog(t, p, m)
 	answer(p, m, agent.AgentStatusResponse{ConfigPath: path, ControlAddr: "127.0.0.1:5000"}, nil)
 	p.Tap("Stop and disable")
 	if p.Read(m.Busy) || !strings.Contains(p.Read(m.Problem), "changed") {
 		t.Fatal("a stale confirmation was accepted for another agent")
+	}
+}
+
+func openStopDialog(t *testing.T, p *ggui.Probe, m *model) {
+	t.Helper()
+	p.Tap("Stop agent")
+	waitFor(t, p, "the service check", func() bool { return !p.Read(m.Busy) })
+	p.Advance(time.Second)
+	if _, ok := p.Find("Stop and disable"); !ok {
+		t.Fatalf("no stop confirmation: %s", p.Read(m.Problem))
 	}
 }
 
@@ -63,11 +72,15 @@ func fakeCLI(t *testing.T, dir, script string) string {
 	const checkArgs = `#!/bin/sh
 set -eu
 cd "${0%/*}"
-[ "$#" = 4 ]
+echo "$2" >> calls
+case "$2" in
+stop) [ "$#" = 6 ] && [ "$5" = --if-target ] && [ -n "$6" ] || exit 1 ;;
+run) [ "$#" = 4 ] ;;
+*) exit 1 ;;
+esac
 [ "$1" = agent ]
 [ "$3" = --config ]
 [ "$4" = "${0%/*}/config.toml" ]
-echo "$2" >> calls
 `
 	if err := os.WriteFile(path, []byte(checkArgs+script), 0o700); err != nil {
 		t.Fatal(err)
@@ -93,8 +106,7 @@ esac`)
 	go m.poll(p.Port())
 	waitFor(t, p, "the agent", func() bool { return p.Read(m.Connection) == connected })
 
-	p.Tap("Stop agent")
-	p.Advance(time.Second)
+	openStopDialog(t, p, m)
 	for _, label := range []string{"Cancel", "Stop and disable"} {
 		button, ok := p.Find(label)
 		if r := button.Rect; !ok || r.Size.W == 0 || r.Origin.X+r.Size.W > minWidth || r.Origin.Y+r.Size.H > minHeight {
@@ -108,8 +120,7 @@ esac`)
 		t.Fatal("the CLI ran before confirmation")
 	}
 
-	p.Tap("Stop agent")
-	p.Advance(time.Second)
+	openStopDialog(t, p, m)
 	p.Tap("Stop and disable")
 	waitFor(t, p, "stop", func() bool { return !p.Read(m.Busy) })
 	p.Advance(time.Second)
@@ -133,6 +144,74 @@ esac`)
 	}
 }
 
+func waitForAgent(t *testing.T, p *ggui.Probe, dir string) agent.AgentStatusResponse {
+	t.Helper()
+	var status agent.AgentStatusResponse
+	waitFor(t, p, "the agent", func() bool {
+		var err error
+		status, err = agent.Status(t.Context(), dir)
+		return err == nil
+	})
+	return status
+}
+
+func TestDesktopRejectsAChangedServiceAtConfirmation(t *testing.T) {
+	dir := startAgent(t)
+	path := filepath.Join(dir, "config.toml")
+	cli := fakeCLI(t, dir, "exit 0")
+	m := newModel(dir, path, cli)
+	p := newProbe(t, m)
+	answer(p, m, waitForAgent(t, p, dir), nil)
+	original, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	openStopDialog(t, p, m)
+	named := false
+	for _, n := range p.Semantics().All() {
+		if strings.Contains(n.Name, agent.DefaultServiceName) {
+			named = true
+		}
+	}
+	if !named {
+		t.Fatal("the confirmation did not name the service")
+	}
+	if err := os.WriteFile(path, append(original, []byte("service_name = 'other-service'\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p.Tap("Stop and disable")
+	waitFor(t, p, "the identity check", func() bool { return !p.Read(m.Busy) })
+	if _, err := os.Stat(filepath.Join(dir, "calls")); !os.IsNotExist(err) {
+		t.Fatal("the CLI ran for a service the user did not confirm")
+	}
+	if p.Read(m.Connection) != connected || !strings.Contains(p.Read(m.Problem), "changed") {
+		t.Fatal("a stale confirmation did not ask the user to check the new service")
+	}
+}
+
+func TestDesktopDoesNotRetryStopWithoutTheTargetCheck(t *testing.T) {
+	dir := startAgent(t)
+	path := filepath.Join(dir, "config.toml")
+	cli := fakeCLI(t, dir, `[ "${#6}" = 64 ]
+case "$6" in *[!a-f0-9]*) exit 1 ;; esac
+echo 'flag provided but not defined: -if-target' >&2
+echo 'token=private' >&2
+exit 1`)
+	m := newModel(dir, path, cli)
+	p := newProbe(t, m)
+	answer(p, m, waitForAgent(t, p, dir), nil)
+	openStopDialog(t, p, m)
+	p.Tap("Stop and disable")
+	waitFor(t, p, "the older CLI", func() bool { return !p.Read(m.Busy) })
+	if calls, err := os.ReadFile(filepath.Join(dir, "calls")); err != nil || string(calls) != "stop\n" {
+		t.Fatal("an older CLI must never be retried without the guard")
+	}
+	if msg := p.Read(m.Problem); !strings.Contains(msg, "Update the CLI") || strings.Contains(msg, "private") ||
+		p.Read(m.Connection) != connected || len(p.Notifications()) != 0 {
+		t.Fatal("the window did not explain an incompatible CLI safely")
+	}
+}
+
 func TestDesktopStopFailureAndChangedConfig(t *testing.T) {
 	dir := startAgent(t)
 	cli := fakeCLI(t, dir, `echo 'error=private' >&2
@@ -142,15 +221,8 @@ exit 1`)
 	p := newProbe(t, m)
 	// Drive the polls here so the deliberate stale outage below survives
 	// until the user confirms startup.
-	var status agent.AgentStatusResponse
-	waitFor(t, p, "the agent", func() bool {
-		var err error
-		status, err = agent.Status(t.Context(), dir)
-		return err == nil
-	})
-	answer(p, m, status, nil)
-	p.Tap("Stop agent")
-	p.Advance(time.Second)
+	answer(p, m, waitForAgent(t, p, dir), nil)
+	openStopDialog(t, p, m)
 	p.Tap("Stop and disable")
 	waitFor(t, p, "stop failure", func() bool { return !p.Read(m.Busy) })
 	p.Advance(time.Second)
@@ -174,16 +246,14 @@ exit 1`)
 	// The CLI can finish successfully while the service comes back.
 	// Check the agent's answer before reporting a successful stop.
 	m.cli = fakeCLI(t, dir, "exit 0")
-	p.Tap("Stop agent")
-	p.Advance(time.Second)
+	openStopDialog(t, p, m)
 	p.Tap("Stop and disable")
 	waitFor(t, p, "a service that restarted", func() bool { return !p.Read(m.Busy) })
 	p.Advance(time.Second)
 	if p.Read(m.Connection) != connected || !strings.Contains(p.Read(m.Problem), "still running") {
 		t.Fatal("a running service was reported as stopped")
 	}
-	p.Tap("Stop agent")
-	p.Advance(time.Second)
+	openStopDialog(t, p, m)
 	if err := os.WriteFile(path, []byte("[agent]\nstate_dir = 'another-agent'\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -208,11 +278,11 @@ func TestAgentCLIHonorsDeadlinesAndServiceWarnings(t *testing.T) {
 	m := newModel(dir, path, fakeCLI(t, dir, "exec sleep 30"))
 	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
 	defer cancel()
-	if err := m.runCLI(ctx, "stop"); !errors.Is(err, context.DeadlineExceeded) {
+	if err := m.runCLI(ctx, "stop", "confirmed"); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expected a timeout, got %v", err)
 	}
 	m.cli = fakeCLI(t, dir, "echo 'Warning: agent stopped, but service manager cleanup failed: private' >&2")
-	if err := m.runCLI(t.Context(), "stop"); !errors.Is(err, errServiceCleanup) || strings.Contains(err.Error(), "private") {
+	if err := m.runCLI(t.Context(), "stop", "confirmed"); !errors.Is(err, errServiceCleanup) || strings.Contains(err.Error(), "private") {
 		t.Fatal("the cleanup warning was lost or exposed CLI output")
 	}
 }

@@ -154,7 +154,9 @@ func (m *model) apply(u ggui.UI, status agent.AgentStatusResponse, err error) {
 	if previous == stopping {
 		u.Set(m.Problem, "The agent is still running after portal agent stop. Check the service manager.")
 	}
-	if previous == connecting || previous == stopped || previous == stopping {
+	// A requested stop suppresses only the outage. On return the first
+	// status may already contain a new tunnel failure.
+	if previous == connecting {
 		return
 	}
 	if previous == unreachable {
@@ -302,7 +304,10 @@ func (m *model) startAgent(u ggui.UI, port ggui.Port) {
 		if err := agent.CreateConfig(m.configPath); err != nil {
 			return fmt.Errorf("create the agent config: %w", err)
 		}
-		return m.runCLI(ctx, "run")
+		if _, err := m.cliConfig(); err != nil {
+			return err
+		}
+		return m.runCLI(ctx, "run", "")
 	}, m.failForm, func(u ggui.UI) {
 		if u.Peek(m.Connection) != connected {
 			u.Set(m.FormError, "The agent did not answer after startup. Check the service and try again.")
@@ -319,13 +324,17 @@ func (m *model) canStop(status agent.AgentStatusResponse) bool {
 
 var errServiceCleanup = errors.New("the service manager could not disable automatic startup")
 
-func (m *model) stopAgent(u ggui.UI, port ggui.Port, controlAddr string) {
+func (m *model) sameAgent(u ggui.UI, controlAddr string) bool {
+	current := u.Peek(m.Status)
+	return u.Peek(m.Connection) == connected && m.canStop(current) && current.ControlAddr == controlAddr
+}
+
+func (m *model) stopAgent(u ggui.UI, port ggui.Port, controlAddr, target string) {
 	if u.Peek(m.Busy) {
 		return
 	}
-	current := u.Peek(m.Status)
-	if u.Peek(m.Connection) != connected || !m.canStop(current) || current.ControlAddr != controlAddr {
-		u.Set(m.Problem, "The connected agent changed. Check the config and try again.")
+	if !m.sameAgent(u, controlAddr) {
+		u.Set(m.Problem, agent.ErrStopTargetChanged.Error())
 		return
 	}
 	u.Set(m.Problem, "")
@@ -337,10 +346,14 @@ func (m *model) stopAgent(u ggui.UI, port ggui.Port, controlAddr string) {
 		if err != nil {
 			return err
 		}
-		if !m.canStop(status) || status.ControlAddr != controlAddr {
-			return errors.New("the connected agent changed. Check the config and try again")
+		cfg, err := m.cliConfig()
+		if err != nil {
+			return err
 		}
-		err = m.runCLI(ctx, "stop")
+		if !m.canStop(status) || status.ControlAddr != controlAddr || cfg.StopTarget(status.ControlAddr) != target {
+			return agent.ErrStopTargetChanged
+		}
+		err = m.runCLI(ctx, "stop", target)
 		if errors.Is(err, errServiceCleanup) {
 			warning = true
 			return nil
@@ -356,25 +369,43 @@ func (m *model) stopAgent(u ggui.UI, port ggui.Port, controlAddr string) {
 	})
 }
 
-func (m *model) runCLI(ctx context.Context, action string) error {
+func (m *model) cliConfig() (agent.Config, error) {
 	cfg, err := agent.LoadExistingConfig(m.configPath)
 	if err != nil {
-		return fmt.Errorf("read the agent config: %w", err)
+		return agent.Config{}, fmt.Errorf("read the agent config: %w", err)
 	}
 	if filepath.Clean(cfg.Agent.StateDir) != filepath.Clean(m.stateDir) {
-		return errors.New("the config now names another state directory. Quit and reopen Portal Desktop")
+		return agent.Config{}, errors.New("the config now names another state directory. Quit and reopen Portal Desktop")
 	}
-	cmd := exec.CommandContext(ctx, m.cli, "agent", action, "--config", m.configPath)
+	return cfg, nil
+}
+
+func (m *model) runCLI(ctx context.Context, action, target string) error {
+	args := []string{"agent", action, "--config", m.configPath}
+	if action == "stop" {
+		if target == "" {
+			return agent.ErrStopTargetChanged
+		}
+		args = append(args, "--if-target", target)
+	}
+	cmd := exec.CommandContext(ctx, m.cli, args...)
 	hideConsole(cmd)
 	cmd.WaitDelay = 2 * time.Second
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
-	err = cmd.Run()
+	err := cmd.Run()
 	if ctx.Err() != nil {
 		return fmt.Errorf("portal agent %s: %w", action, ctx.Err())
 	}
 	if action == "stop" {
 		if err != nil {
+			// Never retry against an older CLI without the target check.
+			if strings.Contains(stderr.String(), "flag provided but not defined: -if-target") {
+				return errors.New("this portal CLI cannot verify the stop target. Update the CLI and Portal Desktop together")
+			}
+			if strings.Contains(stderr.String(), agent.ErrStopTargetChanged.Error()) {
+				return agent.ErrStopTargetChanged
+			}
 			return fmt.Errorf("portal agent stop failed: %w", err)
 		}
 		// The CLI exits successfully when the agent stopped but disabling

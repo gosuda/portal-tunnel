@@ -268,7 +268,7 @@ func waitRunAgentForegroundReady(ctx context.Context, stateDir string, errCh <-c
 }
 
 func runAgentStopCommand(args []string) error {
-	configPath, stateDir, err := parseRunAgentStopCommandArgs(args)
+	configPath, stateDir, target, err := parseRunAgentStopCommandArgs(args)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -281,23 +281,33 @@ func runAgentStopCommand(args []string) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
-	return shutdownRunAgentStopCommand(ctx, cfg)
+	return shutdownRunAgentStopCommand(ctx, cfg, target)
 }
 
-func parseRunAgentStopCommandArgs(args []string) (string, string, error) {
-	var configPath string
-	var stateDir string
+func parseRunAgentStopCommandArgs(args []string) (string, string, string, error) {
+	var configPath, stateDir, target string
 	fs := cli.NewFlagSet("agent stop", printAgentStopUsage)
 	fs.StringVar(&configPath, "config", "", "Portal agent TOML config path")
 	fs.StringVar(&stateDir, "state-dir", "", "Portal agent state directory")
+	fs.Func("if-target", "Require the stop target confirmed by Portal Desktop", func(value string) error {
+		if value == "" {
+			return errors.New("missing stop target")
+		}
+		target = value
+		return nil
+	})
 	if err := cli.ParseFlagSet(fs, args, printAgentStopUsage); err != nil {
-		return "", "", err
+		return "", "", "", err
 	}
 	if err := cli.RequireNoArgs(fs.Args(), "agent stop"); err != nil {
 		printAgentStopUsage(os.Stderr)
-		return "", "", err
+		return "", "", "", err
 	}
-	return strings.TrimSpace(configPath), strings.TrimSpace(stateDir), nil
+	configPath, stateDir = strings.TrimSpace(configPath), strings.TrimSpace(stateDir)
+	if target != "" && (configPath == "" || stateDir != "") {
+		return "", "", "", errors.New("--if-target requires --config without a --state-dir override")
+	}
+	return configPath, stateDir, target, nil
 }
 
 func resolveRunAgentStopCommandConfig(configPath, stateDir string) (agent.Config, error) {
@@ -316,8 +326,16 @@ func resolveRunAgentStopCommandConfig(configPath, stateDir string) (agent.Config
 	return cfg, nil
 }
 
-func shutdownRunAgentStopCommand(ctx context.Context, cfg agent.Config) error {
-	shutdownErr := agent.Shutdown(ctx, cfg.Agent.StateDir)
+func shutdownRunAgentStopCommand(ctx context.Context, cfg agent.Config, target string) error {
+	var shutdownErr error
+	if target != "" {
+		// A stale desktop confirmation must never reach the service manager.
+		if err := cfg.ShutdownIfTarget(ctx, target); err != nil {
+			return fmt.Errorf("stop portal agent: %w", err)
+		}
+	} else {
+		shutdownErr = agent.Shutdown(ctx, cfg.Agent.StateDir)
+	}
 	serviceErr := service.StopDisable(ctx, cfg.Agent.ServiceName)
 	if errors.Is(shutdownErr, agent.ErrNotRunning) {
 		if serviceErr != nil {

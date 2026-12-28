@@ -124,13 +124,17 @@ will do. Nothing changes until you select "Install and start".
 The agent and its tunnels keep running after you quit Portal Desktop.
 The window shows the config path reported by the connected agent. To stop
 all its tunnels and turn off automatic startup, select "Stop agent" beside
-that path, then "Stop and disable". Portal Desktop runs
-`portal agent stop --config <path>`. This keeps your config. Use "Set up and
-start" to start the same agent again.
+that path, check the service name, then select "Stop and disable". Portal
+Desktop runs `portal agent stop` with the selected config and a check for the
+service you confirmed. This keeps your config. Use "Set up and start" to
+start the same agent again.
 
 "Stop agent" appears only when Portal Desktop finds the CLI and the connected
-agent reports the config selected at launch. The desktop checks the agent
-and the config's state directory again before it runs the command.
+agent reports the config selected at launch. Portal Desktop and the CLI
+recheck the service name, state directory, config path and control address.
+If the target changed, check the config against the running service before
+trying again. If the CLI is too old to check the target, update the CLI and
+Portal Desktop together.
 
 On macOS and Linux, Portal Desktop looks for the `portal` CLI in its own
 directory, on `PATH`, and in `~/.local/bin` and `~/bin`. On Windows, Portal
@@ -199,8 +203,8 @@ Desktop offers to start it. See [Start The Agent](#start-the-agent).
 
 Portal Desktop sends a desktop notification when a tunnel fails or recovers,
 when a relay waits for approval or refuses a tunnel, and when the agent stops
-answering unexpectedly. Stopping the agent from the window does not trigger
-an outage notification.
+answering unexpectedly. Stopping the agent from the window suppresses the
+outage notification. A tunnel failure on restart still triggers a notification.
 
 On macOS and Windows, Portal Desktop keeps an icon in the menu bar or the
 notification area. Closing the window hides Portal Desktop there, so that

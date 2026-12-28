@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net"
@@ -31,13 +32,15 @@ const (
 )
 
 var (
-	ErrNotRunning     = errors.New("portal agent is not running")
-	controlHTTPClient = utils.NewHTTPClient(utils.WithHTTPTimeout(5 * time.Second))
+	ErrNotRunning        = errors.New("portal agent is not running")
+	ErrStopTargetChanged = errors.New("the agent or its service changed. Check the config and confirm again")
+	controlHTTPClient    = utils.NewHTTPClient(utils.WithHTTPTimeout(5 * time.Second))
 )
 
 type endpoint struct {
 	ControlAddr string `json:"control_addr"`
 	Token       string `json:"token"`
+	StopTarget  string `json:"stop_target,omitempty"`
 }
 
 type controlHandler struct {
@@ -170,6 +173,37 @@ func Shutdown(ctx context.Context, stateDir string) error {
 	return controlRequest(ctx, stateDir, http.MethodPost, types.PathAgentShutdown, nil, nil)
 }
 
+// StopTarget identifies the service and listener a user is confirming.
+// Include both the configured address (often port zero) and the bound one.
+// The CLI compares this value after loading the config again. It carries no
+// credentials and does not change when a tunnel is edited.
+func (cfg Config) StopTarget(controlAddr string) string {
+	fields := []string{cfg.sourcePath, cfg.Agent.StateDir, cfg.Agent.ServiceName, cfg.Agent.ControlAddr, controlAddr}
+	return fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%q", fields)))
+}
+
+// ShutdownIfTarget uses one endpoint for both requests. A replacement
+// endpoint file between the status check and shutdown cannot redirect it.
+func (cfg Config) ShutdownIfTarget(ctx context.Context, target string) error {
+	ep, err := readEndpoint(cfg.Agent.StateDir)
+	if err != nil {
+		return err
+	}
+	// A matching file is insufficient if the service changed before the
+	// dialog opened. Older agents did not record their startup target.
+	if cfg.StopTarget(ep.ControlAddr) != target || (ep.StopTarget != "" && ep.StopTarget != target) {
+		return ErrStopTargetChanged
+	}
+	var status AgentStatusResponse
+	if err := ep.request(ctx, http.MethodGet, types.PathAgentStatus, nil, &status); err != nil {
+		return err
+	}
+	if status.ConfigPath != cfg.sourcePath || status.ControlAddr != ep.ControlAddr {
+		return ErrStopTargetChanged
+	}
+	return ep.request(ctx, http.MethodPost, types.PathAgentShutdown, nil, nil)
+}
+
 func AddTunnel(ctx context.Context, stateDir string, req AgentTunnelRequest) error {
 	return controlRequest(ctx, stateDir, http.MethodPost, types.PathAgentTunnels, req, nil)
 }
@@ -195,28 +229,40 @@ func UpdateTunnel(ctx context.Context, stateDir, tunnelID string, req AgentTunne
 }
 
 func controlRequest(ctx context.Context, stateDir, method, path string, payload any, out any) error {
-	stateDir = strings.TrimSpace(stateDir)
-	if stateDir == "" {
-		return errStateDirIsRequired
-	}
-	var endpoint endpoint
-	if err := utils.ReadJSONFile(filepath.Join(stateDir, endpointFilename), &endpoint); err != nil {
-		if os.IsNotExist(err) {
-			return ErrNotRunning
-		}
-		if runtime.GOOS == "windows" && os.IsPermission(err) {
-			return fmt.Errorf("read agent endpoint: %w; run the CLI from an elevated terminal to control a Windows service", err)
-		}
-		return err
-	}
-	if strings.TrimSpace(endpoint.ControlAddr) == "" || strings.TrimSpace(endpoint.Token) == "" {
-		return errAgentEndpointStateIsIncomplete
-	}
-	baseURL, err := url.Parse("http://" + endpoint.ControlAddr)
+	ep, err := readEndpoint(stateDir)
 	if err != nil {
 		return err
 	}
-	headers := http.Header{"Authorization": []string{"Bearer " + endpoint.Token}}
+	return ep.request(ctx, method, path, payload, out)
+}
+
+func readEndpoint(stateDir string) (endpoint, error) {
+	stateDir = strings.TrimSpace(stateDir)
+	if stateDir == "" {
+		return endpoint{}, errStateDirIsRequired
+	}
+	var ep endpoint
+	if err := utils.ReadJSONFile(filepath.Join(stateDir, endpointFilename), &ep); err != nil {
+		if os.IsNotExist(err) {
+			return endpoint{}, ErrNotRunning
+		}
+		if runtime.GOOS == "windows" && os.IsPermission(err) {
+			return endpoint{}, fmt.Errorf("read agent endpoint: %w; run the CLI from an elevated terminal to control a Windows service", err)
+		}
+		return endpoint{}, err
+	}
+	if strings.TrimSpace(ep.ControlAddr) == "" || strings.TrimSpace(ep.Token) == "" {
+		return endpoint{}, errAgentEndpointStateIsIncomplete
+	}
+	return ep, nil
+}
+
+func (ep endpoint) request(ctx context.Context, method, path string, payload any, out any) error {
+	baseURL, err := url.Parse("http://" + ep.ControlAddr)
+	if err != nil {
+		return err
+	}
+	headers := http.Header{"Authorization": []string{"Bearer " + ep.Token}}
 	err = utils.HTTPDoAPIPath(ctx, controlHTTPClient, baseURL, method, path, payload, headers, out)
 	if controlDialError(err) {
 		return ErrNotRunning

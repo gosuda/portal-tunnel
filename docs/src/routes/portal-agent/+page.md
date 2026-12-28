@@ -564,9 +564,11 @@ The agent writes this file while running:
 <state_dir>/agent-endpoint.json
 ```
 
-It contains the loopback control address and a random bearer token. CLI commands
-read this file and send `Authorization: Bearer <token>` to the local control
-API.
+It contains the loopback control address, a random bearer token and a
+fingerprint of the agent's service settings at startup. CLI commands read
+this file and send `Authorization: Bearer <token>` to the local control API.
+For a stop confirmed in Portal Desktop, the CLI also checks the target
+against the current config and the startup fingerprint when available.
 
 On Windows, the default service runs as LocalSystem and restricts its state,
 config, and control token to SYSTEM and Administrators. Run dashboard and other

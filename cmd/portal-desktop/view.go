@@ -2,6 +2,7 @@ package main
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -51,13 +52,27 @@ func build(b ggui.Build, m *model) ggui.Widget {
 	v.presentSetup(b)
 	v.presentAdd(b)
 	v.presentSettings(b)
-	content := widget.Column(
+	// A failed action or an agent outage must stay visible even when the
+	// user has scrolled down to a later tunnel. Let long notices scroll
+	// separately and leave room for the list at the minimum window size.
+	notices := widget.Column(
 		ggui.View(m.AgentError, v.agentNotice),
-		ggui.View(m.OtherConfig, v.otherConfigNotice),
 		ggui.View(m.Problem, v.problemNotice),
-		ggui.View(m.Status, v.tunnels),
+		ggui.View(m.OtherConfig, v.otherConfigNotice),
+	).Space(1).Stretch()
+	var noticeScroll widget.ScrollController
+	reveal := func(ggui.UI, string) ggui.Cleanup {
+		noticeScroll.JumpTo(0)
+		return nil
+	}
+	b.Watch(m.AgentError, reveal)
+	b.Watch(m.Problem, reveal)
+	b.Watch(m.OtherConfig, reveal)
+	page := widget.Column(
+		v.header(),
+		widget.Box(scroll(notices).Controller(&noticeScroll)).MaxHeight(244),
+		widget.Expanded(scroll(ggui.View(m.Status, v.tunnels))),
 	).Space(1.5).Stretch()
-	page := widget.Column(v.header(), widget.Expanded(scroll(content))).Space(1.5).Stretch()
 	return widget.Box(page).Pad(24)
 }
 
@@ -206,8 +221,7 @@ func (v *view) tunnels(status agent.AgentStatusResponse) ggui.Widget {
 				return widget.EmptyBox()
 			}
 			return ui.Button("Stop agent", func(u ggui.UI) {
-				u.Present(ui.AlertDialog("Stop the Portal agent?", "This ends all its tunnels and turns off automatic startup. Your config is kept. Choose Set up and start to run the agent again.").
-					Confirm("Stop and disable", func(u ggui.UI) { v.m.stopAgent(u, v.port, status.ControlAddr) }).Destructive())
+				v.confirmStop(u, status.ControlAddr)
 			}).Outline().Size(ui.ButtonSmall).BindDisabled(v.m.Busy)
 		})).Space(1).Align(widget.AlignCenter))
 	}
@@ -218,6 +232,28 @@ func (v *view) tunnels(status agent.AgentStatusResponse) ggui.Widget {
 		cards = append(cards, v.tunnelCard(tunnel))
 	}
 	return widget.Column(cards...).Space(2).Stretch()
+}
+
+// Read the service before asking. Keep only the name and the expected
+// target in the dialog, never the config's credentials.
+func (v *view) confirmStop(u ggui.UI, controlAddr string) {
+	var name, target string
+	v.m.request(u, v.port, requestTimeout, func(context.Context) error {
+		cfg, err := v.m.cliConfig()
+		if err != nil {
+			return err
+		}
+		name, target = cfg.Agent.ServiceName, cfg.StopTarget(controlAddr)
+		return nil
+	}, v.m.fail("Could not check the agent service"), func(u ggui.UI) {
+		if !v.m.sameAgent(u, controlAddr) {
+			u.Set(v.m.Problem, agent.ErrStopTargetChanged.Error())
+			return
+		}
+		text := fmt.Sprintf("This ends all its tunnels and turns off automatic startup for %q. Your config is kept. Choose Set up and start to run it again.", name)
+		u.Present(ui.AlertDialog("Stop the Portal agent?", text).
+			Confirm("Stop and disable", func(u ggui.UI) { v.m.stopAgent(u, v.port, controlAddr, target) }).Destructive())
+	})
 }
 
 func (v *view) tunnelCard(tunnel agent.AgentTunnelStatus) ggui.Widget {

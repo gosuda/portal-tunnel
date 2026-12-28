@@ -195,6 +195,82 @@ func notificationIDs(p *ggui.Probe) []string {
 	return ids
 }
 
+func TestDesktopShowsNoticesAboveScrolledTunnels(t *testing.T) {
+	light, _, err := portalThemes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := startAgent(t)
+	m := newModel(dir, filepath.Join(dir, "config.toml"), filepath.Join(dir, "portal"))
+	p := ggui.NewProbe(uitheme.With(light, window(m)), ggui.Sz(minWidth, minHeight))
+	t.Cleanup(p.Close)
+	// The fourth tunnel has already been removed by another client. The
+	// window still shows the old list when the user tries to delete it.
+	status := waitForAgent(t, p, dir)
+	for i := range 8 {
+		status.Tunnels = append(status.Tunnels, agent.AgentTunnelStatus{ID: fmt.Sprintf("site-%d", i+1), State: "running"})
+	}
+	answer(p, m, status, nil)
+	p.Advance(time.Second)
+	fourth, ok := p.FindText("Delete site-4")
+	if !ok {
+		t.Fatal("the fourth tunnel is missing")
+	}
+	p.ScrollPixels(ggui.Pt(260, 270), ggui.Pt(0, 145-fourth.Full.Origin.Y), ggui.Mods{})
+	p.Advance(time.Second)
+	if b, ok := p.FindText("Settings for site-1"); ok && b.Rect.Size.H > 0 {
+		t.Fatal("the first tunnel should be scrolled out of view")
+	}
+	visible := func(label string) {
+		t.Helper()
+		p.Advance(time.Second)
+		b, ok := p.FindText(label)
+		if r := b.Rect; !ok || r.Size.H == 0 || r.Origin.Y < 0 || r.Origin.Y+r.Size.H > minHeight || r.Origin.X+r.Size.W > minWidth {
+			t.Errorf("%q is off screen after scrolling: %v", label, r)
+		}
+	}
+	visible("Delete site-4")
+	p.Tap("Delete site-4")
+	p.Advance(time.Second)
+	p.Tap("Delete")
+	waitFor(t, p, "the refused deletion", func() bool { return p.Read(m.Problem) != "" })
+	visible(p.Read(m.Problem))
+	visible("Dismiss")
+	answer(p, m, agent.AgentStatusResponse{}, agent.ErrNotRunning)
+	visible("Set up and start")
+	answer(p, m, status, nil)
+	p.Tap("Dismiss")
+	p.Set(m.OtherConfig, filepath.Join(dir, "other.toml"))
+	visible("Dismiss")
+	// A long diagnostic can itself scroll. A later outage must still
+	// reveal the recovery action without moving the tunnel list.
+	p.Set(m.Problem, strings.Repeat("The agent refused a change. ", 80))
+	p.Advance(time.Second)
+	p.ScrollPixels(ggui.Pt(260, 180), ggui.Pt(0, -800), ggui.Mods{})
+	p.Advance(time.Second)
+	answer(p, m, agent.AgentStatusResponse{}, agent.ErrNotRunning)
+	visible("Set up and start")
+}
+
+func TestDesktopNotifiesFirstFailureAfterIntentionalStop(t *testing.T) {
+	t.Parallel()
+	m := newModel(t.TempDir(), "", "")
+	p := newProbe(t, m)
+	running := agent.AgentStatusResponse{Tunnels: []agent.AgentTunnelStatus{{ID: "site", State: "running", Serve: "site"}}}
+	answer(p, m, running, nil)
+	p.Set(m.Connection, stopping)
+	answer(p, m, agent.AgentStatusResponse{}, agent.ErrNotRunning)
+	if ids := notificationIDs(p); len(ids) != 0 {
+		t.Fatalf("unexpected outage alert for requested stop: %v", ids)
+	}
+	// The site's directory moved while the agent was stopped.
+	failed := agent.AgentStatusResponse{Tunnels: []agent.AgentTunnelStatus{{ID: "site", State: "error", Serve: "site", LastError: "missing index.html"}}}
+	answer(p, m, failed, nil)
+	if ids := notificationIDs(p); !slices.Equal(ids, []string{"tunnel/site"}) {
+		t.Fatalf("missed a real tunnel failure on restart: %v", ids)
+	}
+}
+
 // The first answer is the baseline; later changes worth attention, and the
 // agent going away, are notified, and a recovery withdraws the outage.
 func TestDesktopNotifiesStateChanges(t *testing.T) {
