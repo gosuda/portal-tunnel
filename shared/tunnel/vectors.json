@@ -222,6 +222,26 @@
       "valid": true
     },
     {
+      "input": "http://localhost:80",
+      "expected": "https://localhost:80",
+      "valid": true
+    },
+    {
+      "input": "http://[::1]:80",
+      "expected": "https://[::1]:80",
+      "valid": true
+    },
+    {
+      "input": "https://relay.example.com:443",
+      "expected": "https://relay.example.com:443",
+      "valid": true
+    },
+    {
+      "input": "http://localhost",
+      "expected": "https://localhost",
+      "valid": true
+    },
+    {
       "input": "http://relay.example.com",
       "expected": "",
       "valid": false

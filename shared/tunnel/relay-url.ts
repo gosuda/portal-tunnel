@@ -40,7 +40,10 @@ export function normalizeRelayURL(raw: string): string {
   if (path.endsWith("/relay")) {
     path = path.slice(0, -"/relay".length);
   }
-  return `${scheme}://${parsed.host}${path}`;
+
+  const explicitPort = /^[^\\]*(:\d+)$/.exec(authority)?.[1];
+  const host = explicitPort ? parsed.hostname + explicitPort : parsed.host;
+  return `${scheme}://${host}${path}`;
 }
 
 export function normalizeRelayURLList(raw: string): string {

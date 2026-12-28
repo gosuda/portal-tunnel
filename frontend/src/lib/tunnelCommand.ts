@@ -33,15 +33,17 @@ export function buildTunnelCommand(options: TunnelCommandOptions): string {
   return joinTunnelCommand(installLine, exposeHead, exposeOptions);
 }
 
-function udpExposeArgs(
-  auth: TunnelAuthOptions,
-  enableUDP: boolean,
-  udpPort: string,
-  os: TunnelCommandOS
-): string[] {
-  if (!enableUDP || authBlocksUDP(auth)) {
-    return [];
+export function udpBlockReason(
+  shareKind: ShareKind,
+  auth: TunnelAuthOptions
+): "target" | "auth" | null {
+  if (shareKind !== "port") {
+    return "target";
   }
+  return authBlocksUDP(auth) ? "auth" : null;
+}
+
+function udpExposeArgs(udpPort: string, os: TunnelCommandOS): string[] {
   const args = ["--udp"];
   const normalizedUDPPort = udpPort.trim();
   if (normalizedUDPPort !== "") {
@@ -108,7 +110,9 @@ function buildTunnelCommandParts({
   if (normalizedThumbnailURL !== "") {
     exposeArgs.push(`--thumbnail ${formatToken(normalizedThumbnailURL, os)}`);
   }
-  exposeArgs.push(...udpExposeArgs(auth, enableUDP, udpPort, os));
+  if (enableUDP && udpBlockReason(shareKind, auth) === null) {
+    exposeArgs.push(...udpExposeArgs(udpPort, os));
+  }
 
   if (auth.method !== "none") {
     exposeArgs.push(...buildAuthArgs(auth, os));

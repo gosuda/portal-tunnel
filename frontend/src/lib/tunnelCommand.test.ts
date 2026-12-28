@@ -1,11 +1,69 @@
+import { fireEvent, render, screen } from "@testing-library/react";
+import { createElement } from "react";
 import { describe, expect, it } from "vitest";
 
+import { TunnelCommandForm } from "@/components/TunnelCommandForm";
+import { classifyShareInput } from "@/lib/shareLink";
 import {
   buildTunnelCommand,
   buildTunnelPreviewURL,
+  DEFAULT_TUNNEL_AUTH,
 } from "@/lib/tunnelCommand";
 
 describe("tunnelCommand", () => {
+  it("disables UDP and omits both flags for URL and file targets, then restores the port settings", () => {
+    render(createElement(TunnelCommandForm));
+    const selectTarget = (name: RegExp) =>
+      fireEvent.click(screen.getByRole("button", { name }));
+    const udp = () => screen.getByRole("checkbox", { name: /Enable UDP transport/ });
+    const command = () => screen.getByText(/^portal expose /).textContent;
+
+    selectTarget(/^Port\b/);
+    fireEvent.click(screen.getByRole("button", { name: "Advanced options" }));
+    fireEvent.click(udp());
+    fireEvent.change(screen.getByPlaceholderText("3000"), { target: { value: "5353" } });
+    expect(command()).toContain("--udp --udp-addr 5353");
+
+    for (const [button, target] of [
+      [/^URL\b/, "http://localhost:3000/"],
+      [/^File\b/, "--serve index.html"],
+    ] as const) {
+      selectTarget(button);
+      expect(udp()).toHaveProperty("disabled", true);
+      expect(udp()).toHaveProperty("checked", false);
+      expect(screen.queryByDisplayValue("5353")).toBeNull();
+      expect(command()).toContain(`portal expose ${target}`);
+      expect(command()).not.toContain("--udp");
+    }
+
+    selectTarget(/^Port\b/);
+    expect(udp()).toHaveProperty("disabled", false);
+    expect(udp()).toHaveProperty("checked", true);
+    expect(screen.getByDisplayValue("5353")).toBeTruthy();
+    expect(command()).toContain("--udp --udp-addr 5353");
+  });
+
+  it("keeps sign-in arguments and omits both UDP flags for an authenticated port", () => {
+    const share = classifyShareInput("localhost:3000");
+    const command = buildTunnelCommand({
+      currentOrigin: "https://localhost",
+      target: share.target,
+      shareKind: share.kind,
+      servePath: share.path,
+      name: "",
+      relayUrls: [],
+      discovery: true,
+      thumbnailURL: "",
+      os: "unix",
+      enableUDP: true,
+      udpPort: "5353",
+      auth: { ...DEFAULT_TUNNEL_AUTH, method: "credential" },
+    });
+
+    expect(command).toContain("portal expose localhost:3000 --auth credential");
+    expect(command).not.toContain("--udp");
+  });
+
   it("keeps copied unix commands flat and directly pasteable", () => {
     const options = {
       currentOrigin: "https://localhost",
