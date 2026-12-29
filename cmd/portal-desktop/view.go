@@ -447,6 +447,23 @@ func (v *view) presentAdd(b ggui.Build) {
 	relays := d.Field(func(t *tunnelDraft) *string { return &t.Relays })
 	discovery := d.Field(func(t *tunnelDraft) *bool { return &t.Discovery })
 	maxRelays := d.Field(func(t *tunnelDraft) *string { return &t.MaxRelays })
+	overlay := d.Field(func(t *tunnelDraft) *bool { return &t.Overlay })
+	overlayRequire := d.Field(func(t *tunnelDraft) *bool { return &t.OverlayRequire })
+	replica := d.Field(func(t *tunnelDraft) *bool { return &t.Replica })
+	inspect := d.Field(func(t *tunnelDraft) *bool { return &t.Inspect })
+	inspectBodies := d.Field(func(t *tunnelDraft) *bool { return &t.InspectBodies })
+	direct := d.Field(func(t *tunnelDraft) *bool { return &t.Direct })
+	directRelayedOnly := d.Field(func(t *tunnelDraft) *bool { return &t.DirectRelayedOnly })
+	advanced := widget.Column(
+		ui.Switch(overlay, "Use the relay overlay"),
+		ui.Switch(overlayRequire, "Only through the overlay"),
+		ui.Switch(replica, "Share the name with other replicas"),
+		ui.Switch(inspect, "Inspect requests"),
+		ui.Switch(inspectBodies, "Keep request bodies, which can include passwords and tokens"),
+		ui.Switch(direct, "Direct Connect"),
+		ui.Switch(directRelayedOnly, "Direct Connect through relays only"),
+		ui.Caption("These choices apply only when the tunnel is added. Changing one later requires deleting and re-adding the tunnel."),
+	).Space(1)
 	form := widget.Column(
 		ui.Field("Local service", ui.TextField(target).Placeholder("3000 or 127.0.0.1:8080").Name("Local service")).
 			Help("A port on this machine, or a host:port the agent can reach."),
@@ -457,6 +474,7 @@ func (v *view) presentAdd(b ggui.Build) {
 		ui.Switch(discovery, "Discover more relays"),
 		ui.Field("Max relays", ui.TextField(maxRelays).Placeholder("agent default").Name("Max relays")).
 			Help("How many relays carry the tunnel at once."),
+		ui.Collapsible(v.m.AddAdvanced, "Advanced", advanced),
 		ggui.View(v.m.FormError, formError),
 	).Space(1.25).Stretch()
 	b.Present(v.m.Adding, ui.Sheet(ui.SheetRight, scroll(form)).

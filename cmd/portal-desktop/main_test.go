@@ -59,6 +59,35 @@ func hasText(p *ggui.Probe, text string) bool {
 	return ok
 }
 
+func TestDesktopAddFormOffersAdvancedSwitches(t *testing.T) {
+	t.Parallel()
+	m := newModel(t.TempDir(), "", "")
+	p := ggui.NewProbe(window(m), ggui.Sz(probeWidth, 2000))
+	t.Cleanup(p.Close)
+	answer(p, m, sampleStatus(), nil)
+
+	p.Tap("Expose a service")
+	p.Advance(time.Second)
+	p.Tap("Advanced")
+	p.Advance(time.Second)
+	for _, label := range []string{
+		"Use the relay overlay",
+		"Only through the overlay",
+		"Share the name with other replicas",
+		"Inspect requests",
+		"Keep request bodies, which can include passwords and tokens",
+		"Direct Connect",
+		"Direct Connect through relays only",
+	} {
+		if _, ok := p.Find(label); !ok {
+			t.Fatalf("%q is missing", label)
+		}
+	}
+	if !hasText(p, "These choices apply only when the tunnel is added. Changing one later requires deleting and re-adding the tunnel.") {
+		t.Fatal("the advanced form does not disclose its update limit")
+	}
+}
+
 // An HTTP endpoint is a link to copy or open; a TCP one is an address to
 // copy, never handed to a browser. A TCP tunnel shows its address next to
 // the URL that the relay also reports for it.
@@ -392,12 +421,16 @@ func TestDesktopAsksBeforeItSetsUpTheAgent(t *testing.T) {
 
 func TestTunnelDraftRequest(t *testing.T) {
 	t.Parallel()
-	req, err := tunnelDraft{Name: " web ", Target: "3000", Relays: "relay-one.example.com, https://relay-two.example.com", Discovery: false, MaxRelays: "2"}.request()
+	req, err := tunnelDraft{
+		Name: " web ", Target: "3000", Relays: "relay-one.example.com, https://relay-two.example.com", Discovery: false, MaxRelays: "2",
+		Overlay: true, OverlayRequire: true, Replica: true, Inspect: true, InspectBodies: true, Direct: true, DirectRelayedOnly: true,
+	}.request()
 	if err != nil {
 		t.Fatal(err)
 	}
 	if req.Name != "web" || req.TargetAddr != "127.0.0.1:3000" || req.Discovery == nil || *req.Discovery || req.MaxActiveRelays != 2 ||
-		!slices.Equal(req.RelayURLs, []string{"relay-one.example.com", "https://relay-two.example.com"}) {
+		!slices.Equal(req.RelayURLs, []string{"relay-one.example.com", "https://relay-two.example.com"}) ||
+		!req.Overlay || !req.OverlayRequire || !req.Replica || !req.Inspect || !req.InspectBodies || !req.Direct || !req.DirectRelayedOnly {
 		t.Fatalf("request = %+v", req)
 	}
 	for _, draft := range []tunnelDraft{{Name: "web"}, {Name: "web", Target: "3000", MaxRelays: "0"}, {Name: "web", Target: "3000", MaxRelays: "many"}} {
@@ -568,7 +601,10 @@ func TestDesktopManagesTunnelsThroughTheAgent(t *testing.T) {
 
 	p.Tap("Expose a service")
 	p.Advance(time.Second)
-	p.Set(m.Draft, tunnelDraft{Name: "web", Target: "127.0.0.1:1", Relays: "https://127.0.0.1:9", Discovery: false})
+	p.Set(m.Draft, tunnelDraft{
+		Name: "web", Target: "127.0.0.1:1", Relays: "https://127.0.0.1:9", Discovery: false,
+		Overlay: true, OverlayRequire: true, Inspect: true, InspectBodies: true, Direct: true, DirectRelayedOnly: true,
+	})
 	p.Tap("Expose")
 	waitFor(t, p, "the new tunnel", func() bool {
 		_, ok := findTunnel(p.Read(m.Status), "web")
@@ -577,6 +613,17 @@ func TestDesktopManagesTunnelsThroughTheAgent(t *testing.T) {
 	p.Advance(time.Second)
 	if msg := p.Read(m.FormError); msg != "" {
 		t.Fatalf("form error %q", msg)
+	}
+	saved, err := agent.LoadExistingConfig(filepath.Join(stateDir, "config.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.Tunnels) != 1 {
+		t.Fatalf("saved tunnels = %+v", saved.Tunnels)
+	}
+	web := saved.Tunnels[0]
+	if !web.Overlay || !web.OverlayRequire || !web.Inspect || !web.InspectBodies || !web.Direct || !web.DirectRelayedOnly {
+		t.Fatalf("saved advanced options = %+v", web.Config)
 	}
 
 	p.Tap("Expose a service")
@@ -591,6 +638,31 @@ func TestDesktopManagesTunnelsThroughTheAgent(t *testing.T) {
 	p.Advance(time.Second)
 	p.Tap("Delete")
 	waitFor(t, p, "the deletion", func() bool { return len(p.Read(m.Status).Tunnels) == 0 })
+
+	p.Tap("Expose a service")
+	p.Advance(time.Second)
+	p.Set(m.Draft, tunnelDraft{Name: "copy", Target: "127.0.0.1:1", Replica: true})
+	p.Tap("Expose")
+	waitFor(t, p, "the replica tunnel", func() bool {
+		_, ok := findTunnel(p.Read(m.Status), "copy")
+		return ok && !p.Read(m.Adding)
+	})
+	p.Advance(time.Second)
+	if msg := p.Read(m.FormError); msg != "" {
+		t.Fatalf("form error %q", msg)
+	}
+	saved, err = agent.LoadExistingConfig(filepath.Join(stateDir, "config.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(saved.Tunnels) != 1 || !saved.Tunnels[0].Replica {
+		t.Fatalf("saved replica tunnels = %+v", saved.Tunnels)
+	}
+
+	p.Tap("Delete copy")
+	p.Advance(time.Second)
+	p.Tap("Delete")
+	waitFor(t, p, "the replica deletion", func() bool { return len(p.Read(m.Status).Tunnels) == 0 })
 
 	p.Close()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

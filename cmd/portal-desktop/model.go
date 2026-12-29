@@ -76,9 +76,10 @@ type model struct {
 	// named, which this window does not show.
 	OtherConfig *ggui.StateValue[string]
 
-	Adding    *ggui.StateValue[bool]
-	Draft     *ggui.StateValue[tunnelDraft]
-	FormError *ggui.StateValue[string]
+	Adding      *ggui.StateValue[bool]
+	AddAdvanced *ggui.StateValue[bool]
+	Draft       *ggui.StateValue[tunnelDraft]
+	FormError   *ggui.StateValue[string]
 
 	Editing  *ggui.StateValue[string]
 	Settings *ggui.StateValue[settingsDraft]
@@ -98,6 +99,7 @@ func newModel(stateDir, configPath, cli string) *model {
 		SettingUp:   ggui.State(false),
 		OtherConfig: ggui.State(""),
 		Adding:      ggui.State(false),
+		AddAdvanced: ggui.State(false),
 		Draft:       ggui.State(newTunnelDraft()),
 		FormError:   ggui.State(""),
 		Editing:     ggui.State(""),
@@ -483,11 +485,18 @@ func (m *model) disconnectRelay(u ggui.UI, port ggui.Port, id, relayURL string) 
 
 // tunnelDraft is the form that exposes a local service.
 type tunnelDraft struct {
-	Name      string
-	Target    string
-	Relays    string
-	Discovery bool
-	MaxRelays string
+	Name              string
+	Target            string
+	Relays            string
+	Discovery         bool
+	MaxRelays         string
+	Overlay           bool
+	OverlayRequire    bool
+	Replica           bool
+	Inspect           bool
+	InspectBodies     bool
+	Direct            bool
+	DirectRelayedOnly bool
 }
 
 func newTunnelDraft() tunnelDraft { return tunnelDraft{Discovery: true} }
@@ -506,11 +515,18 @@ func (d tunnelDraft) request() (agent.AgentTunnelRequest, error) {
 	}
 	discovery := d.Discovery
 	return agent.AgentTunnelRequest{
-		Name:            strings.TrimSpace(d.Name),
-		TargetAddr:      target,
-		RelayURLs:       utils.SplitCSV(d.Relays),
-		Discovery:       &discovery,
-		MaxActiveRelays: maxRelays,
+		Name:              strings.TrimSpace(d.Name),
+		TargetAddr:        target,
+		RelayURLs:         utils.SplitCSV(d.Relays),
+		Discovery:         &discovery,
+		MaxActiveRelays:   maxRelays,
+		Overlay:           d.Overlay,
+		OverlayRequire:    d.OverlayRequire,
+		Replica:           d.Replica,
+		Inspect:           d.Inspect,
+		InspectBodies:     d.InspectBodies,
+		Direct:            d.Direct,
+		DirectRelayedOnly: d.DirectRelayedOnly,
 	}, nil
 }
 
