@@ -15,7 +15,7 @@ import type {
 
 export type { ApprovalMode } from "@/types/api";
 
-type LeaseAction = "approve" | "deny" | "ban";
+export type LeaseAction = "approve" | "deny" | "ban";
 
 export interface AdminServer extends BaseServer {
   identityKey: string;
@@ -150,9 +150,7 @@ interface UseAdminResult extends UseListReturn<AdminServer> {
   handleTCPPortSettingsChange: (settings: PortSettings) => Promise<void>;
   handleApproveStatus: (identityKey: string, approve: boolean) => Promise<void>;
   handleDenyStatus: (identityKey: string, deny: boolean) => Promise<void>;
-  handleBulkApprove: (identityKeys: string[]) => Promise<void>;
-  handleBulkDeny: (identityKeys: string[]) => Promise<void>;
-  handleBulkBan: (identityKeys: string[]) => Promise<void>;
+  handleBulkAction: (identityKeys: string[], action: LeaseAction) => Promise<void>;
 }
 
 async function refreshPolicyView(
@@ -471,12 +469,6 @@ export function useAdmin(enabled: boolean = true): UseAdminResult {
   const handleBulkAction = (identityKeys: string[], action: LeaseAction) =>
     runAdminAction(() => runBulkLeaseAction(identityKeys, action));
 
-  const handleBulkApprove = (identityKeys: string[]) => handleBulkAction(identityKeys, "approve");
-
-  const handleBulkDeny = (identityKeys: string[]) => handleBulkAction(identityKeys, "deny");
-
-  const handleBulkBan = (identityKeys: string[]) => handleBulkAction(identityKeys, "ban");
-
   const approvalMode = policySettings.approval_mode;
   const udpSettings = toPortSettings(policySettings.udp);
   const tcpPortSettings = toPortSettings(policySettings.tcp_port);
@@ -502,8 +494,6 @@ export function useAdmin(enabled: boolean = true): UseAdminResult {
     handleTCPPortSettingsChange,
     handleApproveStatus,
     handleDenyStatus,
-    handleBulkApprove,
-    handleBulkDeny,
-    handleBulkBan,
+    handleBulkAction,
   };
 }
