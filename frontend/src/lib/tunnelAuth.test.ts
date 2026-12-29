@@ -15,6 +15,7 @@ import {
 
 describe("tunnelCommand sign-in", () => {
   const base = {
+    currentOrigin: "https://relay.example.com",
     target: "3000",
     name: "my-app",
     relayUrls: ["https://relay.example.com"],
