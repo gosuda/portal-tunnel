@@ -61,7 +61,7 @@ irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1
 portal expose 3000
 ```
 
-隧道就绪后，Portal 会打印公共 HTTPS 网址。创建身份时使用 `--name myapp`，即可申请不含以太坊地址的短网址 `https://myapp.<relay-domain>/`。名称可用时，就绪消息会显示 `short URL`（JSON 日志中的 `alias_url`）；分享时优先使用这个网址。包含以太坊地址的身份绑定网址仍然可用，并支持可选的中继缓存。名称被占用时，仅提供身份绑定网址。已有身份会保留原名称；选择新名称时请使用新的 `--identity-path`。更多常用示例：
+隧道就绪后，Portal 会打印公共 HTTPS 网址。未指定 `--name` 时，Keyless HTTP 默认分配一个随机短网址（例如 `https://sunny-otter-k7m2q6rt3vx5z4ab.<relay-domain>/`），在当前运行及重连期间保持不变，下次重启时重新生成。如需稳定的短网址，可通过 `--name myapp` 选择服务名称：名称可用时，就绪消息会打印 `short URL`（JSON 日志中的 `alias_url`）`https://myapp.<relay-domain>/`，可选的中继静态缓存（`--cache`）也仅作用于该友好短网址；启用本地 TLS（`--tls-auto` 或 `--tls-cert`/`--tls-key`）时，还会额外提供绑定身份的规范网址 `https://myapp.<address>.<relay-domain>/`（永不经过中继静态缓存）。身份文件（`identity.json`）提供可复用的签名密钥：显式传入 `--name` 不会改写已有身份文件，不同服务名可共享同一签名密钥并保持独立租约；新创建的身份文件不再保存名称，旧身份文件中保存的名称仍作为未传 `--name` 时的默认值。详见 [身份名称与网址规则](https://gosuda.github.io/portal-tunnel/cli-reference#identity-names)。更多常用示例：
 
 ```bash
 # 自定义名称与显式指定中继
@@ -104,17 +104,22 @@ portal agent dashboard --config config.toml
 
 配置语法与服务安装说明请参阅 [Portal Agent 指南](https://gosuda.github.io/portal-tunnel/portal-agent)。
 
-### 4. 运行你自己的中继
+### 运行中继，保持掌控
 
-数秒内启动自托管开源中继：
+中继会在你的公网 IP 与域名上暴露公开入口。请提前规划出站带宽、计算与端口配额及故障恢复预案，并做好应对滥用投诉以及 IP、域名或 CA 信誉风险的准备。即使已获批准的发布者及其访客同样会产生流量与资源成本，按字节/秒的流速率限制并不能保证月度流量账单上限或免除法律责任。
+
+你可以选择 **公开模式（`auto`）** 默认接受注册，或选择 **人工审批（`manual`）** 在分配资源前审核已认证的服务身份。首次部署或容量受限的中继建议启用人工审批。实际生效的模式可在 `/admin` 或公开的 `/sdk/domain` 报告中查看；已持久化的 `policy.json` 优先于启动环境变量。
+
+在新部署的 `.env` 中设置 `APPROVAL_MODE=manual` 以启用审批请求：
 
 ```bash
 git clone https://github.com/gosuda/portal-tunnel
 cd portal-tunnel && cp .env.example .env
+# 首次启动前在 .env 中设置 APPROVAL_MODE=manual 和 ADMIN_TOKEN。
 docker compose up
 ```
 
-生产环境配置（ACME 自动化证书、TCP/UDP 端口范围及策略）请参阅 [Deployment 指南](https://gosuda.github.io/portal-tunnel/deployment)。
+生产环境配置（ACME 自动化 DNS、TCP/UDP 端口范围及策略）请参阅 [Deployment 指南](https://gosuda.github.io/portal-tunnel/deployment)。
 
 ## 端到端加密工作原理
 
@@ -132,6 +137,8 @@ docker compose up
 4. **无私钥签名**：针对中继托管域名，隧道通过中继的 `/v1/sign` 接口获取握手转录本签名，中继始终无法获取会话密钥。
 5. **密文保护**：握手完成后，中继继续双向转发密文，无法接触任何明文应用数据。
 
+Portal 致力于最大限度降低对中继的信任需求，但尚未完全消除中继信任：持有证书私钥的恶意中继仍可能冒充端点，且自探测仅抽样检查部分连接。保障范围与例外情况请参阅 [安全模型](https://gosuda.github.io/portal-tunnel/security-model#relay-trust-reduction)，设计原理请参阅 [无私钥 TLS 详解](https://gosuda.github.io/portal-tunnel/keyless-tls)。
+
 ## 公共中继注册表
 
 Portal 默认包含官方公共中继注册表：
@@ -148,6 +155,7 @@ https://raw.githubusercontent.com/gosuda/portal-tunnel/main/registry.json
 - **[快速入门 (Getting Started)](https://gosuda.github.io/portal-tunnel/getting-started)** - 安装与首次公开教程。
 - **[核心概念 (Concepts)](https://gosuda.github.io/portal-tunnel/concepts)** - 中继与隧道所有权模型、传输模式与覆盖网络。
 - **[安全模型 (Security Model)](https://gosuda.github.io/portal-tunnel/security-model)** - 租户 TLS、无私钥签名与静态缓存信任边界。
+- **[无私钥 TLS 详解 (Keyless TLS Explained)](https://gosuda.github.io/portal-tunnel/keyless-tls)** - 转录本签名、MITM 自探测与委托机制详解。
 - **[CLI 参考 (CLI Reference)](https://gosuda.github.io/portal-tunnel/cli-reference)** - 完整命令行参数与使用说明。
 - **[Portal Agent](https://gosuda.github.io/portal-tunnel/portal-agent)** - 多隧道持久化管理与交互式仪表盘。
 - **[自托管指南 (Self-Hosting)](https://gosuda.github.io/portal-tunnel/self-hosting)** - 部署与管理自有中继。

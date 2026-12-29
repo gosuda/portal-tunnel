@@ -65,9 +65,12 @@ short random URL such as `https://sunny-otter-k7m2q6rt3vx5z4ab.<relay-domain>/`.
 It stays the same while the command runs, including reconnects, and changes on
 the next run. To choose a stable short URL, use `--name myapp` to select the service. When that
 name is available, share `https://myapp.<relay-domain>/`, printed as `short URL`
-in the readiness message (`alias_url` in JSON logs). The identity-bound URL is
-also available; it includes the Ethereum address and supports opt-in relay
-caching. If the name is already taken, Portal prints only the identity-bound URL.
+in the readiness message (`alias_url` in JSON logs); opt-in relay static caching
+(`--cache`) serves this friendly alias. When Local TLS (`--tls-auto` or
+`--tls-cert`/`--tls-key`) is enabled on a namespace-capable relay, Portal also
+serves the identity-bound canonical `https://myapp.<address>.<relay-domain>/`
+(`public_url`), which never uses relay static cache and remains available even if
+another identity already holds the friendly name.
 The identity file supplies a reusable signing key. Repeat `--name myapp` on
 later runs to select the same service, or choose another name to serve a
 different service with that key. New files do not save the name; omitting it

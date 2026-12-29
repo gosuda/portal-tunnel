@@ -5,7 +5,10 @@ import rehypeSlug from 'rehype-slug';
  import { sveltekit } from '@sveltejs/kit/vite';
  import { defineConfig } from 'vite';
 
-const base = process.env.BASE_PATH || '';
+const configuredBase = process.env.BASE_PATH || '';
+const base = (
+	configuredBase === '' ? '' : configuredBase.startsWith('/') ? configuredBase : `/${configuredBase}`
+) as '' | `/${string}`;
 
 function legacyHeadingId(text: string) {
 	return text
@@ -20,6 +23,7 @@ interface HastNode {
 	properties?: Record<string, unknown>;
 	children?: HastNode[];
 	value?: string;
+	url?: string;
 }
 
 function headingText(node: HastNode): string {
@@ -55,7 +59,7 @@ function rehypeLegacyHeadingAliases() {
 
  // Markdown links share the deployment base used by Svelte navigation.
  function remarkBaseLinks() {
- 	return function visit(node) {
+	return function visit(node: HastNode) {
  		if (['link', 'definition', 'image'].includes(node.type) &&
  			typeof node.url === 'string' && /^\/(?!\/)/.test(node.url)) {
 			node.url = base + withTrailingSlash(node.url);

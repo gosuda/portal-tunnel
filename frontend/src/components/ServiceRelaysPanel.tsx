@@ -1,9 +1,10 @@
 import type { JSX } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
-import clsx from "clsx";
 import { ExternalLink, X } from "lucide-react";
 import { useCopy } from "@/hooks/useCopy";
+import { readCurrentOrigin } from "@/lib/origin";
 import { isLocationAvailable, isLocationLive, type BaseServer } from "@/lib/server";
+import { cn } from "@/lib/utils";
 import type { ServiceDiscoveryResponse, ServiceLocation } from "@/types/api";
 
 export function ServiceRelaysPanel({ server, response, loading, error, onClose }: {
@@ -17,7 +18,7 @@ export function ServiceRelaysPanel({ server, response, loading, error, onClose }
     : response?.services.find((service) => service.name === (server.serviceName ?? "") && service.address.toLowerCase() === server.address?.toLowerCase())?.locations;
 
   const { copiedKey, copy } = useCopy(1500);
-  const currentOrigin = typeof window !== "undefined" && window.location.origin ? window.location.origin : "https://localhost";
+  const currentOrigin = readCurrentOrigin();
   const defaultLocalLocation: ServiceLocation = {
     relay_url: currentOrigin,
     url: server.link || (server.dns ? `https://${server.dns}/` : ""),
@@ -76,7 +77,7 @@ export function ServiceRelaysPanel({ server, response, loading, error, onClose }
                 <Row
                   key={loc.relay_url}
                   {...(href ? { href, target: "_blank", rel: "noopener noreferrer" } : {})}
-                  className={clsx(
+                  className={cn(
                     "flex items-center justify-between gap-3 rounded-lg border p-3 text-sm font-medium",
                     href && "border-border transition-colors hover:bg-secondary hover:text-primary",
                     !href && live && "border-border bg-card text-foreground",

@@ -1,8 +1,8 @@
 import type { JSX } from "react";
 import { useState } from "react";
-import clsx from "clsx";
 import { ServerCard } from "@/components/ServerCard";
 import type { AdminServer } from "@/hooks/useAdmin";
+import { cn } from "@/lib/utils";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
 
@@ -79,7 +79,7 @@ function SelectAction({ isSelected, onSelectClick }: { isSelected: boolean; onSe
   return (
     <button
       onClick={onSelectClick}
-      className={clsx(
+      className={cn(
         "flex size-8 items-center justify-center rounded-md backdrop-blur-md transition-colors border border-white/8 cursor-pointer",
         isSelected
           ? "bg-primary text-black"
@@ -148,7 +148,7 @@ function ModerationControls({ isApproved, isDenied, isBanned, onApproveClick, on
   return (
     <button
       onClick={onBanClick}
-      className={clsx(
+      className={cn(
         "w-full px-4 py-2 rounded-md font-medium text-xs transition-colors cursor-pointer text-white backdrop-blur-sm",
         isBanned
           ? "bg-green-600/80 hover:bg-green-600"
@@ -206,11 +206,11 @@ function BPSDialog({ showBPSModal, onOpenChange, bpsInput, sliderIndex, onSlider
           }}
           className="w-full h-2 bg-secondary rounded-md appearance-none cursor-pointer"
         />
-        <div className="flex justify-between text-xs text-text-muted">
+        <div className="flex justify-between text-xs text-muted-foreground">
           {BPS_STEPS.map((step, idx) => (
             <span
               key={idx}
-              className={clsx(
+              className={cn(
                 "cursor-pointer hover:text-foreground transition-colors",
                 sliderIndex === idx && "text-primary font-medium"
               )}
@@ -221,7 +221,7 @@ function BPSDialog({ showBPSModal, onOpenChange, bpsInput, sliderIndex, onSlider
           ))}
         </div>
         <div>
-          <label className="text-xs text-text-muted mb-1 block">
+          <label className="text-xs text-muted-foreground mb-1 block">
             Custom value (B/s)
           </label>
           <input

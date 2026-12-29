@@ -156,7 +156,7 @@ Keyless HTTP replicas are rejected. Replicas must supply
 the same explicit name and signing identity to share a service. Negotiating `local-tls-v1`
 adds the independent canonical Local TLS endpoint. Old one-label canonical
 URLs and `legacy_canonical_hostname` / `LegacyURL` have been removed, without
-redirects. SDK v2.7.3 and v2.7.4 require the removed canonical field even when
+redirects. SDK v2.6.1 to v2.7.4 require the removed canonical field even when
 their caller wants only an alias. They pass protocol negotiation but fail at
 registration, so upgrade them or keep a relay that still returns that field. See [Upgrading](/deployment#upgrading).
 
