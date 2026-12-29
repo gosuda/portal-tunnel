@@ -30,7 +30,7 @@
 		}
 	);
 
-	const homePath = resolve('/');
+	const homePath: string = resolve('/');
 	const bareHomePath = homePath === '/' ? '/' : homePath.replace(/\/$/, '');
 	const isLandingPage = $derived(
 		page.url.pathname === homePath || page.url.pathname === bareHomePath || page.url.pathname === '/'

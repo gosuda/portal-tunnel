@@ -30,8 +30,6 @@
   --color-border: var(--border);
   --color-input: var(--input);
   --color-ring: var(--ring);
-  --color-green-status: var(--green-status);
-  --color-text-muted: var(--text-muted);
 }
 
 @layer base {
@@ -55,9 +53,6 @@
     --border: oklch(90% 0.01 250);
     --input: oklch(95% 0.005 250);
     --ring: oklch(50% 0.1 195);
-
-    --green-status: oklch(55% 0.16 150);
-    --text-muted: oklch(55% 0.03 250);
 
     /* Directory backdrop colors are RGB triplets for configurable alpha. */
     --stage-bg: 238 244 250;
@@ -85,9 +80,6 @@
     --border: rgba(148, 163, 184, 0.16);
     --input: #081525;
     --ring: #46efe4;
-
-    --green-status: #10b981;
-    --text-muted: #8fa3b8;
 
     --stage-bg: 4 20 40;
     --stage-bg-edge: 2 11 24;
