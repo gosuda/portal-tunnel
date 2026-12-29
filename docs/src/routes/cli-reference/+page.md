@@ -844,7 +844,7 @@ Prints the installed version string and exits.
   are not used.
 - An invalid boolean or integer in an environment variable that the command reads,
   such as `UDP_ENABLED=yes` for `portal expose` or `DIRECT_LAN=yes` for
-  `portal connect`, stops it with `invalid environment configuration`, even when
+  `portal connect`, stops it with `invalid environment values`, even when
   the flag is also given.
 
 ## Next Steps

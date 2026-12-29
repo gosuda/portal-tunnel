@@ -46,6 +46,7 @@ type demoConfig struct {
 	identityJSON    string
 	addr            string
 	name            string
+	defaultName     string
 	desc            string
 	tags            string
 	owner           string
@@ -54,7 +55,7 @@ type demoConfig struct {
 	maxActiveRelays int
 }
 
-func registerConnectivityFlags(fs *flag.FlagSet, cfg *demoConfig, defaultRelays string) *cli.Env {
+func registerConnectivityFlags(fs *flag.FlagSet, cfg *demoConfig, defaultRelays, defaultName string) *cli.Env {
 	env := cli.NewEnv(os.Environ())
 	env.String(fs, &cfg.relayURLs, "relays", defaultRelays, "additional relay API URLs (comma-separated; scheme omitted defaults to https; merged with bootstrap relays when discovery is enabled)", "RELAYS")
 	env.Bool(fs, &cfg.discovery, "discovery", true, "include bootstrap relays and enable discovery", "DISCOVERY")
@@ -62,14 +63,15 @@ func registerConnectivityFlags(fs *flag.FlagSet, cfg *demoConfig, defaultRelays 
 	env.String(fs, &cfg.identityPath, "identity-path", "identity.json", "identity json file path", "IDENTITY_PATH")
 	env.String(fs, &cfg.identityJSON, "identity-json", "", "identity json payload kept in memory; takes precedence over --identity-path", "IDENTITY_JSON")
 	env.Int(fs, &cfg.maxActiveRelays, "max-active-relays", 3, nil, "maximum number of auto-selected relays to keep connected; explicit --relays are always included", "MAX_ACTIVE_RELAYS")
+	cfg.defaultName = defaultName
+	fs.StringVar(&cfg.name, "name", "", "public hostname prefix (normalized single DNS label, maximum 63 ASCII characters); defaults to the saved identity name or "+defaultName)
 	fs.StringVar(&cfg.owner, "owner", "PortalApp Developer", "lease owner")
 	return env
 }
 
 func registerTCPFlags(fs *flag.FlagSet, cfg *demoConfig) *cli.Env {
-	env := registerConnectivityFlags(fs, cfg, "https://gosunuts.xyz")
+	env := registerConnectivityFlags(fs, cfg, "https://gosunuts.xyz", "demo-app")
 	fs.StringVar(&cfg.addr, "addr", "127.0.0.1:8092", "local demo HTTP listen address (host:port or URL; disable if empty)")
-	fs.StringVar(&cfg.name, "name", "demo-app", "public hostname prefix (normalized single DNS label, maximum 63 ASCII characters)")
 	fs.StringVar(&cfg.desc, "description", "Portal demo connectivity app", "lease description")
 	fs.StringVar(&cfg.tags, "tags", "demo,connectivity,activity,cloud,sun,morning", "comma-separated lease tags")
 	fs.StringVar(&cfg.thumbnail, "thumbnail", "https://picsum.photos/640/360", "lease thumbnail")
@@ -104,8 +106,7 @@ func runTCPCommand(args []string) error {
 }
 
 func registerUDPFlags(fs *flag.FlagSet, cfg *demoConfig) *cli.Env {
-	env := registerConnectivityFlags(fs, cfg, "https://localhost")
-	fs.StringVar(&cfg.name, "name", "demo-udp", "public hostname prefix (normalized single DNS label, maximum 63 ASCII characters)")
+	env := registerConnectivityFlags(fs, cfg, "https://localhost", "demo-udp")
 	fs.StringVar(&cfg.desc, "description", "Portal demo UDP echo service", "lease description")
 	fs.StringVar(&cfg.tags, "tags", "demo,udp,echo", "comma-separated lease tags")
 	fs.StringVar(&cfg.thumbnail, "thumbnail", "", "lease thumbnail")
@@ -138,6 +139,14 @@ func runUDPCommand(args []string) error {
 	return runUDPDemo(ctx, cfg)
 }
 
+func (cfg *demoConfig) loadIdentity() (types.Identity, error) {
+	id, err := identity.LoadOrCreate(cfg.name, cfg.identityPath, cfg.identityJSON)
+	if err == nil && id.Name == "" {
+		id.Name = cfg.defaultName
+	}
+	return id, err
+}
+
 func runTCPDemo(ctx context.Context, cfg demoConfig) error {
 	metadata := types.LeaseMetadata{
 		Description: cfg.desc,
@@ -146,7 +155,7 @@ func runTCPDemo(ctx context.Context, cfg demoConfig) error {
 		Thumbnail:   cfg.thumbnail,
 		Hide:        cfg.hide,
 	}
-	listenerIdentity, err := identity.LoadOrCreate(cfg.name, cfg.identityPath, cfg.identityJSON)
+	listenerIdentity, err := cfg.loadIdentity()
 	if err != nil {
 		return err
 	}
@@ -208,7 +217,7 @@ func runUDPDemo(ctx context.Context, cfg demoConfig) error {
 }
 
 func exposeRunUDPDemo(ctx context.Context, cfg demoConfig) (*sdk.Exposure, error) {
-	listenerIdentity, err := identity.LoadOrCreate(cfg.name, cfg.identityPath, cfg.identityJSON)
+	listenerIdentity, err := cfg.loadIdentity()
 	if err != nil {
 		return nil, err
 	}

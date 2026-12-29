@@ -32,6 +32,7 @@ var (
 )
 
 const (
+	defaultServiceName  = "payment-app"
 	defaultThumbnailURL = "https://image.portal.thumbgo.kr/generated/1e56ad0f0a1d.png"
 	defaultPhotoURL     = "https://image.portal.thumbgo.kr/generated/905a4835ad50.png"
 )
@@ -105,7 +106,7 @@ func registerRunPaymentFlags(fs *flag.FlagSet, cfg *paymentConfig) *cli.Env {
 	env.String(fs, &cfg.identityJSON, "identity-json", "", "identity json payload kept in memory; takes precedence over --identity-path", "IDENTITY_JSON")
 	env.Int(fs, &cfg.maxActiveRelays, "max-active-relays", 3, nil, "maximum number of auto-selected relays to keep connected; explicit --relays are always included", "MAX_ACTIVE_RELAYS")
 	fs.StringVar(&cfg.addr, "addr", "127.0.0.1:8093", "local payment app HTTP listen address (host:port or URL)")
-	fs.StringVar(&cfg.name, "name", "payment-app", "public hostname prefix (normalized single DNS label, maximum 63 ASCII characters)")
+	fs.StringVar(&cfg.name, "name", "", "public hostname prefix (normalized single DNS label, maximum 63 ASCII characters); defaults to the saved identity name or "+defaultServiceName)
 	fs.StringVar(&cfg.desc, "description", "Portal Sui wallet x402 payment app", "lease description")
 	fs.StringVar(&cfg.tags, "tags", "payment,x402,sui,usdc,image,photo", "comma-separated lease tags")
 	fs.StringVar(&cfg.owner, "owner", "PortalApp Developer", "lease owner")
@@ -160,8 +161,16 @@ func servePaymentExposure(ctx context.Context, cfg paymentConfig, metadata types
 	return nil
 }
 
+func (cfg *paymentConfig) loadIdentity() (types.Identity, error) {
+	id, err := identity.LoadOrCreate(cfg.name, cfg.identityPath, cfg.identityJSON)
+	if err == nil && id.Name == "" {
+		id.Name = defaultServiceName
+	}
+	return id, err
+}
+
 func exposeServePaymentExposure(ctx context.Context, cfg paymentConfig, metadata types.LeaseMetadata) (*sdk.Exposure, error) {
-	listenerIdentity, err := identity.LoadOrCreate(cfg.name, cfg.identityPath, cfg.identityJSON)
+	listenerIdentity, err := cfg.loadIdentity()
 	if err != nil {
 		return nil, fmt.Errorf("resolve identity: %w", err)
 	}
