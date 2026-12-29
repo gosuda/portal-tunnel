@@ -40,7 +40,7 @@
   }
 
   class PortalConnection {
-    constructor(bridge, listener, id) {
+    constructor(bridge, listener, id, tls) {
       this._bridge = bridge;
       this._listener = listener;
       this.id = id;
@@ -51,7 +51,7 @@
         publicURL: listener.publicURL,
         aliasURL: listener.aliasURL,
         relayURL: listener.relayURL,
-        tls: listener.tls,
+        tls,
       });
 
       this._readQueue = [];
@@ -368,13 +368,13 @@
           this.aliasURL = typeof aliasURL === "string" ? aliasURL : "";
           this.relayURL = typeof relayURL === "string" ? relayURL : this._options.relays[0] || "";
         },
-        onAccept: (connID, _rawLocal, _rawRemote) => {
+        onAccept: (connID, _rawLocal, _rawRemote, tls) => {
           if (this.state === "closed" || this.state === "closing") {
             this._bridge.closeConn(connID);
             this._bridge.acceptAck(this.id);
             return;
           }
-          const conn = new PortalConnection(this._bridge, this, connID);
+          const conn = new PortalConnection(this._bridge, this, connID, tls);
           this._conns.set(connID, conn);
           if (this._acceptSettled) {
             conn._terminate(null, true);

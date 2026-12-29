@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -60,7 +61,8 @@ func ReverseMuxCapability(r *http.Request) string {
 // ReverseMux is one connector's reverse connections, multiplexed over a WebSocket.
 // The connector Opens each reverse connection; the relay Accepts them.
 type ReverseMux struct {
-	session *yamux.Session
+	session       *yamux.Session
+	browserSocket *websocket.Conn
 }
 
 type reverseMuxConn struct {
@@ -151,6 +153,13 @@ func (m *ReverseMux) Accept() (net.Conn, string, error) {
 
 // Close ends the WebSocket and every reverse connection on it.
 func (m *ReverseMux) Close() error {
+	if m.browserSocket != nil {
+		err := m.browserSocket.Close(websocket.StatusNormalClosure, "")
+		if err != nil && !errors.Is(err, net.ErrClosed) {
+			return errors.Join(err, m.session.Close())
+		}
+		<-m.session.CloseChan()
+	}
 	return m.session.Close()
 }
 
@@ -287,7 +296,11 @@ func DialReverseMux(ctx context.Context, reverseURL *url.URL, capability string)
 		_ = conn.Close()
 		return nil, fmt.Errorf("start reverse session: %w", err)
 	}
-	return &ReverseMux{session: session}, nil
+	mux := &ReverseMux{session: session}
+	if runtime.GOOS == "js" {
+		mux.browserSocket = socket
+	}
+	return mux, nil
 }
 
 func reverseMuxConfig() *yamux.Config {

@@ -4,6 +4,7 @@ package main
 
 import (
 	"context"
+	"crypto/tls"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -60,7 +61,6 @@ type browserConnector struct {
 
 type socketListener struct {
 	id          uint64
-	useTLS      bool
 	ctx         context.Context
 	cancel      context.CancelFunc
 	callbacks   js.Value
@@ -84,6 +84,7 @@ type socketConn struct {
 	id       uint64
 	listener *socketListener
 	conn     net.Conn
+	useTLS   bool
 	ctx      context.Context
 	cancel   context.CancelFunc
 
@@ -297,7 +298,6 @@ func (c *browserConnector) openListener(_ js.Value, args []js.Value) any {
 	ctx, cancel := context.WithCancel(context.Background())
 	listener := &socketListener{
 		id:          listenerID,
-		useTLS:      useTLS,
 		ctx:         ctx,
 		cancel:      cancel,
 		callbacks:   callbacks,
@@ -616,10 +616,12 @@ func (c *browserConnector) runAcceptLoop(listener *socketListener, exposure *sdk
 
 		connID := c.nextConnID.Add(1)
 		connCtx, connCancel := context.WithCancel(listener.ctx)
+		stateful, ok := conn.(interface{ ConnectionState() tls.ConnectionState })
 		sc := &socketConn{
 			id:           connID,
 			listener:     listener,
 			conn:         conn,
+			useTLS:       ok && stateful.ConnectionState().HandshakeComplete,
 			ctx:          connCtx,
 			cancel:       connCancel,
 			creditSignal: make(chan struct{}, 1),
@@ -632,7 +634,7 @@ func (c *browserConnector) runAcceptLoop(listener *socketListener, exposure *sdk
 			continue
 		}
 
-		listener.callbacks.Call("onAccept", float64(connID), addrString(conn.LocalAddr()), addrString(conn.RemoteAddr()))
+		listener.callbacks.Call("onAccept", float64(connID), addrString(conn.LocalAddr()), addrString(conn.RemoteAddr()), sc.useTLS)
 		go c.runConnReadLoop(sc)
 		go c.runConnWriteLoop(sc)
 	}
@@ -690,10 +692,17 @@ func (c *browserConnector) closeSocketConn(sc *socketConn, notifyJS bool) {
 }
 
 func (c *browserConnector) runConnReadLoop(sc *socketConn) {
+	var transportDone <-chan struct{}
+	if carrier, ok := sc.conn.(interface{ TransportDone() <-chan struct{} }); ok {
+		transportDone = carrier.TransportDone()
+	}
 	uint8ArrayCtor := js.Global().Get("Uint8Array")
 	buf := make([]byte, connReadChunkSize)
 	for {
-		if !sc.waitReadWindow() {
+		if !sc.waitReadWindow(transportDone) {
+			if sc.ctx.Err() == nil {
+				c.closeSocketConn(sc, true)
+			}
 			return
 		}
 		n, err := sc.conn.Read(buf)
@@ -708,10 +717,6 @@ func (c *browserConnector) runConnReadLoop(sc *socketConn) {
 				return
 			}
 			if errors.Is(err, io.EOF) {
-				var transportDone <-chan struct{}
-				if carrier, ok := sc.conn.(interface{ TransportDone() <-chan struct{} }); ok {
-					transportDone = carrier.TransportDone()
-				}
 				if transportDone != nil {
 					select {
 					case <-transportDone:
@@ -766,7 +771,7 @@ func (c *browserConnector) executeWriteRequest(sc *socketConn, req writeRequest)
 		return
 	}
 	if req.closeWrite {
-		if sc.listener.useTLS {
+		if sc.useTLS {
 			rejectError(req.reject, errTLSHalfCloseUnsupported)
 			return
 		}
@@ -847,7 +852,7 @@ func (sc *socketConn) grantReadCredit(delta int) {
 	}
 }
 
-func (sc *socketConn) waitReadWindow() bool {
+func (sc *socketConn) waitReadWindow(transportDone <-chan struct{}) bool {
 	for {
 		sc.creditMu.Lock()
 		underWindow := sc.buffered < maxConnReadWindow
@@ -857,6 +862,8 @@ func (sc *socketConn) waitReadWindow() bool {
 		}
 		select {
 		case <-sc.ctx.Done():
+			return false
+		case <-transportDone:
 			return false
 		case <-sc.creditSignal:
 		}

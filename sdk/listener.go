@@ -547,7 +547,9 @@ func (l *listener) Accept() (net.Conn, error) {
 func (l *listener) admit(ctx context.Context, conn net.Conn, tenantTLS tenantTLSClient, binding []byte) {
 	defer func() { <-l.admitting }()
 
+	var done <-chan struct{}
 	if len(binding) != 0 {
+		done = transportDone(conn)
 		handshakeCtx, cancel := context.WithTimeout(ctx, defaultHandshakeTimeout)
 		tenantConn, err := tenantTLS.TerminateConn(handshakeCtx, conn, binding)
 		cancel()
@@ -576,6 +578,9 @@ func (l *listener) admit(ctx context.Context, conn net.Conn, tenantTLS tenantTLS
 	if ctx.Err() != nil {
 		_ = nextConn.Close()
 		return
+	}
+	if done != nil && transportDone(nextConn) == nil {
+		nextConn = &bufferedConn{Conn: nextConn, done: done}
 	}
 	select {
 	case <-ctx.Done():
@@ -1387,6 +1392,21 @@ func (l *listener) waitRetry(ctx context.Context, operation string, err error, r
 type bufferedConn struct {
 	net.Conn
 	reader *bytes.Reader
+	done   <-chan struct{}
+}
+
+func transportDone(conn net.Conn) <-chan struct{} {
+	if carrier, ok := conn.(interface{ TransportDone() <-chan struct{} }); ok {
+		return carrier.TransportDone()
+	}
+	return nil
+}
+
+func (c *bufferedConn) TransportDone() <-chan struct{} {
+	if c.done != nil {
+		return c.done
+	}
+	return transportDone(c.Conn)
 }
 
 func (c *bufferedConn) ConnectionState() tls.ConnectionState {

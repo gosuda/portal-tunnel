@@ -50,15 +50,25 @@ function progress(stage) {
 }
 
 async function bootPortalWasm(relayURL) {
+  const previous = window.portalTunnel;
   const go = new Go();
+  const exit = go.exit;
+  go.exit = (code) => {
+    exit.call(go, code);
+    if (code !== 0) {
+      void fetch("/browser-error", { method: "POST", body: "WASM exited with code " + code });
+    }
+  };
   const result = await WebAssembly.instantiateStreaming(fetch("/portal-js-wasm.wasm"), go.importObject);
   void go.run(result.instance);
   for (let attempt = 0; attempt < 200; attempt += 1) {
-    if (window.portalTunnel) break;
+    if (window.portalTunnel && window.portalTunnel !== previous) {
+      window.portalTunnel.configure({ relayURL });
+      return;
+    }
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
-  if (!window.portalTunnel) throw new Error("portalTunnel was not installed");
-  window.portalTunnel.configure({ relayURL });
+  throw new Error("WASM did not install a new portalTunnel instance");
 }
 
 async function readAll(readable) {
@@ -81,7 +91,7 @@ async function readAll(readable) {
   return out;
 }
 
-async function runStrictCSPMode() {
+async function startUnderStrictCSP(relayURL) {
   assert(typeof window.portalTunnel.start === "function", "portalTunnel.start must be a function under strict CSP");
   assert(typeof window.portalTunnel.stop === "function", "portalTunnel.stop must be a function under strict CSP");
   assert(
@@ -96,11 +106,26 @@ async function runStrictCSPMode() {
   }
   const strictCSPMessage = String(strictCSPError?.message ?? strictCSPError);
   assert(/strict CSP/.test(strictCSPMessage), "listen under strict CSP must reject with strict CSP error: " + strictCSPMessage);
+  const ready = await window.portalTunnel.start({ name: "strict-csp", relayURL, body: "strict-csp-ok" });
+  assert(ready.publicURL.startsWith("https://"), "start must return a public URL under strict CSP");
+  return ready;
+}
+
+async function runStrictCSPMode(relayURL) {
+  await startUnderStrictCSP(relayURL);
+  await window.portalTunnel.stop();
+  await bootPortalWasm(relayURL);
+  const ready = await startUnderStrictCSP(relayURL);
   await fetch("/socket-ready", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mode: "strict-csp" }),
+    body: JSON.stringify({ mode: "strict-csp", publicURL: ready.publicURL }),
   });
+  progress("strict-csp-ready");
+  await fetch("/wait-client-done");
+  progress("strict-csp-stopping");
+  await window.portalTunnel.stop();
+  progress("strict-csp-stopped");
   await fetch("/socket-done", { method: "POST" });
 }
 
@@ -237,6 +262,7 @@ async function runCoreTCPMode() {
     failedWriteRejected = err instanceof TypeError;
   }
   assert(failedWriteRejected, "writer.write(string) must reject with TypeError");
+  await fetch("/armed", { method: "POST" });
   let failedWriteSecondText = "";
   while (failedWriteSecondText !== "write-fail-two") {
     const { value, done } = await failedWriteReader.read();
@@ -358,19 +384,38 @@ async function runLeaseLossMode() {
   await fetch("/socket-done", { method: "POST" });
 }
 
-async function runKeylessTLSMode() {
-  const listener = await window.portalTunnel.listen({ name: "core-tls", tls: true });
+async function runKeylessTLSMode(mode) {
+  const mixed = mode === "mixed-tcp-tls";
+  const listener = await window.portalTunnel.listen({ name: "core-tls", tls: !mixed });
   assert(typeof listener.publicURL === "string" && listener.publicURL.startsWith("https://"), "TLS listener must expose publicURL");
-  assert(listener.tls === true, "TLS listener tls flag must be true");
+  if (mixed) {
+    assert(listener.tls === false, "TCP listener tls flag must be false");
+    assert(listener.tcpAddr.includes(":"), "TCP listener must also expose tcpAddr");
+  } else {
+    assert(listener.tls === true, "TLS listener tls flag must be true");
+  }
 
   await fetch("/socket-ready", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ mode: "keyless-tls", publicURL: listener.publicURL }),
+    body: JSON.stringify({ mode, tcpAddr: listener.tcpAddr, publicURL: listener.publicURL }),
   });
+
+  if (mixed) {
+    const raw = await listener.accept();
+    assert(raw !== null, "expected raw TCP connection");
+    assert(raw.endpoint.tls === false && raw.endpoint.tcpAddr === listener.tcpAddr, "raw endpoint must identify the TCP stream");
+    const payload = await readAll(raw.readable);
+    const writer = raw.writable.getWriter();
+    await writer.write(payload);
+    await writer.close();
+    await raw.closed;
+  }
 
   const conn = await listener.accept();
   assert(conn !== null, "expected TLS connection");
+  assert(conn.endpoint.tls === true && conn.endpoint.publicURL === listener.publicURL, "HTTPS endpoint must identify the TLS stream");
+  assert(listener.tls === !mixed, "accepted TLS stream must not change the listener mode");
   const reader = conn.readable.getReader();
   let headerText = "";
   const decoder = new TextDecoder();
@@ -408,6 +453,7 @@ async function runKeylessTLSMode() {
 
   const secondConn = await listener.accept();
   assert(secondConn !== null, "expected second TLS connection");
+  assert(secondConn.endpoint.tls === true, "second HTTPS endpoint must identify the TLS stream");
   const secondReader = secondConn.readable.getReader();
   let secondRequestText = "";
   while (!secondRequestText.includes("\r\n\r\n")) {
@@ -453,9 +499,9 @@ async function runKeylessTLSMode() {
   } else if (mode === "lease-loss") {
     await runLeaseLossMode();
   } else if (mode === "strict-csp") {
-    await runStrictCSPMode();
-  } else if (mode === "keyless-tls") {
-    await runKeylessTLSMode();
+    await runStrictCSPMode(relayURL);
+  } else if (mode === "keyless-tls" || mode === "mixed-tcp-tls") {
+    await runKeylessTLSMode(mode);
   } else {
     throw new Error("unknown socket mode: " + mode);
   }
@@ -483,6 +529,17 @@ type browserSocketHarness struct {
 	awaitDone    func()
 	browserLog   func() string
 	shutdownOnce sync.Once
+}
+
+func (h *browserSocketHarness) waitArmed(t *testing.T) {
+	t.Helper()
+	select {
+	case <-h.armedCh:
+	case err := <-h.doneCh:
+		t.Fatalf("browser failed before armed: %v", err)
+	case <-time.After(15 * time.Second):
+		t.Fatalf("timed out waiting for browser active streams to be armed; log=%s", h.browserLog())
+	}
 }
 
 func (h *browserSocketHarness) shutdownRelayNow() {
@@ -560,7 +617,7 @@ func TestBrowserWASMSocketCore(t *testing.T) {
 			t.Fatalf("drain-eof reply = %q, want %q", string(gotDrain), "drain-eof-ok")
 		}
 
-		gotFailedWrite := exchangeFailedWriteThenEOFTCP(t, h.ready.TCPAddr, []byte("write-fail-one|"), []byte("write-fail-two"))
+		gotFailedWrite := exchangeFailedWriteThenEOFTCP(t, h, []byte("write-fail-one|"), []byte("write-fail-two"))
 		if len(gotFailedWrite) != 0 {
 			t.Fatalf("failed-write reply = %q, want empty", string(gotFailedWrite))
 		}
@@ -616,39 +673,49 @@ func TestBrowserWASMSocketCore(t *testing.T) {
 		}
 		defer conn2Active.Close()
 
-		select {
-		case <-h.armedCh:
-		case err := <-h.doneCh:
-			t.Fatalf("browser failed before armed: %v", err)
-		case <-time.After(15 * time.Second):
-			t.Fatalf("timed out waiting for browser active streams to be armed; log=%s", h.browserLog())
-		}
+		h.waitArmed(t)
 
 		// Abruptly shut down the relay server to trigger unexpected disconnect on listener2.
 		h.shutdownRelayNow()
 		h.awaitDone()
 	})
 
-	t.Run("keyless_tls_stream", func(t *testing.T) {
-		h := startBrowserSocketHarness(t, browser, wasmPath, socketsJSPath, wasmExecPath, "keyless-tls", false)
+	for _, tc := range []struct {
+		name, mode string
+		rawTCP     bool
+	}{
+		{"keyless_tls_stream", "keyless-tls", false},
+		{"tcp_and_keyless_tls_stream", "mixed-tcp-tls", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := startBrowserSocketHarness(t, browser, wasmPath, socketsJSPath, wasmExecPath, tc.mode, tc.rawTCP)
+			if tc.rawTCP {
+				payload := []byte("raw-before-https")
+				if got := exchangeHalfClosedTCPBytes(t, h.ready.TCPAddr, [][]byte{payload}); !bytes.Equal(got, payload) {
+					t.Fatalf("raw TCP reply = %q, want %q", got, payload)
+				}
+			}
 
-		body, ok := tenantGet(h.sniAddr, h.certPath, h.ready.PublicURL)
-		if !ok || body != "portal-core-tls-ok" {
-			t.Fatalf("keyless TLS stream response = %q, ok=%v, want %q", body, ok, "portal-core-tls-ok")
-		}
+			body, ok := tenantGet(h.sniAddr, h.certPath, h.ready.PublicURL)
+			if !ok || body != "portal-core-tls-ok" {
+				t.Fatalf("keyless TLS stream response = %q, ok=%v, want %q", body, ok, "portal-core-tls-ok")
+			}
 
-		body, ok = tenantGet(h.sniAddr, h.certPath, h.ready.PublicURL)
-		if !ok || body != "portal-core-tls-ok" {
-			t.Fatalf("response after TLS read cancellation = %q, ok=%v", body, ok)
-		}
-		h.finish()
-	})
+			body, ok = tenantGet(h.sniAddr, h.certPath, h.ready.PublicURL)
+			if !ok || body != "portal-core-tls-ok" {
+				t.Fatalf("response after TLS read cancellation = %q, ok=%v", body, ok)
+			}
+			h.finish()
+		})
+	}
 
 	t.Run("strict_csp_two_script_boot", func(t *testing.T) {
-		for range 2 {
-			h := startBrowserSocketHarness(t, browser, wasmPath, socketsJSPath, wasmExecPath, "strict-csp", true)
-			h.finish()
+		h := startBrowserSocketHarness(t, browser, wasmPath, socketsJSPath, wasmExecPath, "strict-csp", true)
+		body, ok := tenantGet(h.sniAddr, h.certPath, h.ready.PublicURL)
+		if !ok || body != "strict-csp-ok" {
+			t.Fatalf("restarted strict CSP tunnel response = %q, ok=%v", body, ok)
 		}
+		h.finish()
 	})
 }
 
@@ -886,8 +953,9 @@ func exchangeCancelledReadTCP(t *testing.T, addr string, payload []byte) string 
 	return string(reply)
 }
 
-func exchangeFailedWriteThenEOFTCP(t *testing.T, addr string, payload1, payload2 []byte) []byte {
+func exchangeFailedWriteThenEOFTCP(t *testing.T, h *browserSocketHarness, payload1, payload2 []byte) []byte {
 	t.Helper()
+	addr := h.ready.TCPAddr
 	conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
 	if err != nil {
 		t.Fatalf("dial relay TCP %s: %v", addr, err)
@@ -897,7 +965,7 @@ func exchangeFailedWriteThenEOFTCP(t *testing.T, addr string, payload1, payload2
 	if _, err := conn.Write(payload1); err != nil {
 		t.Fatalf("write first failed-write TCP chunk to %s: %v", addr, err)
 	}
-	time.Sleep(600 * time.Millisecond)
+	h.waitArmed(t)
 	if _, err := conn.Write(payload2); err != nil {
 		t.Fatalf("write second failed-write TCP chunk to %s: %v", addr, err)
 	}

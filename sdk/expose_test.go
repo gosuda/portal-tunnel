@@ -1,6 +1,7 @@
 package sdk
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -165,6 +166,77 @@ func TestProxyValidationDoesNotCloseExposure(t *testing.T) {
 	default:
 	}
 	_ = exposure.Close()
+}
+
+func TestExposureTransportDone(t *testing.T) {
+	for _, name := range []string{"direct", "buffered", "tenant", "absent"} {
+		t.Run(name, func(t *testing.T) {
+			server, peer := net.Pipe()
+			defer server.Close()
+			defer peer.Close()
+
+			conn := server
+			var done chan struct{}
+			if name != "absent" {
+				done = make(chan struct{})
+				conn = admissionCarrier{Conn: conn, done: done}
+			}
+			if name == "buffered" || name == "absent" {
+				reader := bufio.NewReader(strings.NewReader("GET / HTTP/1.1\r\nHost: example.org\r\n\r\n"))
+				if _, err := reader.Peek(1); err != nil {
+					t.Fatal(err)
+				}
+				conn = wrapBufferedConn(conn, reader)
+			}
+
+			l := &listener{accepted: make(chan net.Conn, 1), admitting: make(chan struct{}, 1)}
+			l.mitmManager = newMITMManager(l, false)
+			l.admitting <- struct{}{}
+			var binding []byte
+			if name == "tenant" {
+				binding = []byte{1}
+			}
+			l.admit(t.Context(), conn, hidingTenantTLS{}, binding)
+			if len(l.accepted) == 0 {
+				t.Fatal("stream not admitted")
+			}
+
+			e := &Exposure{accepted: l.accepted}
+			accepted, err := e.Accept()
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := accepted.(interface{ TransportDone() <-chan struct{} }).TransportDone()
+			if got != done {
+				t.Fatalf("TransportDone() = %v, want carrier channel %v", got, done)
+			}
+			if done != nil {
+				close(done)
+				select {
+				case <-got:
+				default:
+					t.Fatal("carrier loss did not wake the accepted stream")
+				}
+			}
+		})
+	}
+}
+
+type admissionCarrier struct {
+	net.Conn
+	done <-chan struct{}
+}
+
+func (c admissionCarrier) TransportDone() <-chan struct{} {
+	return c.done
+}
+
+type hidingTenantTLS struct {
+	tenantTLSClient
+}
+
+func (hidingTenantTLS) TerminateConn(_ context.Context, conn net.Conn, _ []byte) (net.Conn, error) {
+	return struct{ net.Conn }{conn}, nil
 }
 
 // heldTLS is tenant TLS material whose worker stops only after release.

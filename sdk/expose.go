@@ -704,6 +704,7 @@ func deriveSelectionKey(identity types.Identity) []byte {
 
 type exposureConn struct {
 	net.Conn
+	done       <-chan struct{}
 	id         uint64
 	localAddr  string
 	remoteAddr string
@@ -725,11 +726,10 @@ func (c *exposureConn) CloseWrite() error {
 }
 
 func (c *exposureConn) TransportDone() <-chan struct{} {
-	carrier, ok := c.Conn.(interface{ TransportDone() <-chan struct{} })
-	if !ok {
-		return nil
+	if c.done != nil {
+		return c.done
 	}
-	return carrier.TransportDone()
+	return transportDone(c.Conn)
 }
 
 func (c *exposureConn) Close() error {
@@ -790,6 +790,12 @@ func (e *Exposure) wrapAccepted(conn net.Conn) (net.Conn, error) {
 		return nil, net.ErrClosed
 	}
 
+	var done <-chan struct{}
+	if admitted, ok := conn.(*bufferedConn); ok && admitted.reader == nil {
+		done = admitted.done
+		conn = admitted.Conn
+	}
+
 	connID := e.connSeq.Add(1)
 	log.Debug().
 		Uint64("conn_id", connID).
@@ -799,6 +805,7 @@ func (e *Exposure) wrapAccepted(conn net.Conn) (net.Conn, error) {
 
 	return &exposureConn{
 		Conn:       conn,
+		done:       done,
 		id:         connID,
 		localAddr:  conn.LocalAddr().String(),
 		remoteAddr: conn.RemoteAddr().String(),
