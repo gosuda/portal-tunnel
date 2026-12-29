@@ -46,6 +46,38 @@ func TestWeightedAdmissionIsolatesSourcesAndRefills(t *testing.T) {
 	}
 }
 
+func TestSourceLimiterDoesNotRefillTwiceAfterEarlierTime(t *testing.T) {
+	t.Parallel()
+	source := netip.MustParseAddr("192.0.2.1")
+	now := time.Unix(1700000000, 0)
+	for _, tc := range []struct {
+		name    string
+		limiter *utils.SourceLimiter
+	}{
+		{"source", utils.NewSourceLimiter(1, 2, 0, 0)},
+		{"global", utils.NewSourceLimiter(10, 20, 1, 2)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			earlier := now.Add(-30 * time.Minute)
+			for _, at := range []time.Time{earlier, now} {
+				if retry := tc.limiter.AllowAt(source, 2, at); retry != 0 {
+					t.Fatalf("burst at %v rejected: %v", at, retry)
+				}
+			}
+			if retry := tc.limiter.AllowAt(source, 1, earlier); retry != time.Minute {
+				t.Fatalf("retry at earlier time = %v, want 1m", retry)
+			}
+			// The stale request must not make the source expire at the next prune.
+			if retry := tc.limiter.AllowAt(source, 2, now.Add(time.Minute)); retry != time.Minute {
+				t.Fatalf("retry after one minute = %v, want 1m", retry)
+			}
+			if retry := tc.limiter.AllowAt(source, 2, now.Add(2*time.Minute)); retry != 0 {
+				t.Fatalf("two minutes of refill rejected: %v", retry)
+			}
+		})
+	}
+}
+
 func TestGlobalAdmissionBoundsRotatingSources(t *testing.T) {
 	t.Parallel()
 	limiter := utils.NewSourceLimiter(10, 20, 10, 5)

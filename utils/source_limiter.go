@@ -25,9 +25,8 @@ type SourceLimiter struct {
 }
 
 type sourceBucket struct {
-	tokens     float64
-	updatedAt  time.Time
-	lastUsedAt time.Time
+	tokens    float64
+	updatedAt time.Time
 }
 
 // NewSourceLimiter requires positive source limits. A zero global rate disables
@@ -56,7 +55,7 @@ func (l *SourceLimiter) AllowAt(source netip.Addr, cost int, now time.Time) time
 	if l.lastPrune.IsZero() || now.Sub(l.lastPrune) >= sourceLimiterPruneInterval {
 		l.lastPrune = now
 		for key, bucket := range l.buckets {
-			if now.Sub(bucket.lastUsedAt) >= sourceLimiterIdleTTL {
+			if now.Sub(bucket.updatedAt) >= sourceLimiterIdleTTL {
 				delete(l.buckets, key)
 			}
 		}
@@ -75,7 +74,6 @@ func (l *SourceLimiter) AllowAt(source netip.Addr, cost int, now time.Time) time
 		bucket = &sourceBucket{tokens: l.burst, updatedAt: now}
 		l.buckets[prefix] = bucket
 	}
-	bucket.lastUsedAt = now
 	if retry := bucket.retry(now, l.ratePerMinute, l.burst, cost); retry > 0 {
 		return retry
 	}
@@ -87,10 +85,10 @@ func (l *SourceLimiter) AllowAt(source netip.Addr, cost int, now time.Time) time
 }
 
 func (b *sourceBucket) retry(now time.Time, rate, burst float64, cost int) time.Duration {
-	if !b.updatedAt.IsZero() && now.After(b.updatedAt) {
+	if now.After(b.updatedAt) {
 		b.tokens = math.Min(burst, b.tokens+rate*now.Sub(b.updatedAt).Minutes())
+		b.updatedAt = now
 	}
-	b.updatedAt = now
 	if b.tokens >= float64(cost) {
 		return 0
 	}
