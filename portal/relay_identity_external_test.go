@@ -25,8 +25,8 @@ func TestRelayIdentityForExternalConsumer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var served identity.RelayIdentity = server.RelayIdentity()
-	if served.Name != "relay.example.com" || served.Address == "" || served.Identity != loaded.Identity {
+	served := server.RelayIdentity()
+	if served.Name != "relay.example.com" || served.Address == "" || served != loaded {
 		t.Fatal("server did not return the persisted relay identity")
 	}
 }
