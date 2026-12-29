@@ -1,5 +1,6 @@
 import { readAdminAuthToken } from "@/lib/adminAuthToken";
 import { RELAY_API_PATHS } from "@/lib/apiPaths";
+import { isRecord } from "@/lib/utils";
 import type { APIEnvelope } from "@/types/api";
 
 export class APIClientError extends Error {
@@ -14,10 +15,6 @@ export class APIClientError extends Error {
     this.code = code;
     this.details = details;
   }
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
 function resolveAPIURL(path: string): string {

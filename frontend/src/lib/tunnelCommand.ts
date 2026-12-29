@@ -11,6 +11,7 @@ import type { TunnelCommandOS } from "./tunnelShell";
 import { formatToken } from "./tunnelShell";
 
 export interface TunnelCommandOptions {
+  currentOrigin: string;
   target: string;
   name: string;
   relayUrls: string[];
@@ -31,15 +32,17 @@ export function buildTunnelCommand(options: TunnelCommandOptions): string {
   return joinTunnelCommand(installLine, exposeHead, exposeOptions);
 }
 
-function udpExposeArgs(
-  auth: TunnelAuthOptions,
-  enableUDP: boolean,
-  udpPort: string,
-  os: TunnelCommandOS
-): string[] {
-  if (!enableUDP || authBlocksUDP(auth)) {
-    return [];
+export function udpBlockReason(
+  shareKind: ShareKind,
+  auth: TunnelAuthOptions
+): "target" | "auth" | null {
+  if (shareKind !== "port") {
+    return "target";
   }
+  return authBlocksUDP(auth) ? "auth" : null;
+}
+
+function udpExposeArgs(udpPort: string, os: TunnelCommandOS): string[] {
   const args = ["--udp"];
   const normalizedUDPPort = udpPort.trim();
   if (normalizedUDPPort !== "") {
@@ -49,6 +52,7 @@ function udpExposeArgs(
 }
 
 function buildTunnelCommandParts({
+  currentOrigin,
   discovery,
   enableUDP = false,
   name,
@@ -68,9 +72,18 @@ function buildTunnelCommandParts({
   const isFile = shareKind === "file";
   const targetValue = target.trim() === "" ? "3000" : target.trim();
   const normalizedName = normalizeExposeName(name);
+  const relayURLValue =
+    relayUrls.length > 0 ? relayUrls.join(",") : currentOrigin;
+  const isOptionLikeTarget = !isFile && targetValue.startsWith("-");
   const leadingArgs = isFile
-    ? ["--serve", formatToken(servePath, os)]
-    : [formatToken(targetValue, os)];
+    ? [
+        servePath.startsWith("-")
+          ? formatToken(`--serve=${servePath}`, os)
+          : `--serve ${formatToken(servePath, os)}`,
+      ]
+    : isOptionLikeTarget
+      ? []
+      : [formatToken(targetValue, os)];
   const release = "https://github.com/gosuda/portal-tunnel/releases/latest/download";
 
   const exposeArgs: string[] = [];
@@ -79,7 +92,7 @@ function buildTunnelCommandParts({
     exposeArgs.push(`--name ${formatToken(normalizedName, os)}`);
   }
   if (relayUrls.length > 0) {
-    exposeArgs.push(`--relays ${formatToken(relayUrls.join(","), os)}`);
+    exposeArgs.push(`--relays ${formatToken(relayURLValue, os)}`);
   }
   if (!discovery) {
     exposeArgs.push("--discovery=false");
@@ -89,13 +102,17 @@ function buildTunnelCommandParts({
   if (normalizedThumbnailURL !== "") {
     exposeArgs.push(`--thumbnail ${formatToken(normalizedThumbnailURL, os)}`);
   }
-  exposeArgs.push(...udpExposeArgs(auth, enableUDP, udpPort, os));
+  if (enableUDP && udpBlockReason(shareKind, auth) === null) {
+    exposeArgs.push(...udpExposeArgs(udpPort, os));
+  }
 
   if (auth.method !== "none") {
     exposeArgs.push(...buildAuthArgs(auth, os));
   }
 
-  const exposeOptions = [...leadingArgs, ...exposeArgs];
+  const exposeOptions = isOptionLikeTarget
+    ? [...exposeArgs, "--", formatToken(targetValue, os)]
+    : [...leadingArgs, ...exposeArgs];
   if (os === "windows") {
     return {
       installLine: [

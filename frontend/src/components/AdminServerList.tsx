@@ -5,7 +5,7 @@ import { AdminHeader } from "@/components/AdminHeader";
 import { Input } from "@/components/ui/input";
 import { AdminServerCard } from "@/components/AdminServerCard";
 import { TagCombobox } from "@/components/TagCombobox";
-import type { AdminServer, ApprovalMode, PortSettings } from "@/hooks/useAdmin";
+import type { AdminServer, ApprovalMode, LeaseAction, PortSettings } from "@/hooks/useAdmin";
 import type { AdminAuth } from "@/hooks/useAuth";
 import type { BanFilter, SortOption, StatusFilter } from "@/types/filters";
 import { StatusSelect } from "@/components/select/StatusSelect";
@@ -51,9 +51,10 @@ interface AdminServerListProps {
     identityKey: string,
     deny: boolean
   ) => void | Promise<void>;
-  onBulkApprove: (identityKeys: string[]) => void | Promise<void>;
-  onBulkDeny: (identityKeys: string[]) => void | Promise<void>;
-  onBulkBan: (identityKeys: string[]) => void | Promise<void>;
+  onBulkAction: (
+    identityKeys: string[],
+    action: LeaseAction
+  ) => void | Promise<void>;
   auth: AdminAuth;
 }
 
@@ -168,9 +169,7 @@ export function AdminServerList({
   onTCPPortSettingsChange,
   onApproveStatusChange,
   onDenyStatusChange,
-  onBulkApprove,
-  onBulkDeny,
-  onBulkBan,
+  onBulkAction,
   auth,
 }: AdminServerListProps): JSX.Element {
   const [identityKey, setIdentityKey] = useState("");
@@ -187,20 +186,10 @@ export function AdminServerList({
     runBulkAction,
   } = useAdminSelection(filteredServers);
 
-  const handleBulkApprove = () => {
-    void runBulkAction(onBulkApprove);
-  };
-  const handleBulkDeny = () => {
-    void runBulkAction(onBulkDeny);
-  };
-  const handleBulkBan = () => {
-    void runBulkAction(onBulkBan);
-  };
-
   const adminFilterControls = (
     <>
       <div className="flex items-center gap-3">
-        <span className="text-sm font-medium text-text-muted">
+        <span className="text-sm font-medium text-muted-foreground">
           Ban Status
         </span>
         <BanStatusButtons
@@ -209,7 +198,7 @@ export function AdminServerList({
         />
       </div>
       <div className="flex items-center gap-3">
-        <span className="text-sm font-medium text-text-muted">Approval</span>
+        <span className="text-sm font-medium text-muted-foreground">Approval</span>
         <ApprovalModeToggle
           approvalMode={approvalMode}
           disabled={policySaving}
@@ -243,14 +232,14 @@ export function AdminServerList({
     </div>
   ) : null;
   const noMatchingServersMessage = (
-    <p className="text-lg text-text-muted">No servers match these filters</p>
+    <p className="text-lg text-muted-foreground">No servers match these filters</p>
   );
 
   const searchBar = (
     <div className="flex flex-wrap mt-5 items-center gap-3 border-b border-border pb-4">
       <div className="flex gap-2 items-center w-full lg:w-auto lg:min-w-72 lg:flex-1">
         <label className="flex min-w-0 flex-1 items-stretch h-10 relative">
-          <div className="left-0 h-full absolute text-text-muted flex items-center justify-center pl-3 pr-2 rounded-l-md bg-border border border-border">
+          <div className="left-0 h-full absolute text-muted-foreground flex items-center justify-center pl-3 pr-2 rounded-l-md bg-border border border-border">
             <Search className="w-4 h-4" />
           </div>
           <Input
@@ -340,7 +329,7 @@ export function AdminServerList({
               {transportPolicyControls}
             </div>
             <div className="mt-4 flex items-center gap-3 sm:hidden">
-              <span className="text-sm font-medium text-text-muted">
+              <span className="text-sm font-medium text-muted-foreground">
                 Approval
               </span>
               <ApprovalModeToggle
@@ -377,17 +366,17 @@ export function AdminServerList({
           </DialogHeader>
           <div className="flex flex-col gap-4">
             <div className="flex flex-col gap-2">
-              <span className="text-sm font-medium text-text-muted">
+              <span className="text-sm font-medium text-muted-foreground">
                 Status
               </span>
               <StatusSelect
                 status={status}
                 onStatusChange={onStatusChange}
-                className="w-full!"
+                className="w-full"
               />
             </div>
             <div className="flex flex-col gap-2">
-              <span className="text-sm font-medium text-text-muted">
+              <span className="text-sm font-medium text-muted-foreground">
                 Ban Status
               </span>
               <BanStatusButtons
@@ -397,15 +386,15 @@ export function AdminServerList({
               />
             </div>
             <div className="flex flex-col gap-2">
-              <span className="text-sm font-medium text-text-muted">Sort</span>
+              <span className="text-sm font-medium text-muted-foreground">Sort</span>
               <SortbySelect
-                className="w-full!"
+                className="w-full"
                 sortBy={sortBy}
                 onSortByChange={onSortByChange}
               />
             </div>
             <div className="flex flex-col gap-2">
-              <span className="text-sm font-medium text-text-muted">Tags</span>
+              <span className="text-sm font-medium text-muted-foreground">Tags</span>
               <TagCombobox
                 availableTags={availableTags}
                 selectedTags={selectedTags}
@@ -423,9 +412,7 @@ export function AdminServerList({
         totalCount={allIdentityKeys.length}
         isAllSelected={isAllSelected}
         onSelectAll={handleSelectAll}
-        onApprove={handleBulkApprove}
-        onDeny={handleBulkDeny}
-        onBan={handleBulkBan}
+        onExecute={(action) => void runBulkAction((keys) => onBulkAction(keys, action))}
       />
     </div>
   );
