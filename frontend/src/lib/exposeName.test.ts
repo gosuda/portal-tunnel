@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 import { normalizeExposeName } from "@/lib/exposeName";
+import vectors from "../../../shared/tunnel/vectors.json";
 
 describe("normalizeExposeName", () => {
+  it("matches shared exposeName vectors", () => {
+    for (const row of vectors.exposeName) {
+      expect(normalizeExposeName(row.input)).toBe(row.expected);
+    }
+  });
   it("caps typed names at the lease name limit without a trailing hyphen", () => {
     expect(normalizeExposeName("staging-dashboard-api-v2-preview")).toBe(
       "staging-dashboard-api-v2-preview",

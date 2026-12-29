@@ -133,21 +133,11 @@ export interface ENSStatus {
   last_error?: string;
 }
 
-export interface X402FacilitatorInfo {
-  enabled: boolean;
-  url?: string;
-  network?: string;
-  network_name?: string;
-  supported_url?: string;
-  pay_to?: string;
-}
-
 export interface DomainResponse {
   approval_mode?: ApprovalMode;
   protocol_version: string;
   release_version: string;
   ens: ENSStatus;
-  x402: X402FacilitatorInfo;
 }
 
 export interface RelayDescriptor {
