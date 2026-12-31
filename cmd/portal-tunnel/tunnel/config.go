@@ -168,14 +168,12 @@ func (c Config) Resolve() (Config, error) {
 	return c, c.validate()
 }
 
+// Explicit TCP or UDP overrides URL inference, not HTTP-only features.
+// validate rejects those features when a raw transport is requested.
 func (c Config) usesHTTP() bool {
 	return c.Inspect || c.TLSAuto || c.TLSCert != "" || c.Replica || c.Serve != "" || len(c.HTTPRoutes) > 0 ||
-		!c.IsZero() || c.Cache != nil || len(c.StripRequestHeaders) > 0 || targetUsesHTTP(c.TargetAddr)
-}
-
-func targetUsesHTTP(raw string) bool {
-	lower := strings.ToLower(raw)
-	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+		!c.IsZero() || c.Cache != nil || len(c.StripRequestHeaders) > 0 ||
+		(!c.TCPEnabled && !c.UDPEnabled && strings.Contains(c.TargetAddr, "://"))
 }
 
 func (c Config) certificateMonitor() *certmonitor.MonitorConfig {

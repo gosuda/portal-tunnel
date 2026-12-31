@@ -96,7 +96,7 @@ func (c *Manager) admitHandleRequestSlot(w http.ResponseWriter, req *http.Reques
 		}
 		c.uploads[owner] = struct{}{}
 		c.mu.Unlock()
-		return 2 * time.Minute, func() {
+		return uploadTimeout, func() {
 			c.mu.Lock()
 			delete(c.uploads, owner)
 			c.mu.Unlock()
@@ -272,7 +272,10 @@ func stageUploadObject(root *os.Root, parts *multipart.Reader, site *cachedSite,
 	return nil
 }
 
-const uploadIdleTimeout = 10 * time.Second
+const (
+	uploadTimeout     = 2 * time.Minute
+	uploadIdleTimeout = 10 * time.Second
+)
 
 type idleUploadBody struct {
 	io.ReadCloser

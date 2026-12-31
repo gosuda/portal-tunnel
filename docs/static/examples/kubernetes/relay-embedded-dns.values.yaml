@@ -1,5 +1,6 @@
-# Public relay that serves its own DNS zone with the embedded DNS server, the
-# default DNS provider.
+# Public relay on its node's network that serves its own DNS zone with the
+# embedded DNS server, the default DNS provider. The relay binds 443, 53 and
+# each lease port on the node, so raw TCP and UDP leases need no Service port.
 #
 #   kubectl create secret generic portal-relay \
 #     --from-literal=ADMIN_TOKEN="$(openssl rand -hex 32)"
@@ -7,20 +8,23 @@
 #     -f relay-embedded-dns.values.yaml
 #
 # Then delegate portal.example.com to ns.portal.example.com, with a glue
-# record for the Service address.
+# record for the node address.
 env:
   PORTAL_URL: https://portal.example.com
-  # The Service address, published in A/AAAA records. Without it, the relay
-  # publishes the address of its outbound connections.
+  # The node's public address, published in A/AAAA records. Without it, the
+  # relay publishes the address of its outbound connections.
   PUBLIC_IPS: 203.0.113.10
-  # Raw TCP and UDP leases. Each port in the range becomes a Service port.
+  # Raw TCP and UDP leases on the node.
   # TCP_ENABLED: "true"
   # UDP_ENABLED: "true"
   # MIN_PORT: "40000"
-  # MAX_PORT: "40009"
+  # MAX_PORT: "49000"
 
 existingSecret: portal-relay
 
-service:
-  # Reserve this address with your load balancer before installing.
-  loadBalancerIP: 203.0.113.10
+hostNetwork: true
+
+# The node that owns PUBLIC_IPS. Port 53 must be free on it, and the lease
+# range must be reserved from its ephemeral ports. See the Kubernetes guide.
+nodeSelector:
+  kubernetes.io/hostname: relay-node
