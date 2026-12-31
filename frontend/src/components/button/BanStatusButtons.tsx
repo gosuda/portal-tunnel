@@ -1,6 +1,6 @@
 import type { JSX } from "react";
+import { cn } from "@/lib/utils";
 import type { BanFilter } from "@/types/filters";
-import clsx from "clsx";
 
 interface BanStatusButtonsProps {
   banFilter: BanFilter;
@@ -14,7 +14,7 @@ export const BanStatusButtons = ({
   className,
 }: BanStatusButtonsProps): JSX.Element => (
   <div
-    className={clsx(
+    className={cn(
       "flex rounded-lg overflow-hidden border border-foreground/20",
       className
     )}

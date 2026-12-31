@@ -2,7 +2,9 @@ package cli
 
 import (
 	"flag"
+	"fmt"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -204,4 +206,43 @@ func flagUsage(usage string, envNames ...string) string {
 		return "(env: " + envUsage + ")"
 	}
 	return usage + " (env: " + envUsage + ")"
+}
+
+func SecretEnvName(name string) bool {
+	upper := strings.ToUpper(name)
+	for _, marker := range []string{"TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIALS", "EAB"} {
+		if strings.Contains(upper, marker) {
+			return true
+		}
+	}
+	return false
+}
+
+func DisplayEnvValue(name, value string) string {
+	if strings.TrimSpace(value) == "" {
+		return "<unset>"
+	}
+	if SecretEnvName(name) {
+		return "<set>"
+	}
+	return value
+}
+
+func FormatEnvIssues(issues []EnvIssue) error {
+	if len(issues) == 0 {
+		return nil
+	}
+	messages := make([]string, 0, len(issues))
+	for _, issue := range issues {
+		messages = append(messages, fmt.Sprintf("%s=%q: %s", issue.Name, DisplayEnvValue(issue.Name, issue.Value), issue.Problem))
+	}
+	slices.Sort(messages)
+	return fmt.Errorf("invalid environment values: %s", strings.Join(messages, "; "))
+}
+
+func (e *Env) Err() error {
+	if e == nil {
+		return nil
+	}
+	return FormatEnvIssues(e.Issues)
 }

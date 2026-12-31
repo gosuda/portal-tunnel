@@ -333,11 +333,10 @@ describe("useAdmin", () => {
     const identityKeyB = "relay-2:0x00000000000000000000000000000000000000b2";
 
     await act(async () => {
-      await result.current.handleBulkDeny([
-        identityKeyA,
-        identityKeyA,
-        identityKeyB,
-      ]);
+      await result.current.handleBulkAction(
+        [identityKeyA, identityKeyA, identityKeyB],
+        "deny",
+      );
     });
 
     const denyCalls = mockPost.mock.calls.filter(([, body]) => {

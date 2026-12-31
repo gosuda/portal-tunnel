@@ -1,3 +1,5 @@
+import { isRecord } from "@/lib/utils";
+
 interface Metadata {
   description: string;
   tags: string[];
@@ -16,10 +18,6 @@ const EMPTY_METADATA: Metadata = {
   thumbnail: "",
   owner: "",
 };
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null && !Array.isArray(value);
-}
 
 function metadataFromRecord(value: Record<string, unknown>): Metadata {
   return {

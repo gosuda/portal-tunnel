@@ -27,6 +27,7 @@ var (
 	errTargetURLPathNotSupported     = errors.New("target url path is not supported")
 	errTargetURLQueryNotSupported    = errors.New("target url query is not supported")
 	errTargetURLFragmentNotSupported = errors.New("target url fragment is not supported")
+	errTargetURLHasCredentials       = errors.New("target url must not include credentials")
 	errTargetPortMustBetween1        = errors.New("target port must be between 1 and 65535")
 	errURLHostIsRequired             = errors.New("url host is required")
 	errURLSchemeMustBeHTTP           = errors.New("url scheme must be http or https")
@@ -352,6 +353,9 @@ func splitNormalizeTargetAddrHost(raw string) (string, string, error) {
 	if targetURL.Host == "" {
 		return "", "", errTargetURLHostIsEmpty
 	}
+	if targetURL.User != nil {
+		return "", "", errTargetURLHasCredentials
+	}
 	if targetURL.Path != "" && targetURL.Path != "/" {
 		return "", "", errTargetURLPathNotSupported
 	}
@@ -484,6 +488,10 @@ func NormalizeHTTPUpstream(raw string) (*url.URL, error) {
 	}
 	if upstream.Host == "" {
 		return nil, errURLHostIsRequired
+	}
+	// The error leaves out the URL: a rejected one carries credentials.
+	if upstream.User != nil {
+		return nil, errTargetURLHasCredentials
 	}
 	if upstream.Scheme != "http" && upstream.Scheme != "https" {
 		return nil, errURLSchemeMustBeHTTP

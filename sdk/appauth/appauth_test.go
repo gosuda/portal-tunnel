@@ -175,6 +175,38 @@ func TestApplicationAuthStripsPortalCredentials(t *testing.T) {
 	}
 }
 
+func TestApplicationAuthKeepsApplicationCookiesUnchanged(t *testing.T) {
+	var cookies []string
+	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { cookies = r.Header.Values("Cookie") })
+	handler := newApplicationAuthTestHandler(t, nil, false, next)
+	session := applicationAuthCookieName + "=" + issueStrippedHeaderSession(t, handler.(*applicationAuth))
+	const app = `sid=abc; prefs={"theme":"dark","n":[1,2]}; py="a\054 b"; greeting=hello world; city=Zürich; user[name]=bob; flag`
+	for name, tt := range map[string]struct{ sent, want []string }{
+		"session last":     {[]string{app + "; " + session}, []string{app}},
+		"session first":    {[]string{session + "; " + app}, []string{app}},
+		"session between":  {[]string{"a=1; " + session + "; b=2"}, []string{"a=1; b=2"}},
+		"session only":     {[]string{session + ";"}, nil},
+		"odd spacing":      {[]string{"a=1;" + session + " ;\t" + applicationAuthCookieName + " =x;b=2"}, []string{"a=1;b=2"}},
+		"several headers":  {[]string{app, session, "b=2"}, []string{app, "b=2"}},
+		"all Portal names": {[]string{session + "; " + applicationAuthOIDCStateCookie + "=x; a=1; " + applicationAuthSAMLStateCookie + `="y"`}, []string{"a=1"}},
+		"similar names":    {[]string{session + "; " + applicationAuthCookieName + "2=x; q=" + applicationAuthCookieName}, []string{applicationAuthCookieName + "2=x; q=" + applicationAuthCookieName}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cookies = nil
+			req := httptest.NewRequest(http.MethodGet, "https://app.example/", nil)
+			req.Header["Cookie"] = tt.sent
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Fatalf("status = %d; want %d", rec.Code, http.StatusOK)
+			}
+			if !slices.Equal(cookies, tt.want) {
+				t.Fatalf("upstream Cookie = %q; want %q", cookies, tt.want)
+			}
+		})
+	}
+}
+
 func issueStrippedHeaderSession(t *testing.T, gate *applicationAuth) string {
 	t.Helper()
 	token, err := gate.issueSession(Principal{Provider: ProviderSIWE, Subject: applicationAuthTestWallet(t, "2").Identity().Address}, "app.example", time.Now(), applicationAuthTestTime().Add(applicationAuthSessionTTL))
