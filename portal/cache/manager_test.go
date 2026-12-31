@@ -19,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gosuda/portal-tunnel/v2/types"
@@ -504,6 +505,50 @@ func TestStaticCacheRetriesTransientAdmissionErrorsWithoutDelete(t *testing.T) {
 				probe.checkRetrySucceeds(t, ctx)
 			})
 		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestStaticCacheUploadMayTakeAsLongAsTheRelayAllows(t *testing.T) {
+	root, content, hash := storeRedirectFixture(t)
+	relayURL := url.URL{Scheme: "https", Host: "relay.example"}
+	for _, tt := range []struct {
+		method string
+		delay  time.Duration
+		ok     bool
+	}{
+		{http.MethodPut, uploadTimeout - time.Second, true},
+		{http.MethodPut, 2 * uploadTimeout, false},
+		{http.MethodPost, time.Minute, false},
+	} {
+		t.Run(tt.method+"/"+tt.delay.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				relay := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.Method == tt.method {
+						if !utils.SleepOrDone(r.Context(), tt.delay) {
+							_ = r.Body.Close()
+							return nil, r.Context().Err()
+						}
+					}
+					if r.Body != nil {
+						if _, err := io.Copy(io.Discard, r.Body); err != nil {
+							return nil, err
+						}
+					}
+					rec := httptest.NewRecorder()
+					utils.WriteAPIData(rec, http.StatusOK, types.StaticCacheStatus{})
+					return rec.Result(), nil
+				})
+				syncer := &Syncer{relayURL: relayURL, limits: types.StaticCacheLimits{MaxExposureBytes: 1024, MaxObjectSize: 512}, snapshot: stageStaticSnapshot(root, hash, content)}
+				err := syncer.Sync(t.Context(), &http.Client{Transport: relay, Timeout: 30 * time.Second}, "lease-token")
+				if (err == nil) != tt.ok {
+					t.Fatalf("Sync() = %v; want success %t", err, tt.ok)
+				}
+			})
+		})
 	}
 }
 
