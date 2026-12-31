@@ -177,6 +177,11 @@ func (m agentDashboardModel) addTunnelTarget() (string, []tunnel.HTTPRoute, erro
 		if err != nil || target == "" {
 			return "", nil, fmt.Errorf("invalid target %q", targetInput)
 		}
+		if strings.Contains(targetInput, "://") {
+			// Keep a validated URL as entered: the host:port form would lose
+			// its scheme, so https targets would be proxied as plain http.
+			target = targetInput
+		}
 	}
 	routes, err := agentDashboardParseAddHTTPRoutes(routesInput)
 	if err != nil {
