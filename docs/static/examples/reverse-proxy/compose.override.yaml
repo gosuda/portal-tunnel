@@ -30,8 +30,10 @@ services:
       - "${EMBEDDED_DNS_PORT:-53}:${EMBEDDED_DNS_PORT:-53}/tcp"
       - "${EMBEDDED_DNS_PORT:-53}:${EMBEDDED_DNS_PORT:-53}/udp"
       # - "443:443/udp"
-      # - "${MIN_PORT:-40000}-${MAX_PORT:-40009}:${MIN_PORT:-40000}-${MAX_PORT:-40009}/udp"
-      # - "${MIN_PORT:-40000}-${MAX_PORT:-40009}:${MIN_PORT:-40000}-${MAX_PORT:-40009}"
+      # A small TCP/UDP lease range, with MIN_PORT and MAX_PORT set to match.
+      # The host network does not work here, because nginx holds port 443.
+      # - "40000-40009:40000-40009/udp"
+      # - "40000-40009:40000-40009"
       # - "4242:4242/tcp"
       # - "4242:4242/udp"
       # - "${PPROF_PORT:-6060}:${PPROF_PORT:-6060}"

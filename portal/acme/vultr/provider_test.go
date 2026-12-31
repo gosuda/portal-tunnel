@@ -8,7 +8,9 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/vultr/govultr/v3"
 )
@@ -171,5 +173,51 @@ func TestFindZoneMatchesParentCandidate(t *testing.T) {
 	}
 	if _, err := provider.findZone(context.Background(), client, "relay.other.example"); err == nil || !strings.Contains(err.Error(), "no vultr domain found") {
 		t.Fatalf("findZone outside every listed domain = %v; want a no-domain refusal", err)
+	}
+}
+
+func TestFindZoneCachesZoneWithoutPerSubdomainGrowth(t *testing.T) {
+	t.Parallel()
+
+	var listCalls atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		domains := []govultr.Domain{{Domain: "example.com"}}
+		if listCalls.Add(1) > 1 {
+			domains = append(domains, govultr.Domain{Domain: "tenant.example.com"})
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"domains": domains,
+			"meta":    map[string]any{"total": len(domains)},
+		})
+	}))
+	defer server.Close()
+
+	client := govultr.NewClient(server.Client())
+	if err := client.SetBaseURL(server.URL); err != nil {
+		t.Fatal(err)
+	}
+	provider := New("test-key")
+
+	for _, fqdn := range []string{"a.tenant.example.com", "b.tenant.example.com", "_acme-challenge.c.tenant.example.com"} {
+		zone, err := provider.findZone(context.Background(), client, fqdn)
+		if err != nil || zone != "example.com" {
+			t.Fatalf("findZone(%q) = %q, %v; want example.com", fqdn, zone, err)
+		}
+	}
+	if calls := listCalls.Load(); calls != 1 {
+		t.Fatalf("Vultr list calls = %d, want 1", calls)
+	}
+	if got := len(provider.zones.Load().names); got != 1 {
+		t.Fatalf("cached zone entries = %d, want 1", got)
+	}
+
+	provider.zones.Update(func(list zoneList) zoneList {
+		list.listedAt = time.Now().Add(-time.Minute)
+		return list
+	})
+	zone, err := provider.findZone(t.Context(), client, "_acme-challenge.c.tenant.example.com")
+	if err != nil || zone != "tenant.example.com" {
+		t.Fatalf("expired parent cache selected %q, %v; want delegated child", zone, err)
 	}
 }

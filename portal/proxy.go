@@ -194,25 +194,6 @@ func (m *BPSManager) IdentityBPS(key types.ServiceIdentityKey) int64 {
 	return m.defaultBPS
 }
 
-func (m *BPSManager) SetIdentityBPS(key types.ServiceIdentityKey, bps int64) {
-	if m == nil || !key.Valid() {
-		return
-	}
-
-	if m.identityBPS == nil {
-		return
-	}
-	m.identityBPS.UpdateCopy(func(limits *map[types.ServiceIdentityKey]int64) {
-		if *limits == nil {
-			*limits = make(map[types.ServiceIdentityKey]int64)
-		}
-		(*limits)[key] = max(bps, 0)
-	})
-	if bps <= 0 {
-		m.ResetIdentityLimiter(key)
-	}
-}
-
 // ResetIdentityLimiter forgets ephemeral token state while preserving the
 // operator-configured limit for the stable identity.
 func (m *BPSManager) ResetIdentityLimiter(key types.ServiceIdentityKey) {

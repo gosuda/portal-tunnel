@@ -60,7 +60,6 @@ type OverlayConfig struct {
 	// exposed as relay CLI flags or environment variables.
 	AllowPrivatePeers bool
 	DisableReseed     bool
-	CarrierFactory    overlay.CarrierFactory
 }
 
 func (c OverlayConfig) enabled(discoveryEnabled bool) bool {
@@ -585,9 +584,8 @@ func attachOverlay(server *Server, cfg ServerConfig, relayAuthority identity.Aut
 		return nil
 	}
 	overlayRuntime, err := overlay.New(overlay.Config{
-		IVNP:           buildRelayIVNPConfig(cfg),
-		Authority:      relayAuthority,
-		CarrierFactory: cfg.Overlay.CarrierFactory,
+		IVNP:      buildRelayIVNPConfig(cfg),
+		Authority: relayAuthority,
 	})
 	if err != nil {
 		return err
@@ -1093,16 +1091,14 @@ func (s *Server) emitStartLog(cfg ServerConfig) {
 		logEvent = logEvent.Str("internal_quic_backhaul_addr", s.quicBackhaul.Addr().String())
 	}
 	if s.overlay != nil {
-		ivnpCfg, err := buildRelayIVNPConfig(cfg).Normalize()
-		if err == nil {
-			logEvent = logEvent.
-				Str("overlay_mode", string(cfg.Overlay.Mode)).
-				Str("overlay_participation", string(ivnpCfg.Participation)).
-				Int("overlay_max_transit_tunnels", ivnpCfg.MaxTransitTunnels).
-				Int64("overlay_max_transit_bps", ivnpCfg.MaxTransitBPS).
-				Int("overlay_hops", ivnpCfg.Hops).
-				Bool("overlay_i2p_fallback", ivnpCfg.I2PFallback)
-		}
+		ivnpCfg := s.overlay.IVNPConfig()
+		logEvent = logEvent.
+			Str("overlay_mode", string(cfg.Overlay.Mode)).
+			Str("overlay_participation", string(ivnpCfg.Participation)).
+			Int("overlay_max_transit_tunnels", ivnpCfg.MaxTransitTunnels).
+			Int64("overlay_max_transit_bps", ivnpCfg.MaxTransitBPS).
+			Int("overlay_hops", ivnpCfg.Hops).
+			Bool("overlay_i2p_fallback", ivnpCfg.I2PFallback)
 	}
 	logEvent.Msg("relay server started")
 }
@@ -1457,11 +1453,6 @@ func (s *Server) bridgeTCPConn(record *leaseRecord, bridge *leaseBridge, inbound
 	}
 }
 
-// SetServiceIdentityAccess applies the relay's current access decision for one
-// identity to the portal data path. The relay owns the decision; this only
-// carries the result across the boundary, including revoking cached content.
-// False means a newer relay snapshot has already reached Portal: the caller
-// must reload the committed snapshot before retrying. Stale values never apply.
 func (s *Server) admitIngress(conn net.Conn, inspecting bool) bool {
 	s.ingressMu.Lock()
 	defer s.ingressMu.Unlock()

@@ -323,7 +323,13 @@ ports:
 Allow both the public QUIC backhaul UDP port and the allocated UDP range
 through the firewall. The TCP dashboard/SNI mapping remains required.
 
-See [TCP/UDP Tunneling](/tcp-udp-tunneling) for usage details.
+Publish only a small range. Docker writes NAT rules one port at a time, so a
+large published range keeps the relay down for many minutes at each start. For
+a large range, run the relay on the host network. It then needs root with only
+`NET_BIND_SERVICE`, a state folder that root owns, a free port 53, and a
+reserved lease range. See
+[TCP/UDP Tunneling](/tcp-udp-tunneling#run-the-relay-on-the-host-network) for
+these steps and for usage details.
 
 ## Troubleshooting
 
@@ -339,6 +345,22 @@ Stop or reconfigure the conflicting service. The bundled public deployment
 uses TCP `443` by default. A different public port must be included in
 `PORTAL_URL`, published by Docker, and reachable by clients; configure
 `SNI_PORT` separately only when the local bind port differs.
+
+**The relay logs `public ingress source reached INSPECTIONS_PER_SOURCE`**
+
+The relay lets one IPv4 address or IPv6 /64 hold `INSPECTIONS_PER_SOURCE`
+(default `32`) sockets while it reads their TLS ClientHello. Tunnel clients on
+the relay's own network often connect to its public address. The router then
+sends their traffic back in through hairpin NAT, and the relay sees the
+router's address for all of these clients. After each relay restart, the
+clients reconnect at the same time, and the relay closes the connections over
+the limit. The clients retry, and they log `reverse session connect` errors
+until they are ready again.
+
+If the `source` in the warning is your router's address, set a higher limit in
+`.env`, for example `INSPECTIONS_PER_SOURCE=64`, and run `docker compose up -d`.
+`docker compose restart` does not read `.env` again. A higher limit lets one
+source hold more of the 128-socket budget for the whole relay.
 
 **DNS not resolving**
 

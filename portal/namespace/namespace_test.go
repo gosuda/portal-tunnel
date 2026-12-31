@@ -2,6 +2,7 @@ package namespace
 
 import (
 	"cmp"
+	"encoding/base32"
 	"strings"
 	"testing"
 )
@@ -120,14 +121,12 @@ func TestCanonicalAddressWithHexadecimalRelayRoot(t *testing.T) {
 	owner := "0x" + strings.Repeat("a", 40)
 	root := strings.Repeat("b", 40) + ".delegated.example.com"
 	for _, name := range []string{"", "blog", strings.Repeat("x", 63)} {
-		for _, derive := range []func(string, string, string) (string, error){LocalTLSHostname} {
-			host, err := derive(name, owner, root)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got, err := CanonicalAddress(host); err != nil || got != owner {
-				t.Fatalf("extract %q = %q, %v; want %q", host, got, err, owner)
-			}
+		host, err := LocalTLSHostname(name, owner, root)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got, err := CanonicalAddress(host); err != nil || got != owner {
+			t.Fatalf("extract %q = %q, %v; want %q", host, got, err, owner)
 		}
 	}
 	for _, service := range []string{strings.Repeat("a", 40), "blog-" + strings.Repeat("a", 40)} {
@@ -160,5 +159,21 @@ func TestMatchesAlias(t *testing.T) {
 				t.Fatalf("MatchesAlias(%q, %q) = %v, want %v", tc.hostname, tc.service, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestRandomServiceName(t *testing.T) {
+	t.Parallel()
+	name := RandomServiceName()
+	if normalized, err := NormalizeServiceName(name); err != nil || normalized != name || len(name) > 40 {
+		t.Fatalf("random name %q is not a short ordinary service name: %v", name, err)
+	}
+	words := strings.Split(name, "-")
+	if len(words) != 3 || words[0] == "" || words[1] == "" || len(words[2]) != 16 {
+		t.Fatalf("random name %q must contain two words and a 16-character suffix", name)
+	}
+	entropy, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(words[2]))
+	if err != nil || len(entropy) != 10 {
+		t.Fatalf("random name suffix %q must encode 80 bits: %v", words[2], err)
 	}
 }

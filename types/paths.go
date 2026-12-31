@@ -8,6 +8,7 @@ const (
 	PathState           = PathAPIPrefix + "/state"
 	PathServices        = PathAPIPrefix + "/services"
 	PathServiceComments = PathServices + "/comments"
+	PathReputationVote  = PathAPIPrefix + "/reputation/vote"
 	PathComments        = PathAPIPrefix + "/comments"
 	PathCommentsVote    = PathComments + "/vote"
 	PathCommentsDelete  = PathComments + "/delete"

@@ -24,6 +24,7 @@ import (
 	"github.com/go-jose/go-jose/v4/jwt"
 
 	"github.com/gosuda/portal-tunnel/v2/types"
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 const oidcTestClientID = "portal-client"
@@ -388,11 +389,11 @@ func withStateCookie(rewrite func(t *testing.T, gate *applicationAuth, value str
 func expireOIDCState(t *testing.T, gate *applicationAuth, value string) string {
 	t.Helper()
 	var claims oidcStateClaims
-	if err := decodeSignedApplicationAuthJSON(gate.oidc.stateKey, value, &claims); err != nil {
+	if err := utils.DecodeSignedJSON(gate.oidc.stateKey, value, &claims); err != nil {
 		t.Fatal(err)
 	}
 	claims.ExpiresAt = time.Now().Add(-time.Minute).Unix()
-	expired, err := encodeSignedApplicationAuthJSON(gate.oidc.stateKey, claims)
+	expired, err := utils.EncodeSignedJSON(gate.oidc.stateKey, claims)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -790,7 +791,7 @@ func oidcSessionExpiry(t *testing.T, gate *applicationAuth, rec *httptest.Respon
 			continue
 		}
 		var claims applicationAuthClaims
-		if err := decodeSignedApplicationAuthJSON(gate.signingKey, c.Value, &claims); err != nil {
+		if err := utils.DecodeSignedJSON(gate.signingKey, c.Value, &claims); err != nil {
 			t.Fatal(err)
 		}
 		return time.Unix(claims.ExpiresAt, 0)
@@ -1767,7 +1768,7 @@ func checkSessionBindingCase(t *testing.T, cookies []*http.Cookie, issuer, clien
 
 func checkSessionWithoutBinding(t *testing.T, issuer *applicationAuth) {
 	t.Helper()
-	token, err := encodeSignedApplicationAuthJSON(issuer.signingKey, applicationAuthClaims{
+	token, err := utils.EncodeSignedJSON(issuer.signingKey, applicationAuthClaims{
 		Subject:   "alice@example.com",
 		Provider:  ProviderOIDC,
 		Host:      "app.example",

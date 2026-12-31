@@ -285,16 +285,6 @@ func (c *Client) TerminateConn(ctx context.Context, raw net.Conn, _ []byte) (net
 	return conn, nil
 }
 
-// TenantCertPool returns the current tenant trust snapshot. Use TenantTLSConfig
-// for probes that can overlap rotation. This is not relay control API trust.
-func (c *Client) TenantCertPool() *x509.CertPool {
-	pin := c.pinned()
-	if pin == nil {
-		return nil
-	}
-	return pin.pool
-}
-
 // Close cancels and joins the renewal worker; remote ACME cleanup belongs to the relay.
 func (c *Client) Close() error {
 	if c == nil {

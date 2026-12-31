@@ -98,6 +98,7 @@ sdk = [
   "TestTLSChannelBindingThroughRelays",
   "TestTunnelRemainsUsableAfterFailedTenantHandshake",
   "TestTunnelSourceNetworks",
+  "TestTwoRelayOverlayEndToEndHTTPAndStrictMode",
   "TestUnnamedAliasCollisionRetry",
   "TestUnnamedAliasSurvivesRelayRestart",
   "TestUnnamedCanonicalTunnel",
@@ -234,7 +235,7 @@ id = "overlay"
 name = "IVNP-backed overlay networking"
 needs = ["https-tunnel", "relay-discovery"]
 code = ["portal/overlay", "portal/ivnpnet"]
-guard = ["TestRelayOverlayCapabilitiesAndDirectPathPreservation"]
+guard = ["TestRelayOverlayCapabilitiesAndDirectPathPreservation", "TestTwoRelayOverlayEndToEndHTTPAndStrictMode"]
 
 [[feature]]
 id = "keyless-tls"
@@ -261,7 +262,7 @@ guard = [
 id = "hostnames"
 name = "Custom hostnames"
 needs = ["identity"]
-code = ["portal/namespace", "utils/service_name.go"]
+code = ["portal/namespace"]
 proof = ["TestChosenRandomShapedName"]
 guard = ["TestAliasURLOnlyForAliasOwner", "TestPublishedDefaultNameSurvivesLateConflict", "TestUnnamedAliasCollisionRetry"]
 speed = "decided once per registration"
@@ -352,7 +353,7 @@ proof = ["TestEmailSignInInARealBrowser", "TestEmailSignInLegacyAliasAuthority",
 id = "x402-sui"
 name = "x402 Sui payments"
 needs = ["routed-http"]
-code = ["cmd/portal-tunnel/gateway/gateway_payment_methods.go"]
+code = ["cmd/portal-tunnel/gateway/gateway.go"]
 # Not proven: the payment page for a browser wallet and /x402/prepare.
 proof = ["TestAgentSuiPayment", "TestSuiPayment"]
 
@@ -360,14 +361,14 @@ proof = ["TestAgentSuiPayment", "TestSuiPayment"]
 id = "x402-casper"
 name = "x402 Casper payments"
 needs = ["routed-http"]
-code = ["cmd/portal-tunnel/gateway/gateway_payment_methods.go"]
+code = ["cmd/portal-tunnel/gateway/gateway.go"]
 proof = ["TestAgentCasperPayment", "TestCasperPayment"]
 
 [[feature]]
 id = "x402-nano"
 name = "x402 Nano payments"
 needs = ["routed-http"]
-code = ["cmd/portal-tunnel/gateway/gateway_payment_methods.go"]
+code = ["cmd/portal-tunnel/gateway/gateway.go"]
 proof = ["TestAgentNanoPayment", "TestNanoPayment"]
 
 [[feature]]

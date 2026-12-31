@@ -3,13 +3,21 @@
 package e2e_test
 
 import (
+	"bufio"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"sync"
@@ -19,10 +27,64 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/portal"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
-	"github.com/gosuda/portal-tunnel/v2/portal/overlay"
+	"github.com/gosuda/portal-tunnel/v2/portal/keyless"
+	"github.com/gosuda/portal-tunnel/v2/portal/transport"
 	"github.com/gosuda/portal-tunnel/v2/sdk"
 	"github.com/gosuda/portal-tunnel/v2/types"
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
+
+func startHermeticOverlaySeedMesh(t *testing.T, ctx context.Context, netID uint32) (string, string) {
+	t.Helper()
+	mesh := &ivnpnet.MeshConfig{
+		NetID:     netID,
+		Exclusive: new(false),
+	}
+	meshName := mesh.NetworkName()
+	seedNode, err := ivnpnet.New(ctx, ivnpnet.Config{
+		Role:              ivnpnet.RoleRelay,
+		StateDir:          t.TempDir(),
+		Listen:            "127.0.0.1:0",
+		Advertise:         "127.0.0.1:0",
+		Participation:     ivnpnet.ParticipationContributor,
+		AllowPrivatePeers: true,
+		DisableReseed:     true,
+		Mesh:              mesh,
+	})
+	if err != nil {
+		t.Fatalf("ivnpnet.New(seed): %v", err)
+	}
+	t.Cleanup(func() { _ = seedNode.Close() })
+
+	seedRI, err := seedNode.ExportLocalRouterInfo(meshName)
+	if err != nil {
+		t.Fatalf("ExportLocalRouterInfo(seed): %v", err)
+	}
+	meshPath := filepath.Join(t.TempDir(), "mesh.json")
+	raw, err := json.Marshal(ivnpnet.MeshConfig{
+		NetID:      netID,
+		Exclusive:  new(false),
+		Floodfills: []string{base64.StdEncoding.EncodeToString(seedRI)},
+	})
+	if err != nil {
+		t.Fatalf("marshal mesh config: %v", err)
+	}
+	if err := os.WriteFile(meshPath, raw, 0o600); err != nil {
+		t.Fatalf("write mesh config: %v", err)
+	}
+	return meshPath, meshName
+}
+
+func waitOverlayReady(t *testing.T, relay *portal.Server) {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for !relay.OverlayStats().Ready {
+		if time.Now().After(deadline) {
+			t.Fatalf("relay overlay did not become ready: %+v", relay.OverlayStats())
+		}
+		time.Sleep(15 * time.Millisecond)
+	}
+}
 
 func TestRelayOverlayCapabilitiesAndDirectPathPreservation(t *testing.T) {
 	// A public gateway could let the strict registration replace the live
@@ -63,16 +125,14 @@ func TestRelayOverlayCapabilitiesAndDirectPathPreservation(t *testing.T) {
 	})
 	t.Cleanup(func() { stopRelay(t, peerRelay) })
 
+	meshPath, meshName := startHermeticOverlaySeedMesh(t, ctx, 210)
+
 	port := harnessPort(t, "127.0.0.1")
 	sniAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
 	relayURL := "https://" + sniAddr
 	stateDir := t.TempDir()
 
-	var (
-		nodeMu    sync.Mutex
-		relayNode *ivnpnet.Node
-	)
-	relay, err := portal.NewServer(portal.ServerConfig{
+	relay := startControlRelay(t, ctx, portal.ServerConfig{
 		PortalURL:        relayURL,
 		StateDir:         stateDir,
 		SNIListenAddr:    sniAddr,
@@ -83,72 +143,16 @@ func TestRelayOverlayCapabilitiesAndDirectPathPreservation(t *testing.T) {
 			Mode:              ivnpnet.ModeAuto,
 			Listen:            "127.0.0.1:0",
 			Advertise:         "127.0.0.1:0",
+			MeshConfigPath:    meshPath,
 			DrainTimeout:      200 * time.Millisecond,
 			AllowPrivatePeers: true,
 			DisableReseed:     true,
-			CarrierFactory: func(ctx context.Context, cfg ivnpnet.Config) (overlay.Carrier, error) {
-				n, err := ivnpnet.New(ctx, cfg)
-				if err != nil {
-					return nil, err
-				}
-				nodeMu.Lock()
-				relayNode = n
-				nodeMu.Unlock()
-				return n, nil
-			},
 		},
 	})
-	if err != nil {
-		t.Fatalf("NewServer(): %v", err)
-	}
-	if err := relay.Start(ctx, relayHandler(relay, nil)); err != nil {
-		t.Fatalf("relay.Start(): %v", err)
-	}
 	t.Cleanup(func() { stopRelay(t, relay) })
+	waitOverlayReady(t, relay)
 
-	// Pair the relay's IVNP node with a loopback peer so ivnp_net converges hermetically.
-	peerNode, err := ivnpnet.New(ctx, ivnpnet.Config{
-		Role:              ivnpnet.RoleRelay,
-		Listen:            "127.0.0.1:0",
-		Advertise:         "127.0.0.1:0",
-		Participation:     ivnpnet.ParticipationContributor,
-		AllowPrivatePeers: true,
-		DisableReseed:     true,
-	})
-	if err != nil {
-		t.Fatalf("ivnpnet.New(peer): %v", err)
-	}
-	t.Cleanup(func() { _ = peerNode.Close() })
-
-	nodeMu.Lock()
-	rn := relayNode
-	nodeMu.Unlock()
-	if rn == nil {
-		t.Fatal("relay overlay node was not initialized")
-	}
-	riRelay, err := rn.ExportLocalRouterInfo(ivnpnet.NetworkNameIVNP)
-	if err != nil {
-		t.Fatalf("ExportLocalRouterInfo(relay): %v", err)
-	}
-	riPeer, err := peerNode.ExportLocalRouterInfo(ivnpnet.NetworkNameIVNP)
-	if err != nil {
-		t.Fatalf("ExportLocalRouterInfo(peer): %v", err)
-	}
-	if _, err := rn.ImportRouterInfo(ctx, ivnpnet.NetworkNameIVNP, riPeer); err != nil {
-		t.Fatalf("relay ImportRouterInfo(peer): %v", err)
-	}
-	if _, err := peerNode.ImportRouterInfo(ctx, ivnpnet.NetworkNameIVNP, riRelay); err != nil {
-		t.Fatalf("peer ImportRouterInfo(relay): %v", err)
-	}
-	waitDeadline := time.Now().Add(10 * time.Second)
-	for !relay.OverlayStats().Ready {
-		if time.Now().After(waitDeadline) {
-			t.Fatalf("relay overlay did not become ready: %+v", relay.OverlayStats())
-		}
-		time.Sleep(15 * time.Millisecond)
-	}
-
-	// 1. Verify /sdk/domain advertises IVNP overlay capabilities (mux + fail-closed + ivnp_net).
+	// 1. Verify /sdk/domain advertises IVNP overlay capabilities (mux + fail-closed + mesh + ivnp_net).
 	client := relayControlClient(t, stateDir)
 	resp, err := client.Get(relayURL + types.PathSDKDomain)
 	if err != nil {
@@ -163,7 +167,7 @@ func TestRelayOverlayCapabilitiesAndDirectPathPreservation(t *testing.T) {
 		t.Fatalf("unexpected /sdk/domain response: status=%d env=%+v", resp.StatusCode, domainEnv)
 	}
 	ov := domainEnv.Data.Overlay
-	if !ov.Mux || !ov.FailClosed || !slices.Contains(ov.Networks, ivnpnet.NetworkNameIVNP) {
+	if !ov.Mux || !ov.FailClosed || !slices.Contains(ov.Networks, meshName) || !slices.Contains(ov.Networks, ivnpnet.NetworkNameIVNP) {
 		t.Fatalf("unexpected overlay capability advertisement: %+v", ov)
 	}
 
@@ -198,11 +202,11 @@ func TestRelayOverlayCapabilitiesAndDirectPathPreservation(t *testing.T) {
 		relayURL: relayURL,
 		sniAddr:  sniAddr,
 		sniPort:  port,
-		certPath: stateDir + "/fullchain.pem",
+		certPath: filepath.Join(stateDir, "fullchain.pem"),
 		stateDir: stateDir,
 	}, ready[0].PublicURL, 15*time.Second)
 
-	waitForNonOverlayPeer(t, ctx, client, relayURL, peerURL)
+	waitForDiscoveryPeer(t, ctx, client, relayURL, peerURL, false)
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, ready[0].PublicURL+"/held", nil)
 	if err != nil {
@@ -251,7 +255,329 @@ func TestRelayOverlayCapabilitiesAndDirectPathPreservation(t *testing.T) {
 	}
 }
 
-func waitForNonOverlayPeer(t *testing.T, ctx context.Context, client *http.Client, relayURL, peerURL string) {
+func TestTwoRelayOverlayEndToEndHTTPAndStrictMode(t *testing.T) {
+	origBootstraps := types.BootstrapRelays
+	types.BootstrapRelays = nil
+	t.Cleanup(func() { types.BootstrapRelays = origBootstraps })
+
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+
+	meshPath, meshName := startHermeticOverlaySeedMesh(t, ctx, 211)
+
+	ingressPort := harnessPort(t, "127.0.0.1")
+	gatewayPort := harnessPort(t, "127.0.0.1")
+	ingressSNI := net.JoinHostPort("127.0.0.1", strconv.Itoa(ingressPort))
+	gatewaySNI := net.JoinHostPort("127.0.0.1", strconv.Itoa(gatewayPort))
+	ingressURL := "https://" + ingressSNI
+	gatewayURL := "https://" + gatewaySNI
+	ingressDir := t.TempDir()
+	gatewayDir := t.TempDir()
+
+	ingress := startControlRelay(t, ctx, portal.ServerConfig{
+		PortalURL:        ingressURL,
+		StateDir:         ingressDir,
+		Bootstraps:       []string{gatewayURL},
+		SNIListenAddr:    ingressSNI,
+		SNIPort:          ingressPort,
+		DiscoveryEnabled: true,
+		Overlay: portal.OverlayConfig{
+			Mode:              ivnpnet.ModeOn,
+			Listen:            "127.0.0.1:0",
+			Advertise:         "127.0.0.1:0",
+			Participation:     ivnpnet.ParticipationContributor,
+			MeshConfigPath:    meshPath,
+			DrainTimeout:      200 * time.Millisecond,
+			AllowPrivatePeers: true,
+			DisableReseed:     true,
+		},
+	})
+	t.Cleanup(func() { stopRelay(t, ingress) })
+
+	gateway := startControlRelay(t, ctx, portal.ServerConfig{
+		PortalURL:        gatewayURL,
+		StateDir:         gatewayDir,
+		Bootstraps:       []string{ingressURL},
+		SNIListenAddr:    gatewaySNI,
+		SNIPort:          gatewayPort,
+		DiscoveryEnabled: true,
+		Overlay: portal.OverlayConfig{
+			Mode:              ivnpnet.ModeOn,
+			Listen:            "127.0.0.1:0",
+			Advertise:         "127.0.0.1:0",
+			Participation:     ivnpnet.ParticipationContributor,
+			MeshConfigPath:    meshPath,
+			DrainTimeout:      200 * time.Millisecond,
+			AllowPrivatePeers: true,
+			DisableReseed:     true,
+		},
+	})
+	t.Cleanup(func() { stopRelay(t, gateway) })
+
+	waitOverlayReady(t, ingress)
+	waitOverlayReady(t, gateway)
+
+	ingressClient := relayControlClient(t, ingressDir)
+	waitForDiscoveryPeer(t, ctx, ingressClient, ingressURL, gatewayURL, true)
+
+	ingressBase, err := url.Parse(ingressURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clientID, err := identity.Generate("overlay-e2e")
+	if err != nil {
+		t.Fatalf("identity.Generate(): %v", err)
+	}
+	var challenge types.RegisterChallengeResponse
+	if err := utils.HTTPDoAPIPath(ctx, ingressClient, ingressBase, http.MethodPost, types.PathSDKRegisterChallenge, types.RegisterChallengeRequest{
+		Identity:       clientID,
+		Overlay:        true,
+		OverlayRequire: true,
+		TTL:            120,
+	}, nil, &challenge); err != nil {
+		t.Fatalf("strict overlay challenge: %v", err)
+	}
+	signature, err := identity.NewLocalAuthority(clientID).SignEthereumPersonalMessage(challenge.SIWEMessage)
+	if err != nil {
+		t.Fatalf("sign SIWE: %v", err)
+	}
+	var regResp types.RegisterResponse
+	if err := utils.HTTPDoAPIPath(ctx, ingressClient, ingressBase, http.MethodPost, types.PathSDKRegister, types.RegisterRequest{
+		ChallengeID:   challenge.ChallengeID,
+		SIWEMessage:   challenge.SIWEMessage,
+		SIWESignature: signature,
+		ReportedIP:    "198.51.100.42",
+	}, nil, &regResp); err != nil {
+		t.Fatalf("strict overlay registration: %v", err)
+	}
+	if !regResp.ReverseEndpoint.Overlay || regResp.ReverseEndpoint.Gateway == nil {
+		t.Fatalf("expected overlay reverse endpoint, got: %+v", regResp.ReverseEndpoint)
+	}
+	if regResp.ReverseEndpoint.OverlayNetwork != meshName {
+		t.Fatalf("ReverseEndpoint.OverlayNetwork = %q, want %q", regResp.ReverseEndpoint.OverlayNetwork, meshName)
+	}
+	if regResp.ReverseEndpoint.URL != gatewayURL+types.PathSDKConnect {
+		t.Fatalf("ReverseEndpoint.URL = %q, want %q", regResp.ReverseEndpoint.URL, gatewayURL+types.PathSDKConnect)
+	}
+
+	for _, l := range ingress.PolicyLeases() {
+		if l.Address == clientID.Address && l.ReportedIP != "" {
+			t.Fatalf("overlay lease leaked ReportedIP = %q, want empty", l.ReportedIP)
+		}
+	}
+
+	tenantTLS, err := keyless.NewClient(ctx, keyless.ClientConfig{
+		RelayURL:    ingressURL,
+		Hostname:    regResp.Hostname,
+		AccessToken: regResp.AccessToken,
+	})
+	if err != nil {
+		t.Fatalf("keyless.NewClient(): %v", err)
+	}
+	defer tenantTLS.Close()
+
+	acceptLn := newOverlayChanListener()
+	defer acceptLn.Close()
+	originSrv := &http.Server{
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.WriteString(w, "overlay-e2e-ok:"+r.URL.Path)
+		}),
+		ReadHeaderTimeout: 5 * time.Second,
+	}
+	go func() { _ = originSrv.Serve(acceptLn) }()
+	defer originSrv.Close()
+
+	gatewayCertPEM, err := os.ReadFile(filepath.Join(gatewayDir, "fullchain.pem"))
+	if err != nil {
+		t.Fatalf("read gateway cert: %v", err)
+	}
+	gwRoots := x509.NewCertPool()
+	gwRoots.AppendCertsFromPEM(gatewayCertPEM)
+	gwTLS := &tls.Config{RootCAs: gwRoots, ServerName: "127.0.0.1", MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}}
+	reverseURL, err := url.Parse(regResp.ReverseEndpoint.URL)
+	if err != nil {
+		t.Fatalf("parse reverse URL: %v", err)
+	}
+
+	slotCtx, slotCancel := context.WithCancel(ctx)
+	defer slotCancel()
+	readyStream := make(chan struct{}, 6)
+	for range 6 {
+		go func() {
+			for slotCtx.Err() == nil {
+				conn, err := openGatewayReverseStream(slotCtx, reverseURL, regResp.ReverseEndpoint.Capability, gwTLS)
+				if err != nil {
+					if slotCtx.Err() != nil {
+						return
+					}
+					time.Sleep(25 * time.Millisecond)
+					continue
+				}
+				select {
+				case readyStream <- struct{}{}:
+				default:
+				}
+				binding, err := transport.ReadStart(slotCtx, conn, 15*time.Second)
+				if err != nil {
+					_ = conn.Close()
+					continue
+				}
+				tlsConn, err := tenantTLS.TerminateConn(slotCtx, conn, binding)
+				if err != nil {
+					_ = conn.Close()
+					continue
+				}
+				select {
+				case acceptLn.ch <- tlsConn:
+				case <-acceptLn.done:
+					_ = tlsConn.Close()
+					return
+				}
+			}
+		}()
+	}
+	select {
+	case <-readyStream:
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for gateway reverse stream")
+	}
+
+	ingressCertPEM, err := os.ReadFile(filepath.Join(ingressDir, "fullchain.pem"))
+	if err != nil {
+		t.Fatalf("read ingress cert: %v", err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(ingressCertPEM) {
+		t.Fatal("append ingress cert")
+	}
+	tr := &http.Transport{
+		TLSClientConfig: &tls.Config{RootCAs: roots, MinVersion: tls.VersionTLS12, NextProtos: []string{"http/1.1"}},
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, ingressSNI)
+		},
+		ForceAttemptHTTP2: false,
+	}
+	defer tr.CloseIdleConnections()
+	httpClient := &http.Client{Transport: tr, Timeout: 10 * time.Second}
+	publicURL := "https://" + net.JoinHostPort(regResp.Hostname, strconv.Itoa(ingressPort))
+
+	const workers = 10
+	var wg sync.WaitGroup
+	errCh := make(chan error, workers)
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			path := fmt.Sprintf("/stream-%d", idx)
+			resp, err := httpClient.Get(publicURL + path)
+			if err != nil {
+				errCh <- fmt.Errorf("worker %d GET: %w", idx, err)
+				return
+			}
+			defer resp.Body.Close()
+			body, err := io.ReadAll(resp.Body)
+			if err != nil {
+				errCh <- fmt.Errorf("worker %d read: %w", idx, err)
+				return
+			}
+			want := "overlay-e2e-ok:" + path
+			if resp.StatusCode != http.StatusOK || string(body) != want {
+				errCh <- fmt.Errorf("worker %d got status=%d body=%q, want %q", idx, resp.StatusCode, string(body), want)
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatal(err)
+	}
+
+	ingressStats := ingress.OverlayStats()
+	gatewayStats := gateway.OverlayStats()
+	if !ingressStats.Ready || !gatewayStats.Ready {
+		t.Fatalf("expected both overlay stats ready: ingress=%+v gateway=%+v", ingressStats, gatewayStats)
+	}
+	var totalBytes uint64
+	for _, n := range ingressStats.Networks {
+		totalBytes += n.SentBytes + n.ReceivedBytes
+	}
+	if totalBytes == 0 {
+		t.Fatalf("expected non-zero IVNP overlay bytes on ingress: %+v", ingressStats)
+	}
+}
+
+type overlayBufferedConn struct {
+	net.Conn
+	r *bufio.Reader
+}
+
+func (c *overlayBufferedConn) Read(p []byte) (int, error) { return c.r.Read(p) }
+
+func openGatewayReverseStream(ctx context.Context, reverseURL *url.URL, capability string, tlsCfg *tls.Config) (net.Conn, error) {
+	dialer := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: 10 * time.Second},
+		Config:    tlsCfg.Clone(),
+	}
+	conn, err := dialer.DialContext(ctx, "tcp", utils.EnsurePort(reverseURL.Host))
+	if err != nil {
+		return nil, err
+	}
+	req := &http.Request{
+		Method: http.MethodGet,
+		URL:    reverseURL,
+		Host:   reverseURL.Host,
+		Header: make(http.Header),
+	}
+	req.Header.Set(types.HeaderReverseCapability, capability)
+	req.Header.Set("Connection", "Upgrade")
+	req.Header.Set("Upgrade", "raw")
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := req.Write(conn); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, req)
+	if err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusSwitchingProtocols {
+		_ = conn.Close()
+		return nil, fmt.Errorf("gateway /sdk/connect returned status %d", resp.StatusCode)
+	}
+	_ = conn.SetDeadline(time.Time{})
+	return &overlayBufferedConn{Conn: conn, r: reader}, nil
+}
+
+type overlayChanListener struct {
+	ch   chan net.Conn
+	done chan struct{}
+	once sync.Once
+}
+
+func newOverlayChanListener() *overlayChanListener {
+	return &overlayChanListener{ch: make(chan net.Conn, 64), done: make(chan struct{})}
+}
+
+func (l *overlayChanListener) Accept() (net.Conn, error) {
+	select {
+	case c := <-l.ch:
+		return c, nil
+	case <-l.done:
+		return nil, net.ErrClosed
+	}
+}
+
+func (l *overlayChanListener) Close() error {
+	l.once.Do(func() { close(l.done) })
+	return nil
+}
+
+func (l *overlayChanListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
+
+func waitForDiscoveryPeer(t *testing.T, ctx context.Context, client *http.Client, relayURL, peerURL string, wantOverlay bool) {
 	t.Helper()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, relayURL+types.PathDiscovery, nil)
 	if err != nil {
@@ -271,13 +597,13 @@ func waitForNonOverlayPeer(t *testing.T, ctx context.Context, client *http.Clien
 			t.Fatalf("read discovery response: status=%d, err=%v", resp.StatusCode, err)
 		}
 		for _, descriptor := range result.Data.Relays {
-			if descriptor.APIHTTPSAddr == peerURL && descriptor.IVNPDestination == "" {
+			if descriptor.APIHTTPSAddr == peerURL && (descriptor.IVNPDestination != "") == wantOverlay {
 				return
 			}
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatalf("relay discovery did not publish peer %s: %v", peerURL, ctx.Err())
+			t.Fatalf("relay discovery did not publish peer %s (wantOverlay=%v): %v", peerURL, wantOverlay, ctx.Err())
 		case <-ticker.C:
 		}
 	}
