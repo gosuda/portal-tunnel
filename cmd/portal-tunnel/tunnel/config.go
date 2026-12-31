@@ -168,22 +168,12 @@ func (c Config) Resolve() (Config, error) {
 	return c, c.validate()
 }
 
-// usesHTTP reports whether the tunnel runs the HTTP gateway. An http(s) URL
-// target is an HTTP upstream, as in a route; a bare endpoint, or any target
-// with explicit TCP or UDP, is proxied as raw bytes.
+// Explicit TCP or UDP overrides URL inference, not HTTP-only features.
+// validate rejects those features when a raw transport is requested.
 func (c Config) usesHTTP() bool {
-	return c.httpFeatures() || (strings.Contains(c.TargetAddr, "://") && !c.TCPEnabled && !c.UDPEnabled)
-}
-
-// httpFeatures reports whether an HTTP-only setting asks for the HTTP gateway.
-func (c Config) httpFeatures() bool {
 	return c.Inspect || c.TLSAuto || c.TLSCert != "" || c.Replica || c.Serve != "" || len(c.HTTPRoutes) > 0 ||
-		!c.IsZero() || c.Cache != nil || len(c.StripRequestHeaders) > 0 || targetUsesHTTP(c.TargetAddr)
-}
-
-func targetUsesHTTP(raw string) bool {
-	lower := strings.ToLower(raw)
-	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+		!c.IsZero() || c.Cache != nil || len(c.StripRequestHeaders) > 0 ||
+		(!c.TCPEnabled && !c.UDPEnabled && strings.Contains(c.TargetAddr, "://"))
 }
 
 func (c Config) certificateMonitor() *certmonitor.MonitorConfig {
@@ -287,14 +277,6 @@ func (c Config) validate() error {
 	}
 	if (c.TLSCert != "" || c.TLSAuto) && c.TCPEnabled {
 		return fmt.Errorf("local TLS certificates cannot be combined with raw TCP")
-	}
-	if c.TargetAddr != "" && !c.httpFeatures() {
-		// A target alone is an endpoint (a URL only picks its scheme), so a
-		// path, query or credentials are refused. The error leaves out the
-		// target: a rejected URL may carry credentials.
-		if _, err := utils.NormalizeLoopbackTarget(c.TargetAddr); err != nil {
-			return fmt.Errorf("tunnel target: %w", err)
-		}
 	}
 	if !c.usesHTTP() {
 		if c.TargetAddr == "" {

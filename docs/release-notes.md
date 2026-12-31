@@ -19,6 +19,27 @@ when offline and never fall back to cached content.
 
 # Release notes
 
+## Unreleased
+
+### Relay: large TCP/UDP lease ranges can run on the host network
+
+The bundled `docker-compose.yml` keeps bridge networking and the `40000-40009`
+lease range by default. Existing deployments that publish those ten ports
+need no change. For a large range, host networking avoids the startup delay
+of creating a Docker NAT rule for each port.
+
+To opt in, remove `ports:`, uncomment `network_mode: host` and `user: "0:0"`,
+and set the range explicitly in `.env`, for example `MIN_PORT=40000` and
+`MAX_PORT=49000`. Prepare the host firewall and reserve the range before
+starting the relay. Stop the relay before giving its state folder to root. See
+[TCP/UDP Tunneling](/tcp-udp-tunneling#run-the-relay-on-the-host-network).
+
+The relay chart has a new `hostNetwork` value for a large lease range. With
+it, the relay binds its ports on its node, and the chart creates no Service.
+Before switching back to a Service, shrink the lease range to fit the cluster
+and load balancer. Charts through v2.9.0 do not have this value. See
+[Run the relay on the node network](/kubernetes#run-the-relay-on-the-node-network).
+
 ## v2.9.0
 
 ### Relay: the overlay starts with discovery, and `IVNP_CONFIG` is removed
