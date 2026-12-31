@@ -159,6 +159,74 @@ func closeWrite(conn net.Conn) {
 	}
 }
 
+type throttledConn struct {
+	net.Conn
+	ctx         context.Context
+	proxy       *proxy
+	identityKey types.ServiceIdentityKey
+	bps         *BPSManager
+	stop        func() bool
+	closed      chan struct{}
+	closeOnce   sync.Once
+}
+
+func (p *proxy) wrapConn(ctx context.Context, conn net.Conn, identityKey types.ServiceIdentityKey, bps *BPSManager) net.Conn {
+	p.activeConns.Add(1)
+	closed := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		defer close(closed)
+		_ = conn.SetDeadline(time.Now())
+		_ = conn.Close()
+	})
+	return &throttledConn{
+		Conn:        conn,
+		ctx:         ctx,
+		proxy:       p,
+		identityKey: identityKey,
+		bps:         bps,
+		stop:        stop,
+		closed:      closed,
+	}
+}
+
+func (c *throttledConn) Read(b []byte) (int, error) {
+	nr, err := c.Conn.Read(b)
+	if nr > 0 {
+		c.proxy.tcpBytes.Add(int64(nr))
+		for remaining := nr; remaining > 0; {
+			chunk, throttleErr := c.bps.ThrottleIdentityBPS(c.ctx, c.identityKey, remaining)
+			if throttleErr != nil {
+				return nr, throttleErr
+			}
+			remaining -= chunk
+		}
+	}
+	return nr, err
+}
+
+func (c *throttledConn) Write(b []byte) (int, error) {
+	if err := c.proxy.copyProxyDrain(c.ctx, c.Conn, c.identityKey, c.bps, b); err != nil {
+		return 0, err
+	}
+	return len(b), nil
+}
+
+func (c *throttledConn) CloseWrite() error {
+	closeWrite(c.Conn)
+	return nil
+}
+
+func (c *throttledConn) Close() error {
+	err := c.Conn.Close()
+	c.closeOnce.Do(func() {
+		if !c.stop() {
+			<-c.closed
+		}
+		c.proxy.activeConns.Add(-1)
+	})
+	return err
+}
+
 const (
 	maxIdentityLimiters    = 8192
 	identityLimiterIdleTTL = 5 * time.Minute

@@ -586,6 +586,7 @@ func attachOverlay(server *Server, cfg ServerConfig, relayAuthority identity.Aut
 	overlayRuntime, err := overlay.New(overlay.Config{
 		IVNP:      buildRelayIVNPConfig(cfg),
 		Authority: relayAuthority,
+		Relays:    server.relaySet,
 	})
 	if err != nil {
 		return err

@@ -911,3 +911,47 @@ func (s *RelaySet) IsSuppressed(relayURL string, now time.Time) bool {
 	}
 	return !state.suppressActiveUntil.IsZero() && state.suppressActiveUntil.After(now)
 }
+
+// VerifiedRelay proves a RelayDescriptor belongs to an active, non-banned relay
+// that passed direct authoritative discovery verification in a RelaySet.
+type VerifiedRelay struct {
+	descriptor types.RelayDescriptor
+}
+
+func (v VerifiedRelay) Descriptor() types.RelayDescriptor {
+	return v.descriptor
+}
+
+// VerifyRelay checks that desc is freshly signed by an active, discovery-verified
+// member of s at now and carries an overlay destination. Self-signed descriptors
+// from unknown or candidate-only peers return false.
+func (s *RelaySet) VerifyRelay(desc types.RelayDescriptor, now time.Time) (VerifiedRelay, bool) {
+	if s == nil {
+		return VerifiedRelay{}, false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	verified, err := verifyFreshRelayDescriptor(desc, now)
+	if err != nil || verified.IVNPDestination == "" {
+		return VerifiedRelay{}, false
+	}
+	s.mu.RLock()
+	state, ok := s.relays[verified.APIHTTPSAddr]
+	s.mu.RUnlock()
+	if !ok || state.Banned || state.Dead || state.Trust != relayVerified || !state.hasObservedDescriptor() {
+		return VerifiedRelay{}, false
+	}
+	if !state.Descriptor.ExpiresAt.After(now) || !strings.EqualFold(state.Descriptor.Address, verified.Address) {
+		return VerifiedRelay{}, false
+	}
+	if verified.IssuedAt.Before(state.Descriptor.IssuedAt) {
+		return VerifiedRelay{}, false
+	}
+	if verified.IssuedAt.Equal(state.Descriptor.IssuedAt) && state.Descriptor.IVNPDestination != verified.IVNPDestination {
+		return VerifiedRelay{}, false
+	}
+	return VerifiedRelay{descriptor: verified}, true
+}

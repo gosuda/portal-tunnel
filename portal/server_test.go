@@ -1199,3 +1199,84 @@ func TestReplicaWaitMovesToSiblingThatRefills(t *testing.T) {
 		t.Fatalf("bridge: %v", err)
 	}
 }
+
+func TestCacheFallbackDiscardsBindingAndHonorsBridgeRevocation(t *testing.T) {
+	dir := t.TempDir()
+	server, err := NewServer(ServerConfig{
+		PortalURL: "https://localhost",
+		StateDir:  dir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.prepareAPITLS(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.acmeManager.Stop(context.Background()) })
+
+	leaseID := newTestLeaseIdentity(t, "cached-site")
+	record, _, _, err := server.registry.Register(types.RegisterChallengeRequest{
+		Identity: leaseID,
+		Cache:    true,
+	}, netip.MustParseAddr("203.0.113.10"), "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	bridge, err := server.registry.admitBridge(t.Context(), record, netip.MustParsePrefix("198.51.100.1/32"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer record.releaseBridge(bridge)
+
+	stream, origin := net.Pipe()
+	t.Cleanup(func() { _ = origin.Close() })
+	if err := record.reverse.Offer(stream); err != nil {
+		t.Fatal(err)
+	}
+
+	observedBinding := make(chan []byte, 1)
+	go func() {
+		frame := make([]byte, 1+types.TLSBindingSize)
+		if _, err := io.ReadFull(origin, frame); err == nil && frame[0] == types.ReverseMarkerTLSStart {
+			observedBinding <- append([]byte(nil), frame[1:]...)
+		}
+		_ = origin.Close()
+	}()
+
+	tr := server.serveCachedSiteFallbackTransport(record.Hostname, record, bridge)
+	defer tr.CloseIdleConnections()
+	if _, err := tr.DialTLSContext(t.Context(), "tcp", record.Hostname+":443"); err == nil {
+		t.Fatal("expected failed TLS handshake when origin closes stream")
+	}
+
+	binding := <-observedBinding
+	if err := server.registry.bindings.ValidateAndConsume(binding, record.id, nil); err == nil {
+		t.Fatal("cache fallback leaked TLS binding in BindingRegistry after DialTLSContext returned")
+	}
+
+	// Verify revocation cancels an active fallback bridge waiting for an origin stream.
+	waitBridge, err := server.registry.admitBridge(t.Context(), record, netip.MustParsePrefix("198.51.100.2/32"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer record.releaseBridge(waitBridge)
+
+	waitTr := server.serveCachedSiteFallbackTransport(record.Hostname, record, waitBridge)
+	defer waitTr.CloseIdleConnections()
+	dialErr := make(chan error, 1)
+	go func() {
+		_, err := waitTr.DialTLSContext(waitBridge.ctx, "tcp", record.Hostname+":443")
+		dialErr <- err
+	}()
+	time.Sleep(25 * time.Millisecond)
+	server.SetServiceIdentityAccess(record.ServiceKey(), types.LeaseDenied, 1)
+	select {
+	case err := <-dialErr:
+		if err == nil {
+			t.Fatal("expected revoked fallback bridge dial to fail")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("revoking identity access did not abort active cache fallback bridge")
+	}
+}

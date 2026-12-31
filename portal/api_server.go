@@ -650,9 +650,9 @@ func (s *Server) HandleConnect(w http.ResponseWriter, r *http.Request, sourceAdd
 
 	capability := strings.TrimSpace(r.Header.Get(types.HeaderReverseCapability))
 	if s.overlay != nil && s.overlay.Handles(capability) {
-		client, gateway, serviceKey := s.overlay.HandleConnect(w, r, capability, sourceAddr)
+		client, gateway := s.overlay.HandleConnect(w, r, capability, sourceAddr)
 		if client != nil {
-			s.proxy.bridge(s.ingressCtx, client, gateway, serviceKey, s.registry.bps)
+			s.proxy.bridge(s.ingressCtx, client, gateway, types.ServiceIdentityKey{}, nil)
 		}
 		return
 	}
@@ -724,24 +724,46 @@ func (s *Server) serveCachedSite(w http.ResponseWriter, req *http.Request, host 
 	}
 	ctx, cancel := context.WithTimeout(req.Context(), 30*time.Second)
 	defer cancel()
-	httpTransport := s.serveCachedSiteFallbackTransport(host, record)
+	var source netip.Prefix
+	if s.config().InspectionsPerSource > 0 {
+		if addrPort, err := netip.ParseAddrPort(strings.TrimSpace(req.RemoteAddr)); err == nil {
+			source = utils.SourcePrefix(addrPort.Addr())
+		}
+	}
+	bridge, err := s.registry.admitBridge(ctx, record, source, nil)
+	if err != nil {
+		status := http.StatusServiceUnavailable
+		if errors.Is(err, errLeaseSourceLimit) {
+			status = http.StatusTooManyRequests
+		}
+		http.Error(w, "static origin unavailable", status)
+		return
+	}
+	defer record.releaseBridge(bridge)
+
+	httpTransport := s.serveCachedSiteFallbackTransport(host, record, bridge)
 	defer httpTransport.CloseIdleConnections()
 	proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "https", Host: host})
 	proxy.Transport = httpTransport
-	proxy.ServeHTTP(w, req.WithContext(ctx))
+	proxy.ServeHTTP(w, req.WithContext(bridge.ctx))
 }
 
-func (s *Server) serveCachedSiteFallbackTransport(host string, record *leaseRecord) *http.Transport {
+func (s *Server) serveCachedSiteFallbackTransport(host string, record *leaseRecord, bridge *leaseBridge) *http.Transport {
 	return &http.Transport{
 		DisableKeepAlives: true,
 		DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 			binding := s.registry.bindings.Issue(record.id, nil)
+			defer s.registry.bindings.Discard(binding)
+
 			var upstream net.Conn
 			for {
 				var err error
-				upstream, err = record.reverse.Acquire(ctx)
+				upstream, err = record.reverse.Acquire(bridge.ctx)
 				if err != nil {
-					s.registry.bindings.Discard(binding)
+					return nil, err
+				}
+				if err := s.registry.activateBridge(record, bridge, upstream, nil); err != nil {
+					_ = upstream.Close()
 					return nil, err
 				}
 				deadline, _ := ctx.Deadline()
@@ -750,7 +772,8 @@ func (s *Server) serveCachedSiteFallbackTransport(host string, record *leaseReco
 				}
 				_ = upstream.Close()
 			}
-			conn := tls.Client(s.registry.bindings.FixHelloOnWrite(upstream, binding), s.acmeManager.TenantTLSConfig(host))
+			throttled := s.proxy.wrapConn(bridge.ctx, upstream, record.ServiceKey(), s.registry.bps)
+			conn := tls.Client(s.registry.bindings.FixHelloOnWrite(throttled, binding), s.acmeManager.TenantTLSConfig(host))
 			if err := conn.HandshakeContext(ctx); err != nil {
 				_ = conn.Close()
 				return nil, fmt.Errorf("cache fallback TLS: %w", err)

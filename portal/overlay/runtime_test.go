@@ -148,6 +148,13 @@ func testGateway(t *testing.T) (*Runtime, string) {
 	ingressAuthority := testAuthority(t, "ingress")
 	gatewayAuthority := testAuthority(t, "gateway")
 	ingress := testDescriptor(t, ingressAuthority, "https://ingress.example", testDestination("ingress"), 0)
+	relays := discovery.NewRelaySet(nil)
+	if _, err := relays.ApplyRelayDiscoveryResponse(ingress.APIHTTPSAddr, types.DiscoveryResponse{
+		ProtocolVersion: types.DiscoveryVersion,
+		Relays:          []types.RelayDescriptor{ingress},
+	}, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
 	capability, err := signCapability(ingressAuthority, capabilityClaims{
 		Version:            1,
 		LeaseIdentity:      types.Identity{Name: "lease", Address: ingressAuthority.Identity().Address},
@@ -161,7 +168,7 @@ func testGateway(t *testing.T) (*Runtime, string) {
 		t.Fatal(err)
 	}
 	runtime := &Runtime{
-		config:        Config{Authority: gatewayAuthority},
+		config:        Config{Authority: gatewayAuthority, Relays: relays},
 		ctx:           context.Background(),
 		dest:          testDestination("gateway"),
 		networks:      []string{ivnpnet.NetworkNameIVNP},
@@ -171,6 +178,38 @@ func testGateway(t *testing.T) (*Runtime, string) {
 	}
 	runtime.ready.Store(true)
 	return runtime, capability
+}
+
+func TestGatewayRejectsUnverifiedSelfSignedIngress(t *testing.T) {
+	t.Parallel()
+	gate, _ := testGateway(t)
+	gate.sourceLimiter = utils.NewSourceLimiter(1000, 1000, 0, 0)
+
+	rogueAuthority := testAuthority(t, "rogue")
+	rogueDesc := testDescriptor(t, rogueAuthority, "https://rogue.example", testDestination("rogue"), 0)
+	// Even when announced as an unverified candidate, rogueDesc must be rejected
+	// until authoritative direct discovery verifies it.
+	if err := gate.config.Relays.InsertCandidate(rogueDesc, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	forgedCap, err := signCapability(rogueAuthority, capabilityClaims{
+		Version:            1,
+		LeaseIdentity:      types.Identity{Name: "victim", Address: rogueAuthority.Identity().Address},
+		LeaseID:            "lease_rogue",
+		ExpiresAt:          time.Now().UTC().Add(time.Minute),
+		Ingress:            rogueDesc,
+		GatewayAddress:     gate.config.Authority.Identity().Address,
+		GatewayDestination: gate.Destination(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	rec := httptest.NewRecorder()
+	client, upstream := gate.HandleConnect(rec, httptest.NewRequest(http.MethodGet, "/sdk/connect", nil), forgedCap, netip.MustParseAddr("192.0.2.99"))
+	if client != nil || upstream != nil || rec.Code != http.StatusForbidden {
+		t.Fatalf("unverified ingress accepted: code=%d client=%v upstream=%v body=%s", rec.Code, client, upstream, rec.Body.String())
+	}
 }
 
 func TestGatewayLimitsSourceRequests(t *testing.T) {
@@ -449,8 +488,10 @@ func TestRealTwoRelayOverlayMultiplexedStreams(t *testing.T) {
 	}
 	defer ingressRuntime.Close()
 
+	gatewayRelays := discovery.NewRelaySet(nil)
 	gatewayRuntime, err := New(Config{
 		Authority: gatewayAuth,
+		Relays:    gatewayRelays,
 		IVNP: ivnpnet.Config{
 			Role:              ivnpnet.RoleRelay,
 			StateDir:          t.TempDir(),
@@ -514,6 +555,12 @@ func TestRealTwoRelayOverlayMultiplexedStreams(t *testing.T) {
 
 	ingressDesc := testDescriptor(t, ingressAuth, "https://ingress.example", ingressRuntime.Destination(), 0)
 	gatewayDesc := testDescriptor(t, gatewayAuth, "https://gateway.example", gatewayRuntime.Destination(), 0)
+	if _, err := gatewayRelays.ApplyRelayDiscoveryResponse(ingressDesc.APIHTTPSAddr, types.DiscoveryResponse{
+		ProtocolVersion: types.DiscoveryVersion,
+		Relays:          []types.RelayDescriptor{ingressDesc},
+	}, time.Now().UTC()); err != nil {
+		t.Fatalf("ApplyRelayDiscoveryResponse(ingress): %v", err)
+	}
 	tenantID := types.Identity{Name: "app", Address: ingressAuth.Identity().Address}
 	ep, ok, err := ingressRuntime.IssueEndpoint(IssueInput{
 		LeaseIdentity: tenantID,
@@ -561,18 +608,35 @@ func TestRealTwoRelayOverlayMultiplexedStreams(t *testing.T) {
 			doneBridge := make(chan struct{})
 			go func() {
 				defer close(doneBridge)
-				c, up, svcKey := gatewayRuntime.HandleConnect(rec, req, ep.Capability, netip.MustParseAddr("192.0.2.50"))
+				c, up := gatewayRuntime.HandleConnect(rec, req, ep.Capability, netip.MustParseAddr("192.0.2.50"))
 				if c == nil || up == nil {
 					errCh <- fmt.Errorf("stream %d: HandleConnect rejected status=%d body=%s", idx, rec.Code, rec.Body.String())
 					return
 				}
-				if svcKey != tenantID.ServiceKey() {
-					errCh <- fmt.Errorf("stream %d: serviceKey=%v, want %v", idx, svcKey, tenantID.ServiceKey())
-				}
 				defer c.Close()
 				defer up.Close()
-				go func() { _, _ = io.Copy(up, c); _ = up.Close() }()
-				_, _ = io.Copy(c, up)
+				// Exercise CloseWrite() half-close (matching portal.proxy.bridge) instead
+				// of full up.Close() to prove clean bidirectional EOF never deadlocks.
+				type closeWriter interface {
+					CloseWrite() error
+				}
+				var copyWG sync.WaitGroup
+				copyWG.Add(2)
+				go func() {
+					defer copyWG.Done()
+					_, _ = io.Copy(up, c)
+					if cw, ok := up.(closeWriter); ok {
+						_ = cw.CloseWrite()
+					}
+				}()
+				go func() {
+					defer copyWG.Done()
+					_, _ = io.Copy(c, up)
+					if cw, ok := c.(closeWriter); ok {
+						_ = cw.CloseWrite()
+					}
+				}()
+				copyWG.Wait()
 			}()
 
 			// Read HTTP/1.1 101 upgrade response on client side.

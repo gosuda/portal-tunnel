@@ -57,6 +57,23 @@ func ReverseMuxCapability(r *http.Request) string {
 	return capabilities[0]
 }
 
+// HalfCloseConn is a stream connection that supports half-closing its write
+// side while still receiving remaining peer bytes until EOF.
+type HalfCloseConn interface {
+	net.Conn
+	CloseWrite() error
+}
+
+// WrapYamuxStream adapts a yamux stream to HalfCloseConn so bidirectional
+// bridges can half-close one direction on clean EOF without deadlocking reads,
+// and interrupt blocked reads immediately on full Close.
+func WrapYamuxStream(stream *yamux.Stream) HalfCloseConn {
+	if stream == nil {
+		return nil
+	}
+	return &reverseMuxConn{Stream: stream}
+}
+
 // ReverseMux is one connector's reverse connections, multiplexed over a WebSocket.
 // The connector Opens each reverse connection; the relay Accepts them.
 type ReverseMux struct {
