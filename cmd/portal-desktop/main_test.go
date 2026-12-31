@@ -429,6 +429,13 @@ func TestDesktopNotifiesAnAgentMissingAfterAHiddenStart(t *testing.T) {
 // The switch in the window registers Portal Desktop to open at login and
 // removes it again. Windows does not offer it.
 func TestDesktopOpensAtLogin(t *testing.T) {
+	// The window reads the login item when it opens, and the setup of an
+	// earlier test may have left one.
+	if openAtLoginOffered {
+		if err := platform.SetOpenAtLogin(appID, false); err != nil {
+			t.Fatal(err)
+		}
+	}
 	m := newModel(t.TempDir(), "", "")
 	p := newProbe(t, m)
 	answer(p, m, sampleStatus(), nil)
@@ -437,9 +444,6 @@ func TestDesktopOpensAtLogin(t *testing.T) {
 			t.Fatal("Open at login is offered where the desktop could not read the agent service")
 		}
 		return
-	}
-	if err := platform.SetOpenAtLogin(appID, false); err != nil {
-		t.Fatal(err)
 	}
 	for _, want := range []bool{true, false} {
 		p.Tap(openAtLoginLabel)
