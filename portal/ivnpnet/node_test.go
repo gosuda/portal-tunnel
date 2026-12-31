@@ -129,10 +129,10 @@ func TestNodePersistsDestinationIdentityAndStreamsOverLoopback(t *testing.T) {
 		t.Fatalf("ImportRouterInfo(A<-B): %v", err)
 	}
 
-	if err := nodeA.WaitReadyNetwork(ctx, meshName); err != nil {
+	if err := nodeA.WaitReady(ctx); err != nil {
 		t.Fatalf("WaitReady(A): %v", err)
 	}
-	if err := nodeB.WaitReadyNetwork(ctx, meshName); err != nil {
+	if err := nodeB.WaitReady(ctx); err != nil {
 		t.Fatalf("WaitReady(B): %v", err)
 	}
 

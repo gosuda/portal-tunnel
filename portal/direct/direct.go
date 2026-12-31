@@ -249,7 +249,7 @@ func (l *Listener) Stats() ivnpnet.Stats {
 	return l.node.Stats()
 }
 
-// WaitReady blocks until the default IVNP network converges or ctx expires.
+// WaitReady blocks until the IVNP destination is ready for authenticated traffic on every bound network or ctx expires.
 func (l *Listener) WaitReady(ctx context.Context) error {
 	if l == nil || l.node == nil {
 		return net.ErrClosed
@@ -389,7 +389,7 @@ func (d *Dialer) Stats() ivnpnet.Stats {
 	return d.node.Stats()
 }
 
-// WaitReady blocks until the default IVNP network converges or ctx expires.
+// WaitReady blocks until the IVNP destination is ready for authenticated traffic on every bound network or ctx expires.
 func (d *Dialer) WaitReady(ctx context.Context) error {
 	if d == nil || d.node == nil {
 		return net.ErrClosed

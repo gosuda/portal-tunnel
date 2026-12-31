@@ -138,12 +138,16 @@ func (n *Node) Ready() bool {
 	return n != nil && !n.closed.Load() && n.ready.Load()
 }
 
-// WaitReady blocks until the default IVNP network converges or ctx expires.
+// WaitReady blocks until every bound IVNP network converges, the destination
+// has usable tunnels, and its LeaseSet publications are confirmed or ctx expires.
 func (n *Node) WaitReady(ctx context.Context) error {
-	if n == nil || n.router == nil || n.closed.Load() {
+	if n == nil || n.router == nil || n.dest == nil || n.closed.Load() {
 		return net.ErrClosed
 	}
 	if err := n.router.WaitReady(ctx); err != nil {
+		return err
+	}
+	if err := n.dest.WaitReady(ctx); err != nil {
 		return err
 	}
 	if !n.closed.Load() {
