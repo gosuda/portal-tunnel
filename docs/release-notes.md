@@ -129,6 +129,13 @@ If the agent is not running, Portal Desktop offers to set it up. After you
 agree, it creates an agent config without tunnels when there is none, and runs
 `portal agent run`, which installs the agent as a service of the OS.
 
+On macOS and Linux, "Open Portal Desktop at login" has the system open Portal
+Desktop hidden at each login, for the same agent. The setup turns it on. If the
+agent has not answered one minute after such a start, Portal Desktop sends one
+notification. Turning the switch off removes only the login item, and the agent
+keeps starting its tunnels. Windows does not offer the switch yet, because an
+app that Windows opens at login cannot read the agent service.
+
 Portal Desktop is opt-in. `install.sh --with-gui` and
 `PORTAL_WITH_GUI=1` for `install.ps1` install it with the CLI from one release,
 and verify each download with its own SHA-256 sidecar. `portal gui` opens it.

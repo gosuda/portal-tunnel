@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/ironpark/ggui"
+	"github.com/ironpark/ggui/platform"
 	uitheme "github.com/ironpark/ggui/ui/theme"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/agent"
@@ -96,6 +97,9 @@ stop) mv agent-endpoint.json offline ;;
 run) mv offline agent-endpoint.json ;;
 *) exit 1 ;;
 esac`)
+	if err := platform.SetOpenAtLogin(appID, false); err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(dir, "config.toml")
 	m := newModel(dir, path, cli)
 	light, _, err := portalThemes()
@@ -138,6 +142,10 @@ esac`)
 	waitFor(t, p, "restart", func() bool { return p.Read(m.Connection) == connected })
 	if got, err := os.ReadFile(calls); err != nil || string(got) != "stop\nrun\n" {
 		t.Fatalf("unexpected CLI calls: %q, %v", got, err)
+	}
+	// The setup sheet turns on Open at login by default.
+	if on, err := platform.OpenAtLogin(appID); err != nil || !on || !p.Read(m.OpenAtLogin) {
+		t.Fatalf("the setup did not open Portal Desktop at login: %v, %v", on, err)
 	}
 	answer(p, m, agent.AgentStatusResponse{}, agent.ErrNotRunning)
 	if !slices.Contains(notificationIDs(p), "agent") {

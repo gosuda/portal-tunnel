@@ -23,6 +23,25 @@ import (
 
 const probeWidth = 920
 
+// TestMain keeps the login items of the user who runs the tests as they are.
+// Setting up the agent and the Open at login switch write one under HOME.
+func TestMain(m *testing.M) {
+	home, err := os.MkdirTemp("", "portal-desktop-home")
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
+	}
+	for key, value := range map[string]string{"HOME": home, "XDG_CONFIG_HOME": filepath.Join(home, ".config")} {
+		if err := os.Setenv(key, value); err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+	}
+	code := m.Run()
+	_ = os.RemoveAll(home)
+	os.Exit(code)
+}
+
 func newProbe(t *testing.T, m *model) *ggui.Probe {
 	t.Helper()
 	p := ggui.NewProbe(window(m), ggui.Sz(probeWidth, 1400))
@@ -386,6 +405,48 @@ func TestDesktopNotifiesStateChanges(t *testing.T) {
 	answer(p, m, quiet, nil)
 	if ids := notificationIDs(p); slices.Contains(ids, "agent") {
 		t.Fatalf("the outage notification outlived the agent's return: %v", ids)
+	}
+}
+
+// A desktop that opened at login is hidden, so it notifies once when the
+// agent has not answered by the end of the wait.
+func TestDesktopNotifiesAnAgentMissingAfterAHiddenStart(t *testing.T) {
+	t.Parallel()
+	m := newModel(t.TempDir(), "", "")
+	p := newProbe(t, m)
+	m.noticeAfter = time.Now().Add(time.Hour)
+	answer(p, m, agent.AgentStatusResponse{}, agent.ErrNotRunning)
+	if ids := notificationIDs(p); len(ids) != 0 {
+		t.Fatalf("notified before the wait ended: %v", ids)
+	}
+	m.noticeAfter = time.Now().Add(-time.Second)
+	answer(p, m, agent.AgentStatusResponse{}, agent.ErrNotRunning)
+	if ids := notificationIDs(p); !slices.Equal(ids, []string{"agent"}) {
+		t.Fatalf("a missing agent after a hidden start was not notified: %v", ids)
+	}
+}
+
+// The switch in the window registers Portal Desktop to open at login and
+// removes it again. Windows does not offer it.
+func TestDesktopOpensAtLogin(t *testing.T) {
+	m := newModel(t.TempDir(), "", "")
+	p := newProbe(t, m)
+	answer(p, m, sampleStatus(), nil)
+	if !openAtLoginOffered {
+		if _, ok := p.Find(openAtLoginLabel); ok {
+			t.Fatal("Open at login is offered where the desktop could not read the agent service")
+		}
+		return
+	}
+	if err := platform.SetOpenAtLogin(appID, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []bool{true, false} {
+		p.Tap(openAtLoginLabel)
+		p.Advance(time.Second)
+		if on, err := platform.OpenAtLogin(appID); err != nil || on != want || p.Read(m.OpenAtLogin) != want {
+			t.Fatalf("open at login = %v (%v), switch %v, want %v", on, err, p.Read(m.OpenAtLogin), want)
+		}
 	}
 }
 

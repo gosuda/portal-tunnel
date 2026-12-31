@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/ironpark/ggui"
 	"github.com/ironpark/ggui/platform"
@@ -107,12 +108,18 @@ func run(o options) error {
 	if err != nil {
 		return err
 	}
+	// The desktop that opens at login shows the agent of this launch.
+	var agentArgs []string
+	if o.configPath != "" {
+		agentArgs = append(agentArgs, "--config", configPath)
+	}
 	stateDir, configErr := agent.StateDir(configPath)
 	if o.stateDir != "" {
 		named, err := filepath.Abs(o.stateDir)
 		if err != nil {
 			return err
 		}
+		agentArgs = append(agentArgs, "--state-dir", named)
 		// The desktop sets up only the agent of its config, which is not the
 		// agent of a state directory that the config does not name.
 		if configErr != nil || filepath.Clean(stateDir) != named {
@@ -125,6 +132,12 @@ func run(o options) error {
 		cli, _ = installer.CLI(exe)
 	}
 	m := newModel(stateDir, configPath, cli)
+	m.agentArgs = agentArgs
+	if o.hidden {
+		// Nobody looks at a window that opened at login, so an agent that
+		// does not come back needs a notification.
+		m.noticeAfter = time.Now().Add(hiddenStartWait)
+	}
 	app := ggui.NewApp(ggui.AppConfig{
 		ID:           appID,
 		Title:        "Portal",
@@ -167,9 +180,13 @@ func run(o options) error {
 			go m.poll(app.Port())
 		} else {
 			ggui.RunAction(func(u ggui.UI) {
+				text := fmt.Sprintf("Could not read the agent config: %s. Quit and reopen Portal Desktop after you fix this.",
+					strings.TrimSuffix(agentErrorText(configErr), "."))
 				u.Set(m.Connection, unreachable)
-				u.Set(m.AgentError, fmt.Sprintf("Could not read the agent config: %s. Quit and reopen Portal Desktop after you fix this.",
-					strings.TrimSuffix(agentErrorText(configErr), ".")))
+				u.Set(m.AgentError, text)
+				if o.hidden {
+					notify(ggui.Notification{ID: "agent", Title: "Portal agent unavailable", Body: text})
+				}
 			})
 		}
 		if o.hidden && tray {

@@ -26,6 +26,8 @@ const (
 	// endpoint of an agent that runs as a Windows service.
 	adminText     = "Only administrators can connect to the Portal agent when it runs as a Windows service. Run Portal Desktop as an administrator."
 	agentGuideURL = "https://gosuda.github.io/portal-tunnel/portal-agent"
+	// openAtLoginLabel names the switches in the window and in the setup.
+	openAtLoginLabel = "Open Portal Desktop at login"
 )
 
 // view builds the window from the model. The forms live in sheets above the
@@ -174,12 +176,16 @@ func (v *view) setupSteps(open bool) ggui.Widget {
 	if _, err := os.Stat(v.m.configPath); errors.Is(err, os.ErrNotExist) {
 		config = "Portal Desktop creates an agent config without tunnels at " + v.m.configPath + ". The agent keeps the tunnels that you add there."
 	}
-	return widget.Column(
+	steps := []ggui.Widget{
 		widget.Text(config),
-		widget.Text("Then Portal Desktop runs "+startCommand+". "+serviceScope()),
+		widget.Text("Then Portal Desktop runs " + startCommand + ". " + serviceScope()),
 		widget.Text("The agent and its tunnels keep running after you quit Portal Desktop. Choose Stop agent to end all tunnels and turn off automatic startup."),
-		ggui.View(v.m.FormError, formError),
-	).Space(1).Stretch()
+	}
+	if openAtLoginOffered {
+		steps = append(steps, ui.Switch(v.m.SetupOpenAtLogin, openAtLoginLabel))
+	}
+	steps = append(steps, ggui.View(v.m.FormError, formError))
+	return widget.Column(steps...).Space(1).Stretch()
 }
 
 // serviceScope is what portal agent run installs on this OS, and the rights
@@ -191,7 +197,7 @@ func serviceScope() string {
 	case "windows":
 		return "It installs the agent as a Windows service, which starts with Windows. This needs administrator rights. " + adminText
 	default:
-		return "It installs the agent as a systemd service of your user, which starts when you log in. As root, it installs a system service."
+		return "It installs the agent as a systemd service of your user, which starts when you log in and stops when you log out. As root, it installs a system service."
 	}
 }
 
@@ -215,7 +221,7 @@ func (v *view) problemNotice(msg string) ggui.Widget {
 }
 
 func (v *view) tunnels(status agent.AgentStatusResponse) ggui.Widget {
-	cards := make([]ggui.Widget, 0, len(status.Tunnels)+1)
+	cards := make([]ggui.Widget, 0, len(status.Tunnels)+2)
 	if status.ConfigPath != "" {
 		config := ui.Caption("Agent config: " + status.ConfigPath).Selectable()
 		cards = append(cards, widget.Row(widget.Expanded(config), ggui.View(v.m.Connection, func(c connection) ggui.Widget {
@@ -226,6 +232,12 @@ func (v *view) tunnels(status agent.AgentStatusResponse) ggui.Widget {
 				v.confirmStop(u, status.ControlAddr)
 			}).Outline().Size(ui.ButtonSmall).BindDisabled(v.m.Busy)
 		})).Space(1).Align(widget.AlignCenter))
+	}
+	if openAtLoginOffered {
+		cards = append(cards, ui.Switch(ggui.Bind(
+			func(r ggui.Read) bool { return r.Get(v.m.OpenAtLogin) },
+			v.m.setOpenAtLogin,
+		), openAtLoginLabel))
 	}
 	if len(status.Tunnels) == 0 {
 		cards = append(cards, ui.EmptyState("No tunnels", "Expose a local service to publish it through Portal relays."))

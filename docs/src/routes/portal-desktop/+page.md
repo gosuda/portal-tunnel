@@ -118,8 +118,18 @@ will do. Nothing changes until you select "Install and start".
 | OS | What `portal agent run` installs |
 |----|----------------------------------|
 | macOS | A launchd agent of your user in `~/Library/LaunchAgents`, which starts when you log in |
-| Linux | A systemd service of your user, which starts when you log in. As root, a system service. |
+| Linux | A systemd service of your user, which starts when you log in and stops when you log out. As root, a system service. |
 | Windows | A Windows service that starts with Windows. It needs administrator rights. |
+
+On Linux, the service of your user stops when the last session of your user
+ends. After a restart, it does not start until you log in. On a computer that
+nobody logs in to, run `loginctl enable-linger` once as the user of the agent.
+The service then starts at boot and keeps running after you log out.
+
+On macOS and Linux, the setup sheet also shows "Open Portal Desktop at login",
+which is on. When the agent starts, Portal Desktop turns on
+[Open at login](#open-at-login). Turn the switch off first if you do not want
+this.
 
 The agent and its tunnels keep running after you quit Portal Desktop.
 The window shows the config path reported by the connected agent. To stop
@@ -154,6 +164,41 @@ state directory that the config does not name, Portal Desktop does not offer
 On Windows, only administrators can connect to an agent that runs as a Windows
 service. Run Portal Desktop as an administrator to start the agent and to
 manage its tunnels.
+
+## Open At Login
+
+"Open Portal Desktop at login" is a switch in the window, above the tunnel
+list. When it is on, the system opens Portal Desktop with `--hidden` each time
+you log in. Portal Desktop gets the same `--config` and `--state-dir` as the
+window where you turned the switch on, so it shows the same agent. If you turn
+it on in a window of another agent, the login item opens that agent instead.
+On macOS, Portal Desktop then stays in the menu bar. Linux has no tray, so the
+window opens.
+
+The agent service starts every saved tunnel at login, with or without Portal
+Desktop. Portal Desktop does not start or stop the agent at login. After "Stop
+agent", the agent stays stopped after a restart too, until you select "Set up
+and start".
+
+If the agent has not answered one minute after a hidden start, Portal Desktop
+sends one notification. If Portal Desktop cannot read the agent config, it
+sends the notification at once. Portal Desktop cannot tell an agent that you
+stopped from an agent that failed, so after "Stop agent" the notification comes
+once at each login.
+
+To stop opening Portal Desktop at login, turn the switch off. This removes only
+the login item of Portal Desktop. The agent and its tunnels keep starting at
+login.
+
+| OS | Login item |
+|----|------------|
+| macOS | `~/Library/LaunchAgents/org.gosuda.portal.desktop.plist`. From the next login, System Settings lists it under Login Items. |
+| Linux | `org.gosuda.portal.desktop.desktop` in `$XDG_CONFIG_HOME/autostart`, which is `~/.config/autostart` by default |
+| Windows | Not offered yet |
+
+Windows does not offer the switch yet. An app that Windows opens at login has
+no administrator rights. Portal Desktop could not read the agent service, so it
+would show only the message about administrator rights.
 
 ## Use Portal Desktop
 
@@ -261,6 +306,7 @@ release.
 |---------|-------|---------|-------|
 | System requirement | macOS 13 or later | Direct3D 11 or OpenGL 3.3 | X11 or Wayland, OpenGL 3.3 or OpenGL ES 3.0, glibc |
 | Tray icon and close to tray | Yes | Yes | No. Closing the window quits Portal Desktop. |
+| Open at login | Yes, in the menu bar | Not yet | Yes, with the window open |
 | Notifications | Yes | Yes, as toasts | Yes, through the freedesktop notification service |
 | Screen readers | VoiceOver | UI Automation, not yet tested on hardware | No |
 | Release package | App bundle, signed ad hoc | Program with icon and manifest, not code signed | Install tree in a tarball |

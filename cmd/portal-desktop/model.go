@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/ironpark/ggui"
+	"github.com/ironpark/ggui/platform"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/agent"
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gateway"
@@ -35,7 +36,15 @@ const (
 	// portal agent stop allows 45 s for shutdown and service cleanup.
 	stopTimeout  = 50 * time.Second
 	startCommand = "portal agent run"
+	// hiddenStartWait is how long the agent has to answer a desktop that
+	// opened at login before the desktop notifies that it did not.
+	hiddenStartWait = time.Minute
 )
+
+// openAtLoginOffered is whether the desktop offers to open at login. An app
+// that Windows opens at login has no administrator rights, so it cannot read
+// the agent service there.
+const openAtLoginOffered = runtime.GOOS != "windows"
 
 // connection is what the desktop knows of the agent.
 type connection int
@@ -68,6 +77,12 @@ type model struct {
 	// The UI drops polls that predate the last request's own status read.
 	lastRequest   time.Time
 	cancelRequest context.CancelFunc
+	// agentArgs name the agent of this launch to the desktop that opens at
+	// login.
+	agentArgs []string
+	// noticeAfter is when a desktop that opened at login notifies that the
+	// agent did not answer, or zero. The UI thread owns it.
+	noticeAfter time.Time
 
 	Status     *ggui.StateValue[agent.AgentStatusResponse]
 	Connection *ggui.StateValue[connection]
@@ -76,6 +91,10 @@ type model struct {
 	Problem    *ggui.StateValue[string]
 
 	SettingUp *ggui.StateValue[bool]
+	// SetupOpenAtLogin is whether the setup also has the desktop open at
+	// login.
+	SetupOpenAtLogin *ggui.StateValue[bool]
+	OpenAtLogin      *ggui.StateValue[bool]
 	// OtherConfig is the config or state directory that a later launch
 	// named, which this window does not show.
 	OtherConfig *ggui.StateValue[string]
@@ -92,26 +111,29 @@ type model struct {
 }
 
 func newModel(stateDir, configPath, cli string) *model {
+	openAtLogin, _ := platform.OpenAtLogin(appID)
 	return &model{
 		stateDir:   stateDir,
 		configPath: configPath,
 		cli:        cli,
 		// Polls repeat the same answer; only a different one repaints.
-		Status:      ggui.State(agent.AgentStatusResponse{}).WithEqual(sameStatus),
-		Connection:  ggui.State(connecting),
-		AgentError:  ggui.State(""),
-		Busy:        ggui.State(false),
-		Problem:     ggui.State(""),
-		SettingUp:   ggui.State(false),
-		OtherConfig: ggui.State(""),
-		Adding:      ggui.State(false),
-		AddAdvanced: ggui.State(false),
-		Draft:       ggui.State(newTunnelDraft()),
-		FormError:   ggui.State(""),
-		Editing:     ggui.State(""),
-		Settings:    ggui.State(settingsDraft{}),
-		SigningIn:   ggui.State(""),
-		SignIn:      ggui.State(signInDraft{}),
+		Status:           ggui.State(agent.AgentStatusResponse{}).WithEqual(sameStatus),
+		Connection:       ggui.State(connecting),
+		AgentError:       ggui.State(""),
+		Busy:             ggui.State(false),
+		Problem:          ggui.State(""),
+		SettingUp:        ggui.State(false),
+		OtherConfig:      ggui.State(""),
+		SetupOpenAtLogin: ggui.State(openAtLoginOffered),
+		OpenAtLogin:      ggui.State(openAtLogin),
+		Adding:           ggui.State(false),
+		AddAdvanced:      ggui.State(false),
+		Draft:            ggui.State(newTunnelDraft()),
+		FormError:        ggui.State(""),
+		Editing:          ggui.State(""),
+		Settings:         ggui.State(settingsDraft{}),
+		SigningIn:        ggui.State(""),
+		SignIn:           ggui.State(signInDraft{}),
 	}
 }
 
@@ -150,13 +172,19 @@ func (m *model) apply(u ggui.UI, status agent.AgentStatusResponse, err error) {
 		}
 		u.Set(m.Connection, unreachable)
 		u.Set(m.AgentError, agentErrorText(err))
-		if previous == connected {
+		// After a start at login the agent was never connected, so the wait
+		// decides. The desktop cannot tell a stop on purpose from a failure,
+		// so it notifies once.
+		late := !m.noticeAfter.IsZero() && time.Now().After(m.noticeAfter)
+		if previous == connected || late {
+			m.noticeAfter = time.Time{}
 			notify(ggui.Notification{ID: "agent", Title: "Portal agent unavailable", Body: agentErrorText(err)})
 		}
 		return
 	}
 	last := u.Peek(m.Status)
 	m.answered = true
+	m.noticeAfter = time.Time{}
 	u.Set(m.Connection, connected)
 	u.Set(m.SettingUp, false)
 	u.Set(m.AgentError, "")
@@ -291,7 +319,19 @@ func (m *model) failForm(u ggui.UI, err error) { u.Set(m.FormError, agentErrorTe
 
 func (m *model) openSetup(u ggui.UI) {
 	u.Set(m.FormError, "")
+	// The setup already asks to start the agent at login.
+	u.Set(m.SetupOpenAtLogin, openAtLoginOffered)
 	u.Set(m.SettingUp, true)
+}
+
+// setOpenAtLogin registers or removes the desktop as a login item. The agent
+// has a service of its own, which this does not change.
+func (m *model) setOpenAtLogin(u ggui.UI, enabled bool) {
+	if err := platform.SetOpenAtLogin(appID, enabled, append([]string{"--hidden"}, m.agentArgs...)...); err != nil {
+		u.Set(m.Problem, "Could not change Open at login: "+diagnostic(err.Error()))
+		return
+	}
+	u.Set(m.OpenAtLogin, enabled)
 }
 
 // startAgent sets up and starts the agent after the user agreed to it in the
@@ -321,6 +361,10 @@ func (m *model) startAgent(u ggui.UI, port ggui.Port) {
 	}, m.failForm, func(u ggui.UI) {
 		if u.Peek(m.Connection) != connected {
 			u.Set(m.FormError, "The agent did not answer after startup. Check the service and try again.")
+			return
+		}
+		if u.Peek(m.SetupOpenAtLogin) {
+			m.setOpenAtLogin(u, true)
 		}
 	})
 }
