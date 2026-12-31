@@ -1,4 +1,4 @@
-.PHONY: help install install-lint fmt vet lint lint-auto test test-unit test-go-unit test-e2e tidy all run build build-frontend build-docs build-tunnel build-wasm build-server build-server-bin clean check-env-example check-charts env-reference
+.PHONY: help install install-lint fmt vet lint lint-auto test test-unit test-go-unit test-wasm test-e2e tidy all run build build-frontend build-docs build-tunnel build-wasm build-server build-server-bin clean check-env-example check-charts env-reference
 
 .DEFAULT_GOAL := help
 
@@ -63,6 +63,9 @@ test-unit: test-go-unit
 
 test-go-unit:
 	go test -v -coverprofile=coverage.out $(GO_UNIT_PACKAGES)
+
+test-wasm:
+	GOOS=js GOARCH=wasm go test -exec="$$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./cmd/portal-tunnel/wasm
 
 test-e2e:
 	go test -count=1 -v -parallel=4 ./e2e/...

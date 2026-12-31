@@ -110,6 +110,8 @@
         {
           start: (controller) => {
             this._writeController = controller;
+            // The sink's abort callback would wait for a blocked write to finish.
+            controller.signal.addEventListener("abort", () => this._terminate(null, true), { once: true });
           },
           write: async (chunk) => {
             if (this._closed) throw this._error || new Error("Socket is closed");
@@ -130,9 +132,6 @@
           },
           close: async () => {
             await this._closeWrite();
-          },
-          abort: async () => {
-            await this.close();
           },
         },
         new CountQueuingStrategy({ highWaterMark: 1 })
@@ -217,7 +216,7 @@
         this._settleRead(this._error || new Error("Socket is closed"));
       }
 
-      if (this._writeController) {
+      if (this._writeController && !this._writeController.signal.aborted) {
         try {
           this._writeController.error(this._error || new Error("Socket is closed"));
         } catch (_) {}
@@ -270,7 +269,7 @@
       this.closeError = null;
 
       this._conns = new Map();
-      this._acceptQueue = [];
+      this._acceptQueue = new Map();
       this._acceptController = null;
       this._acceptPullPending = false;
       this._acceptSettled = false;
@@ -287,8 +286,9 @@
             this._acceptController = controller;
           },
           pull: (controller) => {
-            if (this._acceptQueue.length > 0) {
-              const conn = this._acceptQueue.shift();
+            if (this._acceptQueue.size > 0) {
+              const conn = this._acceptQueue.values().next().value;
+              this._acceptQueue.delete(conn.id);
               controller.enqueue(conn);
               this._bridge.acceptAck(this.id);
               return;
@@ -323,6 +323,9 @@
 
     _deleteConnection(connID) {
       this._conns.delete(connID);
+      if (this._acceptQueue.delete(connID)) {
+        this._bridge.acceptAck(this.id);
+      }
     }
 
     _settleAccept(err) {
@@ -345,13 +348,8 @@
         this.closeError = err;
       }
 
-      const queued = this._acceptQueue.splice(0);
-      for (const conn of queued) {
-        conn._terminate(this.closeError, false);
-      }
-      const active = Array.from(this._conns.values());
-      this._conns.clear();
-      for (const conn of active) {
+      this._acceptQueue.clear();
+      for (const conn of this._conns.values()) {
         conn._terminate(this.closeError, false);
       }
 
@@ -360,7 +358,8 @@
       this._resolveClosed();
     }
 
-    async _open() {
+    async _open(signal) {
+      signal?.throwIfAborted();
       const callbacks = {
         onEndpoint: (tcpAddr, publicURL, aliasURL, relayURL) => {
           this.tcpAddr = typeof tcpAddr === "string" ? tcpAddr : "";
@@ -387,7 +386,7 @@
             this._bridge.acceptAck(this.id);
             return;
           }
-          this._acceptQueue.push(conn);
+          this._acceptQueue.set(connID, conn);
         },
         onData: (connID, chunk) => {
           const conn = this._conns.get(connID);
@@ -411,17 +410,21 @@
         },
       };
 
-      const ready = await this._bridge.openListener(
-        this.id,
-        {
-          name: this._options.name,
-          relayURL: this._options.relays[0] || "",
-          relays: this._options.relays,
-          tls: this.tls,
-          backlog: this._options.backlog,
-        },
-        callbacks
-      );
+      const abort = () => { void this.close(); };
+      signal?.addEventListener("abort", abort, { once: true });
+      let ready;
+      try {
+        ready = await this._bridge.openListener(this.id, this._options, callbacks);
+        signal?.throwIfAborted();
+      } catch (err) {
+        if (signal?.aborted) {
+          await this.close();
+          throw signal.reason;
+        }
+        throw err;
+      } finally {
+        signal?.removeEventListener("abort", abort);
+      }
       if (this.state === "closed" || this.state === "closing") {
         throw this.closeError || new Error("Listener closed before becoming ready");
       }
@@ -545,7 +548,8 @@
         tls: Boolean(opts.tls),
         backlog,
       });
-      return listener._open();
+      // Other users of a shared signal can stop propagation of its abort event.
+      return listener._open(opts.signal == null ? undefined : AbortSignal.any([opts.signal]));
     }
   }
 

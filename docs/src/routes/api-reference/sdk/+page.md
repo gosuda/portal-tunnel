@@ -433,20 +433,22 @@ provides a Portal-native browser socket API:
 
 - `portalTunnel.configure({ relayURL, relays, name })` sets default listener
   options.
-- `await portalTunnel.listen({ relayURL, relays, name, tls, backlog })` opens a
+- `await portalTunnel.listen({ relayURL, relays, name, tls, backlog, signal })` opens a
   public relay listener and resolves to a `PortalListener` with granted endpoint
   metadata (`tcpAddr`, `publicURL`, `aliasURL`, `relayURL`, `tls`), a
   `connections` `ReadableStream`, `accept()`, `closed`, and `close()`. A socket
   listener resolves exactly one relay URL so accepted-connection endpoint
   metadata remains attributable; use separate listeners when exposing through
-  multiple relays. Local-only
-  bind options (`host`, `hostname`, `localAddress`) are rejected rather than
+  multiple relays. Pass an `AbortSignal` to cancel a pending `listen()` and
+  reject with the signal's reason. After it resolves, use `listener.close()`.
+  Local-only bind options (`host`, `hostname`, `localAddress`) are rejected rather than
   silently exposed publicly.
 - Each accepted `PortalConnection` provides browser-native `readable`
   (`ReadableStream<Uint8Array>`) and `writable` (`WritableStream`) streams with
   bounded read/write flow control, `writable.close()` (raw TCP half-close),
   `close()`, `closed`, `endpoint`, and `remoteAddress` / `remotePort` (currently
   `null` because reverse framing does not carry verified peer metadata).
+  `writer.abort()` interrupts a blocked write and closes both directions.
 - `portalTunnel.listeners()` and `portalTunnel.onListener(fn)` observe active
   public listeners.
 

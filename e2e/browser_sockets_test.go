@@ -157,7 +157,23 @@ async function runCoreTCPMode() {
     events.push({ type, tcpAddr: meta.tcpAddr, tls: meta.tls });
   });
 
-  const listener = await window.portalTunnel.listen({ name: "core-tcp" });
+  for (const stage of ["before", "pending", "shared"]) {
+    const controller = new AbortController();
+    const reason = new Error("cancel " + stage);
+    if (stage === "shared") {
+      controller.signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
+    }
+    if (stage === "before") controller.abort(reason);
+    const opening = window.portalTunnel.listen({ name: "cancel-" + stage, signal: controller.signal });
+    if (stage !== "before") controller.abort(reason);
+    const [result] = await Promise.allSettled([opening]);
+    assert(result.status === "rejected" && result.reason === reason, "listen must preserve the abort reason");
+    assert(events.length === 0 && window.portalTunnel.listeners().length === 0, "cancelled listen published an endpoint");
+  }
+
+  const opening = new AbortController();
+  const listener = await window.portalTunnel.listen({ name: "core-tcp", signal: opening.signal });
+  opening.abort();
   assert(typeof listener.tcpAddr === "string" && listener.tcpAddr.includes(":"), "listener must expose public tcpAddr");
   assert(listener.tls === false, "raw TCP listener tls flag must be false");
   assert(window.portalTunnel.listeners().some((l) => l.id === listener.id), "listener must appear in listeners()");

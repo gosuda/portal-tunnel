@@ -699,13 +699,14 @@ func (c *browserConnector) runConnReadLoop(sc *socketConn) {
 	uint8ArrayCtor := js.Global().Get("Uint8Array")
 	buf := make([]byte, connReadChunkSize)
 	for {
-		if !sc.waitReadWindow(transportDone) {
+		credit := sc.waitReadWindow(transportDone)
+		if credit == 0 {
 			if sc.ctx.Err() == nil {
 				c.closeSocketConn(sc, true)
 			}
 			return
 		}
-		n, err := sc.conn.Read(buf)
+		n, err := sc.conn.Read(buf[:min(credit, len(buf))])
 		if n > 0 {
 			sc.addBuffered(n)
 			chunk := uint8ArrayCtor.New(n)
@@ -852,22 +853,23 @@ func (sc *socketConn) grantReadCredit(delta int) {
 	}
 }
 
-func (sc *socketConn) waitReadWindow(transportDone <-chan struct{}) bool {
-	for {
+func (sc *socketConn) waitReadWindow(transportDone <-chan struct{}) int {
+	for sc.ctx.Err() == nil {
 		sc.creditMu.Lock()
-		underWindow := sc.buffered < maxConnReadWindow
+		credit := maxConnReadWindow - sc.buffered
 		sc.creditMu.Unlock()
-		if underWindow {
-			return sc.ctx.Err() == nil
+		if credit > 0 {
+			return credit
 		}
 		select {
 		case <-sc.ctx.Done():
-			return false
+			return 0
 		case <-transportDone:
-			return false
+			return 0
 		case <-sc.creditSignal:
 		}
 	}
+	return 0
 }
 
 func (sc *socketConn) reserveWrite(length int) error {
