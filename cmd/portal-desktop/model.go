@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -18,7 +19,10 @@ import (
 	"github.com/ironpark/ggui"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/agent"
+	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gateway"
+	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
 	"github.com/gosuda/portal-tunnel/v2/sdk"
+	"github.com/gosuda/portal-tunnel/v2/sdk/appauth"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
@@ -81,8 +85,10 @@ type model struct {
 	Draft       *ggui.StateValue[tunnelDraft]
 	FormError   *ggui.StateValue[string]
 
-	Editing  *ggui.StateValue[string]
-	Settings *ggui.StateValue[settingsDraft]
+	Editing   *ggui.StateValue[string]
+	Settings  *ggui.StateValue[settingsDraft]
+	SigningIn *ggui.StateValue[string]
+	SignIn    *ggui.StateValue[signInDraft]
 }
 
 func newModel(stateDir, configPath, cli string) *model {
@@ -104,6 +110,8 @@ func newModel(stateDir, configPath, cli string) *model {
 		FormError:   ggui.State(""),
 		Editing:     ggui.State(""),
 		Settings:    ggui.State(settingsDraft{}),
+		SigningIn:   ggui.State(""),
+		SignIn:      ggui.State(signInDraft{}),
 	}
 }
 
@@ -456,6 +464,7 @@ func (m *model) addTunnel(u ggui.UI, port ggui.Port) {
 
 func (m *model) openSettings(u ggui.UI, tunnel agent.AgentTunnelStatus) {
 	u.Set(m.FormError, "")
+	u.Set(m.SigningIn, "")
 	u.Set(m.Settings, settingsOf(tunnel))
 	u.Set(m.Editing, tunnel.ID)
 }
@@ -471,6 +480,29 @@ func (m *model) saveSettings(u ggui.UI, port ggui.Port) {
 	m.request(u, port, requestTimeout, func(ctx context.Context) error { return agent.UpdateTunnel(ctx, m.stateDir, id, req) }, m.failForm, ggui.SetTo(m.Editing, ""))
 }
 
+func (m *model) openSignIn(u ggui.UI, tunnel agent.AgentTunnelStatus) {
+	u.Set(m.FormError, "")
+	u.Set(m.Editing, "")
+	u.Set(m.SignIn, signInOf(tunnel))
+	u.Set(m.SigningIn, tunnel.ID)
+}
+
+func (m *model) saveSignIn(u ggui.UI, port ggui.Port) {
+	id := u.Peek(m.SigningIn)
+	tunnel, ok := findTunnel(u.Peek(m.Status), id)
+	if !ok {
+		u.Set(m.FormError, "The tunnel is no longer running.")
+		return
+	}
+	req := u.Peek(m.SignIn).request(tunnel)
+	u.Set(m.FormError, "")
+	if req.Empty() {
+		u.Set(m.SigningIn, "")
+		return
+	}
+	m.request(u, port, requestTimeout, func(ctx context.Context) error { return agent.UpdateTunnel(ctx, m.stateDir, id, req) }, m.failForm, ggui.SetTo(m.SigningIn, ""))
+}
+
 func (m *model) deleteTunnel(u ggui.UI, port ggui.Port, tunnel agent.AgentTunnelStatus) {
 	m.request(u, port, requestTimeout, func(ctx context.Context) error { return agent.DeleteTunnel(ctx, m.stateDir, tunnel.ID) }, m.fail("Could not delete "+tunnel.Label()), nil)
 }
@@ -483,13 +515,27 @@ func (m *model) disconnectRelay(u ggui.UI, port ggui.Port, id, relayURL string) 
 	m.request(u, port, requestTimeout, func(ctx context.Context) error { return agent.DisconnectRelay(ctx, m.stateDir, id, relayURL) }, m.fail("Could not disconnect "+displayAddress(relayURL)), nil)
 }
 
-// tunnelDraft is the form that exposes a local service.
+const (
+	publishService = "service"
+	publishFolder  = "folder"
+	publishRoutes  = "routes"
+)
+
+// tunnelDraft is the form that exposes a local service, folder, or route list.
 type tunnelDraft struct {
 	Name              string
+	Publish           string
 	Target            string
+	Serve             string
+	Routes            string
 	Relays            string
 	Discovery         bool
 	MaxRelays         string
+	X402PayTo         string
+	X402Testnet       bool
+	X402Network       string
+	X402Asset         string
+	X402Endpoints     string
 	Overlay           bool
 	OverlayRequire    bool
 	Replica           bool
@@ -499,15 +545,19 @@ type tunnelDraft struct {
 	DirectRelayedOnly bool
 }
 
-func newTunnelDraft() tunnelDraft { return tunnelDraft{Discovery: true} }
+func newTunnelDraft() tunnelDraft { return tunnelDraft{Publish: publishService, Discovery: true} }
 
-// request is the draft as the agent takes it. The target is read as the CLI
-// reads it, a bare port being a port on this machine; the agent checks the
-// rest.
+// request is the draft as the agent takes it. A service target is read as
+// the CLI reads it, a bare port being a port on this machine; the agent
+// checks the rest.
 func (d tunnelDraft) request() (agent.AgentTunnelRequest, error) {
-	target, err := utils.NormalizeLoopbackTarget(d.Target)
-	if err != nil || target == "" {
-		return agent.AgentTunnelRequest{}, fmt.Errorf("enter a local port, such as 3000, or a host:port")
+	target, serve, routes, err := d.publication()
+	if err != nil {
+		return agent.AgentTunnelRequest{}, err
+	}
+	x402, err := d.x402Config(routes)
+	if err != nil {
+		return agent.AgentTunnelRequest{}, err
 	}
 	maxRelays, err := parseMaxRelays(d.MaxRelays)
 	if err != nil {
@@ -517,9 +567,12 @@ func (d tunnelDraft) request() (agent.AgentTunnelRequest, error) {
 	return agent.AgentTunnelRequest{
 		Name:              strings.TrimSpace(d.Name),
 		TargetAddr:        target,
+		Serve:             serve,
+		HTTPRoutes:        routes,
 		RelayURLs:         utils.SplitCSV(d.Relays),
 		Discovery:         &discovery,
 		MaxActiveRelays:   maxRelays,
+		X402Config:        x402,
 		Overlay:           d.Overlay,
 		OverlayRequire:    d.OverlayRequire,
 		Replica:           d.Replica,
@@ -528,6 +581,162 @@ func (d tunnelDraft) request() (agent.AgentTunnelRequest, error) {
 		Direct:            d.Direct,
 		DirectRelayedOnly: d.DirectRelayedOnly,
 	}, nil
+}
+
+func (d tunnelDraft) publication() (string, string, []tunnel.HTTPRoute, error) {
+	switch d.Publish {
+	case publishService, "":
+		target, err := utils.NormalizeLoopbackTarget(d.Target)
+		if err != nil || target == "" {
+			return "", "", nil, fmt.Errorf("enter a local port, such as 3000, or a host:port")
+		}
+		return target, "", nil, nil
+	case publishFolder:
+		folder := strings.TrimSpace(d.Serve)
+		if folder == "" {
+			return "", "", nil, fmt.Errorf("enter the folder to publish")
+		}
+		full, err := filepath.Abs(folder)
+		if err != nil {
+			return "", "", nil, fmt.Errorf("folder: %w", err)
+		}
+		return "", full, nil, nil
+	case publishRoutes:
+		routes, err := parseHTTPRoutes(d.Routes)
+		if err != nil {
+			return "", "", nil, err
+		}
+		return "", "", routes, nil
+	default:
+		return "", "", nil, fmt.Errorf("choose what to publish")
+	}
+}
+
+// parseHTTPRoutes reads one portal expose --http-route entry per line.
+func parseHTTPRoutes(value string) ([]tunnel.HTTPRoute, error) {
+	var entries []string
+	for line := range strings.Lines(value) {
+		entries = append(entries, line)
+	}
+	return tunnel.ParseHTTPRouteList(entries)
+}
+
+func (d tunnelDraft) x402Config(routes []tunnel.HTTPRoute) (gateway.X402Config, error) {
+	if len(routes) == 0 {
+		return gateway.X402Config{}, nil
+	}
+	return tunnel.X402ForRoutes(routes, gateway.X402Config{
+		PayTo:     d.X402PayTo,
+		Testnet:   d.X402Testnet,
+		Network:   d.X402Network,
+		Asset:     d.X402Asset,
+		Endpoints: utils.SplitCSV(d.X402Endpoints),
+	})
+}
+
+// signInDraft is the sign-in form of one tunnel. Provider secrets are
+// write-only: an empty secret field means keep the stored secret, not clear
+// it, unless ClearSecret is also set.
+type signInDraft struct {
+	Provider          string
+	Allowed           string
+	IdentityHeaders   bool
+	OIDCIssuer        string
+	OIDCClientID      string
+	OIDCSecret        string
+	ClearOIDCSecret   bool
+	SAMLMetadataURL   string
+	SAMLMetadataFile  string
+	SAMLEntityID      string
+	SAMLSubject       string
+	SMTPAddr          string
+	SMTPUsername      string
+	SMTPPassword      string
+	ClearSMTPPassword bool
+	SMTPFrom          string
+}
+
+func signInOf(tunnel agent.AgentTunnelStatus) signInDraft {
+	draft := signInDraft{
+		Provider:        tunnel.Provider,
+		Allowed:         strings.Join(tunnel.Allowed(), "\n"),
+		IdentityHeaders: tunnel.IdentityHeaders,
+	}
+	switch tunnel.Provider {
+	case appauth.ProviderOIDC:
+		draft.OIDCIssuer, draft.OIDCClientID = tunnel.OIDCIssuerURL, tunnel.OIDCClientID
+	case appauth.ProviderSAML:
+		draft.SAMLMetadataURL, draft.SAMLMetadataFile = tunnel.SAMLMetadataURL, tunnel.SAMLMetadataFile
+		draft.SAMLEntityID, draft.SAMLSubject = tunnel.SAMLEntityID, tunnel.SAMLSubjectAttribute
+	case appauth.ProviderEmail:
+		draft.SMTPAddr, draft.SMTPUsername, draft.SMTPFrom = tunnel.SMTPAddr, tunnel.SMTPUsername, tunnel.SMTPFrom
+	}
+	return draft
+}
+
+func (d signInDraft) request(stored agent.AgentTunnelStatus) agent.AgentTunnelUpdateRequest {
+	if d.Provider == "" {
+		if stored.Provider == "" {
+			return agent.AgentTunnelUpdateRequest{}
+		}
+		return agent.AgentTunnelUpdateRequest{Auth: map[string]json.RawMessage{"auth": json.RawMessage(`""`)}}
+	}
+	req := agent.AgentTunnelUpdateRequest{Auth: agent.AuthChanges(stored.AuthConfig, d.config())}
+	for key, value := range d.secretChanges(stored) {
+		if req.Auth == nil {
+			req.Auth = make(map[string]json.RawMessage)
+		}
+		req.Auth[key] = value
+	}
+	return req
+}
+
+func (d signInDraft) config() appauth.Config {
+	allowed := splitEntries(d.Allowed)
+	cfg := appauth.Config{Provider: d.Provider, IdentityHeaders: d.IdentityHeaders}
+	if appauth.ProviderTakesEmailList(d.Provider) {
+		cfg.EmailList = allowed
+	} else {
+		cfg.Allow = allowed
+	}
+	switch d.Provider {
+	case appauth.ProviderOIDC:
+		cfg.OIDCConfig = appauth.OIDCConfig{
+			OIDCIssuerURL: strings.TrimSpace(d.OIDCIssuer),
+			OIDCClientID:  strings.TrimSpace(d.OIDCClientID),
+		}
+	case appauth.ProviderSAML:
+		cfg.SAMLConfig = appauth.SAMLConfig{
+			SAMLMetadataURL:      strings.TrimSpace(d.SAMLMetadataURL),
+			SAMLMetadataFile:     strings.TrimSpace(d.SAMLMetadataFile),
+			SAMLEntityID:         strings.TrimSpace(d.SAMLEntityID),
+			SAMLSubjectAttribute: strings.TrimSpace(d.SAMLSubject),
+		}
+	case appauth.ProviderEmail:
+		cfg.EmailConfig = appauth.EmailConfig{
+			SMTPAddr:     strings.TrimSpace(d.SMTPAddr),
+			SMTPUsername: strings.TrimSpace(d.SMTPUsername),
+			SMTPFrom:     strings.TrimSpace(d.SMTPFrom),
+		}
+	}
+	return cfg
+}
+
+func (d signInDraft) secretChanges(stored agent.AgentTunnelStatus) map[string]json.RawMessage {
+	return agent.AgentAuthSecretDraft{
+		OIDCClientSecret:      d.OIDCSecret,
+		ClearOIDCClientSecret: d.ClearOIDCSecret,
+		SMTPPassword:          d.SMTPPassword,
+		ClearSMTPPassword:     d.ClearSMTPPassword,
+	}.Changes(d.Provider, stored)
+}
+
+func splitEntries(raw string) []string {
+	var entries []string
+	for line := range strings.Lines(raw) {
+		entries = append(entries, utils.SplitCSV(line)...)
+	}
+	return entries
 }
 
 // settingsDraft is the form of the settings a tunnel keeps while it runs.

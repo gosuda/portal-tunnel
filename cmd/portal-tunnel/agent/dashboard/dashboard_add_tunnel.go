@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -186,39 +187,16 @@ func (m agentDashboardModel) addTunnelTarget() (string, []tunnel.HTTPRoute, erro
 }
 
 func (m agentDashboardModel) addTunnelX402Config(routes []tunnel.HTTPRoute) (gateway.X402Config, error) {
-	payTo := strings.TrimSpace(m.addX402PayTo.Value())
-	hasPaidRoute := false
-	for _, route := range routes {
-		if strings.TrimSpace(route.Amount) != "" {
-			hasPaidRoute = true
-			break
-		}
-	}
-	if hasPaidRoute && payTo == "" {
-		return gateway.X402Config{}, fmt.Errorf("paid routes require X402 Pay To")
-	}
-	if len(routes) == 0 && payTo != "" {
-		return gateway.X402Config{}, fmt.Errorf("X402 Pay To requires routes")
-	}
 	x402TestnetRaw := strings.TrimSpace(m.addX402Testnet.Value())
 	x402TestnetRaw = cmp.Or(x402TestnetRaw, "false")
 	x402Testnet, err := strconv.ParseBool(x402TestnetRaw)
 	if err != nil {
 		return gateway.X402Config{}, fmt.Errorf("X402 Testnet must be true or false")
 	}
-	if x402Testnet && !hasPaidRoute {
-		return gateway.X402Config{}, fmt.Errorf("X402 Testnet requires paid routes")
-	}
-	x402Network := strings.ToLower(strings.TrimSpace(m.addX402Network.Value()))
-	x402Asset := strings.TrimSpace(m.addX402Asset.Value())
-	x402Endpoints := utils.SplitCSV(m.addX402Endpoints.Value())
-	if x402Network != "" && !hasPaidRoute {
-		return gateway.X402Config{}, fmt.Errorf("X402 Network requires paid routes")
-	}
-	return gateway.X402Config{
-		PayTo: payTo, Testnet: x402Testnet, Network: x402Network,
-		Asset: x402Asset, Endpoints: x402Endpoints,
-	}, nil
+	return tunnel.X402ForRoutes(routes, gateway.X402Config{
+		PayTo: m.addX402PayTo.Value(), Testnet: x402Testnet, Network: m.addX402Network.Value(),
+		Asset: m.addX402Asset.Value(), Endpoints: utils.SplitCSV(m.addX402Endpoints.Value()),
+	})
 }
 
 func (m agentDashboardModel) addTunnelRunSettings() (bool, int, error) {
@@ -242,29 +220,7 @@ func agentDashboardParseAddHTTPRoutes(value string) ([]tunnel.HTTPRoute, error) 
 	if value == "" {
 		return nil, nil
 	}
-	var routes []tunnel.HTTPRoute
-	seen := make(map[string]struct{})
-
-	for rawSegment := range strings.SplitSeq(value, ";") {
-		segment := strings.TrimSpace(rawSegment)
-		if segment == "" {
-			continue
-		}
-		route, err := tunnel.ParseHTTPRoute(segment)
-		if err != nil {
-			return nil, fmt.Errorf("invalid http route %q: %w", segment, err)
-		}
-		if _, ok := seen[route.Prefix]; ok {
-			return nil, fmt.Errorf("duplicate route path %q", route.Prefix)
-		}
-		seen[route.Prefix] = struct{}{}
-		routes = append(routes, route)
-	}
-
-	if len(routes) == 0 {
-		return nil, fmt.Errorf("at least one http route is required")
-	}
-	return routes, nil
+	return tunnel.ParseHTTPRouteList(slices.Collect(strings.SplitSeq(value, ";")))
 }
 
 func (m agentDashboardModel) startOrAddTunnel() (tea.Model, tea.Cmd) {

@@ -16,7 +16,9 @@ import (
 	uitheme "github.com/ironpark/ggui/ui/theme"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/agent"
+	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
 	"github.com/gosuda/portal-tunnel/v2/sdk"
+	"github.com/gosuda/portal-tunnel/v2/sdk/appauth"
 )
 
 const probeWidth = 920
@@ -85,6 +87,57 @@ func TestDesktopAddFormOffersAdvancedSwitches(t *testing.T) {
 	}
 	if !hasText(p, "These choices apply only when the tunnel is added. Changing one later requires deleting and re-adding the tunnel.") {
 		t.Fatal("the advanced form does not disclose its update limit")
+	}
+
+	draft := p.Read(m.Draft)
+	draft.Publish = publishFolder
+	p.Set(m.Draft, draft)
+	p.Advance(time.Second)
+	if _, ok := p.Find("Folder"); !ok {
+		t.Fatal("the folder field is missing")
+	}
+	draft.Publish = publishRoutes
+	p.Set(m.Draft, draft)
+	p.Advance(time.Second)
+	for _, label := range []string{"Routes", "Payment wallet", "Payment network", "Payment asset", "Payment endpoints", "Use a testnet payment network"} {
+		if _, ok := p.Find(label); !ok {
+			t.Fatalf("%q is missing", label)
+		}
+	}
+}
+
+func TestDesktopSignInFormOffersEveryProviderSetting(t *testing.T) {
+	t.Parallel()
+	m := newModel(t.TempDir(), "", "")
+	p := ggui.NewProbe(window(m), ggui.Sz(probeWidth, 2000))
+	t.Cleanup(p.Close)
+	answer(p, m, sampleStatus(), nil)
+	p.Tap("Sign-in for web")
+	p.Advance(time.Second)
+	for _, label := range []string{"Provider", "Allowed visitors", "Send identity headers to the service"} {
+		if _, ok := p.Find(label); !ok {
+			t.Fatalf("%q is missing", label)
+		}
+	}
+	for provider, labels := range map[string][]string{
+		appauth.ProviderOIDC:       {"Issuer URL", "Client ID", "Client secret", "Clear the stored client secret"},
+		appauth.ProviderSAML:       {"Metadata URL", "Metadata file", "Entity ID", "Subject attribute"},
+		appauth.ProviderEmail:      {"SMTP server", "SMTP username", "SMTP password", "Clear the stored SMTP password", "Sender"},
+		appauth.ProviderSIWE:       {},
+		appauth.ProviderCredential: {},
+	} {
+		draft := p.Read(m.SignIn)
+		draft.Provider = provider
+		p.Set(m.SignIn, draft)
+		p.Advance(time.Second)
+		for _, label := range labels {
+			if _, ok := p.Find(label); !ok {
+				t.Fatalf("%q is missing for %s", label, provider)
+			}
+		}
+	}
+	if !hasText(p, "Saving restarts the tunnel and signs visitors out.") {
+		t.Fatal("the sign-in form does not disclose the restart")
 	}
 }
 
@@ -552,6 +605,215 @@ func cssDecls(css, sel string) []string {
 		}
 	}
 	return decls
+}
+
+func TestTunnelDraftPublishesFolderAndPaidRoutes(t *testing.T) {
+	t.Parallel()
+	folder := t.TempDir()
+	req, err := tunnelDraft{Name: "site", Publish: publishFolder, Serve: folder}.request()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if req.Serve != folder || req.TargetAddr != "" || len(req.HTTPRoutes) != 0 {
+		t.Fatalf("folder request = %+v", req)
+	}
+
+	req, err = tunnelDraft{
+		Name: "routed", Publish: publishRoutes,
+		Routes:    "/api=3001\n/paid=127.0.0.1:3002 GET:0.01\n",
+		X402PayTo: " 0xabc ", X402Testnet: true, X402Network: " SUI:TESTNET ",
+		X402Asset: " SUI ", X402Endpoints: "https://pay-one.example, https://pay-two.example",
+	}.request()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(req.HTTPRoutes) != 2 || req.HTTPRoutes[0].Prefix != "/api" || req.HTTPRoutes[0].Upstream != "3001" ||
+		req.HTTPRoutes[1].Amount != "0.01" || !slices.Equal(req.HTTPRoutes[1].Methods, []string{"GET"}) {
+		t.Fatalf("routes = %+v", req.HTTPRoutes)
+	}
+	if req.PayTo != "0xabc" || !req.Testnet || req.Network != "sui:testnet" || req.Asset != "SUI" ||
+		!slices.Equal(req.Endpoints, []string{"https://pay-one.example", "https://pay-two.example"}) {
+		t.Fatalf("payment config = %+v", req.X402Config)
+	}
+
+	for _, draft := range []tunnelDraft{
+		{Name: "empty", Publish: publishRoutes},
+		{Name: "duplicate", Publish: publishRoutes, Routes: "/api=3001\n/api=3002"},
+		{Name: "unpaid", Publish: publishRoutes, Routes: "/paid=3001 0.01"},
+	} {
+		if _, err := draft.request(); err == nil {
+			t.Fatalf("draft %+v was accepted", draft)
+		}
+	}
+}
+
+func authString(t *testing.T, req agent.AgentTunnelUpdateRequest, key string) string {
+	t.Helper()
+	var value string
+	if err := json.Unmarshal(req.Auth[key], &value); err != nil {
+		t.Fatalf("%s in %+v: %v", key, req.Auth, err)
+	}
+	return value
+}
+
+func TestSignInDraftRequestsEachProviderAndOff(t *testing.T) {
+	t.Parallel()
+	stored := agent.AgentTunnelStatus{}
+	for _, tc := range []struct {
+		provider string
+		draft    signInDraft
+		key      string
+		value    string
+	}{
+		{appauth.ProviderCredential, signInDraft{Provider: appauth.ProviderCredential}, "auth", appauth.ProviderCredential},
+		{appauth.ProviderSIWE, signInDraft{Provider: appauth.ProviderSIWE, Allowed: "0x1111111111111111111111111111111111111111"}, "auth", appauth.ProviderSIWE},
+		{appauth.ProviderOIDC, signInDraft{Provider: appauth.ProviderOIDC, Allowed: "a@example.com", OIDCIssuer: "https://idp.example", OIDCClientID: "portal"}, "auth_oidc_issuer", "https://idp.example"},
+		{appauth.ProviderSAML, signInDraft{Provider: appauth.ProviderSAML, Allowed: "a@example.com", SAMLMetadataURL: "https://idp.example/metadata"}, "auth_saml_metadata_url", "https://idp.example/metadata"},
+		{appauth.ProviderEmail, signInDraft{Provider: appauth.ProviderEmail, Allowed: "a@example.com", SMTPAddr: "smtp.example:587", SMTPFrom: "Portal <login@example.com>"}, "auth_smtp_addr", "smtp.example:587"},
+	} {
+		req := tc.draft.request(stored)
+		if req.Empty() || authString(t, req, "auth") != tc.provider {
+			t.Fatalf("%s request = %+v", tc.provider, req.Auth)
+		}
+		if tc.key != "auth" && authString(t, req, tc.key) != tc.value {
+			t.Fatalf("%s request misses %s: %+v", tc.provider, tc.key, req.Auth)
+		}
+	}
+
+	on := signInDraft{Provider: appauth.ProviderCredential}
+	stored.AuthConfig = tunnel.AuthConfig{Provider: appauth.ProviderCredential}
+	if req := on.request(stored); !req.Empty() {
+		t.Fatalf("unchanged sign-in request = %+v", req.Auth)
+	}
+	off := signInDraft{}
+	req := off.request(stored)
+	if len(req.Auth) != 1 || authString(t, req, "auth") != "" {
+		t.Fatalf("off request = %+v", req.Auth)
+	}
+}
+
+func TestSignInDraftClearsTheOldProviderSecret(t *testing.T) {
+	t.Parallel()
+	stored := agent.AgentTunnelStatus{
+		AuthConfig: tunnel.AuthConfig{
+			Provider:   appauth.ProviderOIDC,
+			EmailList:  []string{"a@example.com"},
+			OIDCConfig: appauth.OIDCConfig{OIDCIssuerURL: "https://idp.example", OIDCClientID: "portal"},
+		},
+		AuthOIDCClientSecretSet: true,
+	}
+	draft := signInOf(stored)
+	if req := draft.request(stored); !req.Empty() {
+		t.Fatalf("opening sign-in changed the request: %+v", req.Auth)
+	}
+	draft.ClearOIDCSecret = true
+	req := draft.request(stored)
+	if got := authString(t, req, "auth_oidc_client_secret"); got != "" {
+		t.Fatalf("clear secret request = %+v", req.Auth)
+	}
+
+	draft = signInOf(stored)
+	draft.Provider = appauth.ProviderEmail
+	draft.Allowed = "a@example.com"
+	draft.SMTPAddr, draft.SMTPFrom = "smtp.example:587", "Portal <login@example.com>"
+	req = draft.request(stored)
+	if got := authString(t, req, "auth_oidc_client_secret"); got != "" {
+		t.Fatalf("changing provider kept the old secret: %+v", req.Auth)
+	}
+	if authString(t, req, "auth") != appauth.ProviderEmail || authString(t, req, "auth_smtp_addr") != "smtp.example:587" {
+		t.Fatalf("email request = %+v", req.Auth)
+	}
+}
+
+// The desktop writes routed HTTP with its payment settings and a static
+// folder into the real agent config.
+func TestDesktopPublishesFolderAndPaidRoutes(t *testing.T) {
+	stateDir := startAgent(t)
+	m := newModel(stateDir, "", "")
+	p := ggui.NewProbe(window(m), ggui.Sz(probeWidth, 1400))
+	go m.poll(p.Port())
+	waitFor(t, p, "the agent", func() bool { return p.Read(m.Connection) == connected })
+	folder := filepath.Join(stateDir, "site")
+	if err := os.Mkdir(folder, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(folder, "index.html"), []byte("site"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, draft := range []tunnelDraft{
+		{Name: "site", Publish: publishFolder, Serve: folder, Relays: "https://127.0.0.1:9"},
+		{Name: "routed", Publish: publishRoutes, Routes: "/api=3001\n/paid=3002 GET:0.01", Relays: "https://127.0.0.1:9",
+			X402PayTo: "0xabc", X402Network: "sui:testnet", X402Asset: "SUI", X402Testnet: true, X402Endpoints: "https://pay.example"},
+	} {
+		p.Tap("Expose a service")
+		p.Advance(time.Second)
+		p.Set(m.Draft, draft)
+		p.Tap("Expose")
+		waitFor(t, p, "the tunnel", func() bool { return p.Read(m.FormError) != "" || !p.Read(m.Adding) })
+		if msg := p.Read(m.FormError); msg != "" {
+			t.Fatalf("form error %q", msg)
+		}
+	}
+	p.Advance(time.Second)
+	cfg, err := agent.LoadExistingConfig(filepath.Join(stateDir, "config.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Tunnels) != 2 {
+		t.Fatalf("saved tunnels = %+v", cfg.Tunnels)
+	}
+	if cfg.Tunnels[0].Serve != folder || cfg.Tunnels[0].TargetAddr != "" {
+		t.Fatalf("folder tunnel = %+v", cfg.Tunnels[0])
+	}
+	routed := cfg.Tunnels[1]
+	if len(routed.HTTPRoutes) != 2 || routed.HTTPRoutes[1].Amount != "0.01" || routed.PayTo != "0xabc" ||
+		routed.Network != "sui:testnet" || routed.Asset != "SUI" || !routed.Testnet || !slices.Equal(routed.Endpoints, []string{"https://pay.example"}) {
+		t.Fatalf("routed tunnel = %+v", routed)
+	}
+}
+
+// Sign-in can be set, changed to another provider, and turned off through
+// the real agent Control API.
+func TestDesktopEditsSignIn(t *testing.T) {
+	stateDir := startAgent(t)
+	m := newModel(stateDir, "", "")
+	p := ggui.NewProbe(window(m), ggui.Sz(probeWidth, 1400))
+	go m.poll(p.Port())
+	waitFor(t, p, "the agent", func() bool { return p.Read(m.Connection) == connected })
+	if err := agent.AddTunnel(context.Background(), stateDir, agent.AgentTunnelRequest{
+		Name: "web", TargetAddr: "127.0.0.1:1", RelayURLs: []string{"https://127.0.0.1:9"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	waitFor(t, p, "the tunnel", func() bool {
+		_, ok := findTunnel(p.Read(m.Status), "web")
+		return ok
+	})
+	p.Advance(time.Second)
+
+	for _, draft := range []signInDraft{
+		{Provider: appauth.ProviderCredential},
+		{Provider: appauth.ProviderSIWE, Allowed: "0x1111111111111111111111111111111111111111"},
+		{},
+	} {
+		p.Tap("Sign-in for web")
+		p.Advance(time.Second)
+		p.Set(m.SignIn, draft)
+		p.Tap("Save")
+		waitFor(t, p, "the sign-in save", func() bool { return p.Read(m.FormError) != "" || p.Read(m.SigningIn) == "" })
+		if msg := p.Read(m.FormError); msg != "" {
+			t.Fatalf("form error %q", msg)
+		}
+		p.Advance(time.Second)
+	}
+	cfg, err := agent.LoadExistingConfig(filepath.Join(stateDir, "config.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Tunnels) != 1 || cfg.Tunnels[0].Provider != "" || !cfg.Tunnels[0].IsZero() {
+		t.Fatalf("sign-in did not turn off: %+v", cfg.Tunnels)
+	}
 }
 
 // startAgent runs a real agent with no tunnels, as `portal agent run

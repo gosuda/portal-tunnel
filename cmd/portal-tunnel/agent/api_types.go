@@ -307,6 +307,37 @@ func AuthChanges(stored, desired appauth.Config) map[string]json.RawMessage {
 	return changes
 }
 
+// AgentAuthSecretDraft carries write-only provider secrets from a frontend.
+// An empty secret means keep the stored one unless the matching clear flag
+// is set or the provider changes away from its owner.
+type AgentAuthSecretDraft struct {
+	OIDCClientSecret      string
+	ClearOIDCClientSecret bool
+	SMTPPassword          string
+	ClearSMTPPassword     bool
+}
+
+func (d AgentAuthSecretDraft) Changes(provider string, stored AgentTunnelStatus) map[string]json.RawMessage {
+	var changes map[string]json.RawMessage
+	put := func(key, secret string) {
+		if changes == nil {
+			changes = make(map[string]json.RawMessage)
+		}
+		changes[key], _ = json.Marshal(secret)
+	}
+	if secret := strings.TrimSpace(d.OIDCClientSecret); provider == appauth.ProviderOIDC && secret != "" {
+		put("auth_oidc_client_secret", secret)
+	} else if stored.AuthOIDCClientSecretSet && (provider != appauth.ProviderOIDC || d.ClearOIDCClientSecret) {
+		put("auth_oidc_client_secret", "")
+	}
+	if secret := strings.TrimSpace(d.SMTPPassword); provider == appauth.ProviderEmail && secret != "" {
+		put("auth_smtp_password", secret)
+	} else if stored.AuthSMTPPasswordSet && (provider != appauth.ProviderEmail || d.ClearSMTPPassword) {
+		put("auth_smtp_password", "")
+	}
+	return changes
+}
+
 func changedAuthFields(from, to map[string]json.RawMessage) map[string]json.RawMessage {
 	changes := make(map[string]json.RawMessage)
 	for key, value := range to {

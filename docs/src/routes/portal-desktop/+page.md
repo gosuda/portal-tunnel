@@ -162,16 +162,26 @@ It then uses the [local Control API](/portal-agent#local-control-api) with the
 token that the agent writes there, as `portal agent dashboard` does. It asks the
 agent for its status every two seconds.
 
-To add a tunnel, select "Expose a service". Enter a local port, such as
-`3000`, or a `host:port`. You can also give a name, relay URLs, relay discovery,
-and the number of relays that carry the tunnel at the same time.
+To add a tunnel, select "Expose a service". Choose one local service and enter
+a port, such as `3000`, or a `host:port`; choose a folder and enter its path;
+or choose HTTP routes and enter one `portal expose --http-route` entry per
+line. Routed HTTP can also carry the payment wallet, network, asset,
+facilitator endpoints, and testnet choice. You can give a name, relay URLs,
+relay discovery, and the number of relays that carry the tunnel at the same
+time.
 
 Each tunnel shows its state, target or folder, identity address, and errors.
 For routed services, it lists each path and upstream, with the methods and
 price of paid routes. The card also shows configured payments, sign-in
 options, provider checks, overlay, replicas, inspection, and Direct Connect.
 It shows whether a client secret or SMTP password is set, without displaying
-its value. These details are read-only.
+its value.
+
+"Sign-in" sets the sign-in provider, changes it to another provider, or turns
+it off. It edits the shared allowlist and identity-header choice, plus the
+OIDC, SAML, or email settings of the selected provider. Client secrets and
+SMTP passwords are write-only: leave one empty to keep the stored value, or
+use its clear switch. Saving restarts the tunnel and signs visitors out.
 
 "Settings" changes the relay count, description, owner, thumbnail URL, tags,
 and whether relay service lists show the tunnel. The owner and thumbnail

@@ -16,6 +16,7 @@ import (
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/agent"
 	"github.com/gosuda/portal-tunnel/v2/sdk"
+	"github.com/gosuda/portal-tunnel/v2/sdk/appauth"
 )
 
 const (
@@ -52,6 +53,7 @@ func build(b ggui.Build, m *model) ggui.Widget {
 	v.presentSetup(b)
 	v.presentAdd(b)
 	v.presentSettings(b)
+	v.presentSignIn(b)
 	// A failed action or an agent outage must stay visible even when the
 	// user has scrolled down to a later tunnel. Let long notices scroll
 	// separately and leave room for the list at the minimum window size.
@@ -259,6 +261,7 @@ func (v *view) confirmStop(u ggui.UI, controlAddr string) {
 func (v *view) tunnelCard(tunnel agent.AgentTunnelStatus) ggui.Widget {
 	label := tunnel.Label()
 	settings := ui.Button("Settings", func(u ggui.UI) { v.m.openSettings(u, tunnel) }).Outline().Size(ui.ButtonSmall).Name("Settings for " + label).BindDisabled(v.blocked)
+	signIn := ui.Button("Sign-in", func(u ggui.UI) { v.m.openSignIn(u, tunnel) }).Outline().Size(ui.ButtonSmall).Name("Sign-in for " + label).BindDisabled(v.blocked)
 	remove := ui.Button("Delete", func(u ggui.UI) { v.confirmDelete(u, tunnel) }).Outline().Size(ui.ButtonSmall).Name("Delete " + label).BindDisabled(v.blocked)
 	rows := []ggui.Widget{
 		widget.Row(
@@ -266,7 +269,7 @@ func (v *view) tunnelCard(tunnel agent.AgentTunnelStatus) ggui.Widget {
 			// line ending in an ellipsis instead of pushing Settings and
 			// Delete out of the card.
 			widget.Expanded(widget.Row(widget.Flexible(ui.Heading(label).MaxLines(1)), stateBadge(tunnel.State)).Space(1).Align(widget.AlignCenter)),
-			settings, remove,
+			settings, signIn, remove,
 		).Space(1).Align(widget.AlignCenter),
 		ui.Caption(tunnelDetails(tunnel)),
 	}
@@ -440,9 +443,52 @@ func openURL(publicURL string) ggui.Action {
 	}
 }
 
+func publishLabel(source string) string {
+	switch source {
+	case publishFolder:
+		return "A folder"
+	case publishRoutes:
+		return "HTTP routes"
+	default:
+		return "One local service"
+	}
+}
+
+func (v *view) publishFields(source string) ggui.Widget {
+	d := v.m.Draft
+	switch source {
+	case publishFolder:
+		serve := d.Field(func(t *tunnelDraft) *string { return &t.Serve })
+		return ui.Field("Folder", ui.TextField(serve).Placeholder("/srv/site").Name("Folder")).
+			Help("A folder on this machine with index.html. The full path goes into the agent config.")
+	case publishRoutes:
+		routes := d.Field(func(t *tunnelDraft) *string { return &t.Routes })
+		payTo := d.Field(func(t *tunnelDraft) *string { return &t.X402PayTo })
+		testnet := d.Field(func(t *tunnelDraft) *bool { return &t.X402Testnet })
+		network := d.Field(func(t *tunnelDraft) *string { return &t.X402Network })
+		asset := d.Field(func(t *tunnelDraft) *string { return &t.X402Asset })
+		endpoints := d.Field(func(t *tunnelDraft) *string { return &t.X402Endpoints })
+		return widget.Column(
+			ui.Field("Routes", ui.TextArea(routes).Lines(5).Placeholder("/api=3001\n/=5173").Name("Routes")).
+				Help("One portal expose --http-route entry per line."),
+			ui.Field("Payment wallet", ui.TextField(payTo).Placeholder("0x...").Name("Payment wallet")).
+				Help("Required when a route ends in a payment amount."),
+			ui.Switch(testnet, "Use a testnet payment network"),
+			ui.Field("Payment network", ui.TextField(network).Placeholder("casper:casper-test").Name("Payment network")),
+			ui.Field("Payment asset", ui.TextField(asset).Placeholder("hash-...").Name("Payment asset")),
+			ui.Field("Payment endpoints", ui.TextField(endpoints).Placeholder("https://x402-facilitator.cspr.cloud").Name("Payment endpoints")).
+				Help("Facilitator URLs, separated by commas."),
+		).Space(1.25).Stretch()
+	default:
+		target := d.Field(func(t *tunnelDraft) *string { return &t.Target })
+		return ui.Field("Local service", ui.TextField(target).Placeholder("3000 or 127.0.0.1:8080").Name("Local service")).
+			Help("A port on this machine, or a host:port the agent can reach.")
+	}
+}
+
 func (v *view) presentAdd(b ggui.Build) {
 	d := v.m.Draft
-	target := d.Field(func(t *tunnelDraft) *string { return &t.Target })
+	publish := d.Field(func(t *tunnelDraft) *string { return &t.Publish })
 	name := d.Field(func(t *tunnelDraft) *string { return &t.Name })
 	relays := d.Field(func(t *tunnelDraft) *string { return &t.Relays })
 	discovery := d.Field(func(t *tunnelDraft) *bool { return &t.Discovery })
@@ -465,8 +511,8 @@ func (v *view) presentAdd(b ggui.Build) {
 		ui.Caption("These choices apply only when the tunnel is added. Changing one later requires deleting and re-adding the tunnel."),
 	).Space(1)
 	form := widget.Column(
-		ui.Field("Local service", ui.TextField(target).Placeholder("3000 or 127.0.0.1:8080").Name("Local service")).
-			Help("A port on this machine, or a host:port the agent can reach."),
+		ui.Field("Publish", ui.Select(publish).Options([]string{publishService, publishFolder, publishRoutes}).Format(publishLabel).Name("Publish")),
+		ggui.View(publish, v.publishFields),
 		ui.Field("Name", ui.TextField(name).Placeholder("my-app").Name("Name")).
 			Help("Names the tunnel and its public address."),
 		ui.Field("Relays", ui.TextField(relays).Placeholder("https://relay.example.com").Name("Relays")).
@@ -519,6 +565,96 @@ func (v *view) presentSettings(b ggui.Build) {
 		Footer(
 			ui.Button("Save", func(u ggui.UI) { v.m.saveSettings(u, v.port) }).BindDisabled(v.blocked),
 			ui.Button("Cancel", ggui.SetTo(v.m.Editing, "")).Outline(),
+		).
+		Extent(sheetSize))
+}
+
+func signInProviderLabel(provider string) string {
+	switch provider {
+	case appauth.ProviderCredential:
+		return "Credential"
+	case appauth.ProviderSIWE:
+		return "Ethereum wallet"
+	case appauth.ProviderOIDC:
+		return "OIDC"
+	case appauth.ProviderSAML:
+		return "SAML"
+	case appauth.ProviderEmail:
+		return "Email link"
+	default:
+		return "Off"
+	}
+}
+
+func (v *view) signInProviderFields(provider string) ggui.Widget {
+	d := v.m.SignIn
+	switch provider {
+	case appauth.ProviderOIDC:
+		issuer := d.Field(func(s *signInDraft) *string { return &s.OIDCIssuer })
+		clientID := d.Field(func(s *signInDraft) *string { return &s.OIDCClientID })
+		secret := d.Field(func(s *signInDraft) *string { return &s.OIDCSecret })
+		clearSecret := d.Field(func(s *signInDraft) *bool { return &s.ClearOIDCSecret })
+		return widget.Column(
+			ui.Field("Issuer URL", ui.TextField(issuer).Placeholder("https://issuer.example").Name("Issuer URL")),
+			ui.Field("Client ID", ui.TextField(clientID).Name("Client ID")),
+			ui.Field("Client secret", ui.TextField(secret).Password().Name("Client secret")).
+				Help("Leave it empty to keep the stored one."),
+			ui.Switch(clearSecret, "Clear the stored client secret"),
+		).Space(1.25).Stretch()
+	case appauth.ProviderSAML:
+		metadataURL := d.Field(func(s *signInDraft) *string { return &s.SAMLMetadataURL })
+		metadataFile := d.Field(func(s *signInDraft) *string { return &s.SAMLMetadataFile })
+		entityID := d.Field(func(s *signInDraft) *string { return &s.SAMLEntityID })
+		subject := d.Field(func(s *signInDraft) *string { return &s.SAMLSubject })
+		return widget.Column(
+			ui.Field("Metadata URL", ui.TextField(metadataURL).Placeholder("https://idp.example/metadata").Name("Metadata URL")),
+			ui.Field("Metadata file", ui.TextField(metadataFile).Placeholder("/srv/saml/metadata.xml").Name("Metadata file")),
+			ui.Field("Entity ID", ui.TextField(entityID).Name("Entity ID")),
+			ui.Field("Subject attribute", ui.TextField(subject).Name("Subject attribute")),
+		).Space(1.25).Stretch()
+	case appauth.ProviderEmail:
+		addr := d.Field(func(s *signInDraft) *string { return &s.SMTPAddr })
+		username := d.Field(func(s *signInDraft) *string { return &s.SMTPUsername })
+		password := d.Field(func(s *signInDraft) *string { return &s.SMTPPassword })
+		clearPassword := d.Field(func(s *signInDraft) *bool { return &s.ClearSMTPPassword })
+		from := d.Field(func(s *signInDraft) *string { return &s.SMTPFrom })
+		return widget.Column(
+			ui.Field("SMTP server", ui.TextField(addr).Placeholder("smtp.example.com:587").Name("SMTP server")),
+			ui.Field("SMTP username", ui.TextField(username).Name("SMTP username")),
+			ui.Field("SMTP password", ui.TextField(password).Password().Name("SMTP password")).
+				Help("Leave it empty to keep the stored one."),
+			ui.Switch(clearPassword, "Clear the stored SMTP password"),
+			ui.Field("Sender", ui.TextField(from).Placeholder("Portal <login@example.com>").Name("Sender")),
+		).Space(1.25).Stretch()
+	default:
+		return widget.EmptyBox()
+	}
+}
+
+func (v *view) presentSignIn(b ggui.Build) {
+	d := v.m.SignIn
+	provider := d.Field(func(s *signInDraft) *string { return &s.Provider })
+	allowed := d.Field(func(s *signInDraft) *string { return &s.Allowed })
+	headers := d.Field(func(s *signInDraft) *bool { return &s.IdentityHeaders })
+	open := ggui.Bind(func(r ggui.Read) bool { return r.Get(v.m.SigningIn) != "" }, func(u ggui.UI, open bool) {
+		if !open {
+			u.Set(v.m.SigningIn, "")
+		}
+	})
+	form := widget.Column(
+		ui.Field("Provider", ui.Select(provider).Options([]string{"", appauth.ProviderCredential, appauth.ProviderSIWE, appauth.ProviderOIDC, appauth.ProviderSAML, appauth.ProviderEmail}).Format(signInProviderLabel).Name("Provider")),
+		ui.Field("Allowed visitors", ui.TextArea(allowed).Lines(4).Placeholder("one entry per line").Name("Allowed visitors")).
+			Help("Emails for OIDC, SAML, and email sign-in; credentials or wallets for the other providers."),
+		ui.Switch(headers, "Send identity headers to the service"),
+		ggui.View(provider, v.signInProviderFields),
+		ggui.View(v.m.FormError, formError),
+	).Space(1.25).Stretch()
+	b.Present(open, ui.Sheet(ui.SheetRight, scroll(form)).
+		Title("Tunnel sign-in").
+		Description("Saving restarts the tunnel and signs visitors out.").
+		Footer(
+			ui.Button("Save", func(u ggui.UI) { v.m.saveSignIn(u, v.port) }).BindDisabled(v.blocked),
+			ui.Button("Cancel", ggui.SetTo(v.m.SigningIn, "")).Outline(),
 		).
 		Extent(sheetSize))
 }
