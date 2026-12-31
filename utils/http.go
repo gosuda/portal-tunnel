@@ -43,11 +43,20 @@ func sameHeaderName(a, b string) bool {
 
 var (
 	baseTransport     = http.DefaultTransport.(*http.Transport).Clone()
-	DefaultHTTPClient = NewHTTPClient()
+	DefaultHTTPClient = &http.Client{Transport: baseTransport.Clone()}
 )
 
 func NewHTTPClient(options ...HTTPClientOption) *http.Client {
-	client := &http.Client{Transport: baseTransport.Clone()}
+	var transport *http.Transport
+	if DefaultHTTPClient != nil {
+		if dt, ok := DefaultHTTPClient.Transport.(*http.Transport); ok && dt != nil {
+			transport = dt.Clone()
+		}
+	}
+	if transport == nil {
+		transport = baseTransport.Clone()
+	}
+	client := &http.Client{Transport: transport}
 	for _, option := range options {
 		if option != nil {
 			option(client)

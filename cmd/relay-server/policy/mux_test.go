@@ -13,6 +13,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/portal"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/types"
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 const testFromHeader = "X-Test-From"
@@ -110,7 +111,7 @@ func checkApprovedSpelledIdentity(t *testing.T, relay *httptest.Server, server *
 func TestMuxRejectsMethodBeforeAdmission(t *testing.T) {
 	for _, path := range []string{types.PathSDKRegisterChallenge, types.PathSDKRegister, types.PathDiscoveryAnnounce} {
 		t.Run(path, func(t *testing.T) {
-			limiter := NewSourceLimiter(60, 1, 0, 0)
+			limiter := utils.NewSourceLimiter(60, 1, 0, 0)
 			handler := Mux(nil, http.NotFoundHandler(), nil, limiter, nil, PreAuthConfig{
 				ChallengeCost: 1,
 				RegisterCost:  1,
@@ -123,7 +124,7 @@ func TestMuxRejectsMethodBeforeAdmission(t *testing.T) {
 			if response.Code != http.StatusMethodNotAllowed {
 				t.Fatalf("GET status = %d, want %d", response.Code, http.StatusMethodNotAllowed)
 			}
-			if retry, _ := limiter.Allow(netip.MustParseAddr("192.0.2.1"), 1); retry != 0 {
+			if retry := limiter.Allow(netip.MustParseAddr("192.0.2.1"), 1); retry != 0 {
 				t.Fatal("unsupported method consumed the pre-auth budget")
 			}
 		})
@@ -145,7 +146,7 @@ func openAllowedTunnelIngress(t *testing.T) (*portal.Server, *Ingress) {
 
 func TestMuxRefusesTunnelsFromOutsideAllowedNetworks(t *testing.T) {
 	server, ingress := openAllowedTunnelIngress(t)
-	limiter := NewSourceLimiter(1, 1, 1, 1)
+	limiter := utils.NewSourceLimiter(1, 1, 1, 1)
 	handler := Mux(server, http.NotFoundHandler(), ingress, limiter, NewStore(), PreAuthConfig{ChallengeCost: 1, RegisterCost: 1, AnnounceCost: 1})
 	leaseIdentity := generateLeaseIdentity(t, "source-allowed")
 	body := marshalMuxRequest(t, types.RegisterChallengeRequest{Identity: leaseIdentity})
@@ -218,7 +219,7 @@ func TestMuxPreAuthBudgetExhaustionRefusesWithRetryAfter(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	limiter := NewSourceLimiter(1, 1, 0, 0)
+	limiter := utils.NewSourceLimiter(1, 1, 0, 0)
 	handler := Mux(server, http.NotFoundHandler(), nil, limiter, NewStore(), PreAuthConfig{ChallengeCost: 1})
 	leaseIdentity := generateLeaseIdentity(t, "pre-auth-budget")
 	body := marshalMuxRequest(t, types.RegisterChallengeRequest{Identity: leaseIdentity})

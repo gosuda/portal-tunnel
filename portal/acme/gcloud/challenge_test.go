@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"cloud.google.com/go/compute/metadata"
@@ -35,13 +37,18 @@ func (t challengeTransport) RoundTrip(req *http.Request) (*http.Response, error)
 	return t.base.RoundTrip(req)
 }
 
-func challengeContext(t *testing.T, handler http.HandlerFunc) context.Context {
+func useUserCredentials(t *testing.T) {
 	t.Helper()
 	file := filepath.Join(t.TempDir(), "credentials.json")
 	if err := os.WriteFile(file, []byte(`{"type":"authorized_user","client_id":"test","client_secret":"test","refresh_token":"test"}`), 0600); err != nil {
 		t.Fatal(err)
 	}
 	t.Setenv("GOOGLE_APPLICATION_CREDENTIALS", file)
+}
+
+func challengeContext(t *testing.T, handler http.HandlerFunc) context.Context {
+	t.Helper()
+	useUserCredentials(t)
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
 	target, err := url.Parse(server.URL)
@@ -49,6 +56,58 @@ func challengeContext(t *testing.T, handler http.HandlerFunc) context.Context {
 		t.Fatal(err)
 	}
 	return context.WithValue(context.Background(), oauth2.HTTPClient, &http.Client{Transport: challengeTransport{target: target, base: server.Client().Transport}})
+}
+
+func TestTokenRefreshTimeout(t *testing.T) {
+	useUserCredentials(t)
+	for _, tc := range []struct {
+		name   string
+		client *http.Client
+		want   time.Duration
+	}{
+		{"default", nil, 30 * time.Second},
+		{"unbounded client", &http.Client{}, 30 * time.Second},
+		{"caller timeout", &http.Client{Timeout: 5 * time.Second}, 5 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				// Stall the token endpoint until the HTTP client cancels the request.
+				client, server := net.Pipe()
+				defer server.Close()
+				transport := &http.Transport{
+					DialTLSContext: func(context.Context, string, string) (net.Conn, error) { return client, nil },
+				}
+
+				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+				defer cancel()
+				if tc.client != nil {
+					tc.client.Transport = transport
+					timeout := tc.client.Timeout
+					defer func() {
+						if tc.client.Timeout != timeout {
+							t.Errorf("caller timeout changed from %v to %v", timeout, tc.client.Timeout)
+						}
+					}()
+					ctx = context.WithValue(ctx, oauth2.HTTPClient, tc.client)
+				}
+				cfg, err := newRuntimeConfig(ctx, Config{ProjectID: "project"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if base, ok := cfg.HTTPClient.Transport.(*oauth2.Transport).Base.(*http.Transport); ok && base != nil {
+					base.DialTLSContext = transport.DialTLSContext
+				}
+				start := time.Now()
+				_, err = cfg.HTTPClient.Transport.(*oauth2.Transport).Source.Token()
+				if elapsed := time.Since(start); !errors.Is(err, context.DeadlineExceeded) || elapsed != tc.want {
+					t.Fatalf("token refresh returned %v after %v, want timeout after %v", err, elapsed, tc.want)
+				}
+				if cfg.HTTPClient.Timeout != tc.want {
+					t.Fatalf("DNS request timeout = %v, want %v", cfg.HTTPClient.Timeout, tc.want)
+				}
+			})
+		})
+	}
 }
 
 func TestChallengePreservesTXTAndFreshCleanupCredentials(t *testing.T) {

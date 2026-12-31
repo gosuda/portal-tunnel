@@ -16,17 +16,14 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
 )
 
-func startAgentWithConfig(t *testing.T, ctx context.Context, cancel context.CancelFunc, serviceAddr, relayURL string) string {
+// writeAgentConfig writes a config with one tunnel, whose ID is web, for an
+// agent that keeps its state in dir, and returns its path.
+func writeAgentConfig(t *testing.T, dir string, config tunnel.Config) string {
 	t.Helper()
-	dir := t.TempDir()
 	path := filepath.Join(dir, "config.toml")
-	discovery := false
 	cfg := agent.Config{
-		Agent: agent.AgentConfig{StateDir: dir, ControlAddr: "127.0.0.1:0"},
-		Tunnels: []agent.TunnelConfig{{ID: "web", Config: tunnel.Config{
-			Name: "web", TargetAddr: serviceAddr,
-			RelayURLs: []string{relayURL}, Discovery: &discovery,
-		}}},
+		Agent:   agent.AgentConfig{StateDir: dir, ControlAddr: "127.0.0.1:0"},
+		Tunnels: []agent.TunnelConfig{{ID: "web", Config: config}},
 	}
 	data, err := toml.Marshal(cfg)
 	if err != nil {
@@ -35,7 +32,14 @@ func startAgentWithConfig(t *testing.T, ctx context.Context, cancel context.Canc
 	if err := os.WriteFile(path, data, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	loaded, err := agent.LoadExistingConfig(path)
+	return path
+}
+
+// startAgentWithConfig runs an agent with one tunnel, whose ID is web.
+func startAgentWithConfig(t *testing.T, ctx context.Context, cancel context.CancelFunc, config tunnel.Config) string {
+	t.Helper()
+	dir := t.TempDir()
+	loaded, err := agent.LoadExistingConfig(writeAgentConfig(t, dir, config))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -122,7 +126,10 @@ func TestAgentSettingsPreserveRuntimeRelayMembership(t *testing.T) {
 	}))
 	t.Cleanup(service.Close)
 
-	dir := startAgentWithConfig(t, ctx, cancel, service.Listener.Addr().String(), relayA.relayURL)
+	dir := startAgentWithConfig(t, ctx, cancel, tunnel.Config{
+		Name: "web", TargetAddr: service.Listener.Addr().String(),
+		RelayURLs: []string{relayA.relayURL}, Discovery: new(false),
+	})
 	publicA := waitAgentRelay(t, ctx, dir, relayA.relayURL)
 	waitServesMarker(t, "agent initial relay", relayA, publicA, 15*time.Second)
 	if err := agent.ConnectRelay(ctx, dir, "web", relayB.relayURL); err != nil {

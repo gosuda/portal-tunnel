@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-acme/lego/v4/certificate"
 
+	"github.com/gosuda/portal-tunnel/v2/portal/acme/internal/dnsrecord"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
@@ -262,7 +263,7 @@ func (m *Manager) manualCertificateOverride() (string, string, bool, error) {
 	if !utils.FileExists(certFile) || !utils.FileExists(keyFile) {
 		return "", "", false, nil
 	}
-	covered, err := certCoversDomains(certFile, certificateDomains(m.cfg.BaseDomain))
+	covered, err := certCoversDomains(certFile, dnsrecord.ApexWildcard(m.cfg.BaseDomain))
 	if err != nil {
 		return "", "", false, fmt.Errorf("validate relay certificate: %w", err)
 	}
@@ -296,7 +297,7 @@ func (m *Manager) provision(ctx context.Context, replacesCertID string) error {
 	if err != nil {
 		return err
 	}
-	domains := certificateDomains(m.cfg.BaseDomain)
+	domains := dnsrecord.ApexWildcard(m.cfg.BaseDomain)
 	obtained, err := client.Certificate.Obtain(certificate.ObtainRequest{
 		Domains:        domains,
 		Bundle:         true,

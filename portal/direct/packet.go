@@ -22,8 +22,10 @@ import (
 	"github.com/rs/zerolog/log"
 	"golang.org/x/time/rate"
 
+	"github.com/gosuda/portal-tunnel/v2/portal/internal/directstatement"
 	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
 	"github.com/gosuda/portal-tunnel/v2/types"
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 const (
@@ -166,7 +168,10 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 	if l == nil || len(l.packetConns) == 0 || len(l.fastPacketConns) == 0 {
 		return errDirectUDPDisabled
 	}
-	target := normalizeTCPTarget(targetAddr)
+	target, err := utils.NormalizeLoopbackTarget(targetAddr)
+	if err != nil {
+		return fmt.Errorf("direct: invalid udp target: %w", err)
+	}
 	if target == "" {
 		return errors.New("direct: udp target is required")
 	}
@@ -809,7 +814,7 @@ func (s *directClientUDPSession) enqueueOrSend(payload, scratch []byte, nonce *u
 // targets default to types.DirectConnectPacketPort (4020).
 func ResolvePacketPort(target Target) (string, error) {
 	if strings.TrimSpace(target.PacketPort) != "" {
-		return normalizePort(target.PacketPort, types.DirectConnectPacketPort)
+		return directstatement.NormalizePort(target.PacketPort, types.DirectConnectPacketPort)
 	}
 	if target.Statement != nil {
 		return "", errDirectUDPNotAdvertised

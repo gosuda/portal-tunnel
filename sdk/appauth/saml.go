@@ -271,7 +271,7 @@ func (a *applicationAuth) serveSAMLACS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var state samlStateClaims
-	if err := decodeSignedApplicationAuthJSON(a.saml.stateKey, stateCookie.Value, &state); err != nil {
+	if err := utils.DecodeSignedJSON(a.saml.stateKey, stateCookie.Value, &state); err != nil {
 		a.failServeSAMLACS(w, r, serveSAMLACSFailure{message: "invalid or expired saml login state", page: signinProviderExpiredPage, next: "/", idp: samlIdentityProvider{}})
 		return
 	}

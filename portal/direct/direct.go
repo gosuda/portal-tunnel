@@ -16,8 +16,10 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
+	"github.com/gosuda/portal-tunnel/v2/portal/internal/directstatement"
 	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
 	"github.com/gosuda/portal-tunnel/v2/types"
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 const (
@@ -66,13 +68,13 @@ type Listener struct {
 
 // Listen starts an embedded IVNP node and listens for Direct Connect streams on StreamPort.
 func Listen(ctx context.Context, cfg ListenerConfig) (*Listener, error) {
-	streamPort, err := normalizePort(cfg.StreamPort, types.DirectConnectStreamPort)
+	streamPort, err := directstatement.NormalizePort(cfg.StreamPort, types.DirectConnectStreamPort)
 	if err != nil {
 		return nil, fmt.Errorf("direct: %w", err)
 	}
 	var packetPort string
 	if cfg.EnableUDP || strings.TrimSpace(cfg.PacketPort) != "" {
-		packetPort, err = normalizePort(cfg.PacketPort, types.DirectConnectPacketPort)
+		packetPort, err = directstatement.NormalizePort(cfg.PacketPort, types.DirectConnectPacketPort)
 		if err != nil {
 			return nil, fmt.Errorf("direct: packet port: %w", err)
 		}
@@ -208,7 +210,7 @@ func (l *Listener) Statement() (Statement, error) {
 		return Statement{}, net.ErrClosed
 	}
 	if l.authority == nil {
-		return Statement{}, errAuthorityRequired
+		return Statement{}, directstatement.ErrAuthorityRequired
 	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	return SignStatement(Statement{
@@ -419,7 +421,7 @@ func (d *Dialer) DialDestination(ctx context.Context, destination, streamPort st
 	if d == nil || d.node == nil {
 		return nil, net.ErrClosed
 	}
-	port, err := normalizePort(streamPort, types.DirectConnectStreamPort)
+	port, err := directstatement.NormalizePort(streamPort, types.DirectConnectStreamPort)
 	if err != nil {
 		return nil, err
 	}
@@ -437,7 +439,7 @@ func (d *Dialer) ServeTCPForward(ctx context.Context, ln net.Listener, target Ta
 	if target.Destination == "" {
 		return errInvalidTarget
 	}
-	port, err := normalizePort(target.StreamPort, types.DirectConnectStreamPort)
+	port, err := directstatement.NormalizePort(target.StreamPort, types.DirectConnectStreamPort)
 	if err != nil {
 		return err
 	}
@@ -557,7 +559,10 @@ func ProxyTCP(ctx context.Context, ln net.Listener, targetAddr string) error {
 	if ln == nil {
 		return errors.New("direct: listener is required")
 	}
-	target := normalizeTCPTarget(targetAddr)
+	target, err := utils.NormalizeLoopbackTarget(targetAddr)
+	if err != nil {
+		return fmt.Errorf("direct: invalid tcp target: %w", err)
+	}
 	if target == "" {
 		return errors.New("direct: tcp target is required")
 	}
@@ -609,17 +614,6 @@ func ProxyTCP(ctx context.Context, ln net.Listener, targetAddr string) error {
 			proxyBidirectional(ctx, remote, upstream)
 		}(stream)
 	}
-}
-
-func normalizeTCPTarget(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	if !strings.Contains(trimmed, ":") {
-		return net.JoinHostPort("127.0.0.1", trimmed)
-	}
-	return trimmed
 }
 
 type closeWriter interface {

@@ -14,6 +14,8 @@ import (
 	"time"
 
 	"github.com/miekg/dns"
+
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 var (
@@ -60,24 +62,11 @@ func loadSigningKeyFresh(key *dns.DNSKEY) (crypto.PrivateKey, error) {
 }
 
 func loadSigningKeyStore(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(dir, ".dnssec-key-*")
-	if err != nil {
-		return fmt.Errorf("create dnssec key: %w", err)
-	}
-	tmp := f.Name()
-	defer func() { _ = os.Remove(tmp) }()
-	_, writeErr := f.Write(data)
-	syncErr := f.Sync()
-	closeErr := f.Close()
-	if err := errors.Join(writeErr, syncErr, closeErr); err != nil {
+	if err := utils.WriteFileAtomic(path, data, 0o600); err != nil {
 		return fmt.Errorf("persist dnssec key: %w", err)
-	}
-	if err := os.Rename(tmp, path); err != nil {
-		return fmt.Errorf("publish dnssec key: %w", err)
 	}
 	return nil
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/portal/direct"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
+	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
 	"github.com/gosuda/portal-tunnel/v2/sdk"
 	"github.com/gosuda/portal-tunnel/v2/sdk/appauth"
 	"github.com/gosuda/portal-tunnel/v2/types"
@@ -26,16 +27,15 @@ import (
 // Runtime owns the assembled Portal tunnel, its low-level exposure, and any
 // parallel Direct Connect IVNP listener.
 type Runtime struct {
-	Identity        types.Identity
-	Exposure        *sdk.Exposure
-	Direct          *direct.Listener
-	DirectStatement string
-	InspectorURL    string
-	gateway         *gateway.HTTPGateway
-	handler         http.Handler
-	target          string
-	udpTarget       string
-	authProvider    atomic.Pointer[authProviderCheck]
+	Identity     types.Identity
+	Exposure     *sdk.Exposure
+	Direct       *direct.Listener
+	InspectorURL string
+	gateway      *gateway.HTTPGateway
+	handler      http.Handler
+	target       string
+	udpTarget    string
+	authProvider atomic.Pointer[authProviderCheck]
 
 	metadataMu sync.RWMutex
 	metadata   types.LeaseMetadata
@@ -150,7 +150,7 @@ func Start(ctx context.Context, config Config) (*Runtime, error) {
 	// DirectStatement binds the exact service name registered on the relay.
 	if config.Direct && usesRelayExposure && strings.TrimSpace(listenerIdentity.Name) == "" &&
 		!config.TLSAuto && config.TLSCert == "" && !config.UDPEnabled && !config.TCPEnabled && !config.Replica {
-		listenerIdentity.Name = utils.RandomServiceName()
+		listenerIdentity.Name = namespace.RandomServiceName()
 	}
 	var (
 		directLn       *direct.Listener
@@ -174,12 +174,11 @@ func Start(ctx context.Context, config Config) (*Runtime, error) {
 		}
 	}
 	runtime := &Runtime{
-		Identity:        listenerIdentity,
-		Exposure:        exposure,
-		Direct:          directLn,
-		DirectStatement: statementToken,
-		target:          config.TargetAddr,
-		metadata:        config.Copy(),
+		Identity: listenerIdentity,
+		Exposure: exposure,
+		Direct:   directLn,
+		target:   config.TargetAddr,
+		metadata: config.Copy(),
 	}
 	if config.UDPEnabled {
 		runtime.udpTarget = cmp.Or(config.UDPAddr, config.TargetAddr)
@@ -320,10 +319,7 @@ func (runtime *Runtime) CurrentDirectStatement() string {
 	}
 	runtime.metadataMu.RLock()
 	defer runtime.metadataMu.RUnlock()
-	if runtime.metadata.DirectStatement != "" {
-		return runtime.metadata.DirectStatement
-	}
-	return runtime.DirectStatement
+	return runtime.metadata.DirectStatement
 }
 
 // UpdateMetadata updates lease metadata on the running exposure while preserving
@@ -351,11 +347,10 @@ func (runtime *Runtime) clearPublishedDirectStatement() {
 	}
 	runtime.metadataMu.Lock()
 	defer runtime.metadataMu.Unlock()
-	if runtime.metadata.DirectStatement == "" && runtime.DirectStatement == "" {
+	if runtime.metadata.DirectStatement == "" {
 		return
 	}
 	runtime.metadata.DirectStatement = ""
-	runtime.DirectStatement = ""
 	if runtime.Exposure != nil {
 		if err := runtime.Exposure.UpdateMetadata(runtime.metadata.Copy()); err != nil {
 			log.Warn().Err(err).Msg("failed to withdraw stopped direct connect statement")
@@ -389,7 +384,6 @@ func (runtime *Runtime) runDirectStatementRefresh(ctx context.Context) {
 				return
 			}
 			runtime.metadata.DirectStatement = token
-			runtime.DirectStatement = token
 			next := runtime.metadata.Copy()
 			var pubErr error
 			if runtime.Exposure != nil {

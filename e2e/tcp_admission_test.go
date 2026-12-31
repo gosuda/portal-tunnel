@@ -198,15 +198,12 @@ func TestSNIInspectionPerSourceBudget(t *testing.T) {
 	if got := rootHandshakes(addr, nil, 4); got != 0 {
 		t.Fatalf("%d handshakes passed a saturated per-source budget", got)
 	}
-	other := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 2)}
-	if probe, err := net.ListenTCP("tcp", other); err != nil {
-		t.Logf("skip second source: %v", err)
-	} else {
-		_ = probe.Close()
-		if got := rootHandshakes(addr, other, 4); got != 4 {
+	t.Run("another source", func(t *testing.T) {
+		requireLoopbackAlias(t)
+		if got := rootHandshakes(addr, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 2)}, 4); got != 4 {
 			t.Fatalf("saturated source blocked %d of 4 handshakes from another source", 4-got)
 		}
-	}
+	})
 
 	for _, conn := range held {
 		_ = conn.Close()

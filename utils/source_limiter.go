@@ -1,20 +1,16 @@
-package policy
+package utils
 
 import (
 	"math"
 	"net/netip"
 	"sync"
 	"time"
-
-	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 const (
 	sourceLimiterPruneInterval = time.Minute
 	sourceLimiterIdleTTL       = 30 * time.Minute
-
-	preAuthLayerSource = "source"
-	preAuthLayerGlobal = "global"
+	maxSourceBuckets           = 65536
 )
 
 // SourceLimiter owns weighted source and global admission budgets. State is
@@ -26,75 +22,84 @@ type SourceLimiter struct {
 	globalRate, globalBurst float64
 	global                  sourceBucket
 	lastPrune               time.Time
-	clock                   func() time.Time
-	maxBucketCount          int
+	lastNow                 time.Time
 }
 
 type sourceBucket struct {
-	tokens     float64
-	updatedAt  time.Time
-	lastUsedAt time.Time
+	tokens    float64
+	updatedAt time.Time
 }
 
 // NewSourceLimiter requires positive source limits. A zero global rate disables
 // the global bucket for callers that already have a separate capacity boundary.
 func NewSourceLimiter(ratePerMinute, burst, globalRate, globalBurst int) *SourceLimiter {
 	return &SourceLimiter{
-		buckets: make(map[netip.Prefix]*sourceBucket), ratePerMinute: float64(ratePerMinute), burst: float64(burst),
-		globalRate: float64(globalRate), globalBurst: float64(globalBurst),
-		global: sourceBucket{tokens: float64(globalBurst)}, clock: time.Now, maxBucketCount: 65536,
+		buckets:       make(map[netip.Prefix]*sourceBucket),
+		ratePerMinute: float64(ratePerMinute),
+		burst:         float64(burst),
+		globalRate:    float64(globalRate),
+		globalBurst:   float64(globalBurst),
+		global:        sourceBucket{tokens: float64(globalBurst)},
 	}
 }
 
-func (l *SourceLimiter) pruneIdleSourcesLocked(now time.Time) {
+// Allow deducts cost at the current time only if both budgets admit the request.
+// Rejections return retry guidance; no IP history is persisted.
+func (l *SourceLimiter) Allow(source netip.Addr, cost int) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.allowLocked(source, cost, time.Now())
+}
+
+func (l *SourceLimiter) allowAt(source netip.Addr, cost int, now time.Time) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.allowLocked(source, cost, now)
+}
+
+func (l *SourceLimiter) allowLocked(source netip.Addr, cost int, now time.Time) time.Duration {
+	if l.lastNow.After(now) {
+		now = l.lastNow
+	} else {
+		l.lastNow = now
+	}
 	if l.lastPrune.IsZero() || now.Sub(l.lastPrune) >= sourceLimiterPruneInterval {
 		l.lastPrune = now
 		for key, bucket := range l.buckets {
-			if now.Sub(bucket.lastUsedAt) >= sourceLimiterIdleTTL {
+			if now.Sub(bucket.updatedAt) >= sourceLimiterIdleTTL {
 				delete(l.buckets, key)
 			}
 		}
 	}
-}
-
-// Allow deducts cost only if both budgets admit the request. Rejections return
-// retry guidance and a bounded layer label; no IP history is persisted.
-func (l *SourceLimiter) Allow(source netip.Addr, cost int) (time.Duration, string) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := l.clock()
-	l.pruneIdleSourcesLocked(now)
 	if l.globalRate > 0 {
-		retry := l.global.retry(now, l.globalRate, l.globalBurst, cost)
-		if retry > 0 {
-			return retry, preAuthLayerGlobal
+		if retry := l.global.retry(now, l.globalRate, l.globalBurst, cost); retry > 0 {
+			return retry
 		}
 	}
-	prefix := utils.SourcePrefix(source)
+	prefix := SourcePrefix(source)
 	bucket := l.buckets[prefix]
 	if bucket == nil {
-		if len(l.buckets) >= l.maxBucketCount {
-			return sourceLimiterPruneInterval, preAuthLayerSource
+		if len(l.buckets) >= maxSourceBuckets {
+			return sourceLimiterPruneInterval
 		}
 		bucket = &sourceBucket{tokens: l.burst, updatedAt: now}
 		l.buckets[prefix] = bucket
 	}
-	bucket.lastUsedAt = now
 	if retry := bucket.retry(now, l.ratePerMinute, l.burst, cost); retry > 0 {
-		return retry, preAuthLayerSource
+		return retry
 	}
 	bucket.tokens -= float64(cost)
 	if l.globalRate > 0 {
 		l.global.tokens -= float64(cost)
 	}
-	return 0, ""
+	return 0
 }
 
 func (b *sourceBucket) retry(now time.Time, rate, burst float64, cost int) time.Duration {
-	if !b.updatedAt.IsZero() && now.After(b.updatedAt) {
+	if now.After(b.updatedAt) {
 		b.tokens = math.Min(burst, b.tokens+rate*now.Sub(b.updatedAt).Minutes())
+		b.updatedAt = now
 	}
-	b.updatedAt = now
 	if b.tokens >= float64(cost) {
 		return 0
 	}

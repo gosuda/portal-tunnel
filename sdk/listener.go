@@ -6,7 +6,6 @@ import (
 	"cmp"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -591,16 +590,23 @@ func (l *listener) admit(ctx context.Context, conn net.Conn, tenantTLS tenantTLS
 		conn = tenantConn
 	}
 
-	nextConn, handled, err := l.mitmManager.maybeHandleConn(conn)
-	if err != nil {
-		log.Debug().
-			Err(err).
-			Str("relay_url", l.api.relayURL.String()).
-			Str("address", l.identity.Address).
-			Msg("admitting a self-probe or channel binding connection failed")
-	}
-	if handled {
-		return
+	nextConn := conn
+	// A raw TCP port carries no probe, and looking for one delays a server that
+	// speaks first.
+	if !l.tcpEnabled || len(binding) != 0 {
+		var handled bool
+		var err error
+		nextConn, handled, err = l.mitmManager.maybeHandleConn(conn)
+		if err != nil {
+			log.Debug().
+				Err(err).
+				Str("relay_url", l.api.relayURL.String()).
+				Str("address", l.identity.Address).
+				Msg("admitting a self-probe or channel binding connection failed")
+		}
+		if handled {
+			return
+		}
 	}
 
 	if ctx.Err() != nil {
@@ -1561,7 +1567,6 @@ type tenantTLSClient interface {
 	TerminateConn(context.Context, net.Conn, []byte) (net.Conn, error)
 	RefreshChain(context.Context) (bool, error)
 	TenantTLSConfig() *tls.Config
-	TenantCertPool() *x509.CertPool
 	SetAccessToken(string)
 	Close() error
 }
@@ -1590,8 +1595,7 @@ func (c *namespaceTLS) TerminateConn(ctx context.Context, conn net.Conn, binding
 	return c.alias.TerminateConn(ctx, buffered, binding)
 }
 
-func (c *namespaceTLS) TenantTLSConfig() *tls.Config   { return c.local.TenantTLSConfig() }
-func (c *namespaceTLS) TenantCertPool() *x509.CertPool { return c.local.TenantCertPool() }
+func (c *namespaceTLS) TenantTLSConfig() *tls.Config { return c.local.TenantTLSConfig() }
 func (c *namespaceTLS) SetAccessToken(token string) {
 	if c.alias != nil {
 		c.alias.SetAccessToken(token)

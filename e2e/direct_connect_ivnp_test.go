@@ -20,23 +20,13 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
 
-func TestDirectConnectParallelWithUntouchedHTTPSPath(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-
-	// Boot a normal Portal HTTPS relay + origin via the standard E2E harness.
-	h := newHarness(t)
-	publicURL := h.waitForPublicURL()
-
-	// Start a parallel IVNP Direct Connect listener with its own service identity
-	// pointing to the exact same origin without modifying the HTTPS path.
-	serviceID, err := identity.Generate("direct-parallel")
-	if err != nil {
-		t.Fatalf("identity.Generate(): %v", err)
-	}
+// pairDirectNodes starts a Direct Connect service and client that know each
+// other over loopback, without any public network.
+func pairDirectNodes(t testing.TB, ctx context.Context, id types.Identity) (*direct.Listener, *direct.Dialer) {
+	t.Helper()
 	disableLAN := false
 	directLn, err := direct.Listen(ctx, direct.ListenerConfig{
-		Identity:          serviceID,
+		Identity:          id,
 		Listen:            "127.0.0.1:0",
 		Advertise:         "127.0.0.1:0",
 		DisableAutoNAT:    true,
@@ -48,7 +38,7 @@ func TestDirectConnectParallelWithUntouchedHTTPSPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("direct.Listen(): %v", err)
 	}
-	defer directLn.Close()
+	t.Cleanup(func() { _ = directLn.Close() })
 
 	dialer, err := direct.NewDialer(ctx, direct.DialerConfig{
 		Listen:              "127.0.0.1:0",
@@ -62,7 +52,7 @@ func TestDirectConnectParallelWithUntouchedHTTPSPath(t *testing.T) {
 	if err != nil {
 		t.Fatalf("direct.NewDialer(): %v", err)
 	}
-	defer dialer.Close()
+	t.Cleanup(func() { _ = dialer.Close() })
 
 	// Connect loopback RouterInfos between service and client Direct Connect nodes.
 	riServer, err := directLn.Node().ExportLocalRouterInfo(ivnpnet.NetworkNameIVNP)
@@ -85,6 +75,24 @@ func TestDirectConnectParallelWithUntouchedHTTPSPath(t *testing.T) {
 	if err := dialer.WaitReady(ctx); err != nil {
 		t.Fatalf("dialer.WaitReady(): %v", err)
 	}
+	return directLn, dialer
+}
+
+func TestDirectConnectParallelWithUntouchedHTTPSPath(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	// Boot a normal Portal HTTPS relay + origin via the standard E2E harness.
+	h := newHarness(t)
+	publicURL := h.waitForPublicURL()
+
+	// Start a parallel IVNP Direct Connect listener with its own service identity
+	// pointing to the exact same origin without modifying the HTTPS path.
+	serviceID, err := identity.Generate("direct-parallel")
+	if err != nil {
+		t.Fatalf("identity.Generate(): %v", err)
+	}
+	directLn, dialer := pairDirectNodes(t, ctx, serviceID)
 
 	// Proxy Direct Connect streams directly to the local HTTP origin.
 	directCtx, directCancel := context.WithCancel(ctx)

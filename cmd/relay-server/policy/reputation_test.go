@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
@@ -86,49 +86,49 @@ func checkReputationStoredVoteCase(t *testing.T, identities map[string]map[strin
 }
 
 func TestReputationRotatingSourcesSpendNewVoterBudget(t *testing.T) {
-	store := newTestReputationStore(t)
-	now := time.Now()
-	store.limiter.clock = func() time.Time { return now }
-	const identity = "id:demo.example.com"
-	var firstCookie string
-	for i := 1; i <= 3; i++ {
-		source := netip.MustParseAddr("2001:db8:" + strconv.Itoa(i) + "::1")
-		if retry := store.AllowVote(source, false); retry != 0 {
-			t.Fatalf("request %d rejected before mint admission: %v", i, retry)
+	synctest.Test(t, func(t *testing.T) {
+		store := newTestReputationStore(t)
+		const identity = "id:demo.example.com"
+		var firstCookie string
+		for i := 1; i <= 3; i++ {
+			source := netip.MustParseAddr("2001:db8:" + strconv.Itoa(i) + "::1")
+			if retry := store.AllowVote(source, false); retry != 0 {
+				t.Fatalf("request %d rejected before mint admission: %v", i, retry)
+			}
+			summary, cookie, err := store.Vote(identity, "", VoteUp, "", source)
+			if err != nil || summary.Total != i || cookie == "" {
+				t.Fatalf("new voter %d = %+v, cookie=%q, err=%v", i, summary, cookie, err)
+			}
+			if i == 1 {
+				firstCookie = cookie
+			}
 		}
-		summary, cookie, err := store.Vote(identity, "", VoteUp, "", source)
-		if err != nil || summary.Total != i || cookie == "" {
-			t.Fatalf("new voter %d = %+v, cookie=%q, err=%v", i, summary, cookie, err)
-		}
-		if i == 1 {
-			firstCookie = cookie
-		}
-	}
 
-	fourthSource := netip.MustParseAddr("2001:db8:4::1")
-	if retry := store.AllowVote(fourthSource, false); retry != 0 {
-		t.Fatalf("ordinary vote request unexpectedly exhausted: %v", retry)
-	}
-	_, cookie, err := store.Vote(identity, "", VoteUp, "", fourthSource)
-	if !errors.Is(err, ErrReputationCapacity) || cookie != "" || len(store.state.Identities[identity]) != 3 {
-		t.Fatalf("rotating source bypassed mint budget: cookie=%q, err=%v", cookie, err)
-	}
+		fourthSource := netip.MustParseAddr("2001:db8:4::1")
+		if retry := store.AllowVote(fourthSource, false); retry != 0 {
+			t.Fatalf("ordinary vote request unexpectedly exhausted: %v", retry)
+		}
+		_, cookie, err := store.Vote(identity, "", VoteUp, "", fourthSource)
+		if !errors.Is(err, ErrReputationCapacity) || cookie != "" || len(store.state.Identities[identity]) != 3 {
+			t.Fatalf("rotating source bypassed mint budget: cookie=%q, err=%v", cookie, err)
+		}
 
-	firstSource := netip.MustParseAddr("2001:db8:1::1")
-	if retry := store.AllowVote(firstSource, false); retry != 0 {
-		t.Fatalf("existing source cannot afford an update: %v", retry)
-	}
-	updated, cookie, err := store.Vote(identity, "", VoteDown, "", firstSource)
-	if err != nil || updated.Total != 3 || updated.Down != 1 || cookie != firstCookie {
-		t.Fatalf("existing cookieless voter = %+v, cookie=%q, err=%v", updated, cookie, err)
-	}
-	if retry := store.AllowVote(fourthSource, false); retry != 0 {
-		t.Fatalf("existing cookie cannot afford an update: %v", retry)
-	}
-	updated, cookie, err = store.Vote(identity, "", VoteUp, firstCookie, fourthSource)
-	if err != nil || updated.Total != 3 || updated.Down != 0 || cookie != "" {
-		t.Fatalf("existing cookie voter = %+v, cookie=%q, err=%v", updated, cookie, err)
-	}
+		firstSource := netip.MustParseAddr("2001:db8:1::1")
+		if retry := store.AllowVote(firstSource, false); retry != 0 {
+			t.Fatalf("existing source cannot afford an update: %v", retry)
+		}
+		updated, cookie, err := store.Vote(identity, "", VoteDown, "", firstSource)
+		if err != nil || updated.Total != 3 || updated.Down != 1 || cookie != firstCookie {
+			t.Fatalf("existing cookieless voter = %+v, cookie=%q, err=%v", updated, cookie, err)
+		}
+		if retry := store.AllowVote(fourthSource, false); retry != 0 {
+			t.Fatalf("existing cookie cannot afford an update: %v", retry)
+		}
+		updated, cookie, err = store.Vote(identity, "", VoteUp, firstCookie, fourthSource)
+		if err != nil || updated.Total != 3 || updated.Down != 0 || cookie != "" {
+			t.Fatalf("existing cookie voter = %+v, cookie=%q, err=%v", updated, cookie, err)
+		}
+	})
 }
 
 func TestReputationInvalidSourceCannotCreateVoter(t *testing.T) {

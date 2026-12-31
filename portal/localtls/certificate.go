@@ -1,7 +1,6 @@
 package localtls
 
 import (
-	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
@@ -14,12 +13,10 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"time"
 
@@ -48,11 +45,6 @@ type automaticSource struct {
 	done           chan struct{}
 }
 
-type certificateRetryError struct {
-	error
-	delay time.Duration
-}
-
 func lockCertificate(path string) (*os.File, error) {
 	file, err := utils.TryLockFile(path)
 	if errors.Is(err, utils.ErrFileLocked) {
@@ -60,8 +52,6 @@ func lockCertificate(path string) (*os.File, error) {
 	}
 	return file, err
 }
-
-func (e *certificateRetryError) Unwrap() error { return e.error }
 
 // The private key is persisted before contacting the CA, and the completed pair
 // replaces the same bundle atomically. Lease credentials never enter this file.
@@ -111,26 +101,7 @@ func (c *automaticSource) saveBundle(bundle certificateBundle) error {
 	if err != nil {
 		return err
 	}
-	f, err := os.CreateTemp(c.certificateDir, ".tenant-*")
-	if err != nil {
-		return err
-	}
-	name := f.Name()
-	defer os.Remove(name)
-	defer f.Close()
-	if err := utils.EnsurePrivateFile(name); err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	return os.Rename(name, c.bundlePath())
+	return utils.WriteFileAtomic(c.bundlePath(), data, 0o600)
 }
 
 // initial loads durable local material; missing material waits for issuance.
@@ -189,9 +160,9 @@ func (a *automaticSource) maintainCertificate(ctx context.Context, c *Client) {
 		if err != nil {
 			log.Warn().Err(err).Str("hostname", c.hostname).Msg("tenant certificate issuance or renewal failed; retaining current TLS material")
 			delay = backoff
-			var retry *certificateRetryError
-			if errors.As(err, &retry) {
-				delay = max(delay, retry.delay)
+			var apiErr *types.APIRequestError
+			if errors.As(err, &apiErr) {
+				delay = max(delay, min(apiErr.RetryAfter, time.Hour))
 			}
 			backoff = min(2*backoff, time.Hour)
 		} else {
@@ -272,9 +243,8 @@ func (c *automaticSource) acquire(ctx context.Context) (*pinnedChain, error) {
 	defer transport.CloseIdleConnections()
 	// Never forward the lease credential across a redirect.
 	httpClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
-	endpoint.Path, endpoint.RawPath, endpoint.RawQuery = types.PathV1TenantCertificate, "", ""
 
-	chain, err := c.requestTenantCertificate(ctx, httpClient, endpoint.String(), activeKey)
+	chain, err := c.requestTenantCertificate(ctx, httpClient, endpoint, activeKey)
 	if err != nil && isRelayLegacyP256OnlyError(err) {
 		if activeEC, ok := activeKey.(*ecdsa.PrivateKey); ok && activeEC.Curve == elliptic.P384() {
 			fallbackKey, fallbackKeyPEM, fbErr := legacyP256FallbackKey(origKey, bundle.KeyPEM)
@@ -283,7 +253,7 @@ func (c *automaticSource) acquire(ctx context.Context) (*pinnedChain, error) {
 			}
 			activeKey = fallbackKey
 			activeKeyPEM = fallbackKeyPEM
-			chain, err = c.requestTenantCertificate(ctx, httpClient, endpoint.String(), activeKey)
+			chain, err = c.requestTenantCertificate(ctx, httpClient, endpoint, activeKey)
 		}
 	}
 	if err != nil {
@@ -322,47 +292,22 @@ func (c *automaticSource) acquire(ctx context.Context) (*pinnedChain, error) {
 	return pin, nil
 }
 
-func (c *automaticSource) requestTenantCertificate(ctx context.Context, httpClient *http.Client, endpoint string, key any) ([]byte, error) {
+func (c *automaticSource) requestTenantCertificate(ctx context.Context, httpClient *http.Client, baseURL *url.URL, key any) ([]byte, error) {
 	csr, err := x509.CreateCertificateRequest(rand.Reader, &x509.CertificateRequest{DNSNames: []string{c.hostname}}, key)
 	if err != nil {
 		return nil, err
 	}
-	body, err := json.Marshal(types.TenantCertificateRequest{CSRPEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csr}))})
-	if err != nil {
+	req := types.TenantCertificateRequest{
+		CSRPEM: string(pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE REQUEST", Bytes: csr})),
+	}
+	var resp types.TenantCertificateResponse
+	if err := utils.HTTPDoAPIPath(ctx, httpClient, baseURL, http.MethodPost, types.PathV1TenantCertificate, req, c.headers(), &resp); err != nil {
 		return nil, err
 	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
-	if err != nil {
-		return nil, err
-	}
-	req.Header = c.headers()
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		err := utils.DecodeAPIRequestError(resp)
-		// The relay is untrusted: bound seconds before conversion, and never
-		// let its response defer renewal checks indefinitely.
-		value := strings.TrimSpace(resp.Header.Get("Retry-After"))
-		var delay time.Duration
-		if seconds, parseErr := strconv.ParseUint(value, 10, 64); parseErr == nil {
-			delay = time.Duration(min(seconds, uint64(time.Hour/time.Second))) * time.Second
-		} else if when, parseErr := http.ParseTime(value); parseErr == nil {
-			delay = min(time.Hour, max(0, time.Until(when)))
-		}
-		return nil, &certificateRetryError{error: err, delay: delay}
-	}
-	var envelope types.APIEnvelope[types.TenantCertificateResponse]
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 128<<10)).Decode(&envelope); err != nil {
-		return nil, err
-	}
-	if !envelope.OK || envelope.Data.CertificatePEM == "" {
+	if resp.CertificatePEM == "" {
 		return nil, errAutomaticCertificateMissing
 	}
-	return []byte(envelope.Data.CertificatePEM), nil
+	return []byte(resp.CertificatePEM), nil
 }
 
 func isRelayLegacyP256OnlyError(err error) bool {

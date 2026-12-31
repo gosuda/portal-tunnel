@@ -6,7 +6,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -37,6 +36,7 @@ var (
 const (
 	defaultRecordTTL  = 60
 	defaultPollPeriod = 2 * time.Second
+	defaultTimeout    = 30 * time.Second
 )
 
 type Config struct {
@@ -61,7 +61,7 @@ func New(cfg Config) *Provider {
 			ProjectID:   strings.TrimSpace(cfg.ProjectID),
 			ManagedZone: strings.TrimSpace(cfg.ManagedZone),
 		},
-		zones: utils.NewSnapshot(map[string]string{}, maps.Clone[map[string]string]),
+		zones: dnsrecord.NewZoneCache(),
 	}
 }
 
@@ -85,27 +85,20 @@ func (p *Provider) EnsureAddressRecords(ctx context.Context, baseDomain, publicI
 	if p == nil {
 		return errGcloudProviderIsNil
 	}
-	baseDomain, recordType, publicIP, err := dnsrecord.AddressRecordsInputs(baseDomain, publicIP)
-	if err != nil {
-		return err
-	}
-
-	service, runtimeCfg, zone, err := p.newService(ctx, baseDomain)
-	if err != nil {
-		return err
-	}
-
-	for _, recordName := range dnsrecord.ApexWildcard(baseDomain) {
-		if err := ensureRecordSet(ctx, service, runtimeCfg.ProjectID, zone.Name, &dns.ResourceRecordSet{
-			Name:    fqdn(recordName),
-			Type:    recordType,
-			Ttl:     defaultRecordTTL,
-			Rrdatas: []string{publicIP},
-		}); err != nil {
-			return fmt.Errorf("upsert gcloud %s record %s: %w", recordType, recordName, err)
+	return dnsrecord.EnsureApexWildcardRecords(baseDomain, publicIP, func(normalizedBaseDomain string) (func(string, string, string) error, error) {
+		service, runtimeCfg, zone, err := p.newService(ctx, normalizedBaseDomain)
+		if err != nil {
+			return nil, err
 		}
-	}
-	return nil
+		return func(recordName, recordType, canonicalIP string) error {
+			return ensureRecordSet(ctx, service, runtimeCfg.ProjectID, zone.Name, &dns.ResourceRecordSet{
+				Name:    fqdn(recordName),
+				Type:    recordType,
+				Ttl:     defaultRecordTTL,
+				Rrdatas: []string{canonicalIP},
+			})
+		}, nil
+	})
 }
 
 func (p *Provider) EnsureAddressRecord(ctx context.Context, name, publicIP string) error {
@@ -311,7 +304,6 @@ func (p *Provider) presentChallenge(ctx context.Context, cfg *gcloud.Config, nam
 	if err != nil {
 		return nil, err
 	}
-	runtimeCfg.HTTPClient.Timeout = 30 * time.Second
 	service, err := dns.NewService(ctx, option.WithHTTPClient(runtimeCfg.HTTPClient))
 	if err != nil {
 		return nil, err
@@ -337,12 +329,10 @@ func (p *Provider) presentChallenge(ctx context.Context, cfg *gcloud.Config, nam
 		}
 	}
 	cleanup := func(ctx context.Context) error {
-
 		fresh, err := newRuntimeConfig(ctx, Config{ProjectID: runtimeCfg.ProjectID, ManagedZone: zone})
 		if err != nil {
 			return err
 		}
-		fresh.HTTPClient.Timeout = 30 * time.Second
 		svc, err := dns.NewService(ctx, option.WithHTTPClient(fresh.HTTPClient))
 		if err != nil {
 			return err
@@ -624,7 +614,17 @@ func statusEnsureDNSSECGcloudZone(ctx context.Context, service *dns.Service, pro
 	}
 	return dnssecStatusFromZone(zone, keys)
 }
+
 func newRuntimeConfig(ctx context.Context, cfg Config) (runtimeConfig, error) {
+	// ADC token sources retain the context they were created with for refreshes.
+	client, _ := ctx.Value(oauth2.HTTPClient).(*http.Client)
+	if client == nil {
+		ctx = context.WithValue(ctx, oauth2.HTTPClient, utils.NewHTTPClient(utils.WithHTTPTimeout(defaultTimeout)))
+	} else if client.Timeout <= 0 {
+		bounded := *client
+		bounded.Timeout = defaultTimeout
+		ctx = context.WithValue(ctx, oauth2.HTTPClient, &bounded)
+	}
 	creds, err := defaultCredentials(ctx)
 	if err != nil {
 		return runtimeConfig{}, fmt.Errorf("load gcloud credentials: %w", err)
@@ -685,7 +685,7 @@ func (p *Provider) findManagedZone(ctx context.Context, service *dns.Service, pr
 			return nil, err
 		}
 		if zoneDomain := utils.NormalizeHostname(zone.DnsName); zoneDomain != "" && zone.Name != "" && isPublicZone(zone) {
-			p.cacheFindManagedZoneEntry(zoneDomain, zone.Name)
+			dnsrecord.CacheZone(p.zones, zoneDomain, zone.Name)
 		}
 		return zone, nil
 	}
@@ -740,15 +740,6 @@ func (p *Provider) searchFindManagedZoneCandidates(ctx context.Context, service 
 	return nil, "", nil
 }
 
-func (p *Provider) cacheFindManagedZoneEntry(key, value string) {
-	p.zones.UpdateCopy(func(zones *map[string]string) {
-		if *zones == nil {
-			*zones = make(map[string]string)
-		}
-		(*zones)[key] = value
-	})
-}
-
 func (p *Provider) resolveFindManagedZoneCandidates(ctx context.Context, service *dns.Service, projectID, domain string, candidates []string, allowPrivate bool) (*dns.ManagedZone, error) {
 	zone, candidate, err := p.searchFindManagedZoneCandidates(ctx, service, projectID, candidates, allowPrivate)
 	if err != nil {
@@ -758,7 +749,7 @@ func (p *Provider) resolveFindManagedZoneCandidates(ctx context.Context, service
 		return nil, fmt.Errorf("no gcloud public managed zone found for %s", domain)
 	}
 	if zone.Name != "" && isPublicZone(zone) {
-		p.cacheFindManagedZoneEntry(candidate, zone.Name)
+		dnsrecord.CacheZone(p.zones, candidate, zone.Name)
 	}
 	return zone, nil
 }
