@@ -8,7 +8,6 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
-	"time"
 
 	tea "github.com/charmbracelet/bubbletea"
 	"github.com/charmbracelet/lipgloss"
@@ -245,7 +244,7 @@ func openDashboardURL(rawURL string) error {
 	if strings.TrimSpace(parsed.Host) == "" {
 		return fmt.Errorf("url host is required")
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx := context.Background()
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
@@ -256,11 +255,9 @@ func openDashboardURL(rawURL string) error {
 		cmd = exec.CommandContext(ctx, "xdg-open", rawURL)
 	}
 	if err := cmd.Start(); err != nil {
-		cancel()
 		return err
 	}
 	go func() {
-		defer cancel()
 		_ = cmd.Wait()
 	}()
 	return nil

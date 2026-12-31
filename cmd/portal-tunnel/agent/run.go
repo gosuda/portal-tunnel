@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -132,9 +133,12 @@ func validateControlAddr(controlAddr string) error {
 	if controlAddr == "" {
 		return errControlAddressIsRequired
 	}
-	host, _, err := net.SplitHostPort(controlAddr)
+	host, port, err := net.SplitHostPort(controlAddr)
 	if err != nil {
 		return fmt.Errorf("control address must be host:port: %w", err)
+	}
+	if portNum, err := strconv.Atoi(port); err != nil || portNum < 0 || portNum > 65535 {
+		return fmt.Errorf("control address port %q must be between 0 and 65535", port)
 	}
 	host = strings.Trim(host, "[]")
 	if host == "" {
