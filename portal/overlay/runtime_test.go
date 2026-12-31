@@ -304,6 +304,32 @@ func TestStartRejectsInvalidMeshConfiguration(t *testing.T) {
 	}
 }
 
+func TestIVNPConfigIsolatesMeshChanges(t *testing.T) {
+	t.Parallel()
+	exclusive := true
+	runtime, err := New(Config{
+		Authority: testAuthority(t, "relay"),
+		IVNP: ivnpnet.Config{Mesh: &ivnpnet.MeshConfig{
+			NetID:      91,
+			Exclusive:  &exclusive,
+			Floodfills: []string{"seed.ri"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close()
+
+	mesh := runtime.IVNPConfig().Mesh
+	mesh.NetID = 92
+	*mesh.Exclusive = false
+	mesh.Floodfills[0] = "other.ri"
+	got := runtime.IVNPConfig().Mesh
+	if got.NetID != 91 || !*got.Exclusive || got.Floodfills[0] != "seed.ri" {
+		t.Fatalf("returned configuration mutated runtime mesh: %+v", got)
+	}
+}
+
 func TestUnavailableOverlayStartsAndShutsDownWithoutPeers(t *testing.T) {
 	for _, mode := range []string{"cancel run", "close runtime"} {
 		t.Run(mode, func(t *testing.T) {

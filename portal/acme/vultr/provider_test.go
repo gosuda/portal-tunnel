@@ -8,7 +8,9 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/vultr/govultr/v3"
 )
@@ -177,13 +179,16 @@ func TestFindZoneMatchesParentCandidate(t *testing.T) {
 func TestFindZoneCachesZoneWithoutPerSubdomainGrowth(t *testing.T) {
 	t.Parallel()
 
-	var listCalls int
+	var listCalls atomic.Int32
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		listCalls++
+		domains := []govultr.Domain{{Domain: "example.com"}}
+		if listCalls.Add(1) > 1 {
+			domains = append(domains, govultr.Domain{Domain: "tenant.example.com"})
+		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"domains": []map[string]any{{"domain": "example.com"}},
-			"meta":    map[string]any{"total": 1},
+			"domains": domains,
+			"meta":    map[string]any{"total": len(domains)},
 		})
 	}))
 	defer server.Close()
@@ -200,10 +205,19 @@ func TestFindZoneCachesZoneWithoutPerSubdomainGrowth(t *testing.T) {
 			t.Fatalf("findZone(%q) = %q, %v; want example.com", fqdn, zone, err)
 		}
 	}
-	if listCalls != 1 {
-		t.Fatalf("Vultr list calls = %d, want 1", listCalls)
+	if calls := listCalls.Load(); calls != 1 {
+		t.Fatalf("Vultr list calls = %d, want 1", calls)
 	}
-	if got := len(provider.zones.Load()); got != 1 {
+	if got := len(provider.zones.Load().names); got != 1 {
 		t.Fatalf("cached zone entries = %d, want 1", got)
+	}
+
+	provider.zones.Update(func(list zoneList) zoneList {
+		list.listedAt = time.Now().Add(-time.Minute)
+		return list
+	})
+	zone, err := provider.findZone(t.Context(), client, "_acme-challenge.c.tenant.example.com")
+	if err != nil || zone != "tenant.example.com" {
+		t.Fatalf("expired parent cache selected %q, %v; want delegated child", zone, err)
 	}
 }

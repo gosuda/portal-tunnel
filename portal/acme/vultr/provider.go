@@ -26,19 +26,23 @@ var (
 const (
 	defaultRecordTTL = 60
 	defaultTimeout   = 30 * time.Second
+	zoneCacheTTL     = time.Minute
 )
+
+// A cached parent can mask a newly delegated child. Expire the entire account
+// listing together and never mutate the set after publication.
+type zoneList struct {
+	listedAt time.Time
+	names    map[string]struct{}
+}
 
 type Provider struct {
 	apiKey string
-
-	zones *utils.Snapshot[map[string]string]
+	zones  utils.Snapshot[zoneList]
 }
 
 func New(apiKey string) *Provider {
-	return &Provider{
-		apiKey: strings.TrimSpace(apiKey),
-		zones:  dnsrecord.NewZoneCache(),
-	}
+	return &Provider{apiKey: strings.TrimSpace(apiKey)}
 }
 
 func (p *Provider) Name() string {
@@ -298,19 +302,22 @@ func (p *Provider) findZone(ctx context.Context, client *govultr.Client, domain 
 	}
 	domain = utils.NormalizeHostname(domain)
 	candidates := utils.DomainCandidates(domain)
-	match := func(zones map[string]string) string {
+	match := func(list zoneList) string {
 		for _, candidate := range candidates {
-			if zone := zones[candidate]; zone != "" {
-				return zone
+			if _, ok := list.names[candidate]; ok {
+				return candidate
 			}
 		}
 		return ""
 	}
-	if zone := match(p.zones.Load()); zone != "" {
-		return zone, nil
+	now := time.Now()
+	if cached := p.zones.Load(); now.Sub(cached.listedAt) < zoneCacheTTL {
+		if zone := match(cached); zone != "" {
+			return zone, nil
+		}
 	}
 	listOptions := &govultr.ListOptions{PerPage: 100}
-	listed := make(map[string]string)
+	listed := zoneList{listedAt: now, names: make(map[string]struct{})}
 	for {
 		domains, meta, _, err := client.Domain.List(ctx, listOptions)
 		if err != nil {
@@ -318,7 +325,7 @@ func (p *Provider) findZone(ctx context.Context, client *govultr.Client, domain 
 		}
 		for _, item := range domains {
 			if zone := utils.NormalizeBaseDomain(item.Domain); zone != "" {
-				listed[zone] = zone
+				listed.names[zone] = struct{}{}
 			}
 		}
 		if meta == nil || meta.Links == nil || meta.Links.Next == "" {
@@ -326,8 +333,11 @@ func (p *Provider) findZone(ctx context.Context, client *govultr.Client, domain 
 		}
 		listOptions.Cursor = meta.Links.Next
 	}
-	p.zones.Store(listed)
-	if zone := match(listed); zone != "" {
+	// A slower pagination pass must not replace a more recent listing.
+	current, _ := p.zones.UpdateIf(func(previous zoneList) (zoneList, bool) {
+		return listed, !previous.listedAt.After(listed.listedAt)
+	})
+	if zone := match(current); zone != "" {
 		return zone, nil
 	}
 	return "", fmt.Errorf("no vultr domain found for %s", domain)

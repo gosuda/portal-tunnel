@@ -304,7 +304,6 @@ func (p *Provider) presentChallenge(ctx context.Context, cfg *gcloud.Config, nam
 	if err != nil {
 		return nil, err
 	}
-	runtimeCfg.HTTPClient.Timeout = 30 * time.Second
 	service, err := dns.NewService(ctx, option.WithHTTPClient(runtimeCfg.HTTPClient))
 	if err != nil {
 		return nil, err
@@ -330,12 +329,10 @@ func (p *Provider) presentChallenge(ctx context.Context, cfg *gcloud.Config, nam
 		}
 	}
 	cleanup := func(ctx context.Context) error {
-
 		fresh, err := newRuntimeConfig(ctx, Config{ProjectID: runtimeCfg.ProjectID, ManagedZone: zone})
 		if err != nil {
 			return err
 		}
-		fresh.HTTPClient.Timeout = 30 * time.Second
 		svc, err := dns.NewService(ctx, option.WithHTTPClient(fresh.HTTPClient))
 		if err != nil {
 			return err
@@ -617,7 +614,17 @@ func statusEnsureDNSSECGcloudZone(ctx context.Context, service *dns.Service, pro
 	}
 	return dnssecStatusFromZone(zone, keys)
 }
+
 func newRuntimeConfig(ctx context.Context, cfg Config) (runtimeConfig, error) {
+	// ADC token sources retain the context they were created with for refreshes.
+	client, _ := ctx.Value(oauth2.HTTPClient).(*http.Client)
+	if client == nil {
+		ctx = context.WithValue(ctx, oauth2.HTTPClient, utils.NewHTTPClient(utils.WithHTTPTimeout(defaultTimeout)))
+	} else if client.Timeout <= 0 {
+		bounded := *client
+		bounded.Timeout = defaultTimeout
+		ctx = context.WithValue(ctx, oauth2.HTTPClient, &bounded)
+	}
 	creds, err := defaultCredentials(ctx)
 	if err != nil {
 		return runtimeConfig{}, fmt.Errorf("load gcloud credentials: %w", err)
@@ -637,14 +644,10 @@ func newRuntimeConfig(ctx context.Context, cfg Config) (runtimeConfig, error) {
 		return runtimeConfig{}, errGcloudProjectIDIsRequired
 	}
 
-	oauthCtx := ctx
-	if oauthCtx.Value(oauth2.HTTPClient) == nil {
-		oauthCtx = context.WithValue(oauthCtx, oauth2.HTTPClient, utils.NewHTTPClient(utils.WithHTTPTimeout(defaultTimeout)))
-	}
 	return runtimeConfig{
 		ProjectID:   projectID,
 		ManagedZone: strings.TrimSpace(cfg.ManagedZone),
-		HTTPClient:  oauth2.NewClient(oauthCtx, creds.TokenSource),
+		HTTPClient:  oauth2.NewClient(ctx, creds.TokenSource),
 	}, nil
 }
 

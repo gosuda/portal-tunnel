@@ -1141,12 +1141,14 @@ func (r *Runtime) Networks() []string {
 	return nets
 }
 
-// IVNPConfig returns the normalized IVNP configuration owned by the runtime.
+// IVNPConfig returns an independent copy of the normalized IVNP configuration.
 func (r *Runtime) IVNPConfig() ivnpnet.Config {
 	if r == nil {
 		return ivnpnet.Config{}
 	}
-	return r.config.IVNP
+	cfg := r.config.IVNP
+	cfg.Mesh = cfg.Mesh.Clone()
+	return cfg
 }
 
 // Capabilities returns the advertised overlay capabilities for /sdk/domain, or
