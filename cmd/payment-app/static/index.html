@@ -56,7 +56,16 @@
                     <div class="actions">
                         <button id="unlockButton" class="primary-button" type="button" disabled>Connect and pay</button>
                     </div>
-                    <p id="status" class="status">Looking for Sui wallets</p>
+                    <div id="status" class="status" role="status">Looking for Sui wallets</div>
+                    <template id="fundingHelp">
+                        <details>
+                            <summary>How can I add USDC?</summary>
+                            Add native USDC to the selected Sui address. If you hold SUI, you can
+                            <a href="https://www.bitpont.com/swap/sui/sui/usdc/#swap-workspace" target="_blank" rel="noopener noreferrer">review a swap on Bitpont</a>.
+                            Check the account, fees and minimum output. Bitpont may earn a fee.
+                            Return here to pay separately once your balance updates.
+                        </details>
+                    </template>
                 </div>
             </div>
 
@@ -103,8 +112,21 @@
             statusEl.textContent = value;
         }
 
-        function setPaymentEvent(event) {
-            setStatus(event.message);
+        function showPrepareError(message) {
+            // Only the initial Sui prepare error reports both balances in atomic USDC.
+            const prefix = `prepare payment: insufficient ${config.asset} balance: need ${config.amount}, `;
+            const balances = /^address balance (\d{1,20}), coin object balance (\d{1,20})$/.exec(message.slice(prefix.length));
+            if (config.network !== 'sui:mainnet' || !message.startsWith(prefix) || !balances) {
+                return setStatus(message);
+            }
+            const missing = BigInt(config.amount) - BigInt(balances[1]) - BigInt(balances[2]);
+            if (missing <= 0n) {
+                return setStatus(message);
+            }
+            const digits = missing.toString().padStart(7, '0');
+            const amount = `${digits.slice(0, -6)}.${digits.slice(-6)}`.replace(/\.?0+$/, '');
+            setStatus(`This address needs ${amount} USDC more on Sui mainnet.`);
+            statusEl.append(document.getElementById('fundingHelp').content.cloneNode(true));
         }
 
         function currentWallets() {
@@ -214,6 +236,7 @@
         }
 
         async function unlock() {
+            let preparingAccount;
             unlockButton.disabled = true;
             walletSelect.disabled = true;
             accountSelect.disabled = true;
@@ -237,7 +260,10 @@
                     account,
                     network: config.network,
                     preparePath: config.preparePath,
-                    onEvent: setPaymentEvent,
+                    onEvent(event) {
+                        preparingAccount = event.type === 'payment.prepare' ? account : null;
+                        setStatus(event.message);
+                    },
                 });
                 if (!protectedResponse.ok) {
                     throw new Error(await protectedResponse.text());
@@ -250,7 +276,12 @@
                 paymentFrame.hidden = true;
                 paymentFrame.removeAttribute('srcdoc');
                 viewerTitle.textContent = 'Protected image';
-                setStatus(error instanceof Error ? error.message.trim() : String(error));
+                const message = error instanceof Error ? error.message.trim() : String(error);
+                if (preparingAccount && !resetViewer.hidden && preparingAccount === accountByAddress(connectedAccounts, accountSelect.value)) {
+                    showPrepareError(message);
+                } else {
+                    setStatus(message);
+                }
             } finally {
                 const hasWallets = currentWallets().length > 0;
                 walletSelect.disabled = !hasWallets;
@@ -261,6 +292,7 @@
         }
 
         unlockButton.addEventListener('click', unlock);
+        accountSelect.addEventListener('change', () => setStatus('Ready'));
         walletSelect.addEventListener('change', () => {
             connectedWalletIndex = '';
             connectedAccounts = [];
