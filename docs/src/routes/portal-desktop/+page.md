@@ -150,7 +150,8 @@ name in the config and restart the agent with the updated CLI before
 using "Stop agent".
 
 On macOS and Linux, Portal Desktop looks for the `portal` CLI in its own
-directory, on `PATH`, and in `~/.local/bin` and `~/bin`. On Windows, Portal
+directory, on `PATH`, and in `~/.local/bin` and `~/bin` (and on macOS,
+`/opt/homebrew/bin` and `/usr/local/bin`). On Windows, Portal
 Desktop runs the CLI with administrator rights, so it uses only
 `%ProgramFiles%\Portal\bin\portal.exe`. It does not use a CLI in another
 directory, because another program of the user could replace that file. If

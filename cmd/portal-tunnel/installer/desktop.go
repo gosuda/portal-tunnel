@@ -70,9 +70,12 @@ func CLI(desktopPath string) (string, bool) {
 		if home, err := os.UserHomeDir(); err == nil {
 			candidates = append(candidates, filepath.Join(home, ".local", "bin", "portal"), filepath.Join(home, "bin", "portal"))
 		}
+		if runtime.GOOS == "darwin" {
+			candidates = append(candidates, "/opt/homebrew/bin/portal", "/usr/local/bin/portal")
+		}
 	}
 	for _, candidate := range candidates {
-		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() {
+		if info, err := os.Stat(candidate); err == nil && info.Mode().IsRegular() && (runtime.GOOS == "windows" || info.Mode()&0o111 != 0) {
 			return candidate, true
 		}
 	}

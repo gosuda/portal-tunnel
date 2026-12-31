@@ -1,6 +1,7 @@
 package installer
 
 import (
+	"archive/tar"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -69,8 +70,8 @@ func TestRelayScript_PowerShell(t *testing.T) {
 	if contentType != "text/plain; charset=utf-8" {
 		t.Errorf("expected text/plain; charset=utf-8, got %q", contentType)
 	}
-	if !strings.Contains(script, "$RelayRelayUrl = 'https://relay.example.com'") {
-		t.Errorf("expected powershell script to contain the relay URL")
+	if !strings.HasSuffix(strings.TrimSpace(script), "} 'https://relay.example.com'") {
+		t.Errorf("expected powershell script to pass the relay URL to the installer block")
 	}
 	for _, unwanted := range []string{"$RelayBaseUrl", "$RelayBinPathPrefix"} {
 		if strings.Contains(script, unwanted) {
@@ -639,4 +640,224 @@ foreach ($Function in $Ast.FindAll({ param($Node) $Node -is [System.Management.A
 	if out, err := runPS(downgradeCmd); err == nil {
 		t.Fatalf("HTTPS -> HTTP downgrade redirect unexpectedly succeeded:\n%s", out)
 	}
+}
+
+// A piped `irm ... | iex` runs in the caller's PowerShell session. Running a
+// relay's installer first must not leave $RelayRelayUrl, helper functions, or
+// $ErrorActionPreference behind to poison a subsequent official install, and
+// official runs must work under Set-StrictMode.
+func TestPowerShellInstallerIsolatesCallerScopeAndStrictMode(t *testing.T) {
+	shell, err := exec.LookPath("pwsh")
+	if err != nil && runtime.GOOS == "windows" {
+		shell, err = exec.LookPath("powershell")
+	}
+	if err != nil {
+		t.Skip("neither pwsh nor powershell is installed")
+	}
+	relayScript, _, _, err := RelayScript("https://relay.example.com", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	relayFile := filepath.Join(dir, "relay.ps1")
+	officialFile := filepath.Join(dir, "official.ps1")
+	driverFile := filepath.Join(dir, "driver.ps1")
+	if err := os.WriteFile(relayFile, []byte(relayScript), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(officialFile, []byte(installPowerShellScript), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Pre-seed $RelayRelayUrl as an older relay installer would, and verify
+	// neither relay nor official script leaks variables, functions, or
+	// $ErrorActionPreference or misreads ambient $RelayRelayUrl.
+	const driver = `param($RelayFile, $OfficialFile)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = "Continue"
+$RelayRelayUrl = "https://stale-session-relay.example.com"
+function Build-Probe([string]$Path) {
+    $Src = Get-Content -Raw -LiteralPath $Path
+    $Ast = [System.Management.Automation.Language.Parser]::ParseInput($Src, [ref]$null, [ref]$null)
+    $Fn = $Ast.Find({ param($Node) $Node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $Node.Name -eq 'Resolve-InstallSource' }, $true)
+    $HeadEnd = $Src.IndexOf('$OfficialBaseUrl =')
+    $HeadLineEnd = $Src.IndexOf("` + "\n" + `", $HeadEnd)
+    $TailStart = $Src.LastIndexOf('}')
+    $Src.Substring(0, $HeadLineEnd + 1) +
+        $Fn.Extent.Text + "` + "\n" + `" +
+        '$SrcObj = Resolve-InstallSource $RelayRelayUrl; $Served = -not [string]::IsNullOrWhiteSpace($RelayRelayUrl); Write-Output "relay=$($SrcObj.RelayUrl)|served=$Served"' + "` + "\n" + `" +
+        $Src.Substring($TailStart)
+}
+$RelayOut = Invoke-Expression (Build-Probe $RelayFile)
+$OfficialOut = Invoke-Expression (Build-Probe $OfficialFile)
+"relay_out:$RelayOut"
+"official_out:$OfficialOut"
+"leaked_fn:$(Test-Path Function:Resolve-InstallSource)"
+"pref:$([string]$ErrorActionPreference)"
+`
+	if err := os.WriteFile(driverFile, []byte(driver), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	out, err := exec.CommandContext(t.Context(), shell, "-NoProfile", "-NonInteractive", "-File", driverFile, relayFile, officialFile).CombinedOutput()
+	if err != nil {
+		t.Fatalf("driver: %v: %s", err, out)
+	}
+	got := strings.ReplaceAll(strings.TrimSpace(string(out)), "\r\n", "\n")
+	const want = "relay_out:relay=https://relay.example.com|served=True\nofficial_out:relay=https://your-relay.example.com|served=False\nleaked_fn:False\npref:Continue"
+	if got != want {
+		t.Fatalf("scope isolation = %q, want %q", got, want)
+	}
+}
+
+func sha256Hex(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func TestShellInstallerInstallsDesktopAndRollsBack(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("install.sh runs on Unix")
+	}
+	for _, tool := range []string{"sh", "curl", "tar", "awk", "sed"} {
+		if _, err := exec.LookPath(tool); err != nil {
+			t.Skipf("%s is not installed", tool)
+		}
+	}
+	if _, err := exec.LookPath("sha256sum"); err != nil {
+		if _, err := exec.LookPath("shasum"); err != nil {
+			t.Skip("neither sha256sum nor shasum is installed")
+		}
+	}
+	cliBytes := []byte("#!/bin/sh\necho portal-new\n")
+	archivePath := writeTarGz(t,
+		tarEntry{name: "Portal Desktop.app/", typeflag: tar.TypeDir},
+		tarEntry{name: "Portal Desktop.app/Contents/", typeflag: tar.TypeDir},
+		tarEntry{name: "Portal Desktop.app/Contents/MacOS/", typeflag: tar.TypeDir},
+		tarEntry{name: "Portal Desktop.app/Contents/MacOS/portal-desktop", typeflag: tar.TypeReg, body: "desktop-new"},
+		tarEntry{name: "usr/", typeflag: tar.TypeDir},
+		tarEntry{name: "usr/bin/", typeflag: tar.TypeDir},
+		tarEntry{name: linuxDesktopProgram, typeflag: tar.TypeReg, body: "desktop-new"},
+		tarEntry{name: "usr/share/", typeflag: tar.TypeDir},
+		tarEntry{name: "usr/share/applications/", typeflag: tar.TypeDir},
+		tarEntry{name: "usr/share/applications/org.gosuda.portal.desktop.desktop", typeflag: tar.TypeReg, body: "[Desktop Entry]\nName=Portal Desktop\nExec=portal-desktop\n"},
+	)
+	archiveBytes, err := os.ReadFile(archivePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assets := map[string][]byte{
+		"/portal":                cliBytes,
+		"/portal.sha256":         []byte(sha256Hex(cliBytes) + "  portal\n"),
+		"/desktop.tar.gz":        archiveBytes,
+		"/desktop.tar.gz.sha256": []byte(sha256Hex(archiveBytes) + "  desktop.tar.gz\n"),
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, ok := assets[r.URL.Path]
+		if !ok {
+			http.NotFound(w, r)
+			return
+		}
+		_, _ = w.Write(body)
+	}))
+	defer srv.Close()
+
+	scriptPath := filepath.Join(t.TempDir(), "install.sh")
+	if err := os.WriteFile(scriptPath, []byte(installShellScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	// Include spaces, '|', '&', '$', and '%' in the install path to exercise
+	// Freedesktop two-layer Exec= escaping and sed/awk replacement safety.
+	home := filepath.Join(t.TempDir(), "home & $%|dir")
+	binDir := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	existingCLI := filepath.Join(binDir, "portal")
+	if err := os.WriteFile(existingCLI, []byte("portal-old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dataHome := filepath.Join(home, "share")
+	runInstall := func(targetHome, pathEnv string) ([]byte, error) {
+		cmd := exec.CommandContext(t.Context(), "sh", scriptPath, "--with-gui")
+		cmd.Env = append(os.Environ(),
+			"HOME="+targetHome,
+			"XDG_DATA_HOME="+dataHome,
+			"PATH="+pathEnv,
+			"BIN_URL="+srv.URL+"/portal",
+			"CHECKSUM_URL="+srv.URL+"/portal.sha256",
+			"DESKTOP_URL="+srv.URL+"/desktop.tar.gz",
+		)
+		return cmd.CombinedOutput()
+	}
+
+	if out, err := runInstall(home, binDir+string(os.PathListSeparator)+os.Getenv("PATH")); err != nil {
+		t.Fatalf("install.sh --with-gui: %v: %s", err, out)
+	}
+	if got, err := os.ReadFile(existingCLI); err != nil || string(got) != string(cliBytes) {
+		t.Fatalf("installed CLI = %q, %v", got, err)
+	}
+	switch runtime.GOOS {
+	case "linux":
+		desktopBin := filepath.Join(binDir, "portal-desktop")
+		info, err := os.Stat(desktopBin)
+		if err != nil || info.Mode().Perm() != 0o755 {
+			t.Fatalf("installed desktop = %v, %v", info, err)
+		}
+		entry, err := os.ReadFile(filepath.Join(dataHome, "applications", "org.gosuda.portal.desktop.desktop"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		replacer := strings.NewReplacer(`\`, `\\\\`, `"`, `\\"`, `$`, `\\$`, "`", "\\\\`", `%`, `%%`)
+		wantExec := `Exec="` + replacer.Replace(desktopBin) + `"`
+		if !strings.Contains(string(entry), wantExec) {
+			t.Fatalf("desktop entry = %q, want %q", entry, wantExec)
+		}
+	case "darwin":
+		appBin := filepath.Join(home, "Applications", desktopApp, "Contents", "MacOS", "portal-desktop")
+		if got, err := os.ReadFile(appBin); err != nil || string(got) != "desktop-new" {
+			t.Fatalf("installed macOS desktop = %q, %v", got, err)
+		}
+	}
+
+	// Rollback: when replacing the CLI fails after install_desktop ran,
+	// restore_desktop must put the previous desktop back.
+	rollbackHome := t.TempDir()
+	rollbackBin := filepath.Join(rollbackHome, ".local", "bin")
+	// Make $HOME/.local/bin/portal a non-empty directory so mv -f fails
+	// while pick_install_path still selects $HOME/.local/bin without any
+	// portal on PATH.
+	if err := os.MkdirAll(filepath.Join(rollbackBin, "portal", "keep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	oldDesktop := filepath.Join(rollbackBin, "portal-desktop")
+	if runtime.GOOS == "darwin" {
+		oldDesktop = filepath.Join(rollbackHome, "Applications", desktopApp, "Contents", "MacOS", "portal-desktop")
+	}
+	if err := os.MkdirAll(filepath.Dir(oldDesktop), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(oldDesktop, []byte("desktop-old"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cleanPath := filterOutPortalFromPath(t, os.Getenv("PATH"))
+	if out, err := runInstall(rollbackHome, cleanPath); err == nil {
+		t.Fatalf("expected CLI overwrite failure, got success: %s", out)
+	}
+	if got, err := os.ReadFile(oldDesktop); err != nil || string(got) != "desktop-old" {
+		t.Fatalf("desktop after rollback = %q, %v; want desktop-old", got, err)
+	}
+}
+
+func filterOutPortalFromPath(t *testing.T, rawPath string) string {
+	t.Helper()
+	var kept []string
+	for _, dir := range filepath.SplitList(rawPath) {
+		if dir == "" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(dir, "portal")); os.IsNotExist(err) {
+			kept = append(kept, dir)
+		}
+	}
+	return strings.Join(kept, string(os.PathListSeparator))
 }

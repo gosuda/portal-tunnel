@@ -38,4 +38,11 @@ describe('docs tunnel command helpers', () => {
 		const cmd = buildTunnelCommand({ kind: 'file', target: '', path: '-my site' }, 'my-app', 'unix');
 		expect(cmd.run).toBe("portal expose '--serve=-my site' --name my-app");
 	});
+
+	it('skips the elevated Windows installer when portal is already on PATH', () => {
+		const cmd = buildTunnelCommand({ kind: 'port', target: '3000', path: '' }, 'my-app', 'windows');
+		expect(cmd.install).toBe(
+			"$ProgressPreference = 'SilentlyContinue';\nif (-not (Get-Command portal -ErrorAction SilentlyContinue)) { irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 | iex };"
+		);
+	});
 });

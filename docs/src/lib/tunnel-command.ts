@@ -30,7 +30,7 @@ export function buildTunnelCommand(
 	const run = 'portal expose ' + runParts.join(' ');
 	const release = 'https://github.com/gosuda/portal-tunnel/releases/latest/download';
 	const install = os === 'windows'
-		? `$ProgressPreference = 'SilentlyContinue';\nirm ${release}/install.ps1 | iex;`
+		? `$ProgressPreference = 'SilentlyContinue';\nif (-not (Get-Command portal -ErrorAction SilentlyContinue)) { irm ${release}/install.ps1 | iex };`
 		: `curl -fsSL ${release}/install.sh | bash && export PATH="$HOME/.local/bin:$HOME/bin:$PATH"`;
 	return { install, run };
 }

@@ -1,3 +1,5 @@
+& {
+param([string]$RelayRelayUrl = "")
 $ErrorActionPreference = "Stop"
 $OfficialBaseUrl = "https://github.com/gosuda/portal-tunnel/releases/latest/download"
 # Portal Desktop is opt-in: set PORTAL_WITH_GUI=1 before the installer runs.
@@ -122,14 +124,14 @@ function Invoke-PortalDownloadCore([string]$Uri, [string]$OutFile) {
             if ($RedirectCount -ge 5) {
                 throw "Too many redirects downloading $Uri."
             }
-            $CurrentUri = Resolve-PortalRedirectUri -CurrentUri $CurrentUri -LocationHeader $Response.Headers.Location -RequireHttps $RequireHttps
+            $CurrentUri = Resolve-PortalRedirectUri -CurrentUri $CurrentUri -LocationHeader $Response.Headers["Location"] -RequireHttps $RequireHttps
             continue
         }
         if ($StatusCode -lt 200 -or $StatusCode -ge 300) {
             throw "Download failed for $CurrentUri with HTTP status $StatusCode."
         }
         if ($OutFile) {
-            if ($null -ne $Response.RawContentStream) {
+            if ($Response.PSObject.Properties["RawContentStream"] -and $null -ne $Response.RawContentStream) {
                 $Bytes = $Response.RawContentStream.ToArray()
             } elseif ($Response.Content -is [byte[]]) {
                 $Bytes = $Response.Content
@@ -593,12 +595,27 @@ try {
     # so a release published between the two downloads cannot split the pair.
     $Release = $null
     if ($WithGui -and $BaseUrl -eq $OfficialBaseUrl) {
-        $Request = [System.Net.WebRequest]::Create("$BaseUrl/portal-windows-$PortalArch.exe")
+        $Request = [System.Net.HttpWebRequest]::Create("$BaseUrl/portal-windows-$PortalArch.exe")
         $Request.Method = "HEAD"
         $Request.AllowAutoRedirect = $false
-        $Response = $Request.GetResponse()
-        $Location = $Response.Headers["Location"]
-        $Response.Close()
+        $Response = $null
+        $Location = $null
+        try {
+            try {
+                $Response = [System.Net.HttpWebResponse]$Request.GetResponse()
+            } catch [System.Net.WebException] {
+                if ($null -ne $_.Exception.Response -and $_.Exception.Response -is [System.Net.HttpWebResponse]) {
+                    $Response = [System.Net.HttpWebResponse]$_.Exception.Response
+                } else {
+                    throw
+                }
+            }
+            $Location = $Response.Headers["Location"]
+        } finally {
+            if ($null -ne $Response) {
+                $Response.Close()
+            }
+        }
         if ($Location -notmatch '^https://github\.com/gosuda/portal-tunnel/releases/download/v[^/]+/portal-windows-') {
             throw "Could not find the latest release."
         }
@@ -801,4 +818,5 @@ try {
     if ($StageDir -and (Test-Path $StageDir)) {
         Remove-Item -Recurse -Force $StageDir
     }
+}
 }

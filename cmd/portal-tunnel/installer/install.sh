@@ -142,9 +142,13 @@ DESKTOP_ARCHIVE="$WORKDIR/portal-desktop.tar.gz"
 DESKTOP_DIR="$WORKDIR/desktop"
 DESKTOP_TARGET=""
 DESKTOP_BACKUP=""
+DESKTOP_TMP=""
 cleanup() {
   if [ -n "${TMP_INSTALL_PATH:-}" ]; then
     rm -f "$TMP_INSTALL_PATH"
+  fi
+  if [ -n "${DESKTOP_TMP:-}" ]; then
+    rm -f "$DESKTOP_TMP"
   fi
   rm -rf "$WORKDIR"
 }
@@ -206,7 +210,7 @@ if [ -n "$WITH_GUI" ]; then
   echo "Verifying SHA256 checksum..." >&2
   verify_sha256 "$DESKTOP_ARCHIVE" "${DESKTOP_URL}.sha256" "Portal Desktop"
   mkdir -p "$DESKTOP_DIR"
-  tar -xzf "$DESKTOP_ARCHIVE" -C "$DESKTOP_DIR"
+  tar -xzof "$DESKTOP_ARCHIVE" -C "$DESKTOP_DIR"
 fi
 
 pick_install_path() {
@@ -260,12 +264,26 @@ install_desktop() {
     APPLICATIONS_DIR="${HOME:?HOME must be set to install Portal Desktop}/Applications"
     DESKTOP_PATH="$APPLICATIONS_DIR/Portal Desktop.app"
   else
+    DATA_HOME="${XDG_DATA_HOME:-${HOME:?HOME or XDG_DATA_HOME must be set to install Portal Desktop}/.local/share}"
+    STAGED_DESKTOP_ENTRY="$DESKTOP_DIR/usr/share/applications/org.gosuda.portal.desktop.desktop"
     DESKTOP_SOURCE="$DESKTOP_DIR/usr/bin/portal-desktop"
     DESKTOP_PATH="$INSTALL_DIR/portal-desktop"
   fi
-  if [ ! -e "$DESKTOP_SOURCE" ]; then
+  if [ ! -e "$DESKTOP_SOURCE" ] || { [ "$PORTAL_OS" = "linux" ] && [ ! -f "$STAGED_DESKTOP_ENTRY" ]; }; then
     echo "The Portal Desktop package does not hold the app. Aborting." >&2
     exit 1
+  fi
+  if [ "$PORTAL_OS" = "linux" ]; then
+    if ! mkdir -p "$DATA_HOME/applications" || [ ! -w "$DATA_HOME/applications" ]; then
+      echo "Failed to prepare $DATA_HOME/applications for Portal Desktop." >&2
+      exit 1
+    fi
+    ESCAPED_EXEC="$(printf '%s' "$DESKTOP_PATH" | sed 's/[\\"$`]/\\&/g; s/\\/\\\\/g; s/%/%%/g')"
+    EXEC_LINE="Exec=\"$ESCAPED_EXEC\"" awk '
+      /^Exec=/ { print ENVIRON["EXEC_LINE"]; next }
+      { print }
+    ' "$STAGED_DESKTOP_ENTRY" > "$STAGED_DESKTOP_ENTRY.tmp"
+    mv -f "$STAGED_DESKTOP_ENTRY.tmp" "$STAGED_DESKTOP_ENTRY"
   fi
   mkdir -p "$(dirname "$DESKTOP_PATH")"
   if [ -e "$DESKTOP_PATH" ]; then
@@ -274,7 +292,20 @@ install_desktop() {
     mv "$DESKTOP_PATH" "$DESKTOP_BACKUP"
   fi
   DESKTOP_TARGET="$DESKTOP_PATH"
-  if ! mv "$DESKTOP_SOURCE" "$DESKTOP_TARGET"; then
+  INSTALLED_DESKTOP=0
+  if [ "$PORTAL_OS" = "darwin" ]; then
+    mv "$DESKTOP_SOURCE" "$DESKTOP_TARGET" && INSTALLED_DESKTOP=1
+  else
+    DESKTOP_TMP="$(mktemp "$INSTALL_DIR/.portal-desktop.tmp.XXXXXX")"
+    if cp "$DESKTOP_SOURCE" "$DESKTOP_TMP" && chmod 0755 "$DESKTOP_TMP" && mv -f "$DESKTOP_TMP" "$DESKTOP_TARGET"; then
+      DESKTOP_TMP=""
+      INSTALLED_DESKTOP=1
+    else
+      rm -f "$DESKTOP_TMP"
+      DESKTOP_TMP=""
+    fi
+  fi
+  if [ "$INSTALLED_DESKTOP" -ne 1 ]; then
     echo "Failed to install Portal Desktop to $DESKTOP_TARGET." >&2
     restore_desktop
     exit 1
@@ -290,7 +321,7 @@ if [ -n "$WITH_GUI" ]; then
   install_desktop
 fi
 
-if ! { cp "$BIN_PATH" "$TMP_INSTALL_PATH" && chmod +x "$TMP_INSTALL_PATH" && mv -f "$TMP_INSTALL_PATH" "$INSTALL_PATH"; }; then
+if [ -d "$INSTALL_PATH" ] || ! { cp "$BIN_PATH" "$TMP_INSTALL_PATH" && chmod +x "$TMP_INSTALL_PATH" && mv -f "$TMP_INSTALL_PATH" "$INSTALL_PATH"; }; then
   echo "Failed to install portal to $INSTALL_PATH." >&2
   restore_desktop
   exit 1
@@ -299,21 +330,16 @@ TMP_INSTALL_PATH=""
 if [ -n "$DESKTOP_BACKUP" ]; then
   rm -rf "$DESKTOP_BACKUP"
 fi
+if [ -n "$WITH_GUI" ] && [ "$PORTAL_OS" = "linux" ]; then
+  # The menu entry and icons of the Linux install tree go where the desktop
+  # looks for a user's own, and the entry starts the program by its path.
+  cp -R "$DESKTOP_DIR/usr/share/." "$DATA_HOME/"
+  update-desktop-database "$DATA_HOME/applications" >/dev/null 2>&1 || true
+fi
 
 echo "Installed portal to $INSTALL_PATH" >&2
 
 if [ -n "$WITH_GUI" ]; then
-  # The menu entry and icons of the Linux install tree go where the desktop
-  # looks for a user's own, and the entry starts the program by its path.
-  if [ "$PORTAL_OS" = "linux" ]; then
-    DATA_HOME="${XDG_DATA_HOME:-${HOME:?HOME must be set to install Portal Desktop}/.local/share}"
-    DESKTOP_ENTRY="$DATA_HOME/applications/org.gosuda.portal.desktop.desktop"
-    mkdir -p "$DATA_HOME"
-    cp -R "$DESKTOP_DIR/usr/share/." "$DATA_HOME/"
-    sed "s|^Exec=.*|Exec=\"$DESKTOP_TARGET\"|" "$DESKTOP_ENTRY" > "$DESKTOP_ENTRY.tmp"
-    mv -f "$DESKTOP_ENTRY.tmp" "$DESKTOP_ENTRY"
-    update-desktop-database "$DATA_HOME/applications" >/dev/null 2>&1 || true
-  fi
   echo "Installed Portal Desktop to $DESKTOP_TARGET" >&2
   if [ -n "$DESKTOP_BACKUP" ]; then
     echo "Reopen Portal Desktop if it is running." >&2

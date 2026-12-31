@@ -204,13 +204,22 @@ func TestCLIIsFoundWhereTheInstallersPutIt(t *testing.T) {
 		desktop = filepath.Join(dir, "Applications", desktopApp, "Contents", "MacOS", "portal-desktop")
 		cli = filepath.Join(dir, ".local", "bin", "portal")
 	}
-	if _, ok := CLI(desktop); ok {
-		t.Fatal("a CLI was found where there is none")
+	systemMacCLI := func(path string) bool {
+		return runtime.GOOS == "darwin" && (path == "/opt/homebrew/bin/portal" || path == "/usr/local/bin/portal")
+	}
+	if got, ok := CLI(desktop); ok && !systemMacCLI(got) {
+		t.Fatalf("a CLI was found where there is none: %s", got)
 	}
 	if err := os.MkdirAll(filepath.Dir(cli), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(cli, nil, 0o755); err != nil {
+	if err := os.WriteFile(cli, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := CLI(desktop); ok && got == cli {
+		t.Fatalf("a non-executable file was taken for the CLI: %s", got)
+	}
+	if err := os.Chmod(cli, 0o755); err != nil {
 		t.Fatal(err)
 	}
 	if got, ok := CLI(desktop); !ok || got != cli {

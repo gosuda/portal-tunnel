@@ -123,7 +123,7 @@ function buildTunnelCommandParts({
     return {
       installLine: [
         `$ProgressPreference = 'SilentlyContinue';`,
-        `irm ${formatToken(installPowerShellURL, os)} | iex;`,
+        `if (-not (Get-Command portal -ErrorAction SilentlyContinue)) { irm ${formatToken(installPowerShellURL, os)} | iex };`,
       ].join("\n"),
       exposeHead: "portal expose",
       exposeOptions,

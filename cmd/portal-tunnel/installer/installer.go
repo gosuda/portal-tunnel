@@ -67,7 +67,7 @@ func relayShellScript(portalURL, script string) string {
 // Privileged bytes always come from the official release; neither the serving
 // relay nor ambient user environment may choose what lands in Program Files.
 func relayPowerShellScript(portalURL, script string) string {
-	return "$RelayRelayUrl = " + quotePowerShellValue(portalURL) + "\n\n" + script
+	return strings.TrimRight(script, "\r\n") + " " + quotePowerShellValue(portalURL) + "\n"
 }
 
 func insertAfterShebang(script, prefix string) string {

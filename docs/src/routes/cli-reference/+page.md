@@ -40,9 +40,10 @@ in `%LOCALAPPDATA%\portal\bin`, where any program of the user can replace
 them. The installer moves such an installation. It points the agent service at
 the new CLI. If the old installation has Portal Desktop and `PORTAL_WITH_GUI`
 is not set, it installs Portal Desktop in `%ProgramFiles%\Portal\bin` too. It
-removes the old programs, the Start menu shortcut of the user for the old
-Portal Desktop, and the old directory in the `PATH` of the user. If you run the
-installer again, it does the same steps.
+removes the old directory from the `PATH` of the user and warns about the
+remaining user-controlled programs and Start menu shortcut so their owner can
+remove them when nothing runs from them. If you run the installer again, it
+does the same steps.
 
 ### From A Relay
 
