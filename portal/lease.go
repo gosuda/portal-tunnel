@@ -83,6 +83,7 @@ type approvalRequest struct {
 type leaseRegistry struct {
 	pending        map[types.ServiceIdentityKey]approvalRequest
 	records        []*leaseRecord
+	slots          map[types.ServiceIdentityKey]*identitySlot
 	rootHostname   string
 	tokenAuthority identity.Authority
 	tokenIssuer    string
@@ -129,6 +130,7 @@ func newLeaseRegistry(minPort, maxPort int, rootHostname string, tokenAuthority 
 	return &leaseRegistry{
 		pending:        make(map[types.ServiceIdentityKey]approvalRequest),
 		records:        make([]*leaseRecord, 0),
+		slots:          make(map[types.ServiceIdentityKey]*identitySlot),
 		rootHostname:   utils.NormalizeHostname(rootHostname),
 		tokenAuthority: tokenAuthority,
 		tokenIssuer:    tokenIssuer,
@@ -308,6 +310,7 @@ func (r *leaseRegistry) CloseAll() []*leaseRecord {
 		}
 	}
 	r.records = nil
+	clear(r.slots)
 	r.mu.Unlock()
 
 	for _, record := range out {
@@ -354,6 +357,9 @@ func (r *leaseRegistry) Lookup(host string) (*leaseRecord, bool) {
 }
 
 func (r *leaseRegistry) recordByKey(key types.ServiceIdentityKey, now time.Time) *leaseRecord {
+	if r.slots != nil {
+		return r.slots[key].firstLiveSession(now)
+	}
 	for _, record := range r.records {
 		if record == nil || record.reverse == nil || record.isExpired(now) {
 			continue
@@ -376,9 +382,17 @@ func (r *leaseRegistry) selectReplica(key types.ServiceIdentityKey, namespace st
 	if !r.isRoutableLocked(key) {
 		return nil
 	}
+	candidates := r.records
+	if r.slots != nil {
+		slot := r.slots[key]
+		if slot == nil {
+			return nil
+		}
+		candidates = slot.sessions
+	}
 	now := time.Now()
 	var selected *leaseRecord
-	for _, record := range r.records {
+	for _, record := range candidates {
 		if record == nil || !record.replica {
 			continue
 		}
@@ -401,6 +415,9 @@ func (r *leaseRegistry) selectReplica(key types.ServiceIdentityKey, namespace st
 }
 
 func (r *leaseRegistry) recordByLease(key types.ServiceIdentityKey, leaseID string, now time.Time) *leaseRecord {
+	if r.slots != nil {
+		return r.slots[key].sessionByID(leaseID, now)
+	}
 	for _, record := range r.records {
 		if record == nil || record.reverse == nil || record.isExpired(now) {
 			continue
@@ -767,7 +784,8 @@ func (r *leaseRegistry) deleteRecord(i int) {
 	r.records[last] = nil
 	r.records = r.records[:last]
 	if record != nil && record.reverse != nil {
-		if key := record.ServiceKey(); r.recordByKey(key, time.Time{}) == nil {
+		key := record.ServiceKey()
+		if r.detachSessionLocked(record) && r.recordByKey(key, time.Time{}) == nil {
 			r.bps.ResetIdentityLimiter(key)
 		}
 	}
@@ -827,117 +845,6 @@ func (r *leaseRegistry) rollbackRecord(record *leaseRecord) {
 	}
 	if record.tcpPort > 0 {
 		r.tcpPorts.rollback(record.tcpPort, record)
-	}
-}
-
-var errPortExhausted = errors.New("no ports available")
-
-type portReservation struct {
-	port      int
-	expiresAt time.Time
-}
-
-type portAllocation struct {
-	discard     bool // revoked owner cannot retain grace reservations on close
-	record      *leaseRecord
-	reservation portReservation
-}
-
-// portPool is registry-owned reservation metadata; all access holds leaseRegistry.mu.
-type portPool struct {
-	available []int
-	inUse     map[int]portAllocation
-	reserved  map[types.ServiceIdentityKey]portReservation
-	grace     time.Duration
-}
-
-func newPortPool(min, max int, grace time.Duration) portPool {
-	if min <= 0 || max <= 0 || min > max {
-		return portPool{
-			inUse:    make(map[int]portAllocation),
-			reserved: make(map[types.ServiceIdentityKey]portReservation),
-			grace:    grace,
-		}
-	}
-
-	available := make([]int, 0, max-min+1)
-	for port := min; port <= max; port++ {
-		available = append(available, port)
-	}
-	return portPool{
-		available: available,
-		inUse:     make(map[int]portAllocation),
-		reserved:  make(map[types.ServiceIdentityKey]portReservation),
-		grace:     grace,
-	}
-}
-
-func (a *portPool) allocate(record *leaseRecord) (int, error) {
-	a.cleanupExpired(time.Now())
-
-	key := record.ServiceKey()
-	if res, ok := a.reserved[key]; ok {
-		delete(a.reserved, key)
-		a.inUse[res.port] = portAllocation{record: record, reservation: res}
-		return res.port, nil
-	}
-
-	if len(a.available) == 0 {
-		return 0, errPortExhausted
-	}
-
-	port := a.available[0]
-	a.available = a.available[1:]
-	a.inUse[port] = portAllocation{record: record}
-	return port, nil
-}
-
-func (a *portPool) rollback(port int, record *leaseRecord) {
-	allocation, ok := a.inUse[port]
-	if !ok || allocation.record != record {
-		return
-	}
-	delete(a.inUse, port)
-	key := record.ServiceKey()
-	if res := allocation.reservation; res.port != 0 && time.Now().Before(res.expiresAt) {
-		if _, exists := a.reserved[key]; !exists {
-			a.reserved[key] = res
-			return
-		}
-	}
-	a.available = append(a.available, port)
-}
-
-func (a *portPool) release(port int, record *leaseRecord) {
-	owner, ok := a.inUse[port]
-	if !ok || owner.record != record {
-		return
-	}
-	delete(a.inUse, port)
-	key := record.ServiceKey()
-
-	if owner.discard {
-		a.available = append(a.available, port)
-		return
-	}
-
-	if prev, exists := a.reserved[key]; exists {
-		a.available = append(a.available, prev.port)
-	}
-
-	a.reserved[key] = portReservation{
-		port:      port,
-		expiresAt: time.Now().Add(a.grace),
-	}
-	a.cleanupExpired(time.Now())
-}
-
-func (a *portPool) cleanupExpired(now time.Time) {
-	for key, res := range a.reserved {
-		if now.After(res.expiresAt) {
-			delete(a.reserved, key)
-			a.available = append(a.available, res.port)
-		}
 	}
 }
 
@@ -1102,14 +1009,14 @@ func (r *leaseRegistry) buildRegisterRecord(req types.RegisterChallengeRequest, 
 }
 
 func (r *leaseRegistry) allocateRegisterTransportsLocked(record *leaseRecord, req types.RegisterChallengeRequest) error {
-	if req.UDPEnabled {
+	if req.UDPEnabled && record.datagram == nil {
 		port, err := r.udpPorts.allocate(record)
 		if err != nil {
 			return errUDPPortExhausted
 		}
 		record.datagram = transport.NewRelayDatagram(record.ServiceKey(), port)
 	}
-	if req.TCPEnabled {
+	if req.TCPEnabled && record.tcpPort == 0 {
 		port, err := r.tcpPorts.allocate(record)
 		if err != nil {
 			return errTCPPortExhausted
@@ -1119,13 +1026,87 @@ func (r *leaseRegistry) allocateRegisterTransportsLocked(record *leaseRecord, re
 	return nil
 }
 
-func (r *leaseRegistry) checkRegisterCapacityLocked(record *leaseRecord, now time.Time) error {
-	checkUDP := record.datagram != nil && r.udpMaxLeases > 0
-	checkTCP := record.tcpPort > 0 && r.tcpMaxLeases > 0
+func (r *leaseRegistry) handoffExclusivePortsLocked(record *leaseRecord, identityKey types.ServiceIdentityKey, req types.RegisterChallengeRequest, now time.Time) (*leaseRecord, []*leaseRecord, string, error) {
+	if req.Replica || (!req.UDPEnabled && !req.TCPEnabled) {
+		return nil, nil, "", nil
+	}
+	var portOwner *leaseRecord
+	for _, existing := range r.records {
+		if existing == nil || existing.reverse == nil || existing.isExpired(now) || existing.ServiceKey() != identityKey {
+			continue
+		}
+		if existing.datagram != nil || existing.tcpPort > 0 {
+			portOwner = existing
+			break
+		}
+	}
+	if portOwner == nil {
+		return nil, nil, "", nil
+	}
+	if req.UDPEnabled && portOwner.datagram == nil && !r.udpPorts.canAllocate(identityKey, now) {
+		return nil, nil, "", errUDPPortExhausted
+	}
+	if req.TCPEnabled && portOwner.tcpPort == 0 && !r.tcpPorts.canAllocate(identityKey, now) {
+		return nil, nil, "", errTCPPortExhausted
+	}
+	record.FirstSeenAt = r.slots[identityKey].carryFirstSeen(record.FirstSeenAt, now)
+	carriedEpoch := r.slots[identityKey].carryAliasEpoch(record.Hostname, now)
+
+	if req.UDPEnabled && portOwner.datagram != nil {
+		port := portOwner.datagram.UDPPort()
+		if r.udpPorts.transfer(port, portOwner, record, now) {
+			record.datagram = transport.NewRelayDatagram(identityKey, port)
+		}
+	}
+	if req.TCPEnabled && portOwner.tcpPort > 0 {
+		port := portOwner.tcpPort
+		if r.tcpPorts.transfer(port, portOwner, record, now) {
+			record.tcpPort = port
+		}
+	}
+	replaced, retired := r.retireIdentityRecordsLocked(identityKey, record.CanonicalHostname, false, nil, nil)
+	return replaced, retired, carriedEpoch, nil
+}
+
+func (r *leaseRegistry) retireIdentityRecordsLocked(
+	identityKey types.ServiceIdentityKey,
+	canonicalHostname string,
+	replica bool,
+	replaced *leaseRecord,
+	retired []*leaseRecord,
+) (*leaseRecord, []*leaseRecord) {
+	for i := 0; i < len(r.records); i++ {
+		existing := r.records[i]
+		if existing == nil || existing.ServiceKey() != identityKey {
+			continue
+		}
+		if existing.reverse == nil {
+			if existing.isPublicEntry() && existing.CanonicalHostname == canonicalHostname {
+				r.deleteRecord(i)
+				i--
+			}
+			continue
+		}
+		if replica {
+			continue
+		}
+		if replaced == nil {
+			replaced = existing
+		} else {
+			retired = append(retired, existing)
+		}
+		r.deleteRecord(i)
+		i--
+	}
+	return replaced, retired
+}
+
+func (r *leaseRegistry) checkRegisterCapacityLocked(identityKey types.ServiceIdentityKey, req types.RegisterChallengeRequest, now time.Time) error {
+	checkUDP := req.UDPEnabled && r.udpMaxLeases > 0
+	checkTCP := req.TCPEnabled && r.tcpMaxLeases > 0
 	if !checkUDP && !checkTCP {
 		return nil
 	}
-	identityKey := record.ServiceKey()
 	udpLeases := 0
 	tcpLeases := 0
 	for _, existing := range r.records {
@@ -1152,8 +1133,17 @@ func (r *leaseRegistry) checkRegisterCapacityLocked(record *leaseRecord, now tim
 // identity. A replica also shares their alias and may not join an exclusive
 // lease; the alias epoch survives while this identity keeps the alias.
 func (r *leaseRegistry) joinRegisterReplicasLocked(record *leaseRecord, identityKey types.ServiceIdentityKey, req types.RegisterChallengeRequest, now time.Time) error {
+	record.FirstSeenAt = r.slots[identityKey].carryFirstSeen(record.FirstSeenAt, now)
 	replicas := 0
-	for _, existing := range r.records {
+	candidates := r.records
+	if r.slots != nil {
+		if slot := r.slots[identityKey]; slot != nil {
+			candidates = slot.sessions
+		} else {
+			candidates = nil
+		}
+	}
+	for _, existing := range candidates {
 		if existing == nil || existing.reverse == nil || existing.isExpired(now) {
 			continue
 		}
@@ -1177,21 +1167,16 @@ func (r *leaseRegistry) joinRegisterReplicasLocked(record *leaseRecord, identity
 	return nil
 }
 
-func (r *leaseRegistry) assignAliasEpochLocked(record *leaseRecord, identityKey types.ServiceIdentityKey, now time.Time) {
+func (r *leaseRegistry) assignAliasEpochLocked(record *leaseRecord, identityKey types.ServiceIdentityKey, carriedEpoch string, now time.Time) {
 	record.AliasEpoch = ""
 	if record.Hostname == "" {
 		return
 	}
-	for _, existing := range r.records {
-		if existing == nil || existing.isExpired(now) || existing.ServiceKey() != identityKey {
-			continue
-		}
-		if existing.Hostname == record.Hostname && existing.AliasEpoch != "" {
-			record.AliasEpoch = existing.AliasEpoch
-			return
-		}
+	if carriedEpoch != "" {
+		record.AliasEpoch = carriedEpoch
+		return
 	}
-	record.AliasEpoch = utils.RandomID("alias_")
+	record.AliasEpoch = r.slots[identityKey].carryAliasEpoch(record.Hostname, now)
 }
 
 func (r *leaseRegistry) checkRegisterHostnameLocked(record *leaseRecord, identityKey types.ServiceIdentityKey, req types.RegisterChallengeRequest, now time.Time) error {
@@ -1225,7 +1210,7 @@ func (r *leaseRegistry) validateRegisterLocked(record *leaseRecord, identityKey 
 	if err := r.checkRegisterHostnameLocked(record, identityKey, req, now); err != nil {
 		return err
 	}
-	return r.checkRegisterCapacityLocked(record, now)
+	return r.checkRegisterCapacityLocked(identityKey, req, now)
 }
 
 type preparedRegistration struct {
@@ -1271,64 +1256,34 @@ func (r *leaseRegistry) commitRegister(req types.RegisterChallengeRequest, regis
 	identityKey := record.ServiceKey()
 
 	r.mu.Lock()
-	if err := r.allocateRegisterTransportsLocked(record, req); err != nil {
-		r.mu.Unlock()
-		forgetOverlay()
-		r.rollbackRecord(record)
-		return nil, nil, types.RegisterResponse{}, err
-	}
-	r.mu.Unlock()
-
-	if err := record.Start(); err != nil {
-		forgetOverlay()
-		r.rollbackRecord(record)
-		return nil, nil, types.RegisterResponse{}, err
-	}
-
-	r.mu.Lock()
 	now := time.Now()
 	if err := r.validateRegisterLocked(record, identityKey, req, now); err != nil {
 		r.mu.Unlock()
 		forgetOverlay()
-		r.rollbackRecord(record)
 		return nil, nil, types.RegisterResponse{}, err
 	}
-	if suspendExclusive && !req.Replica {
+	replaced, retired, carriedEpoch, err := r.handoffExclusivePortsLocked(record, identityKey, req, now)
+	if err != nil {
+		r.mu.Unlock()
+		forgetOverlay()
+		return nil, nil, types.RegisterResponse{}, err
+	}
+	if suspendExclusive && !req.Replica && (replaced != nil || len(retired) > 0) {
 		r.applyIdentityAccessLocked(identityKey, types.LeasePending)
-		if record.datagram != nil {
-			record.datagram.SetEnabled(false)
-		}
 	}
-	r.assignAliasEpochLocked(record, identityKey, now)
-	// An exclusive lease replaces every live lease of its identity, including
-	// replicas. A replica joins its live siblings and replaces none of them.
-	var replaced *leaseRecord
-	var retired []*leaseRecord
-	for i := 0; i < len(r.records); i++ {
-		existing := r.records[i]
-		if existing == nil || existing.ServiceKey() != identityKey {
-			continue
+	if err := r.allocateRegisterTransportsLocked(record, req); err != nil {
+		r.mu.Unlock()
+		forgetOverlay()
+		for _, previous := range retired {
+			r.closeRecord(previous)
 		}
-		if existing.reverse == nil {
-			if existing.isPublicEntry() && existing.CanonicalHostname == record.CanonicalHostname {
-				r.deleteRecord(i)
-				i--
-			}
-			continue
+		if replaced != nil {
+			r.closeRecord(replaced)
 		}
-		if req.Replica {
-			continue
-		}
-		if replaced == nil {
-			replaced = existing
-		} else {
-			retired = append(retired, existing)
-		}
-		r.deleteRecord(i)
-		i--
+		r.rollbackRecord(record)
+		return nil, replaced, types.RegisterResponse{}, err
 	}
-	r.cache.Register(record.cacheLeaseLocked(), req)
-	r.records = append(r.records, record)
+	carriedFirstSeen := record.FirstSeenAt
 	r.mu.Unlock()
 
 	for _, previous := range retired {
@@ -1338,8 +1293,48 @@ func (r *leaseRegistry) commitRegister(req types.RegisterChallengeRequest, regis
 		r.closeRecord(replaced)
 	}
 
+	if err := record.Start(); err != nil {
+		forgetOverlay()
+		r.rollbackRecord(record)
+		return nil, replaced, types.RegisterResponse{}, err
+	}
+
+	r.mu.Lock()
+	now = time.Now()
+	if err := r.validateRegisterLocked(record, identityKey, req, now); err != nil {
+		r.mu.Unlock()
+		forgetOverlay()
+		r.rollbackRecord(record)
+		return nil, replaced, types.RegisterResponse{}, err
+	}
+	if !carriedFirstSeen.IsZero() && carriedFirstSeen.Before(record.FirstSeenAt) {
+		record.FirstSeenAt = carriedFirstSeen
+	}
+	if suspendExclusive && !req.Replica {
+		r.applyIdentityAccessLocked(identityKey, types.LeasePending)
+		if record.datagram != nil {
+			record.datagram.SetEnabled(false)
+		}
+	}
+	r.assignAliasEpochLocked(record, identityKey, carriedEpoch, now)
+	// An exclusive lease replaces every live lease of its identity, including
+	// replicas. A replica joins its live siblings and replaces none of them.
+	priorReplaced := replaced
+	replaced, retired = r.retireIdentityRecordsLocked(identityKey, record.CanonicalHostname, req.Replica, replaced, nil)
+	r.cache.Register(record.cacheLeaseLocked(), req)
+	r.records = append(r.records, record)
+	r.attachSessionLocked(record)
+	r.mu.Unlock()
+
+	for _, previous := range retired {
+		r.closeRecord(previous)
+	}
+	if replaced != nil && replaced != priorReplaced {
+		r.closeRecord(replaced)
+	}
+
 	r.mu.RLock()
-	_, err := r.recordForVerifiedLeaseLocked(identityKey, record.id, time.Now().UTC())
+	_, err = r.recordForVerifiedLeaseLocked(identityKey, record.id, time.Now().UTC())
 	r.mu.RUnlock()
 	if err != nil {
 		r.mu.Lock()

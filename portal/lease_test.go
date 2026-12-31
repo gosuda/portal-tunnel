@@ -2868,3 +2868,58 @@ func TestRegisterAndRenewValidateDirectStatementMetadata(t *testing.T) {
 		t.Fatalf("PublicLeases() after renew = %+v, want DirectStatement %q", public, refreshedToken)
 	}
 }
+
+func TestExclusiveReRegistrationPreservesPortsAtSinglePortCapacity(t *testing.T) {
+	minPort, maxPort := testPortRange(t, 1)
+	relay, err := identity.LoadOrCreateRelayIdentity(filepath.Join(t.TempDir(), types.RelayIdentityFilename), "example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry, err := newLeaseRegistry(minPort, maxPort, relay.Name, identity.NewLocalAuthority(relay.Identity), "https://example.com", 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry.setTransportPolicy(true, 1, true, 1)
+	t.Cleanup(func() { registry.CloseAll() })
+
+	owner := newTestLeaseIdentity(t, "single-port")
+	startedAt := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Second)
+	req := types.RegisterChallengeRequest{
+		Identity:   owner,
+		UDPEnabled: true,
+		TCPEnabled: true,
+		StartedAt:  startedAt,
+	}
+
+	firstRecord, _, first, err := registry.Register(req, netip.MustParseAddr("203.0.113.10"), "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatalf("initial Register() error = %v", err)
+	}
+	if first.TCPAddr == "" || first.UDPAddr == "" || first.AliasEpoch == "" {
+		t.Fatalf("initial endpoints = %+v", first)
+	}
+
+	// Re-registering while the previous session is still live must hand off the
+	// sole TCP/UDP port in place without 503 port exhaustion, port ping-ponging,
+	// or dropping FirstSeenAt / AliasEpoch continuity.
+	req.StartedAt = time.Time{}
+	secondRecord, replaced, second, err := registry.Register(req, netip.MustParseAddr("203.0.113.10"), "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatalf("live exclusive re-registration at 1-port capacity failed: %v", err)
+	}
+	if replaced != firstRecord {
+		t.Fatalf("replaced = %v, want %v", replaced, firstRecord)
+	}
+	if second.TCPAddr != first.TCPAddr || second.UDPAddr != first.UDPAddr {
+		t.Fatalf("ports flapped across live re-registration: first=%s/%s second=%s/%s", first.TCPAddr, first.UDPAddr, second.TCPAddr, second.UDPAddr)
+	}
+	if second.AliasEpoch != first.AliasEpoch {
+		t.Fatalf("AliasEpoch changed across live port handoff: first=%q second=%q", first.AliasEpoch, second.AliasEpoch)
+	}
+	if !secondRecord.FirstSeenAt.Equal(startedAt) {
+		t.Fatalf("FirstSeenAt = %v, want %v", secondRecord.FirstSeenAt, startedAt)
+	}
+	if len(registry.tcpPorts.reserved) != 0 || len(registry.udpPorts.reserved) != 0 {
+		t.Fatalf("live port handoff left extra sticky port reservations: tcp=%+v udp=%+v", registry.tcpPorts.reserved, registry.udpPorts.reserved)
+	}
+}
