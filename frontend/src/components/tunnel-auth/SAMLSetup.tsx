@@ -94,12 +94,12 @@ export function SAMLSetup({
           name={name}
           discovery={discovery}
         >
-          Every address a visitor opens the app on has its own ACS address:
-          the address followed by <code>{AUTH_SAML_ACS_PATH}</code>, without{" "}
+          Every origin a visitor opens the app on has its own ACS address:
+          the origin followed by <code>{AUTH_SAML_ACS_PATH}</code>, without{" "}
           <code>:443</code>. When the tunnel is ready, Portal prints each
-          relay's address-bound URL after <code>service ready at</code>. With
-          more than one address, set an Entity ID so the provider sees one
-          application, and register every ACS address with it.
+          relay's active URL after <code>service ready at</code>. With more than
+          one origin, set an Entity ID so the provider sees one application,
+          and register every ACS address with it.
         </RegisterNote>
       </div>
     </div>

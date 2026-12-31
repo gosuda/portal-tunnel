@@ -93,7 +93,16 @@ func TestConfigResolveModes(t *testing.T) {
 		{name: "target port 65535", edit: func(c *Config) { c.TargetAddr = "localhost:65535" }, valid: true},
 		{name: "target port above 65535", edit: func(c *Config) { c.TargetAddr = "localhost:65536" }},
 		{name: "bare port above 65535", edit: func(c *Config) { c.TargetAddr = "65536" }},
-		{name: "stream target with a path", edit: func(c *Config) { c.TargetAddr = "http://localhost:3000/api" }},
+		{name: "HTTP target with a path", edit: func(c *Config) { c.TargetAddr = "http://localhost:3000/api" }, valid: true},
+		{name: "raw TCP cannot forward a URL path", edit: func(c *Config) {
+			c.TargetAddr, c.TCPEnabled = "https://localhost:8443/api", true
+		}},
+		{name: "raw UDP cannot forward a URL query", edit: func(c *Config) {
+			c.TargetAddr, c.UDPEnabled = "http://localhost:3000?tenant=a", true
+		}},
+		{name: "explicit TCP cannot disable HTTP inspection", edit: func(c *Config) {
+			c.TargetAddr, c.TCPEnabled, c.Inspect = "https://localhost:8443", true, true
+		}},
 		{name: "HTTP target with a base path and query", edit: func(c *Config) {
 			c.TargetAddr, c.Inspect = "http://localhost:3000/api?tenant=a", true
 		}, valid: true},
@@ -518,6 +527,18 @@ func TestCertificateMonitoringConfiguration(t *testing.T) {
 				t.Fatal("monitoring changed certificate provisioning policy")
 			}
 		})
+	}
+}
+
+func TestExplicitHTTPURLSelectsHTTPHandler(t *testing.T) {
+	for _, target := range []string{"http://localhost:3000/api?tenant=a", "https://localhost:8443/app"} {
+		resolved, err := Config{TargetAddr: target}.Resolve()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !resolved.usesHTTP() {
+			t.Fatalf("%s did not select HTTP handling", target)
+		}
 	}
 }
 

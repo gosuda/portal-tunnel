@@ -1,6 +1,6 @@
 services:
   portal-tunnel:
-    image: ${PORTAL_TUNNEL_IMAGE:-ghcr.io/gosuda/portal-tunnel:latest}
+    image: ${PORTAL_TUNNEL_IMAGE:-ghcr.io/gosuda/portal-tunnel:2}
     build:
       context: ../..
       dockerfile: cmd/portal-tunnel/Dockerfile

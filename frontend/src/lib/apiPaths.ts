@@ -23,15 +23,8 @@ export const RELAY_API_PATHS = {
     state: "/api/policy/state",
     leases: "/api/policy/leases",
   },
-  x402: {
-    root: "/api/x402",
-    supported: "/api/x402/supported",
-    verify: "/api/x402/verify",
-    settle: "/api/x402/settle",
-  },
   sdk: {
     domain: "/sdk/domain",
-    certificateChain: "/sdk/certificate-chain",
   },
   discovery: "/discovery",
   install: {
@@ -45,3 +38,7 @@ export const ROUTE_PATHS = {
   serverDetail: "/server/:id",
   admin: "/admin",
 } as const;
+
+export function buildServerDetailPath(serverId: string): string {
+  return `/server/${encodeURIComponent(serverId)}`;
+}

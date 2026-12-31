@@ -111,6 +111,12 @@ OVERLAY_ADVERTISE=<public IP>:4242
 
 Other settings, all optional: `CACHE_ENABLED` (default `true`), `CACHE_MAX_BYTES` (default `1073741824`, 1 GiB), and `CACHE_MAX_TTL` (default `24h`) bound the relay disk cache that `portal expose --cache` opts into. `X402_ENABLED`, `X402_TESTNET`, and `X402_PAY_TO` turn on relay-owned `/api/x402/*` endpoints. Relay x402 is Sui-only and control-plane only; it never configures tunnel paid routes.
 
+Let's Encrypt is the default. If you expect high tenant certificate volume, you can choose Google Trust Services (GTS) Public CA. GTS has its own quotas. The relay never switches CAs automatically.
+
+Follow the [GTS deployment procedure](https://gosuda.github.io/portal-tunnel/deployment#google-trust-services-with-external-account-binding) to set `ACME_CA_DIR_URL`. Only initial registration needs External Account Binding (EAB). Keep `ACME_EAB_KID` and `ACME_EAB_HMAC` secret. Never log them, commit them, or pass them on the command line. Preserve the identity volume, including each CA's account and certificates, even when switching CAs.
+
+Choosing GTS does not enable public tenant issuance. Leave `TENANT_CERTIFICATES` off (the default) unless the operator opts in. The operator must explicitly approve each service identity for public issuance, even in `auto` mode. All relays using the same CA quota must share a durable `TENANT_ISSUANCE_STATE_DIR` with working cross-instance file locks. Both Portal and CA quotas apply.
+
 The bundled `docker-compose.yml` in the repository already includes:
 - `cap_add: NET_BIND_SERVICE` (for binding port 53 as a nonroot container)
 - Published ports: `443/tcp`, `53/tcp`, `53/udp`
@@ -127,7 +133,9 @@ docker compose up -d --force-recreate portal
 
 Always name the service; never pass `--remove-orphans` on a shared Compose project.
 
-Watch the first start with `docker compose logs -f portal`. The `ds_record` line appears as soon as the embedded DNS listeners start, before certificate issuance, so it does not prove the start succeeded. The start succeeded when no certificate error follows and the container stays up. If it logs `ensure relay certificate` or `obtain certificate` errors and restarts, the delegation from step 2 is not reachable yet: stop the service (`docker compose stop portal`), fix the delegation, and start it again, rather than letting it hit the CA's rate limits in a restart loop.
+Watch the first start with `docker compose logs -f portal`. The `ds_record` line appears as soon as the embedded DNS listeners start, before certificate issuance, so it does not prove the start succeeded. The start succeeded when no certificate error follows and the container stays up.
+
+If the relay logs `ensure relay certificate` or `obtain certificate` errors and restarts, stop it (`docker compose stop portal`) to avoid hitting CA rate limits. Check the underlying error before retrying. Verify DNS delegation (step 2), CAA policy, and CA quotas as applicable. For GTS registration errors, follow the EAB steps in the GTS deployment procedure above. Fix the cause before restarting the relay.
 
 ### 4. Optional: enable TCP/UDP leases for game hosting
 

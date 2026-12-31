@@ -327,14 +327,16 @@ other tenant orders and relay renewal after cancellation. Tenant issuance
 remains disabled by default. The same cancellation and cleanup behavior applies
 to relay certificates without shortening the configured propagation budget.
 
-Scheduled relay certificate renewal gives the ARI lookup a separate two-minute
-budget. The certificate order itself uses the provider's configured propagation
-timeout and the existing HTTP request timeouts, rather than sharing the
-two-minute DNS synchronization limit. Relay shutdown still cancels the order.
+The relay checks its certificate for renewal a minute after it starts and at
+least once a day after that, while it keeps serving the current one. The ARI
+lookup has a separate two-minute budget. The certificate order itself uses the
+provider's configured propagation timeout and the existing HTTP request
+timeouts, rather than sharing the two-minute DNS synchronization limit. Relay
+shutdown still cancels the order.
 
 Managed relay certificates use RSA-4096 keys. The relay replaces a managed
 certificate that has an RSA key below 3072 bits or an ECDSA P-256 or P-224 key at
-its first renewal check, 24 hours after start. It serves the old certificate
+its first renewal check, a minute after start. It serves the old certificate
 until the new one is ready. Operator-managed certificates are not replaced. New
 local development certificates, for hosts such as `localhost`, use ECDSA P-384,
 which v2.8.0 clients do not accept. Existing local certificates stay in use until
@@ -532,7 +534,7 @@ relay's `TENANT_CERTIFICATES`, explicit service approval, and
 | `--auth-smtp-from` | `AUTH_SMTP_FROM` | string | | Fixed sender address of every login link for `--auth email` |
 | `--auth-identity-headers` | | bool | `false` | Inject verified `X-Portal-User` and `X-Portal-Auth` upstream headers; requires `--auth` |
 | `--auth-identity-proof` | `AUTH_IDENTITY_PROOF` | string | | Secret sent as `X-Portal-Proof` with the identity headers; at least 16 visible ASCII characters; requires `--auth-identity-headers`; set it by environment variable, not on the command line, because process lists show arguments |
-| `--strip-request-header` | | string | | Client request header removed before routed HTTP forwards it upstream; repeatable; case-insensitive, and the underscore spelling of a name (`X_Custom` for `X-Custom`) goes with it; applies to HTTP and WebSocket upgrades; `Host` and `X-Forwarded-Proto` cannot be stripped (always regenerated before this middleware runs); `X-Forwarded-Prefix` and `X-Portal-User`/`Auth`/`Proof` are allowed; requires `--http-route`, `--target`, or `--auth` |
+| `--strip-request-header` | | string | | Client request header removed before routed HTTP forwards it upstream; repeatable; case-insensitive, and the underscore spelling of a name (`X_Custom` for `X-Custom`) goes with it; applies to HTTP and WebSocket upgrades; `Host` and `X-Forwarded-Proto` cannot be stripped (always regenerated before this middleware runs); `X-Forwarded-Prefix` and `X-Portal-User`/`Auth`/`Proof` are allowed; requires a positional HTTP target or `--http-route` |
 | `--x402-pay-to` | | string | | Payment recipient address for this tunnel |
 | `--x402-testnet` | | bool | `false` | Use Sui testnet when `--x402-network` is omitted |
 | `--x402-network` | | string | | Optional Sui, Casper, or Nano CAIP-2 network |
@@ -692,7 +694,7 @@ The agent supports `serve` for static sites. It does not support `cache` or `cac
 | `identity_json` | string | In-memory identity JSON; takes precedence over `identity_path` without reading or writing that file |
 | `tls_auto` | bool | Obtain and renew exact canonical certificates through the relay; defaults to `false` |
 | `tls_state_dir` | string | Automatic certificate/key directory; requires `tls_auto`; defaults to resolved `identity_path` plus `.tls`; must be explicit with `identity_json` |
-| `tls_require_local` | bool | Require namespace support and, in automatic mode, usable canonical readiness; defaults to `false`; requires automatic or manual Local TLS; manual mode already rejects legacy-only relays |
+| `tls_require_local` | bool | Require relay support for the Local TLS namespace; the tunnel does not wait for the canonical certificate; defaults to `false`; requires automatic or manual Local TLS, which already refuse a relay without it |
 | `tls_cert`, `tls_key` | string | Manual certificate-chain and matching private-key PEM files; supply both; cannot be combined with `tls_auto` |
 | `tls_monitor_state_dir` | string | Opt into warning-only CT/CAA observations and persist public evidence; omitted disables monitoring |
 | `tls_monitor_baseline` | string | Operator-maintained CAA/SPKI baseline JSON; requires `tls_monitor_state_dir`; omitted leaves CAA unconfigured |
@@ -832,7 +834,9 @@ Explicit names do not rewrite the shared identity file. Automatic mode requires
 relay operator [issuance admission](#public-tenant-issuance-admission); it
 persists and reuses each hostname's key across restart and renewal. Protect and
 back up this state. Deleting it loses the leaf key and can require a new CA order.
-Without `tls_require_local`, older relays may still provide friendly aliases.
+A relay without Local TLS support is refused, with or without
+`tls_require_local`. On a supported relay, a granted friendly alias can serve
+while issuance is pending.
 Canonical certificate failure never changes that hostname to Keyless.
 
 For manual mode, set `tls_cert` and `tls_key` instead of `tls_auto` and
@@ -1003,7 +1007,7 @@ portal expose 127.0.0.1:3000 \
   --strip-request-header X-Remote-User
 ```
 
-`--strip-request-header` works with `--http-route`, `--target`, or `--auth`.
+`--strip-request-header` works with a positional HTTP target or `--http-route`.
 It cannot be combined with `--serve` because static sites do not proxy request
 headers. `Host` and `X-Forwarded-Proto` are always regenerated before this
 middleware runs and cannot be suppressed through this option.

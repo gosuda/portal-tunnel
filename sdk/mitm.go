@@ -457,7 +457,11 @@ func (m *mitmManager) reportProbeDetection(l *listener, report mitmProbeReport) 
 		Str("address", report.Address)
 	if m.ban {
 		event.Msg("tls termination suspected by self-probe; closing listener")
+		// Sessions still report here. Canceling under the lock keeps this last.
+		l.reportMu.Lock()
 		l.report(listenerStatus{state: RelayFailed, failure: RelayFailureMITM, err: errMITMDetected})
+		l.cancel()
+		l.reportMu.Unlock()
 		_ = l.Close()
 		return
 	}

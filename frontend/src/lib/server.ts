@@ -5,6 +5,8 @@ import {
 } from "@/lib/metadata";
 import type { DiscoveredService, Lease, ObservedReputation, ReputationSummary, ServiceLocation } from "@/types/api";
 
+export const LOCAL_TLS_NAMESPACE = "local-tls-v1";
+
 export interface BaseServer {
   id: string;
   name: string;
@@ -137,7 +139,7 @@ export function leaseToServer(row: Lease): BaseServer {
   const hostname = row.hostname || "";
   const routeHostname = row.canonical_hostname || hostname;
   const canonicalAvailable =
-    row.namespace === "local-tls-v1" && row.canonical_ready === true;
+    row.namespace === LOCAL_TLS_NAMESPACE && row.canonical_ready === true;
   const publicHostname =
     hostname ||
     (canonicalAvailable ? routeHostname : "");

@@ -1,4 +1,12 @@
-type ShellTarget = "unix" | "windows";
+import { normalizeExposeName } from "../../../shared/tunnel/expose-name";
+import {
+  normalizeRelayURL,
+  normalizeRelayURLList,
+} from "../../../shared/tunnel/relay-url";
+import { formatToken, type TunnelCommandOS } from "../../../shared/tunnel/shell";
+
+export type ShellTarget = TunnelCommandOS;
+export { formatToken, normalizeExposeName, normalizeRelayURL };
 
 export const defaultRelayRegistryURL = "https://raw.githubusercontent.com/gosuda/portal-tunnel/main/registry.json";
 export const defaultTunnelDownloadBaseURL = "https://github.com/gosuda/portal-tunnel/releases/latest/download";
@@ -15,6 +23,33 @@ export interface TunnelCommandRuntime {
   readonly arch: string;
 }
 
+export function validateName(value: string): string | undefined {
+  if (!value.trim()) {
+    return undefined;
+  }
+  if (normalizeExposeName(value) === "") {
+    return "Enter a valid DNS service name (not a 40-character hex address)";
+  }
+  return undefined;
+}
+
+export function validateThumbnailUrl(value: string): string | undefined {
+  const trimmed = value.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return "Enter a valid http:// or https:// URL, or leave empty";
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return "Thumbnail URL must use http:// or https://";
+  }
+  return undefined;
+}
+
 export function validateHost(value: string): string | undefined {
   const target = value.trim();
   if (!target) { return "Required"; }
@@ -29,14 +64,10 @@ export function validateRelayUrl(value: string): string | undefined {
   if (!trimmed) {
     return "Required";
   }
-  let parsed: URL;
   try {
-    parsed = new URL(trimmed);
+    normalizeRelayURL(trimmed);
   } catch {
-    return "Enter a valid https:// URL";
-  }
-  if (parsed.protocol !== "https:") {
-    return "Portal relay URLs must use https://";
+    return "Enter a valid relay URL accepted by portal expose";
   }
   return undefined;
 }
@@ -66,6 +97,14 @@ export function buildCommand(
   if (hostError !== undefined) {
     throw new Error(`Invalid tunnel host: ${hostError}`);
   }
+  const nameError = validateName(name);
+  if (nameError !== undefined) {
+    throw new Error(`Invalid tunnel name: ${nameError}`);
+  }
+  const thumbnailError = validateThumbnailUrl(thumbnail);
+  if (thumbnailError !== undefined) {
+    throw new Error(`Invalid thumbnail URL: ${thumbnailError}`);
+  }
   const target: ShellTarget = runtime.platform === "win32" ? "windows" : "unix";
   const tunnelInstallerURL = resolveTunnelInstallerURL(runtime.platform, runtime.arch);
   if (!tunnelInstallerURL) {
@@ -75,12 +114,20 @@ export function buildCommand(
   }
   const exposeArgs: string[] = [];
 
-  const trimmedName = name.trim();
-  if (trimmedName) {
-    exposeArgs.push(`--name ${formatToken(trimmedName, target)}`);
+  const normalizedName = normalizeExposeName(name);
+  if (normalizedName) {
+    exposeArgs.push(`--name ${formatToken(normalizedName, target)}`);
   }
   if (relayList.trim()) {
-    exposeArgs.push(`--relays ${formatToken(relayList, target)}`);
+    let normalizedRelayList: string;
+    try {
+      normalizedRelayList = normalizeRelayURLList(relayList);
+    } catch {
+      throw new Error("Invalid relay URL list");
+    }
+    if (normalizedRelayList !== "") {
+      exposeArgs.push(`--relays ${formatToken(normalizedRelayList, target)}`);
+    }
   }
   if (thumbnail.trim()) {
     exposeArgs.push(`--thumbnail ${formatToken(thumbnail.trim(), target)}`);
@@ -110,19 +157,4 @@ export function buildCommand(
     `if [ -z "$PORTAL_BIN" ]; then echo "Portal install failed: portal executable not found." >&2; exit 1; fi`,
     `"$PORTAL_BIN" ${exposeCommand}`,
   ].join("\n");
-}
-
-function quoteShellValue(value: string): string {
-  return "'" + value.replace(/'/g, `'\"'\"'`) + "'";
-}
-
-function quotePowerShellValue(value: string): string {
-  return `'${value.replace(/'/g, "''")}'`;
-}
-
-function formatToken(value: string, target: ShellTarget): string {
-  if (/^[A-Za-z0-9:/.=_,-]+$/.test(value)) {
-    return value;
-  }
-  return target === "windows" ? quotePowerShellValue(value) : quoteShellValue(value);
 }

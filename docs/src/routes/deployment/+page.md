@@ -280,8 +280,9 @@ Check these points before you upgrade a relay from v2.8.0:
 - If a proxy, load balancer, or container runtime in front of the relay hides
   visitor addresses, set `INSPECTIONS_PER_SOURCE=0`. Otherwise all visitors of a
   tunnel share the connection limit of one address.
-- About 24 hours after start, the relay replaces a managed RSA-2048 certificate
-  with an RSA-4096 one. Update anything that pins the old public key.
+- At its first renewal check, the relay replaces a managed RSA-2048 certificate
+  with an RSA-4096 one. v2.9.0 makes that check 24 hours after start, later
+  versions a minute after start. Update anything that pins the old public key.
 - A new certificate for a `localhost` relay uses ECDSA P-384, which v2.8.0 clients
   do not accept. Upgrade those clients too.
 
@@ -297,8 +298,8 @@ gateways. Discovery 9 and 10 peers form separate sets. Older clients with an
 explicit relay URL can continue using direct reverse transport if their tunnel
 protocol and registration contract are compatible.
 
-Keeping protocol 10 preserves main's version negotiation behavior. SDK v2.7.3
-and v2.7.4 pass that check but require the removed canonical response field,
+Keeping protocol 10 preserves main's version negotiation behavior. SDK v2.6.1
+to v2.7.4 pass that check but require the removed canonical response field,
 even when callers use only an alias. Those releases still need a relay that
 provides their original contract or an SDK upgrade. Check the pinned SDK's
 registration and lifecycle behavior before deployment; the source release
