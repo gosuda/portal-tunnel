@@ -447,8 +447,10 @@ func TestAcceptIsNotHeldUpByClientsThatStallDuringAdmission(t *testing.T) {
 func (fx *stalledAdmissionFixture) claimRawSession(t *testing.T) net.Conn {
 	t.Helper()
 	relay, tunnel := net.Pipe()
+	var admitWG sync.WaitGroup
+	t.Cleanup(admitWG.Wait)
 	go func() {
-		if err := fx.listener.claimReverseSession(t.Context(), &testExporterConn{Conn: tunnel, exported: fx.exporter}, nil); err != nil {
+		if err := fx.listener.claimReverseSession(t.Context(), &testExporterConn{Conn: tunnel, exported: fx.exporter}, nil, &admitWG); err != nil {
 			t.Errorf("claimReverseSession() error = %v", err)
 		}
 	}()

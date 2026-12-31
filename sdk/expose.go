@@ -155,6 +155,7 @@ func (s RelayStatus) Active() bool {
 // Exposure owns the lifecycle of one or more relay listeners and accepts
 // traffic from all of them through one net.Listener.
 type Exposure struct {
+	ctx    context.Context
 	cancel context.CancelFunc
 	done   <-chan struct{}
 
@@ -178,6 +179,7 @@ type Exposure struct {
 	updates        chan RelayStatus
 	updatesMu      sync.Mutex
 	acceptLoops    sync.WaitGroup
+	bgWG           sync.WaitGroup
 
 	discovery *discovery.Controller
 
@@ -384,6 +386,7 @@ func Expose(ctx context.Context, identity types.Identity, relays []string, opts 
 	}
 	exposureCtx, cancel := context.WithCancel(ctx)
 	exposure := &Exposure{
+		ctx:            exposureCtx,
 		cancel:         cancel,
 		done:           exposureCtx.Done(),
 		startedAt:      time.Now().UTC(),
@@ -402,14 +405,14 @@ func Expose(ctx context.Context, identity types.Identity, relays []string, opts 
 		discovery:      controller,
 	}
 	if exposure.cache != nil {
-		go exposure.cache.Run(exposureCtx)
+		exposure.bgWG.Go(func() { exposure.cache.Run(exposureCtx) })
 	}
 	if err := exposure.setRelays(initialRelays, true); err != nil {
 		_ = exposure.Close()
 		return nil, err
 	}
 	if exposure.discovery != nil {
-		go exposure.runDiscoveryLoop(exposureCtx)
+		exposure.bgWG.Go(func() { exposure.runDiscoveryLoop(exposureCtx) })
 	}
 	go func() {
 		<-exposure.done
@@ -834,6 +837,7 @@ func (e *Exposure) Close() error {
 		if e.cache != nil {
 			e.cache.Wait()
 		}
+		e.bgWG.Wait()
 		e.acceptLoops.Wait()
 		e.drainAccepted()
 	})
@@ -859,6 +863,18 @@ func (e *Exposure) drainAccepted() {
 func (e *Exposure) reconcileRelayListeners(failOnError bool) error {
 	e.reconcileMu.Lock()
 	defer e.reconcileMu.Unlock()
+	if e.closed() {
+		e.mu.Lock()
+		stale := e.relayListeners
+		e.relayListeners = make(map[string]*listener)
+		e.mu.Unlock()
+		for _, listener := range stale {
+			if listener != nil {
+				_ = listener.Close()
+			}
+		}
+		return net.ErrClosed
+	}
 
 	e.mu.RLock()
 	relayURLs := append([]string(nil), e.relayURLs...)
@@ -952,7 +968,11 @@ func (e *Exposure) publishRelayListenerLocked(relayURL string) (bool, error) {
 	e.mu.RLock()
 	identity := e.identity
 	e.mu.RUnlock()
-	listener, err := newListener(context.Background(), relayURL, listenerConfig{
+	parentCtx := e.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	listener, err := newListener(parentCtx, relayURL, listenerConfig{
 		Replica:            e.options.Replica,
 		TLSCertFile:        e.options.TLSCertFile,
 		TLSKeyFile:         e.options.TLSKeyFile,
