@@ -42,7 +42,7 @@ Any Linux host with:
 
 - A **public IPv4 address** and the ability to open ports
 - **Docker and Docker Compose v2**
-- Open inbound: `443/tcp` (tunnel traffic), `53/tcp` + `53/udp` (embedded DNS) and, when UDP leases are enabled, `443/udp` (the QUIC backhaul on the public `PORTAL_URL` port) plus the `MIN_PORT`–`MAX_PORT` range for each enabled protocol; with a fixed overlay port, also that port over TCP and UDP (see Deploy)
+- Open the public `PORTAL_URL` port over TCP and, for UDP leases, over UDP (normally `443/tcp` and `443/udp`). Allow the lease range for each enabled protocol, the embedded DNS port over TCP and UDP, the HTTP redirect port (normally `80/tcp`) if enabled, and any fixed overlay port over TCP and UDP (see Deploy).
 - A **domain name** you can delegate a subdomain of
 
 Bandwidth guidance: web/API tunnels are lightweight (tens of GB/month for typical use). Game hosting via TCP/UDP leases consumes more (hundreds of GB to TB/month). Any budget VPS, cloud instance, or home server with a static IP qualifies. Free-tier cloud instances (Oracle Ampere A1, for example) work well because the relay binary is a single Go process with minimal memory and CPU.
@@ -137,19 +137,21 @@ Most public relays do not enable raw transport. If the user wants to support gam
 TCP_ENABLED=true
 UDP_ENABLED=true
 MIN_PORT=40000
-MAX_PORT=49000
+MAX_PORT=40009
 ```
 
-`40000-49000` are the compose defaults. Do not publish a large lease range with `ports:`. Docker writes NAT rules one port at a time, so a large range keeps the relay down for many minutes at every start. A small range, such as `40000-40009`, can stay in `ports:`: uncomment the lease lines in `docker-compose.yml` and set `MIN_PORT` and `MAX_PORT` to the same range. For a large range, run the relay on the host network:
+The bundled Compose file defaults to `40000-40009`. For a small range, uncomment the matching `ports:` lines for each enabled protocol, including the QUIC backhaul for UDP. Keep the published range and `.env` in sync.
+
+For a large range, set it explicitly in `.env` (for example, `MIN_PORT=40000` and `MAX_PORT=49000`) and use host networking. Publishing thousands of ports makes Docker create a NAT rule per port on every start.
 
 1. In the bundled `docker-compose.yml`, remove the `ports:` section and uncomment `network_mode: host` and `user: "0:0"`. Keep `cap_drop: [ALL]`, `cap_add: [NET_BIND_SERVICE]`, and `security_opt: [no-new-privileges:true]`. On the host network only root can bind 443 and 53, because `cap_add` does not reach the image's non-root user.
-2. Run `docker compose stop portal`, then `sudo chown -R 0:0 ./.portal-certs`, then `docker compose up -d portal`. Root without other capabilities cannot read state that UID 65532 owns, and the relay fails with `open /portal-certs/identity.json: permission denied`. Stop the relay first, because a running relay can still write state as UID 65532. To go back to the bridge network, use the same steps with `sudo chown -R 65532:65532 ./.portal-certs`. If `PORTAL_URL` names a public port other than 443, set `SNI_PORT` in `docker-compose.yml` to that port.
+2. Set `SNI_PORT` in `docker-compose.yml` to the public `PORTAL_URL` port. Docker no longer opens ports. Apply the inbound rules above to both host and cloud firewalls before restarting.
 3. Only when the relay serves embedded DNS on port 53 (the default with `ACME_DNS_PROVIDER` unset) and `sudo ss -lntup 'sport = :53'` shows `systemd-resolve`: turn off its stub listener with `DNSStubListener=no` in `/etc/systemd/resolved.conf.d/` and restart `systemd-resolved`. If `/etc/resolv.conf` uses `127.0.0.53`, link it to `/run/systemd/resolve/resolv.conf` first, or the host loses name resolution.
 4. Reserve the lease range from outgoing connections in `net.ipv4.ip_local_reserved_ports`. A value replaces the whole list: read `sysctl net.ipv4.ip_local_reserved_ports` and `sudo grep -rs ip_local_reserved_ports /etc/sysctl.conf /etc/sysctl.d /run/sysctl.d /usr/lib/sysctl.d`, then write one comma-separated value with the existing entries and the `MIN_PORT-MAX_PORT` range in `/etc/sysctl.d/`, for example `8080,40000-49000`. Run `sudo sysctl --system`.
 
-The relay then binds `443/udp`, the QUIC backhaul that UDP leases need, and the lease range directly. Docker no longer opens ports, so the host firewall must allow `443/tcp`, `53/tcp`, `53/udp`, `443/udp` for UDP leases, and the lease range. See the [TCP/UDP Tunneling guide](https://gosuda.github.io/portal-tunnel/tcp-udp-tunneling#run-the-relay-on-the-host-network) for the full steps.
+5. Run `docker compose stop portal`, then `sudo chown -R 0:0 ./.portal-certs`, then `docker compose up -d portal`. Stop on any failure. The running relay can still write files as UID 65532 that restricted root cannot read. To return to bridge networking, restore the small range and matching mappings, remove `network_mode` and `user`, and repeat with `65532:65532`.
 
-The host's cloud firewall or security group must allow the same ports. See the [Game Server Hosting guide](https://gosuda.github.io/portal-tunnel/game-server-hosting) for game-specific knowledge.
+See [TCP/UDP Tunneling](https://gosuda.github.io/portal-tunnel/tcp-udp-tunneling#run-the-relay-on-the-host-network) and [Game Server Hosting](https://gosuda.github.io/portal-tunnel/game-server-hosting).
 
 ### 5. Publish the DS
 
@@ -190,5 +192,5 @@ For anything beyond these first checks, run `portal-relay-diagnose`.
 - `healthz` unreachable: check Docker logs (`docker compose logs portal --tail 50`) before assuming a DNS issue.
 - DNS delegation not resolving: verify the glue A record at the parent zone with `dig @<parent NS> ns.relay.example.com`.
 - Game hosting port allocation fails: confirm the host firewall allows the whole `MIN_PORT`-`MAX_PORT` range, and that Docker publishes all of it or the relay runs on the host network.
-- Relay starts but tunnels cannot connect: verify port `443/tcp` is open inbound — the relay's SNI router listens there.
+- Relay starts but tunnels cannot connect: verify the public `PORTAL_URL` port (normally `443/tcp`) is open inbound.
 - Identity directory lost: the relay generates a new identity and a new DNSSEC key and loses the saved policy. Tunnel hostnames stay the same, but validating resolvers reject them until the parent DS matches the new key. Back up `IDENTITY_PATH` before migrations.

@@ -19,7 +19,7 @@ Say which place each result came from.
 
 - `docker compose ps portal` is running and not restarting.
 - `docker compose logs portal --tail 200`: look for bind errors (`address already in use` on `443` or `53`), `permission denied` on `IDENTITY_PATH` (the image runs as uid/gid `65532`), embedded DNS start failures, `IVNP_CONFIG was removed` (the relay does not start while that variable is set), and the `ds_record` line.
-- `sudo ss -tulpn | grep -E ':(443|53) '`: the relay owns `443/tcp`, `53/tcp`, `53/udp`, and `443/udp` when UDP leases are on. Another process on `53` is often `systemd-resolved`.
+- `sudo ss -tulpn | grep -E ':(443|53) '`: substitute the configured HTTPS and embedded DNS ports. Check HTTPS over TCP, QUIC on the same port over UDP for UDP leases, and embedded DNS over both protocols if enabled. Another process on `53` is often `systemd-resolved`.
 
 ## 2. Ports (outside)
 
@@ -48,7 +48,7 @@ Say which place each result came from.
 
 ## 6. Transport (outside, only when enabled)
 
-- UDP leases need `443/udp` open, because the QUIC backhaul uses the public `PORTAL_URL` port.
+- UDP leases need the public `PORTAL_URL` port open over UDP (normally `443/udp`) for the QUIC backhaul.
 - TCP/UDP lease ports: a Docker relay must either publish the whole `MIN_PORT`-`MAX_PORT` range or run with `network_mode: host`. A published small range is a working setup. The host firewall and the cloud firewall must both cover the same range. On the host network the relay runs as root with only `NET_BIND_SERVICE`, so `open /portal-certs/identity.json: permission denied` at start means that the state folder still belongs to UID 65532. Probe one allocated port only, for example `nc -vz -w 5 <relay IP> <port>`. Never scan the range.
 - Error codes from a publisher: `udp_disabled`, `tcp_port_disabled` (lease type off), `*_capacity_exceeded` (`max_leases` reached), and `*_port_exhausted` (range too small).
 

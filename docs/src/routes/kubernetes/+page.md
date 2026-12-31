@@ -237,8 +237,8 @@ Prepare the node and the namespace before you install:
   `net.ipv4.ip_local_reserved_ports`, and keep the entries that the list
   already has. A pod on the node network cannot set this sysctl.
 - Allow the HTTPS port over TCP, the same port over UDP (normally `443/udp`)
-  for UDP leases, `53/tcp` and `53/udp` for embedded DNS, and the lease range
-  through the node firewall.
+  for UDP leases, `53/tcp` and `53/udp` for embedded DNS, `80/tcp` for HTTP
+  redirects if enabled, and the lease range through the node firewall.
 
 [TCP/UDP Tunneling](/tcp-udp-tunneling#run-the-relay-on-the-host-network) has
 the commands.
@@ -257,21 +257,31 @@ conflict with `kubectl` over `.spec.replicas`. With Helm 3, the upgrade patch
 matches container ports by number only. It can then drop the UDP ports that
 share a number with a TCP port.
 
-Wait for the pod, because two pods on one node can mount the same
-`ReadWriteOnce` volume. If the old relay still runs, it can write state while
-the owner changes. Then give the volume to root:
+Before stopping the relay, prepare the node as above, check that it can mount
+the existing volume, and set `hostNetwork: true`, `nodeSelector` and the node's
+public address in `env.PUBLIC_IPS` in `relay.values.yaml`. If you use
+`persistence.existingClaim`, substitute its name below.
+
+Wait for the old pod to exit before changing ownership: two pods on one node
+can mount the same `ReadWriteOnce` volume. If deletion, waiting or the
+ownership change fails, stop and resolve the error before continuing.
 
 ```bash
-kubectl delete deployment relay-portal-relay
-kubectl wait --for=delete pod -l app.kubernetes.io/name=portal-relay,app.kubernetes.io/instance=relay --timeout=120s
-kubectl run relay-state-owner --rm -i --restart=Never --image=busybox \
-  --overrides='{"spec":{"containers":[{"name":"chown","image":"busybox","command":["chown","-R","0:0","/state"],"volumeMounts":[{"name":"state","mountPath":"/state"}]}],"volumes":[{"name":"state","persistentVolumeClaim":{"claimName":"relay-portal-relay"}}]}}'
+kubectl delete deployment relay-portal-relay --cascade=foreground --wait=true --timeout=120s &&
+kubectl wait --for=delete pod -l app.kubernetes.io/name=portal-relay,app.kubernetes.io/instance=relay --timeout=120s &&
+kubectl run relay-state-owner --rm -i --restart=Never --image=busybox --overrides='{
+  "spec": {
+    "containers": [{
+      "name": "chown", "image": "busybox",
+      "command": ["chown", "-R", "0:0", "/state"],
+      "volumeMounts": [{"name": "state", "mountPath": "/state"}]
+    }],
+    "volumes": [{"name": "state", "persistentVolumeClaim": {"claimName": "relay-portal-relay"}}]
+  }
+}'
 ```
 
-If `kubectl wait` prints `no matching resources found`, the pod is already
-deleted. If you set `persistence.existingClaim`, use that claim name. Add
-`hostNetwork: true`, `nodeSelector`, and the node's public address in
-`PUBLIC_IPS` to the values file, then upgrade:
+After the ownership pod succeeds, upgrade the release:
 
 ```bash
 helm upgrade relay oci://ghcr.io/gosuda/charts/portal-relay -f relay.values.yaml
@@ -280,11 +290,33 @@ helm upgrade relay oci://ghcr.io/gosuda/charts/portal-relay -f relay.values.yaml
 The upgrade deletes the Service and its load balancer address. Point the glue
 records of the NS delegation at the node address.
 
-To turn `hostNetwork` off again, use the same steps. Delete the Deployment, wait
-for its pod, run the same pod with `65532:65532` in place of `0:0`, and upgrade
-with `hostNetwork: false`. The upgrade creates the Service again, and it can get
-a new load balancer address. Point `PUBLIC_IPS` and the glue records at that
-address.
+### Move a release back to a Service
+
+**Before deleting the Deployment**, restore your Service values in
+`relay.values.yaml`. Set `hostNetwork: false` and reduce `env.MIN_PORT` and
+`env.MAX_PORT` to a range the Service can publish, for example `"40000"` and
+`"40009"`. Check available NodePorts and the load balancer's port limit,
+including HTTPS, QUIC, DNS and redirects. The `40000-49000` example needs
+9,001 distinct lease ports, more than the default Kubernetes NodePort range
+(`30000-32767`) provides. A `LoadBalancer` Service uses NodePorts by default.
+
+While the relay is still running on the node, check the proposed Service
+against the API server. Use the same chart version and namespace as the
+upgrade:
+
+```bash
+helm template relay oci://ghcr.io/gosuda/charts/portal-relay -f relay.values.yaml --show-only templates/service.yaml |
+  kubectl create --dry-run=server -f -
+```
+
+Do not proceed if the check fails. A dry run does not reserve ports or
+provision a load balancer. Confirm provider limits separately.
+
+Repeat the deletion, wait and ownership commands above with `65532:65532` in
+place of `0:0`, then run `helm upgrade` with the checked values. The new
+Service can get a different load balancer address. Update `env.PUBLIC_IPS`
+and the delegation's glue records to match it, and apply any values change
+with `helm upgrade`.
 
 ## Run a tunnel client
 

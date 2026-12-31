@@ -56,11 +56,12 @@ repeats this work at every restart. On the host network, the relay binds 443, 53
 and each lease port itself. Docker writes no port rules, and the relay starts in
 seconds.
 
-A small range, such as 10 ports, can stay in `ports:`. Publish the same port
-numbers on both sides, and set `MIN_PORT` and `MAX_PORT` to the same range. The
-relay hands out every port in its range, so a port that Docker does not publish
-gives a lease that visitors cannot reach. UDP leases also need `443/udp`. The
-bundled `docker-compose.yml` has these lines commented out:
+The bundled `docker-compose.yml` defaults to bridge networking and a small
+lease range (`40000-40009`). If you copied `.env.example`, replace its zero
+values with `MIN_PORT=40000` and `MAX_PORT=40009` when enabling leases.
+Publish the full configured range with the same port numbers on both sides.
+UDP leases also need the public HTTPS port over UDP (normally `443/udp`).
+Uncomment the lines for the protocols you enable:
 
 ```yaml
 services:
@@ -71,8 +72,9 @@ services:
       - "40000-40009:40000-40009"
 ```
 
-For the host network, remove `ports:` from the relay service. Run the relay as
-root with only the capability that it needs:
+For a large range, remove `ports:` from the relay service and set the range
+explicitly in `.env`, for example `MIN_PORT=40000` and `MAX_PORT=49000`.
+Run the relay on the host network with only the capability that it needs:
 
 ```yaml
 services:
@@ -92,23 +94,6 @@ user, and Docker does not give `cap_add` capabilities to a non-root process. In
 a bridge network, Docker lets any container user bind low ports. On the host
 network, only root can bind 443 and 53. Root keeps only `NET_BIND_SERVICE`, and
 `no-new-privileges` stops the process from getting other privileges.
-
-Without other capabilities, root cannot read files that another user owns. A
-relay that ran as the image user wrote its state as UID 65532. The root relay
-then fails with `open /portal-certs/identity.json: permission denied`. After
-you change the compose file, stop the relay, give the state folder to root, and
-start the relay again. A running relay can still write state as UID 65532 while
-`chown` runs:
-
-```bash
-docker compose stop portal
-sudo chown -R 0:0 ./.portal-certs
-docker compose up -d portal
-```
-
-Replace `./.portal-certs` with the folder that your compose file mounts. If you
-go back to the bridge network, use the same steps with
-`sudo chown -R 65532:65532 ./.portal-certs`.
 
 The relay listens on `SNI_PORT`, which the bundled `docker-compose.yml` sets to
 `443`. With `ports:`, a mapping such as `8443:443` can publish another public
@@ -153,7 +138,7 @@ sudo grep -rs ip_local_reserved_ports /etc/sysctl.conf /etc/sysctl.d /run/sysctl
 
 Then write one value that lists the current entries and your
 `MIN_PORT-MAX_PORT` range, separated by commas. If the list is empty and you
-use the default range, the value is `40000-49000`:
+use the large range in this example, the value is `40000-49000`:
 
 ```bash
 echo 'net.ipv4.ip_local_reserved_ports = 40000-49000' | sudo tee /etc/sysctl.d/90-portal-relay-lease-ports.conf
@@ -168,9 +153,11 @@ system reads sets the value.
 On the host network, the relay listens on all host addresses, and Docker no
 longer opens ports for you. Ports that Docker publishes bypass a host firewall
 such as `ufw`, but listeners on the host network do not. In the host firewall,
-allow `443/tcp`, `53/tcp` and `53/udp` for embedded DNS, `443/udp` for UDP
-leases, and the lease range. Use the same firewall to limit which networks reach
-the relay ports.
+allow the public HTTPS port over TCP and, for UDP leases, over UDP. For
+example, `PORTAL_URL=https://relay.example.com:8443` needs `8443/tcp` and
+`8443/udp` when UDP is enabled. Allow the lease range for each enabled
+protocol, `53/tcp` and `53/udp` for embedded DNS on port 53, and the HTTP
+redirect port (normally `80/tcp`) if `HTTP_REDIRECT_ENABLED` is on.
 
 Other services that share the relay's network move to the host network too. The
 [observability example](https://github.com/gosuda/portal-tunnel/blob/main/docs/examples/observability/README.md)
@@ -179,6 +166,22 @@ on port 9090 on all host addresses, without a login. Its README describes the
 changes for the host network. Keep `PPROF_ADDR` at its default
 `127.0.0.1:6060`. The host reaches that address, and `:6060` is public on the
 host network.
+
+Once the host is ready, stop the relay before changing state ownership. A
+running relay can still write files as UID 65532. Root with only
+`NET_BIND_SERVICE` cannot read those private files and will report
+`open /portal-certs/identity.json: permission denied`. Use the directory
+mounted by your Compose file:
+
+```bash
+docker compose stop portal &&
+  sudo chown -R 0:0 ./.portal-certs &&
+  docker compose up -d portal
+```
+
+To return to bridge networking, restore `ports:` and the matching small
+`MIN_PORT` and `MAX_PORT` values, remove `network_mode` and `user`, and run
+the same commands with `65532:65532` instead of `0:0`.
 
 On Kubernetes, set `hostNetwork: true` in the relay chart. See
 [Run the relay on the node network](/kubernetes#run-the-relay-on-the-node-network).

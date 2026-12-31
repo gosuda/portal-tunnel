@@ -22,7 +22,7 @@ Game hosting fails silently if the relay does not have TCP/UDP allocation enable
 
 - Relay must set `TCP_ENABLED` and/or `UDP_ENABLED` with a `MIN_PORT`–`MAX_PORT` range.
 - The relay must accept those ports. A Docker relay publishes a small range (`MIN_PORT-MAX_PORT:MIN_PORT-MAX_PORT/tcp` and `/udp` in its compose), or runs with `network_mode: host` for a large range.
-- For UDP, the relay must also accept `443/udp`, the QUIC backhaul on the public `PORTAL_URL` port, not only the lease range. A relay that publishes its ports needs `443:443/udp` too.
+- For UDP, the relay must also accept the QUIC backhaul on the public `PORTAL_URL` port over UDP, not only the lease range. Publish that port to `SNI_PORT` on a bridge (normally `443:443/udp`).
 - The relay's cloud firewall must allow the same ports.
 
 If no participating relay has raw transport enabled, tell the user they need a relay that does (self-hosted relay with TCP/UDP enabled, or a community relay that supports it). Do not attempt the tunnel — it will fail without a clear error.

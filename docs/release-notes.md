@@ -23,27 +23,21 @@ when offline and never fall back to cached content.
 
 ### Relay: large TCP/UDP lease ranges can run on the host network
 
-Docker writes one NAT rule for each published port, so a large published lease
-range kept the relay down for many minutes at each start. The bundled
-`docker-compose.yml` now defaults `MAX_PORT` to `49000` and runs a large range
-on the host network. A small range, such as 10 ports, can stay in `ports:`.
+The bundled `docker-compose.yml` keeps bridge networking and the `40000-40009`
+lease range by default. Existing deployments that publish those ten ports
+need no change. For a large range, host networking avoids the startup delay
+of creating a Docker NAT rule for each port.
 
-If your own Compose file or override still publishes `40000-40009` and `.env`
-does not set `MAX_PORT`, set `MAX_PORT=40009`. Otherwise the relay hands out
-ports up to 49000 that Docker does not publish, and visitors cannot reach those
-leases.
-
-For the host network, remove `ports:` and uncomment `network_mode: host` and
-`user: "0:0"`. The relay keeps only `NET_BIND_SERVICE`, so stop it and give the
-state folder to root with `sudo chown -R 0:0 ./.portal-certs` before you start
-it again. Docker no longer opens ports, so allow `443/tcp`, `53/tcp`, `53/udp`,
-`443/udp` for UDP leases, and the lease range in the host firewall. See
+To opt in, remove `ports:`, uncomment `network_mode: host` and `user: "0:0"`,
+and set the range explicitly in `.env`, for example `MIN_PORT=40000` and
+`MAX_PORT=49000`. Prepare the host firewall and reserve the range before
+starting the relay. Stop the relay before giving its state folder to root. See
 [TCP/UDP Tunneling](/tcp-udp-tunneling#run-the-relay-on-the-host-network).
 
 The relay chart has a new `hostNetwork` value for a large lease range. With
 it, the relay binds its ports on its node, and the chart creates no Service.
-Without it, the Service still publishes `443/udp` and each lease port. Charts up
-to v2.9.0 do not have this value. See
+Before switching back to a Service, shrink the lease range to fit the cluster
+and load balancer. Charts through v2.9.0 do not have this value. See
 [Run the relay on the node network](/kubernetes#run-the-relay-on-the-node-network).
 
 ## v2.9.0
