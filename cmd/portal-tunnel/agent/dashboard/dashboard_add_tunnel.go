@@ -153,13 +153,9 @@ func (m agentDashboardModel) addTunnelRequest() (agent.AgentTunnelRequest, error
 		return agent.AgentTunnelRequest{}, err
 	}
 	relays := utils.SplitCSV(m.addRelays.Value())
-	resolvedTarget := target
-	if resolvedTarget == "" && len(routes) == 0 {
-		resolvedTarget = "127.0.0.1:3000"
-	}
 	if _, err := (tunnel.Config{
 		Name:            name,
-		TargetAddr:      resolvedTarget,
+		TargetAddr:      target,
 		HTTPRoutes:      routes,
 		RelayURLs:       relays,
 		Discovery:       &discoveryOn,

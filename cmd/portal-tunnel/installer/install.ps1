@@ -92,6 +92,31 @@ function Invoke-PortalDownload([string]$Uri, [string]$OutFile) {
     }
 }
 
+function Install-PortalBinary([string]$Source, [string]$Destination) {
+    # Stage on the destination volume before touching the live executable.
+    $Stage = "$Destination.$([Guid]::NewGuid()).tmp"
+    $Backup = "$Stage.old"
+    try {
+        [IO.File]::Copy($Source, $Stage)
+        if (-not [IO.File]::Exists($Destination)) {
+            [IO.File]::Move($Stage, $Destination)
+            return
+        }
+        try {
+            [IO.File]::Replace($Stage, $Destination, $Backup)
+        } catch {
+            # ReplaceFile can fail after moving the original to its backup.
+            if ([IO.File]::Exists($Backup) -and -not [IO.File]::Exists($Destination)) {
+                [IO.File]::Move($Backup, $Destination)
+            }
+            throw
+        }
+        Remove-Item -LiteralPath $Backup -Force -ErrorAction SilentlyContinue
+    } finally {
+        Remove-Item -LiteralPath $Stage -Force -ErrorAction SilentlyContinue
+    }
+}
+
 $WorkDir = $null
 try {
     $Arch = if ($env:PROCESSOR_ARCHITEW6432) { $env:PROCESSOR_ARCHITEW6432 } else { $env:PROCESSOR_ARCHITECTURE }
@@ -141,11 +166,11 @@ try {
     $ExistingCmd = Get-Command portal.exe -ErrorAction SilentlyContinue
     if ($ExistingCmd -and $ExistingCmd.Source) {
         $CandidateDir = Split-Path -Parent $ExistingCmd.Source
-        if (Test-Path $CandidateDir) {
+        if (Test-Path -LiteralPath $CandidateDir) {
             try {
                 $Probe = Join-Path $CandidateDir (".portal-write-test-" + [Guid]::NewGuid().ToString())
                 [IO.File]::WriteAllBytes($Probe, @())
-                Remove-Item -Force $Probe -ErrorAction SilentlyContinue
+                Remove-Item -LiteralPath $Probe -Force -ErrorAction SilentlyContinue
                 $InstallPath = $ExistingCmd.Source
                 $InstallDir = $CandidateDir
             } catch {}
@@ -157,22 +182,7 @@ try {
         $InstallPath = Join-Path $InstallDir "portal.exe"
     }
 
-    $OldPath = "$InstallPath.old"
-    Remove-Item -Force $OldPath -ErrorAction SilentlyContinue
-    $RenamedOld = $false
-    if (Test-Path $InstallPath) {
-        Move-Item -Force $InstallPath $OldPath
-        $RenamedOld = $true
-    }
-    try {
-        Copy-Item -Force $BinPath $InstallPath
-    } catch {
-        if ($RenamedOld -and (Test-Path $OldPath) -and -not (Test-Path $InstallPath)) {
-            Move-Item -Force $OldPath $InstallPath -ErrorAction SilentlyContinue
-        }
-        throw
-    }
-    Remove-Item -Force $OldPath -ErrorAction SilentlyContinue
+    Install-PortalBinary $BinPath $InstallPath
     $UserPath = [Environment]::GetEnvironmentVariable("Path", "User")
     $UserEntries = @()
     if (-not [string]::IsNullOrWhiteSpace($UserPath)) {

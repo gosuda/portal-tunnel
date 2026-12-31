@@ -626,7 +626,31 @@ func statusHasRelay(status AgentTunnelStatus, relayURL string) bool {
 	return slices.ContainsFunc(status.Relays, func(relay AgentRelayStatus) bool { return relay.RelayURL == relayURL })
 }
 
+func TestClearFacilitatorTokenRestoresEnvironmentFallback(t *testing.T) {
+	const fallback = "env-cspr-token"
+	t.Setenv("CSPR_CLOUD_API_KEY", " "+fallback+" ")
+	cfg := testTunnel("paid")
+	cfg.FacilitatorToken = "override"
+	m, path := testManager(t, cfg)
+	if cfg.effectiveFacilitatorToken() != "override" {
+		t.Fatal("the environment took precedence over the tunnel token")
+	}
+	code, resp := callControl(t, m, http.MethodPatch, types.PathAgentTunnelsPrefix+"paid", `{"x402_facilitator_token":""}`)
+	if code != http.StatusAccepted || strings.Contains(resp, fallback) {
+		t.Fatalf("clear status = %d, body = %s", code, resp)
+	}
+	saved := savedTunnel(t, path, "paid")
+	if saved.FacilitatorToken != "" || saved.effectiveFacilitatorToken() != fallback {
+		t.Fatal("clearing the override must restore the fallback without saving it")
+	}
+	data := marshalTunnelStatus(t, m)
+	if bytes.Contains(data, []byte(fallback)) || tunnelStatusByID(t, data)["paid"]["x402_facilitator_token_set"] != true {
+		t.Fatalf("status should report only the presence of the environment token: %s", data)
+	}
+}
+
 func TestX402FacilitatorTokenWriteOnlyLifecycle(t *testing.T) {
+	t.Setenv("CSPR_CLOUD_API_KEY", "")
 	const initialToken = "cspr-secret-token-1"
 	const updatedToken = "cspr-secret-token-2"
 	m, path := testManager(t)

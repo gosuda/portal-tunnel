@@ -956,7 +956,7 @@ func serveInstallBinary(w http.ResponseWriter, r *http.Request) {
 
 	filename, ok := installer.AssetFilename(slug)
 	if !ok {
-		http.NotFound(w, r)
+		utils.WriteAPIError(w, http.StatusNotFound, types.APIErrorCodeNotFound, "not found")
 		return
 	}
 	requestedVersion := strings.TrimSpace(r.URL.Query().Get("version"))

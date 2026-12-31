@@ -521,6 +521,13 @@ func (t *managedTunnel) Snapshot() AgentTunnelStatus {
 	return cfg.renderTunnelStatus(runtime, done, address, lastError)
 }
 
+func (cfg *TunnelConfig) effectiveFacilitatorToken() string {
+	if token := strings.TrimSpace(cfg.FacilitatorToken); token != "" {
+		return token
+	}
+	return strings.TrimSpace(os.Getenv("CSPR_CLOUD_API_KEY"))
+}
+
 func (cfg TunnelConfig) renderTunnelStatus(runtime *tunnel.Runtime, done chan struct{}, address, lastError string) AgentTunnelStatus {
 	running := false
 	if done != nil {
@@ -564,7 +571,7 @@ func (cfg TunnelConfig) renderTunnelStatus(runtime *tunnel.Runtime, done chan st
 		AuthOIDCClientSecretSet: auth.OIDCClientSecret != "",
 		AuthSMTPPasswordSet:     auth.SMTPPassword != "",
 		X402Config:              cfg.X402Config,
-		X402FacilitatorTokenSet: cfg.FacilitatorToken != "",
+		X402FacilitatorTokenSet: cfg.effectiveFacilitatorToken() != "",
 	}
 	status.Endpoints = slices.Clone(status.Endpoints)
 	status.Options = maps.Clone(status.Options)
@@ -651,7 +658,7 @@ func (t *managedTunnel) runOnce(ctx context.Context) error {
 	t.lastError = ""
 	t.mu.Unlock()
 
-	cfg.FacilitatorToken = cmp.Or(strings.TrimSpace(cfg.FacilitatorToken), strings.TrimSpace(os.Getenv("CSPR_CLOUD_API_KEY")))
+	cfg.FacilitatorToken = cfg.effectiveFacilitatorToken()
 	runtime, err := tunnel.Start(ctx, cfg.Config)
 	if err != nil {
 		return err

@@ -248,6 +248,26 @@ func TestServeLLMs(t *testing.T) {
 	}
 }
 
+func TestUnknownInstallAssetReturnsJSONNotFound(t *testing.T) {
+	api, _, err := newTestRelayAPI(t, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := api.Handler()
+	for _, slug := range []string{"unknown", "unknown.sha256"} {
+		req := httptest.NewRequest(http.MethodGet, types.PathInstallBinPrefix+slug, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound || !strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") {
+			t.Fatalf("%s: status %d, headers %v", slug, rec.Code, rec.Header())
+		}
+		var envelope types.APIEnvelope[any]
+		if err := json.Unmarshal(rec.Body.Bytes(), &envelope); err != nil || envelope.OK || envelope.Error == nil || envelope.Error.Code != types.APIErrorCodeNotFound {
+			t.Fatalf("%s: expected not_found envelope, got %s (err=%v)", slug, rec.Body, err)
+		}
+	}
+}
+
 func TestServeInstallScript_NoCRLF(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/api/install.sh", nil)
 	rec := httptest.NewRecorder()

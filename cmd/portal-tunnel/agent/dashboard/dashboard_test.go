@@ -61,6 +61,18 @@ func TestDashboardAddTunnelByKey(t *testing.T) {
 	}
 }
 
+func TestDashboardRejectsNameOnlyTunnel(t *testing.T) {
+	theme := newAgentDashboardTheme("amber", agentDashboardTerminal{unicode: true})
+	model := newTestDashboard(t, theme, 140, 40, agentDashboardStatusMsg{status: testDashboardStatus()}, keyF2, keyRunes("myapp"))
+	for _, key := range []tea.KeyMsg{{Type: tea.KeyEnter}, keyF2} {
+		rejected, cmd := press(model, key)
+		view := rejected.View()
+		if cmd != nil || !strings.Contains(view, "myapp") || !strings.Contains(view, "Error:") || !strings.Contains(view, "target") {
+			t.Fatalf("%s should keep the form open with a target error:\n%s", key, view)
+		}
+	}
+}
+
 func TestDashboardQuitKeys(t *testing.T) {
 	theme := newAgentDashboardTheme("amber", agentDashboardTerminal{unicode: true})
 	load := agentDashboardStatusMsg{status: testDashboardStatus()}

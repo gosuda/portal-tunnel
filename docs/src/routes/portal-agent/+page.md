@@ -178,6 +178,12 @@ CSPR.cloud facilitator. If the service cannot receive that environment
 variable, set `x402_facilitator_token` in this tunnel's TOML instead. Custom
 facilitators that do not require authentication can omit both.
 
+Sending `"x402_facilitator_token": ""` with `PATCH /agent/tunnels/{id}` removes
+the saved override and restores the `CSPR_CLOUD_API_KEY` fallback.
+`GET /agent/status` reports `x402_facilitator_token_set: true` when either
+source supplies a nonblank token. The agent never saves the environment token
+to `config.toml` or returns it in the response.
+
 If a route has `amount`, the tunnel serves `/x402/client.js` and
 `/x402/prepare` on the public tunnel origin for the Sui wallet flow. Casper
 clients consume the protected route's 402 requirements, sign with an external
