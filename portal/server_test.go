@@ -20,9 +20,29 @@ import (
 	"github.com/coder/websocket"
 
 	"github.com/gosuda/portal-tunnel/v2/portal/acme"
+	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
+
+func TestServerRelayIdentityReturnsNamedWrapper(t *testing.T) {
+	var nilServer *Server
+	if nilServer.RelayIdentity() != (identity.RelayIdentity{}) {
+		t.Fatal("nil server RelayIdentity() should return the zero value")
+	}
+	server := &Server{identity: identity.RelayIdentity{Identity: types.Identity{Name: "relay.example.com", Address: "0x1"}}}
+	relay := server.RelayIdentity()
+	if relay.Name != "relay.example.com" {
+		t.Fatalf("RelayIdentity().Name = %q, want %q", relay.Name, "relay.example.com")
+	}
+	if relay.Address != "0x1" {
+		t.Fatalf("RelayIdentity().Address = %q, want %q", relay.Address, "0x1")
+	}
+	relay.Name = "mutated.example.com"
+	if server.RelayIdentity().Name != "relay.example.com" {
+		t.Fatalf("RelayIdentity() must return a copy: mutated returned value changed server identity to %q", server.RelayIdentity().Name)
+	}
+}
 
 func TestTenantIssuanceStartupRequiresUsableState(t *testing.T) {
 	stateDir := t.TempDir()

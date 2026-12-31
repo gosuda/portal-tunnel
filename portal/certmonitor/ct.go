@@ -12,9 +12,10 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"time"
+
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 const maxCTRetryDelay = 24 * time.Hour
@@ -66,11 +67,8 @@ func (m *certificateMonitor) fetchCT(ctx context.Context, cursor string) ([]ctIs
 }
 
 func ctRetryAfter(header string, now time.Time) time.Time {
-	if seconds, err := strconv.ParseUint(header, 10, 64); err == nil || errors.Is(err, strconv.ErrRange) {
-		return now.Add(time.Duration(min(seconds, uint64(maxCTRetryDelay/time.Second))) * time.Second)
-	}
-	if when, err := http.ParseTime(header); err == nil {
-		return boundCTRetryAfter(when.UTC(), now)
+	if delay, ok := utils.ParseRetryAfter(header, now, maxCTRetryDelay); ok {
+		return now.Add(delay)
 	}
 	return time.Time{}
 }

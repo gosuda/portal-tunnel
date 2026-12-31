@@ -9,8 +9,8 @@ import (
 
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/portal/internal/directstatement"
-	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
 	"github.com/gosuda/portal-tunnel/v2/types"
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 const (
@@ -22,12 +22,7 @@ const (
 	DefaultStatementTTL = directstatement.DefaultTTL
 )
 
-var (
-	errAuthorityRequired = directstatement.ErrAuthorityRequired
-	errStatementExpired  = directstatement.ErrStatementExpired
-	errStatementMismatch = directstatement.ErrStatementMismatch
-	errInvalidTarget     = errors.New("direct: invalid target (expected signed statement or .b32.i2p address)")
-)
+var errInvalidTarget = errors.New("direct: invalid target (expected signed statement or .b32.i2p address)")
 
 // Statement cryptographically binds a Portal secp256k1 service identity to an
 // IVNP .b32.i2p destination for Direct Connect (preventing destination spoofing).
@@ -104,12 +99,12 @@ func ParseTarget(raw string, now time.Time) (Target, error) {
 			return Target{}, fmt.Errorf("%w: %w", errInvalidTarget, err)
 		}
 		host = h
-		port, err = normalizePort(p, types.DirectConnectStreamPort)
+		port, err = directstatement.NormalizePort(p, types.DirectConnectStreamPort)
 		if err != nil {
 			return Target{}, fmt.Errorf("%w: %w", errInvalidTarget, err)
 		}
 	}
-	dest, err := ivnpnet.ParseDestination(host)
+	dest, err := utils.ParseIVNPDestination(host)
 	if err != nil {
 		return Target{}, fmt.Errorf("%w: %w", errInvalidTarget, err)
 	}
@@ -117,8 +112,4 @@ func ParseTarget(raw string, now time.Time) (Target, error) {
 		Destination: dest,
 		StreamPort:  port,
 	}, nil
-}
-
-func normalizePort(raw, defaultPort string) (string, error) {
-	return directstatement.NormalizePort(raw, defaultPort)
 }

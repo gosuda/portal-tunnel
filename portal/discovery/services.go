@@ -519,15 +519,8 @@ func verifyDiscoveredDirectStatement(raw string, id types.Identity, now time.Tim
 	if trimmed == "" {
 		return "", time.Time{}
 	}
-	stmt, err := directstatement.Decode(trimmed)
+	verified, err := directstatement.VerifyForService(trimmed, id.Address, id.Name, now)
 	if err != nil {
-		return "", time.Time{}
-	}
-	verified, err := directstatement.Verify(stmt, now)
-	if err != nil {
-		return "", time.Time{}
-	}
-	if !strings.EqualFold(verified.Address, id.Address) || !strings.EqualFold(verified.Name, id.Name) {
 		return "", time.Time{}
 	}
 	return trimmed, verified.IssuedAt

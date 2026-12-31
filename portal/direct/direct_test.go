@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
+	"github.com/gosuda/portal-tunnel/v2/portal/internal/directstatement"
 	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
@@ -64,13 +65,13 @@ func TestDirectStatementSignVerifyAndTamperRejection(t *testing.T) {
 	}
 
 	// Expired statement must be rejected.
-	if _, err := VerifyStatement(signed, now.Add(2*time.Hour)); !errors.Is(err, errStatementExpired) {
-		t.Fatalf("expired VerifyStatement() = %v, want %v", err, errStatementExpired)
+	if _, err := VerifyStatement(signed, now.Add(2*time.Hour)); !errors.Is(err, directstatement.ErrStatementExpired) {
+		t.Fatalf("expired VerifyStatement() = %v, want %v", err, directstatement.ErrStatementExpired)
 	}
 
 	// Tampered destination must fail signature recovery check.
 	tampered := signed
-	tampered.IVNPDestination = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.b32.i2p"
+	tampered.IVNPDestination = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba.b32.i2p"
 	if _, err := VerifyStatement(tampered, now.Add(time.Minute)); err == nil {
 		t.Fatal("tampered destination unexpectedly passed verification")
 	}

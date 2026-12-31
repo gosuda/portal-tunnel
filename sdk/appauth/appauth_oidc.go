@@ -285,7 +285,7 @@ func (a *applicationAuth) validateServeOIDCCallbackState(r *http.Request, stateC
 		return oidcStateClaims{}, "", nil, true
 	}
 	var stateClaims oidcStateClaims
-	if err := decodeSignedApplicationAuthJSON(a.oidc.stateKey, stateCookieValue, &stateClaims); err != nil ||
+	if err := utils.DecodeSignedJSON(a.oidc.stateKey, stateCookieValue, &stateClaims); err != nil ||
 		!sameApplicationHost(stateClaims.Host, host) ||
 		stateClaims.HostEpoch != a.hostEpoch(host) ||
 		now.Unix() >= stateClaims.ExpiresAt ||
