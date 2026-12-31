@@ -61,6 +61,18 @@ func TestDashboardAddTunnelByKey(t *testing.T) {
 	}
 }
 
+func TestDashboardRejectsNameOnlyTunnel(t *testing.T) {
+	theme := newAgentDashboardTheme("amber", agentDashboardTerminal{unicode: true})
+	model := newTestDashboard(t, theme, 140, 40, agentDashboardStatusMsg{status: testDashboardStatus()}, keyF2, keyRunes("myapp"))
+	for _, key := range []tea.KeyMsg{{Type: tea.KeyEnter}, keyF2} {
+		rejected, cmd := press(model, key)
+		view := rejected.View()
+		if cmd != nil || !strings.Contains(view, "myapp") || !strings.Contains(view, "Error:") || !strings.Contains(view, "target") {
+			t.Fatalf("%s should keep the form open with a target error:\n%s", key, view)
+		}
+	}
+}
+
 func TestDashboardQuitKeys(t *testing.T) {
 	theme := newAgentDashboardTheme("amber", agentDashboardTerminal{unicode: true})
 	load := agentDashboardStatusMsg{status: testDashboardStatus()}
@@ -708,12 +720,13 @@ func TestDashboardAddTunnelTargetKeepsURLScheme(t *testing.T) {
 		input string
 		want  string
 	}{
-		{"3000", "127.0.0.1:3000"},
-		{":8080", "127.0.0.1:8080"},
+		{"3000", "3000"},
+		{":8080", ":8080"},
 		{"localhost:3000", "localhost:3000"},
 		{"http://localhost:3000", "http://localhost:3000"},
 		{"https://localhost:8443", "https://localhost:8443"},
 		{"https://localhost", "https://localhost"},
+		{"https://localhost/api", "https://localhost/api"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.input, func(t *testing.T) {
@@ -729,7 +742,7 @@ func TestDashboardAddTunnelTargetKeepsURLScheme(t *testing.T) {
 			}
 		})
 	}
-	for _, input := range []string{"ftp://localhost:21", "https://", "https://localhost/api", "https://user:secret@localhost:8443"} {
+	for _, input := range []string{"ftp://localhost:21", "https://", "https://localhost:99999", "https://user:secret@localhost:8443"} {
 		t.Run(input, func(t *testing.T) {
 			model := newAgentDashboardModel("/etc/portal/config.toml", "/var/lib/portal", theme)
 			model.addName.SetValue("myapp")

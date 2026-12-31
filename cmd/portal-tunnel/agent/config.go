@@ -214,6 +214,9 @@ func (cfg Config) Validate() error {
 	if strings.TrimSpace(cfg.Agent.ControlAddr) == "" {
 		return errAgentControlAddrIsRequired
 	}
+	if err := validateControlAddr(cfg.Agent.ControlAddr); err != nil {
+		return err
+	}
 	if err := validateAgentPathComponent("agent.service_name", cfg.Agent.ServiceName); err != nil {
 		return err
 	}

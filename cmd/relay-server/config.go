@@ -40,7 +40,7 @@ func applyPrepareAppConfigTransport(cfg *appConfig) (*policy.Ingress, x402Facili
 }
 
 func prepareAppConfig(cfg *appConfig, issues []cli.EnvIssue) (*policy.Ingress, x402FacilitatorSettings, error) {
-	if err := envIssueError(issues); err != nil {
+	if err := cli.FormatEnvIssues(issues); err != nil {
 		return nil, x402FacilitatorSettings{}, err
 	}
 	relay, err := portal.ValidateServerConfig(cfg.Relay)
@@ -107,16 +107,6 @@ func knownEnvNames(vars []cli.EnvVar) map[string]cli.EnvVar {
 	return index
 }
 
-func secretEnvName(name string) bool {
-	upper := strings.ToUpper(name)
-	for _, marker := range []string{"TOKEN", "SECRET", "KEY", "PASSWORD", "CREDENTIALS", "EAB"} {
-		if strings.Contains(upper, marker) {
-			return true
-		}
-	}
-	return false
-}
-
 func valueMarker(entry cli.EnvVar) string {
 	if entry.SetBy == "" {
 		return "--"
@@ -139,16 +129,6 @@ func valueSource(entry cli.EnvVar, supplied map[string]bool, envFile string) str
 	return origin
 }
 
-func displayValue(name, value string) string {
-	if strings.TrimSpace(value) == "" {
-		return "<unset>"
-	}
-	if secretEnvName(name) {
-		return "<set>"
-	}
-	return value
-}
-
 func writeConfigReportKeys(w io.Writer, entries []envFileEntry, source string, env *cli.Env) {
 	supplied := make(map[string]bool, len(entries))
 	for _, entry := range entries {
@@ -158,7 +138,7 @@ func writeConfigReportKeys(w io.Writer, entries []envFileEntry, source string, e
 	fmt.Fprintln(w, "Keys")
 	for _, entry := range env.Vars {
 		fmt.Fprintf(w, "  %-4s %-30s %-24s relay --%s\n",
-			valueMarker(entry), entry.Name, displayValue(entry.Name, entry.Value), entry.Flag)
+			valueMarker(entry), entry.Name, cli.DisplayEnvValue(entry.Name, entry.Value), entry.Flag)
 		fmt.Fprintf(w, "         source: %s\n", valueSource(entry, supplied, source))
 		writeWrapped(w, entry.Usage)
 	}
@@ -195,7 +175,7 @@ func writeConfigReportValidation(w io.Writer, cfg appConfig, env *cli.Env) {
 	if issues := env.Issues; len(issues) > 0 {
 		fmt.Fprintln(w, "\nInvalid values")
 		for _, issue := range issues {
-			fmt.Fprintf(w, "  %s=%s  %s\n", issue.Name, displayValue(issue.Name, issue.Value), issue.Problem)
+			fmt.Fprintf(w, "  %s=%s  %s\n", issue.Name, cli.DisplayEnvValue(issue.Name, issue.Value), issue.Problem)
 		}
 	}
 }
@@ -402,26 +382,20 @@ func runConfigCommand(args []string) error {
 func printConfigUsage(w io.Writer) {
 	cli.WriteCommandUsage(w,
 		[]string{
-			"relay-server config [--env-file PATH] [--format text|env]",
+			"relay-server config [--env-file PATH] [--format text|env|names]",
 		},
 		[]string{
 			"relay-server config                 # this process environment",
 			"relay-server config --env-file .env # one file, against relay defaults",
 			"relay-server config --format env > env.reference",
+			"relay-server config --format names",
 		},
 	)
-}
-
-func envIssueError(issues []cli.EnvIssue) error {
-	if len(issues) == 0 {
-		return nil
-	}
-	messages := make([]string, 0, len(issues))
-	for _, issue := range issues {
-		messages = append(messages, fmt.Sprintf("%s=%q: %s", issue.Name, displayValue(issue.Name, issue.Value), issue.Problem))
-	}
-	slices.Sort(messages)
-	return fmt.Errorf("invalid environment values: %s", strings.Join(messages, "; "))
+	fs := cli.NewFlagSet("relay-server config", nil)
+	var envFilePath, format string
+	fs.StringVar(&envFilePath, "env-file", "", "read this file in place of the process environment, against relay defaults")
+	fs.StringVar(&format, "format", "text", "output format: text, env or names")
+	cli.WriteFlagDefaults(w, fs)
 }
 
 func parsePortNumber(raw string, fallback int) int {
