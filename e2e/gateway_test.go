@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -309,8 +310,13 @@ func testStaticServing(t *testing.T, start startTunnel) {
 			t.Fatal(err)
 		}
 	}
+	hasSymlinks := true
 	for link, target := range map[string]string{"linked.js": "app.js", "leak.txt": filepath.Join(dir, "secret.txt")} {
 		if err := os.Symlink(target, filepath.Join(site, link)); err != nil {
+			if runtime.GOOS == "windows" {
+				hasSymlinks = false
+				break
+			}
 			t.Fatal(err)
 		}
 	}
@@ -318,18 +324,22 @@ func testStaticServing(t *testing.T, start startTunnel) {
 	started := start(t, tunnel.Config{Name: "web", RelayURLs: []string{relay.relayURL}, Serve: site})
 	visitor := newVisitor(t, relay)
 	for _, tc := range []struct {
-		path   string
-		status int
-		body   string
+		path    string
+		status  int
+		body    string
+		symlink bool
 	}{
-		{"/", http.StatusOK, "entry page"},
-		{"/app.js", http.StatusOK, "app code"},
-		{"/linked.js", http.StatusOK, "app code"},
-		{"/orders/7", http.StatusOK, "entry page"},
-		{"/leak.txt", http.StatusNotFound, "404 page not found\n"},
-		{"/../secret.txt", http.StatusNotFound, "404 page not found\n"},
-		{"/%2e%2e/secret.txt", http.StatusNotFound, "404 page not found\n"},
+		{"/", http.StatusOK, "entry page", false},
+		{"/app.js", http.StatusOK, "app code", false},
+		{"/linked.js", http.StatusOK, "app code", true},
+		{"/orders/7", http.StatusOK, "entry page", false},
+		{"/leak.txt", http.StatusNotFound, "404 page not found\n", true},
+		{"/../secret.txt", http.StatusNotFound, "404 page not found\n", false},
+		{"/%2e%2e/secret.txt", http.StatusNotFound, "404 page not found\n", false},
 	} {
+		if tc.symlink && !hasSymlinks {
+			continue
+		}
 		response, body := visitPath(t, visitor, started.urls[relay.relayURL]+tc.path)
 		if response.StatusCode != tc.status || body != tc.body {
 			t.Errorf("GET %s = %d %q, want %d %q", tc.path, response.StatusCode, body, tc.status, tc.body)

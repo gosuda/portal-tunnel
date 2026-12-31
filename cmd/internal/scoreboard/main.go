@@ -187,7 +187,7 @@ type testResult struct {
 	reason string // why it was skipped
 }
 
-var skipReason = regexp.MustCompile(`^\s+\w+\.go:\d+: (.+)\n`)
+var skipReason = regexp.MustCompile(`^\s+\w+\.go:\d+: (.+?)\r?\n`)
 
 // runTests runs the e2e tests of the features in one process, because the
 // harness hands out relay ports per process.
@@ -321,6 +321,7 @@ func (b *board) runBenchmarks(ctx context.Context, tailscale string) error {
 // readBenchmarks adds the results of one pass. A pass that did not run to its
 // end is an error, or what it left out would look as if nobody measured it.
 func (b *board) readBenchmarks(out string, runErr error) error {
+	out = strings.ReplaceAll(out, "\r\n", "\n")
 	reported := map[string]bool{}
 	if runErr != nil {
 		if at := tailscaleFailure.FindStringIndex(out); at != nil {

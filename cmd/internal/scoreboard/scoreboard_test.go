@@ -134,6 +134,7 @@ func TestChangesReachLinkedFeatures(t *testing.T) {
 		{"config.toml", nil, true},
 		{"e2e/harness_test.go", nil, true},
 		{"e2e/benchmark_test.go", nil, true},
+		{"cmd/internal/scoreboard/main.go", nil, false},
 		{"docs/readme.md", nil, false},
 	} {
 		ids, all, err := c.changedBy(repoRoot, []string{tc.file})

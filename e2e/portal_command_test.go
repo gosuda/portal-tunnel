@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -76,13 +77,23 @@ func runPortal(t *testing.T, portalBin, serverAddr, certFile string, args ...str
 	t.Cleanup(proxy.Close)
 	output := new(bytes.Buffer)
 	cmd := exec.Command(portalBin, args...)
-	cmd.Env = append(os.Environ(), "HTTPS_PROXY="+proxy.URL, "NO_PROXY=", "SSL_CERT_FILE="+certFile)
+	var cleanEnv []string
+	for _, entry := range os.Environ() {
+		key, _, _ := strings.Cut(entry, "=")
+		switch strings.ToUpper(key) {
+		case "NO_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "SSL_CERT_FILE":
+			continue
+		}
+		cleanEnv = append(cleanEnv, entry)
+	}
+	cmd.Env = append(cleanEnv, "HTTPS_PROXY="+proxy.URL, "SSL_CERT_FILE="+certFile)
+	cmd.SysProcAttr = portalCommandSysProcAttr()
 	cmd.Stdout, cmd.Stderr = output, output
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() {
-		_ = cmd.Process.Signal(os.Interrupt)
+		_ = interruptPortalCommand(cmd)
 		kill := time.AfterFunc(15*time.Second, func() { _ = cmd.Process.Kill() })
 		defer kill.Stop()
 		if err := cmd.Wait(); err != nil {

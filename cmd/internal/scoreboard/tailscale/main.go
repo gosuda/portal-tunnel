@@ -61,17 +61,15 @@ func run(app, certs, forward string) error {
 		return err
 	}
 	defer os.RemoveAll(state)
-	go func() {
-		_, _ = io.Copy(io.Discard, os.Stdin)
-		_ = os.RemoveAll(state)
-		os.Exit(0)
-	}()
 
 	control, err := startControl()
 	if err != nil {
 		return err
 	}
+	defer control.HTTPTestServer.Close()
 	server, visitor := newNode(state, "server", control.BaseURL()), newNode(state, "visitor", control.BaseURL())
+	defer server.Close()
+	defer visitor.Close()
 	if err := connect(ctx, visitor, server); err != nil {
 		return err
 	}
@@ -88,6 +86,10 @@ func run(app, certs, forward string) error {
 	if err != nil {
 		return err
 	}
+	go func() {
+		_, _ = io.Copy(io.Discard, os.Stdin)
+		_ = public.Close()
+	}()
 	fmt.Println(public.Addr())
 	return accept(public, dial)
 }
@@ -250,6 +252,9 @@ func accept(listener net.Listener, dial func(context.Context) (net.Conn, error))
 	for {
 		conn, err := listener.Accept()
 		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				return nil
+			}
 			return err
 		}
 		go func() {

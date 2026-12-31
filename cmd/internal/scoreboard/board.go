@@ -505,6 +505,7 @@ var (
 )
 
 func parseBoard(text string) map[string]boardRow {
+	text = strings.ReplaceAll(text, "\r\n", "\n")
 	rows := map[string]boardRow{}
 	for _, m := range rowLine.FindAllStringSubmatch(text, -1) {
 		row := boardRow{speed: m[3], proven: strings.Split(m[4], ", "), scenarios: map[string]scenario{}}

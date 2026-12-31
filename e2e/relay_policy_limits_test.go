@@ -208,7 +208,7 @@ func TestIdentityBandwidthIsShared(t *testing.T) {
 	}
 
 	unlimited := int64(0)
-	postLeasePolicyUpdate(t, ctx, control, base, types.LeasePolicyUpdate{IdentityKey: id.Key(), BPS: &unlimited})
+	setLeasePolicy(t, ctx, control, base, types.LeasePolicyUpdate{IdentityKey: id.Key(), BPS: &unlimited})
 	// At the old limit this takes longer than the visitor waits.
 	if err := download(32 * limit); err != nil {
 		t.Errorf("download without a limit: %v", err)

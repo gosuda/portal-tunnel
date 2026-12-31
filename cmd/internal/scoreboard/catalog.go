@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -280,7 +281,7 @@ func (c *catalog) changedBy(root string, files []string) (ids []string, all bool
 		owners := c.implementedBy(file)
 		ids = append(ids, owners...)
 		shared := file == "go.mod" || file == "config.toml" || strings.HasSuffix(file, ".go") && !strings.HasSuffix(file, "_test.go")
-		if len(owners) == 0 && shared && !strings.HasPrefix(file, filepath.Dir(featuresPath)+"/") {
+		if len(owners) == 0 && shared && !strings.HasPrefix(file, path.Dir(featuresPath)+"/") {
 			return nil, true, nil
 		}
 	}
