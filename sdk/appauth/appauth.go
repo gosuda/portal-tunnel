@@ -445,12 +445,23 @@ func (a *applicationAuth) publicHost(rawHost string) (string, PublicHost, bool) 
 	return "", PublicHost{}, false
 }
 
+// stripApplicationAuthCookie edits the raw header, because parsing and writing
+// the application's cookies again would drop or quote some of them.
 func stripApplicationAuthCookie(r *http.Request) {
-	cookies := r.Cookies()
+	headers := r.Header.Values("Cookie")
 	r.Header.Del("Cookie")
-	for _, cookie := range cookies {
-		if cookie.Name != applicationAuthCookieName && cookie.Name != applicationAuthOIDCStateCookie && cookie.Name != applicationAuthSAMLStateCookie {
-			r.AddCookie(cookie)
+	for _, header := range headers {
+		pairs := slices.DeleteFunc(strings.Split(header, ";"), func(pair string) bool {
+			name, _, _ := strings.Cut(pair, "=")
+			switch strings.TrimSpace(name) {
+			case applicationAuthCookieName, applicationAuthOIDCStateCookie, applicationAuthSAMLStateCookie:
+				return true
+			default:
+				return false
+			}
+		})
+		if header = strings.TrimSpace(strings.Join(pairs, ";")); header != "" {
+			r.Header.Add("Cookie", header)
 		}
 	}
 }
