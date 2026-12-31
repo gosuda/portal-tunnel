@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"syscall"
 )
 
 func EnsurePrivateDir(path string) error {
@@ -13,7 +14,7 @@ func EnsurePrivateDir(path string) error {
 }
 
 func EnsurePrivateFile(path string) error {
-	info, err := os.Lstat(path)
+	info, err := os.Stat(path)
 	if err != nil {
 		return err
 	}
@@ -21,7 +22,9 @@ func EnsurePrivateFile(path string) error {
 		return fmt.Errorf("private path %q has unexpected file type", path)
 	}
 	if perm := info.Mode().Perm(); perm&0o077 != 0 {
-		return os.Chmod(path, perm&^0o077)
+		if err := os.Chmod(path, perm&^0o077); err != nil && !errors.Is(err, syscall.EROFS) {
+			return err
+		}
 	}
 	return nil
 }

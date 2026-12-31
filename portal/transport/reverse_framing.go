@@ -148,6 +148,7 @@ func HijackRawUpgrade(w http.ResponseWriter) (net.Conn, *bufio.ReadWriter, bool)
 		}
 		return nil, nil, false
 	}
+	_ = conn.SetWriteDeadline(time.Now().Add(defaultSessionWriteLimit))
 	if _, err := rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: raw\r\nConnection: Upgrade\r\n\r\n"); err != nil {
 		_ = conn.Close()
 		return nil, nil, false
@@ -156,5 +157,6 @@ func HijackRawUpgrade(w http.ResponseWriter) (net.Conn, *bufio.ReadWriter, bool)
 		_ = conn.Close()
 		return nil, nil, false
 	}
+	_ = conn.SetWriteDeadline(time.Time{})
 	return conn, rw, true
 }

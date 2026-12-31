@@ -22,6 +22,7 @@ type SourceLimiter struct {
 	globalRate, globalBurst float64
 	global                  sourceBucket
 	lastPrune               time.Time
+	lastNow                 time.Time
 }
 
 type sourceBucket struct {
@@ -45,13 +46,23 @@ func NewSourceLimiter(ratePerMinute, burst, globalRate, globalBurst int) *Source
 // Allow deducts cost at the current time only if both budgets admit the request.
 // Rejections return retry guidance; no IP history is persisted.
 func (l *SourceLimiter) Allow(source netip.Addr, cost int) time.Duration {
-	return l.AllowAt(source, cost, time.Now())
-}
-
-// AllowAt deducts cost at now only if both budgets admit the request.
-func (l *SourceLimiter) AllowAt(source netip.Addr, cost int, now time.Time) time.Duration {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	return l.allowLocked(source, cost, time.Now())
+}
+
+func (l *SourceLimiter) allowAt(source netip.Addr, cost int, now time.Time) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.allowLocked(source, cost, now)
+}
+
+func (l *SourceLimiter) allowLocked(source netip.Addr, cost int, now time.Time) time.Duration {
+	if l.lastNow.After(now) {
+		now = l.lastNow
+	} else {
+		l.lastNow = now
+	}
 	if l.lastPrune.IsZero() || now.Sub(l.lastPrune) >= sourceLimiterPruneInterval {
 		l.lastPrune = now
 		for key, bucket := range l.buckets {

@@ -24,8 +24,6 @@ import (
 	"golang.org/x/oauth2"
 	"google.golang.org/api/dns/v1"
 	"google.golang.org/api/option"
-
-	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 type challengeTransport struct {
@@ -79,10 +77,6 @@ func TestTokenRefreshTimeout(t *testing.T) {
 				transport := &http.Transport{
 					DialTLSContext: func(context.Context, string, string) (net.Conn, error) { return client, nil },
 				}
-				stalled := &http.Client{Transport: transport}
-				oldHTTP, oldUtils := http.DefaultClient, utils.DefaultHTTPClient
-				http.DefaultClient, utils.DefaultHTTPClient = stalled, stalled
-				defer func() { http.DefaultClient, utils.DefaultHTTPClient = oldHTTP, oldUtils }()
 
 				ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 				defer cancel()
@@ -99,6 +93,9 @@ func TestTokenRefreshTimeout(t *testing.T) {
 				cfg, err := newRuntimeConfig(ctx, Config{ProjectID: "project"})
 				if err != nil {
 					t.Fatal(err)
+				}
+				if base, ok := cfg.HTTPClient.Transport.(*oauth2.Transport).Base.(*http.Transport); ok && base != nil {
+					base.DialTLSContext = transport.DialTLSContext
 				}
 				start := time.Now()
 				_, err = cfg.HTTPClient.Transport.(*oauth2.Transport).Source.Token()

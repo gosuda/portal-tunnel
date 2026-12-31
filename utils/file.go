@@ -45,11 +45,17 @@ func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
 	tmpName := tmp.Name()
 	defer func() { _ = os.Remove(tmpName) }()
 
-	if _, err := tmp.Write(data); err != nil {
+	if err := tmp.Chmod(mode); err != nil {
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Chmod(mode); err != nil {
+	if mode.Perm()&0o077 == 0 {
+		if err := EnsurePrivateFile(tmpName); err != nil {
+			_ = tmp.Close()
+			return err
+		}
+	}
+	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -59,11 +65,6 @@ func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
 	}
 	if err := tmp.Close(); err != nil {
 		return err
-	}
-	if mode.Perm()&0o077 == 0 {
-		if err := EnsurePrivateFile(tmpName); err != nil {
-			return err
-		}
 	}
 	return os.Rename(tmpName, path)
 }

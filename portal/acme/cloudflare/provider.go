@@ -158,7 +158,7 @@ func presentChallenge(ctx context.Context, client *http.Client, token, zoneID, f
 		return nil
 	}
 	endpoint := fmt.Sprintf("%s/zones/%s/dns_records", apiBase, zoneID)
-	body := map[string]any{"type": "TXT", "name": name, "content": `"` + value + `"`, "ttl": ttl}
+	body := map[string]any{"type": "TXT", "name": name, "content": strconv.Quote(value), "ttl": ttl}
 	var out recordResult
 	if err := doJSON(ctx, client, http.MethodPost, endpoint, token, body, &out); err != nil {
 		return cleanup, err
@@ -421,7 +421,7 @@ func ensureTXTRecord(ctx context.Context, client *http.Client, token, zoneID, na
 			return nil
 		}
 	}
-	return createDNSRecord(ctx, client, token, zoneID, "TXT", name, value)
+	return createDNSRecord(ctx, client, token, zoneID, "TXT", name, strconv.Quote(value))
 }
 
 func listZones(ctx context.Context, client *http.Client, token, name string) ([]zone, error) {

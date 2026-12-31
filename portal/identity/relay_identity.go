@@ -35,6 +35,10 @@ func LoadOrCreateRelayIdentity(path, rootHost string) (RelayIdentity, error) {
 		if err != nil {
 			return RelayIdentity{}, fmt.Errorf("load identity: %w", err)
 		}
+		relay, err = ensureTokenSecret(relay)
+		if err != nil {
+			return RelayIdentity{}, fmt.Errorf("load identity: %w", err)
+		}
 		changed = storedIdentityFromIdentity(relay) != stored
 	case changed:
 		relay, err = Generate("relay")

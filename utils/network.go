@@ -425,7 +425,14 @@ func DialPublicTCP(ctx context.Context, network, address string, timeout time.Du
 	if err != nil {
 		return nil, fmt.Errorf("invalid dial address: %w", err)
 	}
-	ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
+	ipNetwork := "ip"
+	switch network {
+	case "tcp4":
+		ipNetwork = "ip4"
+	case "tcp6":
+		ipNetwork = "ip6"
+	}
+	ips, err := net.DefaultResolver.LookupNetIP(ctx, ipNetwork, host)
 	if err != nil {
 		return nil, fmt.Errorf("resolve %q: %w", host, err)
 	}

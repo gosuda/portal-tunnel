@@ -47,11 +47,14 @@ var (
 )
 
 func NewHTTPClient(options ...HTTPClientOption) *http.Client {
-	transport := baseTransport.Clone()
+	var transport *http.Transport
 	if DefaultHTTPClient != nil {
 		if dt, ok := DefaultHTTPClient.Transport.(*http.Transport); ok && dt != nil {
 			transport = dt.Clone()
 		}
+	}
+	if transport == nil {
+		transport = baseTransport.Clone()
 	}
 	client := &http.Client{Transport: transport}
 	for _, option := range options {

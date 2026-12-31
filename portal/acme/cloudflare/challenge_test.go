@@ -214,7 +214,7 @@ func TestEnsureAndDeleteTXTRecordsUnquoteContent(t *testing.T) {
 	t.Parallel()
 
 	var deleted []string
-	var creates int
+	var createdContent []string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case r.Method == http.MethodGet && r.URL.Path == "/client/v4/zones":
@@ -229,7 +229,11 @@ func TestEnsureAndDeleteTXTRecordsUnquoteContent(t *testing.T) {
 				Info: resultInfo{TotalPages: 1},
 			})
 		case r.Method == http.MethodPost && r.URL.Path == "/client/v4/zones/z1/dns_records":
-			creates++
+			var payload struct {
+				Content string `json:"content"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&payload)
+			createdContent = append(createdContent, payload.Content)
 			_ = json.NewEncoder(w).Encode(recordResult{Success: true})
 		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/client/v4/zones/z1/dns_records/"):
 			deleted = append(deleted, strings.TrimPrefix(r.URL.Path, "/client/v4/zones/z1/dns_records/"))
@@ -248,8 +252,14 @@ func TestEnsureAndDeleteTXTRecordsUnquoteContent(t *testing.T) {
 	if err := p.EnsureTXTRecord(t.Context(), "_ens.example.com", "a=0x1234"); err != nil {
 		t.Fatalf("EnsureTXTRecord(): %v", err)
 	}
-	if creates != 0 {
-		t.Fatalf("EnsureTXTRecord created duplicate for quoted TXT record (creates=%d)", creates)
+	if len(createdContent) != 0 {
+		t.Fatalf("EnsureTXTRecord created duplicate for quoted TXT record (created=%v)", createdContent)
+	}
+	if err := p.EnsureTXTRecord(t.Context(), "_ens.example.com", "ENS1 0x1234 0x5678"); err != nil {
+		t.Fatalf("EnsureTXTRecord(whitespace): %v", err)
+	}
+	if len(createdContent) != 1 || createdContent[0] != `"ENS1 0x1234 0x5678"` {
+		t.Fatalf("created TXT content = %v, want [\"ENS1 0x1234 0x5678\"]", createdContent)
 	}
 	if err := p.DeleteTXTRecords(t.Context(), "_ens.example.com", "a="); err != nil {
 		t.Fatalf("DeleteTXTRecords(): %v", err)

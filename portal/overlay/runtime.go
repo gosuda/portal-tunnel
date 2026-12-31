@@ -477,6 +477,11 @@ func (r *Runtime) Start(ctx context.Context) error {
 		return err
 	}
 	r.lifecycleMu.Lock()
+	if r.draining || r.node != nil {
+		r.lifecycleMu.Unlock()
+		_ = node.Close()
+		return errOverlayRuntimeIsUnavailable
+	}
 	r.ctx, r.cancel = context.WithCancel(context.Background())
 	r.node = node
 	r.dest = node.Destination()
