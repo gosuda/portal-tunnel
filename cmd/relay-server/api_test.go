@@ -284,3 +284,29 @@ func TestServeInstallScript_NoCRLF(t *testing.T) {
 		t.Errorf("install.sh output contains carriage returns (\\r)")
 	}
 }
+
+func TestAdminLoginRateLimitsBruteForceAttempts(t *testing.T) {
+	api, _, err := newTestRelayAPI(t, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := api.Handler()
+	var limited bool
+	for range 15 {
+		req := httptest.NewRequest(http.MethodPost, types.PathAdminAuthLogin, strings.NewReader(`{"token":"wrong"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "203.0.113.44:5000"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code == http.StatusTooManyRequests {
+			limited = rec.Header().Get("Retry-After") != ""
+			break
+		}
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("unexpected status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+	}
+	if !limited {
+		t.Fatal("admin login source limit was not enforced")
+	}
+}

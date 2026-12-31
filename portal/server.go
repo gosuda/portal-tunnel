@@ -675,7 +675,7 @@ const (
 	defaultClaimTimeout          = 10 * time.Second
 	replicaWaitSlice             = 250 * time.Millisecond
 	defaultClientHelloWait       = 2 * time.Second
-	defaultControlBodyLimit      = 4 << 20
+	defaultControlBodyLimit      = 64 << 10
 	reverseOfferAdmissionWorkers = 16
 	quicBackhaulPendingLimit     = 64
 	quicBackhaulAuthTimeout      = 3 * time.Second
@@ -768,7 +768,10 @@ func (s *Server) runPublicIngress(ctx context.Context) error {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
-			return fmt.Errorf("accept sni connection: %w", err)
+			log.Warn().Err(err).Msg("accept public sni connection failed; retrying")
+			if !utils.SleepOrDone(ctx, 50*time.Millisecond) {
+				return ctx.Err()
+			}
 		}
 	}
 }
@@ -1732,7 +1735,11 @@ func (s *Server) runQUICBackhaulListener(ctx context.Context) error {
 			if ctx.Err() != nil || errors.Is(err, quic.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
-			return err
+			log.Warn().Err(err).Msg("accept quic backhaul connection failed; retrying")
+			if !utils.SleepOrDone(ctx, 50*time.Millisecond) {
+				return nil
+			}
+			continue
 		}
 		if !sources.acquire(conn.RemoteAddr()) {
 			_ = conn.CloseWithError(1, "backhaul authentication busy")

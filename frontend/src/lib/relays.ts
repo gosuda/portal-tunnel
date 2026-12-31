@@ -13,7 +13,26 @@ export interface KnownRelay {
 }
 
 export function normalizeRelayURL(relayURL: string | undefined): string {
-  return typeof relayURL === "string" ? relayURL.trim() : "";
+  if (typeof relayURL !== "string") {
+    return "";
+  }
+  const trimmed = relayURL.trim();
+  if (trimmed === "") {
+    return "";
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      (parsed.protocol !== "https:" && parsed.protocol !== "http:") ||
+      parsed.username !== "" ||
+      parsed.password !== ""
+    ) {
+      return "";
+    }
+    return trimmed;
+  } catch {
+    return "";
+  }
 }
 
 export function normalizeKnownRelays(

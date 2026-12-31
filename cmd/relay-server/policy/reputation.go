@@ -312,6 +312,11 @@ func (s *ReputationStore) admitVoteNewVoterLocked(source netip.Addr, minted, com
 		if countCommentVotesLocked(s.state.Comments.Votes) >= commentsMaxVotes {
 			return ErrCommentCapacity
 		}
+		if minted != "" {
+			if retry := s.commentVoteLimiter.Allow(source, 10); retry > 0 {
+				return ErrReputationCapacity
+			}
+		}
 		return nil
 	}
 	return s.admitAppVoteCapacityLocked(source, minted, s.state.Identities, s.state.Identities[key])

@@ -280,15 +280,22 @@ func (d *RelayDatagram) readLoop() {
 	for {
 		n, clientAddr, err := d.conn.ReadFromUDPAddrPort(buf)
 		if err != nil {
+			select {
+			case <-d.session.Done():
+				return
+			default:
+			}
 			if errors.Is(err, net.ErrClosed) {
 				return
 			}
-			log.Warn().
-				Str("component", "udp-relay").
-				Str("identity_key", d.identityKey.String()).
-				Err(err).
-				Msg("readLoop exiting: unexpected read error")
-			return
+			if d.dropLogs.Allow() {
+				log.Warn().
+					Str("component", "udp-relay").
+					Str("identity_key", d.identityKey.String()).
+					Err(err).
+					Msg("transient udp read error; continuing")
+			}
+			continue
 		}
 		d.forwardDatagram(clientAddr, buf[:n])
 	}

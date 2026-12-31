@@ -33,6 +33,7 @@ var (
 	errMissingIDTokenTokenResponse      = errors.New("missing id_token in token response")
 	errIDTokenExpiryIsRequired          = errors.New("id_token expiry is required")
 	errIDTokenNonceMismatch             = errors.New("id_token nonce mismatch")
+	errIDTokenAuthorizedPartyMismatch   = errors.New("id_token azp does not match client_id")
 	errIDTokenSubjectIsRequired         = errors.New("id_token subject is required")
 	errIncompleteOIDCDiscoveryDocument  = errors.New("incomplete oidc discovery document")
 	errOIDCDiscoveryIssuerMismatch      = errors.New("oidc discovery issuer mismatch")

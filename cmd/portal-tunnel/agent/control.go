@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gateway"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/sdk/appauth"
 	"github.com/gosuda/portal-tunnel/v2/types"
@@ -254,10 +255,16 @@ func (s *controlHandler) serveStatus(w http.ResponseWriter, r *http.Request, cre
 		status.WalletAddress = creds.wallet
 	}
 	if !creds.bearer {
+		status.ConfigPath = ""
 		for i := range status.Tunnels {
 			tunnel := &status.Tunnels[i]
+			tunnel.Serve = ""
+			tunnel.InspectorURL = ""
 			tunnel.Allow, tunnel.EmailList = nil, nil
+			tunnel.OIDCConfig, tunnel.AuthOIDCClientSecretSet = appauth.OIDCConfig{}, false
+			tunnel.SAMLConfig = appauth.SAMLConfig{}
 			tunnel.EmailConfig, tunnel.AuthSMTPPasswordSet = appauth.EmailConfig{}, false
+			tunnel.X402Config, tunnel.X402FacilitatorTokenSet = gateway.X402Config{}, false
 			if tunnel.Provider == appauth.ProviderEmail && tunnel.AuthProviderError != "" {
 				tunnel.AuthProviderError = "smtp server check failed"
 			}

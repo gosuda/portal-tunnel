@@ -298,7 +298,9 @@ func (r *Runtime) selectGateway(leaseID, failedURL string, candidates []types.Re
 			failed = nil
 		}
 	}
-	if origin := endpointOrigin(failedURL); origin != "" {
+	if origin := endpointOrigin(failedURL); origin != "" && slices.ContainsFunc(candidates, func(candidate types.RelayDescriptor) bool {
+		return endpointOrigin(candidate.APIHTTPSAddr) == origin
+	}) {
 		if failed == nil {
 			failed = make(map[string]time.Time)
 			r.failures[leaseID] = failed

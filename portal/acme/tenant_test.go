@@ -521,3 +521,93 @@ func TestTenantBudgetRejectsMalformedJournalSuffix(t *testing.T) {
 		t.Fatal("malformed journal admitted order")
 	}
 }
+
+func TestTenantBudgetToleratesBoundedClockSkewAndCompactsExpiredJournal(t *testing.T) {
+	cfg := Config{TenantIssuanceStateDir: t.TempDir(), CADirURL: "https://ca.example/directory"}
+	manager := &Manager{cfg: cfg}
+	now := time.Now().UTC().Truncate(time.Second)
+	journalPath := filepath.Join(cfg.TenantIssuanceStateDir, "tenant-orders.jsonl")
+
+	var seed bytes.Buffer
+	writeLine := func(entry tenantOrderEntry) {
+		encoded, err := json.Marshal(entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seed.Write(encoded)
+		seed.WriteByte('\n')
+	}
+
+	// Seed an active renewal-eligible issuance older than the 7-day budget window.
+	renewRes := tenantOrderEntry{
+		ID:     "renew-keep",
+		CA:     cfg.CADirURL,
+		Domain: "example.com",
+		Host:   "renew.example.com",
+		At:     now.Add(-60 * 24 * time.Hour),
+	}
+	writeLine(renewRes)
+	renewRes.NotBefore = renewRes.At
+	renewRes.NotAfter = now.Add(10 * 24 * time.Hour)
+	writeLine(renewRes)
+
+	// Seed a replica entry 2 minutes ahead of this host's clock (within 5m skew).
+	writeLine(tenantOrderEntry{
+		ID:     "skew-recent",
+		CA:     cfg.CADirURL,
+		Domain: "example.com",
+		Host:   "skewed.example.com",
+		At:     now.Add(2 * time.Minute),
+	})
+
+	// Pad expired history past tenantJournalCompactThreshold (1 MiB).
+	for i := 0; seed.Len() <= tenantJournalCompactThreshold+4096; i++ {
+		writeLine(tenantOrderEntry{
+			ID:     fmt.Sprintf("expired-%d", i),
+			CA:     cfg.CADirURL,
+			Domain: "old.example",
+			Host:   fmt.Sprintf("old-%d.old.example", i),
+			At:     now.Add(-30 * 24 * time.Hour),
+		})
+	}
+	initialSize := seed.Len()
+	if err := os.WriteFile(journalPath, seed.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Skewed host still enforces the 1-hour per-host cooldown.
+	if _, err := manager.reserveTenantOrder("skewed.example.com", now); !errors.Is(err, ErrTenantOrderLimited) {
+		t.Fatalf("skewed entry bypassed per-host cooldown: %v", err)
+	}
+
+	// Renewal host compacts the journal and preserves renewal eligibility.
+	res, err := manager.reserveTenantOrder("renew.example.com", now)
+	if err != nil {
+		t.Fatalf("reserveTenantOrder after skew + compaction: %v", err)
+	}
+	if !res.entry.Renewal {
+		t.Fatal("compaction dropped renewal eligibility for active certificate")
+	}
+	if err := res.file.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	info, err := os.Stat(journalPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int(info.Size()) >= initialSize/10 {
+		t.Fatalf("journal size = %d, expected compaction well below %d", info.Size(), initialSize)
+	}
+
+	// Subsequent order reads the compacted journal cleanly and rejects >5m future timestamps.
+	next, err := manager.reserveTenantOrder("fresh.example.com", now)
+	if err != nil {
+		t.Fatalf("subsequent reserveTenantOrder on compacted journal: %v", err)
+	}
+	_ = next.file.Close()
+
+	if _, err := manager.reserveTenantOrder("another.example.com", now.Add(-10*time.Minute)); !errors.Is(err, errTenantJournalEntry) {
+		t.Fatalf("excessive clock skew (>5m) error = %v, want %v", err, errTenantJournalEntry)
+	}
+}

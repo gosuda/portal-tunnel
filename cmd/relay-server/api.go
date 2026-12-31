@@ -59,6 +59,7 @@ type RelayAPI struct {
 	frontendCache        sync.Map
 	frontendCacheEnabled bool
 	reputation           *policy.ReputationStore
+	adminLoginLimiter    *utils.SourceLimiter
 }
 
 func applyNewRelayAPIInitialPolicy(api *RelayAPI, initialSettings types.PolicySettings) error {
@@ -119,6 +120,7 @@ func NewRelayAPI(server *portal.Server, policies *policy.Store, ingress *policy.
 		frontendRoot:         frontendRoot,
 		frontendCacheEnabled: strings.TrimSpace(frontendDir) == "",
 		reputation:           reputationStore,
+		adminLoginLimiter:    utils.NewSourceLimiter(10, 10, 60, 20),
 	}
 	if err := applyNewRelayAPIInitialPolicy(api, initialSettings); err != nil {
 		_ = api.close()
@@ -424,6 +426,12 @@ func (api *RelayAPI) applyPolicyRequestLocked(w http.ResponseWriter, path string
 }
 
 func (api *RelayAPI) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
+	if api.adminLoginLimiter != nil {
+		if retry := api.adminLoginLimiter.Allow(api.ingress.SourceAddr(r), 1); retry > 0 {
+			policy.WriteRetryAfter(w, retry, "admin login request budget exhausted")
+			return
+		}
+	}
 	req, ok := utils.DecodeJSONRequestAs[types.AdminAuthLoginRequest](w, r, controlBodyLimit, utils.InvalidRequestError(errors.New("invalid request body")))
 	if !ok {
 		return
@@ -452,10 +460,12 @@ func adminAccessToken(r *http.Request) string {
 func (api *RelayAPI) tokenAllowed(raw string) bool {
 	token := strings.TrimSpace(raw)
 	expected := strings.TrimSpace(api.adminToken)
-	if token == "" || expected == "" || len(token) != len(expected) {
+	if token == "" || expected == "" {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1
+	tokenDigest := sha256.Sum256([]byte(token))
+	expectedDigest := sha256.Sum256([]byte(expected))
+	return subtle.ConstantTimeCompare(tokenDigest[:], expectedDigest[:]) == 1
 }
 
 type persistedPolicyPayload struct {

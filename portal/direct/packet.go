@@ -1223,8 +1223,12 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 	for {
 		n, clientAddr, err := localConn.ReadFrom(buf)
 		if err != nil {
-			readErr = err
-			break
+			if errors.Is(err, net.ErrClosed) || ctx.Err() != nil {
+				readErr = err
+				break
+			}
+			log.Debug().Err(err).Msg("direct connect udp transient local read error")
+			continue
 		}
 		if n == 0 || clientAddr == nil {
 			continue

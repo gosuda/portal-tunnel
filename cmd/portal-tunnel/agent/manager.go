@@ -344,7 +344,9 @@ func (m *manager) applyConfig(cfg Config) error {
 	m.mu.Unlock()
 
 	for _, tunnel := range toStop {
-		_ = tunnel.Stop(context.Background())
+		stopCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		_ = tunnel.Stop(stopCtx)
+		cancel()
 	}
 	for _, tunnel := range toStart {
 		tunnel.Start(rootCtx)

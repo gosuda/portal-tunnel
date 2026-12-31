@@ -209,7 +209,12 @@ func (m *Manager) ObtainTenantCertificate(ctx context.Context, csr *x509.Certifi
 	return obtained.Certificate, nil
 }
 
-const tenantBudgetWindow = 7 * 24 * time.Hour
+const (
+	tenantBudgetWindow            = 7 * 24 * time.Hour
+	tenantJournalClockSkew        = 5 * time.Minute
+	tenantJournalCompactThreshold = 1 << 20
+	tenantJournalMaxBytes         = 16 << 20
+)
 
 var (
 	errTenantStateRequired     = errors.New("public tenant issuance requires a shared tenant issuance state directory")
@@ -299,20 +304,21 @@ func (m *Manager) reserveTenantOrder(host string, now time.Time) (*tenantOrderRe
 }
 
 func (r *tenantOrderReservation) admit() error {
-
-	data, err := io.ReadAll(io.LimitReader(r.file, (16<<20)+1))
+	data, err := io.ReadAll(io.LimitReader(r.file, tenantJournalMaxBytes+1))
 	if err != nil {
 		return err
 	}
-	if len(data) > 16<<20 {
+	if len(data) > tenantJournalMaxBytes {
 		return errTenantJournalCapacity
 	}
 	if len(data) > 0 && data[len(data)-1] != '\n' {
 		return errTenantJournalIncomplete
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
+	var orderedIDs []string
 	reservations := make(map[string]tenantOrderEntry)
-	results := make(map[string]bool)
+	resultEntries := make(map[string]tenantOrderEntry)
+	latestByHost := make(map[string]tenantOrderEntry)
 	var latest tenantOrderEntry
 	var newOrders, renewals, caOrders, hostOrders int
 	for {
@@ -324,19 +330,24 @@ func (r *tenantOrderReservation) admit() error {
 			return fmt.Errorf("read tenant order journal: %w", err)
 		}
 		missingIdentity := entry.ID == "" || entry.CA == "" || entry.Domain == "" || entry.Host == ""
-		invalidTime := entry.At.IsZero() || entry.At.After(r.entry.At)
+		invalidTime := entry.At.IsZero() || entry.At.After(r.entry.At.Add(tenantJournalClockSkew))
 		if missingIdentity || invalidTime {
 			return errTenantJournalEntry
 		}
 		if !entry.NotAfter.IsZero() {
 			original, ok := reservations[entry.ID]
+			_, duplicateResult := resultEntries[entry.ID]
 			sameOrder := original.CA == entry.CA && original.Domain == entry.Domain && original.Host == entry.Host
 			sameReservation := original.At.Equal(entry.At) && original.Renewal == entry.Renewal
 			validCertificate := entry.NotAfter.After(entry.NotBefore) && !entry.NotBefore.IsZero() && entry.NotAfter.After(entry.At)
-			if !ok || results[entry.ID] || !sameOrder || !sameReservation || !validCertificate {
+			if !ok || duplicateResult || !sameOrder || !sameReservation || !validCertificate {
 				return errTenantJournalResult
 			}
-			results[entry.ID] = true
+			resultEntries[entry.ID] = entry
+			hostKey := entry.CA + "\x00" + entry.Host
+			if prev, exists := latestByHost[hostKey]; !exists || entry.At.After(prev.At) {
+				latestByHost[hostKey] = entry
+			}
 			matchesHost := entry.CA == r.entry.CA && entry.Host == r.entry.Host
 			moreRecent := latest.At.IsZero() || entry.At.After(latest.At)
 			if matchesHost && moreRecent {
@@ -348,6 +359,7 @@ func (r *tenantOrderReservation) admit() error {
 			return errTenantJournalDuplicate
 		}
 		reservations[entry.ID] = entry
+		orderedIDs = append(orderedIDs, entry.ID)
 		if entry.CA != r.entry.CA || r.entry.At.Sub(entry.At) >= tenantBudgetWindow {
 			continue
 		}
@@ -381,7 +393,68 @@ func (r *tenantOrderReservation) admit() error {
 		return err
 	}
 	r.entry.ID = hex.EncodeToString(id[:])
+	if len(data) >= tenantJournalCompactThreshold {
+		return r.compactAndAppend(orderedIDs, reservations, resultEntries, latestByHost)
+	}
 	return r.append(r.entry)
+}
+
+func (r *tenantOrderReservation) compactAndAppend(
+	orderedIDs []string,
+	reservations map[string]tenantOrderEntry,
+	resultEntries map[string]tenantOrderEntry,
+	latestByHost map[string]tenantOrderEntry,
+) error {
+	keep := make(map[string]bool)
+	for _, id := range orderedIDs {
+		if r.entry.At.Sub(reservations[id].At) < tenantBudgetWindow+tenantJournalClockSkew {
+			keep[id] = true
+		}
+	}
+	for _, res := range latestByHost {
+		if res.NotAfter.After(r.entry.At.Add(-tenantJournalClockSkew)) {
+			keep[res.ID] = true
+		}
+	}
+	var buf bytes.Buffer
+	appendLine := func(entry tenantOrderEntry) error {
+		encoded, err := json.Marshal(entry)
+		if err != nil {
+			return err
+		}
+		buf.Write(encoded)
+		buf.WriteByte('\n')
+		return nil
+	}
+	for _, id := range orderedIDs {
+		if !keep[id] {
+			continue
+		}
+		if err := appendLine(reservations[id]); err != nil {
+			return err
+		}
+		if res, ok := resultEntries[id]; ok {
+			if err := appendLine(res); err != nil {
+				return err
+			}
+		}
+	}
+	if err := appendLine(r.entry); err != nil {
+		return err
+	}
+	if buf.Len() > tenantJournalMaxBytes {
+		return errTenantJournalCapacity
+	}
+	if _, err := r.file.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	if _, err := r.file.Write(buf.Bytes()); err != nil {
+		return err
+	}
+	if err := r.file.Truncate(int64(buf.Len())); err != nil {
+		return err
+	}
+	return r.file.Sync()
 }
 
 func (r *tenantOrderReservation) append(entry tenantOrderEntry) error {

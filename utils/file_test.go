@@ -128,7 +128,11 @@ func TestStaticSiteRequestPathStripsPrefixAndRejectsTraversal(t *testing.T) {
 	}{
 		{name: "root prefix", prefix: "/", urlPath: "/assets/app.css", want: "/assets/app.css", wantOK: true},
 		{name: "prefix exact", prefix: "/app", urlPath: "/app", want: "/", wantOK: true},
+		{name: "prefix with trailing slash", prefix: "/app/", urlPath: "/app/assets/app.css", want: "/assets/app.css", wantOK: true},
 		{name: "prefix stripped", prefix: "/app", urlPath: "/app/assets/app.css", want: "/assets/app.css", wantOK: true},
+		{name: "outside prefix sibling", prefix: "/app", urlPath: "/application/app.css", want: "", wantOK: false},
+		{name: "outside prefix root", prefix: "/app", urlPath: "/other.txt", want: "", wantOK: false},
+		{name: "backslash separator", prefix: "/", urlPath: `/assets\app.css`, want: "", wantOK: false},
 		{name: "traversal", prefix: "/", urlPath: "/../secret.txt", want: "", wantOK: false},
 		{name: "nested traversal", prefix: "/", urlPath: "/sub/../../secret.txt", want: "", wantOK: false},
 	}
