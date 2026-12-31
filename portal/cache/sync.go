@@ -209,5 +209,9 @@ func (s *Syncer) syncSnapshot(ctx context.Context, client *http.Client, accessTo
 		_ = writer.CloseWithError(uploadErr)
 		finished <- uploadErr
 	}()
-	return finishSnapshotUpload(client, request, reader, finished)
+	// The client's timeout also covers sending the body, so an upload gets the
+	// time that the relay allows for it on top.
+	uploadClient := *client
+	uploadClient.Timeout += uploadTimeout
+	return finishSnapshotUpload(&uploadClient, request, reader, finished)
 }

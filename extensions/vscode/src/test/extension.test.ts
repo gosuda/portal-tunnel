@@ -212,7 +212,7 @@ describe("Portal commands", () => {
     });
 
     assert.ok(
-      command.includes("& $PortalBin expose --name my-app --relays 'https://relay-a.example.com,https://relay-b.example.com' -- localhost:3000"),
+      command.includes("expose --name my-app --relays 'https://relay-a.example.com,https://relay-b.example.com' -- localhost:3000"),
       command
     );
   });

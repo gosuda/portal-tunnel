@@ -44,3 +44,30 @@ func TestAgentDashboardTunnelLookTellsStatesApartWithoutColor(t *testing.T) {
 		t.Fatalf("an unknown state must look idle, got LED %q", led)
 	}
 }
+
+func TestAddTunnelRequestDelegatesToTunnelConfig(t *testing.T) {
+	theme := newAgentDashboardTheme("amber", agentDashboardTerminal{})
+	model := newAgentDashboardModel("config.toml", "state", theme)
+	model.addName.SetValue("myapp")
+	// Dormant x402 settings are allowed without paid routes.
+	model.addTarget.SetValue("3000")
+	model.addX402Testnet.SetValue("true")
+	model.addX402Network.SetValue("sui:testnet")
+	req, err := model.addTunnelRequest()
+	if err != nil {
+		t.Fatalf("addTunnelRequest(target + dormant x402): %v", err)
+	}
+	if req.TargetAddr != "3000" || !req.Testnet || req.Network != "sui:testnet" {
+		t.Fatalf("unexpected request: %+v", req)
+	}
+
+	model.addHTTPRoutes.SetValue("/=5173")
+	if _, err := model.addTunnelRequest(); err == nil {
+		t.Fatal("addTunnelRequest accepted target + routes together")
+	}
+	model.addTarget.SetValue("")
+	req, err = model.addTunnelRequest()
+	if err != nil || req.TargetAddr != "" || len(req.HTTPRoutes) != 1 || req.HTTPRoutes[0].Upstream != "5173" {
+		t.Fatalf("routes-only request = %+v, err = %v", req, err)
+	}
+}

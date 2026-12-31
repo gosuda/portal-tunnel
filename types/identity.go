@@ -10,10 +10,11 @@ import (
 const RegisterLeaseSIWEStatement = "Register a portal lease"
 
 const (
-	IdentityKeySeparator  = ":"
-	RelayIdentityFilename = "identity.json"
-	RelayPolicyFilename   = "policy.json"
-	DNSSECKeyFileName     = "dnssec-csk.json"
+	IdentityKeySeparator    = ":"
+	RelayIdentityFilename   = "identity.json"
+	RelayPolicyFilename     = "policy.json"
+	RelayReputationFilename = "reputation.json"
+	DNSSECKeyFileName       = "dnssec-csk.json"
 )
 
 // Identity-bound TLS channel binding runs on a native client's own TLS

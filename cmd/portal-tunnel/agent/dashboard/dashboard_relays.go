@@ -185,12 +185,7 @@ func agentDashboardURLCell(value string, width int) string {
 // openDashboardURL opens a relay's URL, which AgentRelayStatus.URL keeps to
 // http and https.
 func openDashboardURL(rawURL string) error {
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	return startDashboardURLProcess(ctx, rawURL)
-}
-
-func startDashboardURLProcess(ctx context.Context, rawURL string) error {
+	ctx := context.Background()
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":

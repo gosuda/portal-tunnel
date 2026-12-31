@@ -221,14 +221,12 @@ func (c Config) Resolve() (Config, error) {
 	return c, c.validate()
 }
 
+// Explicit TCP or UDP overrides URL inference, not HTTP-only features.
+// validate rejects those features when a raw transport is requested.
 func (c Config) usesHTTP() bool {
 	return c.Inspect || c.TLSAuto || c.TLSCert != "" || c.Replica || c.Serve != "" || len(c.HTTPRoutes) > 0 ||
-		!c.IsZero() || c.Cache != nil || len(c.StripRequestHeaders) > 0 || targetUsesHTTP(c.TargetAddr)
-}
-
-func targetUsesHTTP(raw string) bool {
-	lower := strings.ToLower(raw)
-	return strings.HasPrefix(lower, "http://") || strings.HasPrefix(lower, "https://")
+		!c.IsZero() || c.Cache != nil || len(c.StripRequestHeaders) > 0 ||
+		(!c.TCPEnabled && !c.UDPEnabled && strings.Contains(c.TargetAddr, "://"))
 }
 
 func (c Config) certificateMonitor() *certmonitor.MonitorConfig {
@@ -254,6 +252,9 @@ var (
 )
 
 func (c Config) validate() error {
+	if c.MaxActiveRelays < 0 {
+		return errors.New("max_active_relays cannot be negative")
+	}
 	if c.Name != "" {
 		if _, err := namespace.NormalizeServiceName(c.Name); err != nil {
 			return fmt.Errorf("tunnel name: %w", err)
@@ -392,13 +393,8 @@ func (c Config) validate() error {
 		if c.Serve != "" {
 			return fmt.Errorf("strip request headers cannot be combined with static serving (--serve); static sites do not proxy request headers")
 		}
-		for _, header := range c.StripRequestHeaders {
-			switch strings.ToLower(strings.TrimSpace(header)) {
-			case "host":
-				return fmt.Errorf(`strip request header "Host" is not supported: Go stores it in Request.Host, not Header`)
-			case "x-forwarded-proto":
-				return fmt.Errorf(`strip request header "X-Forwarded-Proto" is not supported: RunHTTP always overwrites it with the trusted https value`)
-			}
+		if err := gateway.ValidateStripRequestHeaders(c.StripRequestHeaders); err != nil {
+			return err
 		}
 	}
 	if !c.IsZero() {
