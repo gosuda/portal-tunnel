@@ -83,6 +83,7 @@ func registerPeerLease(t *testing.T, ctx context.Context, client *http.Client, b
 }
 
 func TestPublicIngressPreservesRegistrationPeer(t *testing.T) {
+	requireLoopbackAlias(t)
 	server, ctx, client, base := bootPeerIngressRelay(t)
 	registerPeerLease(t, ctx, client, base)
 	leases := server.PolicyLeases()
