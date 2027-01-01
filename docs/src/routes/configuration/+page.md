@@ -424,7 +424,7 @@ For Local TLS leases on external managed DNS, reserve the exact service hostname
 
 | Variable | Default | Type | Description |
 |----------|---------|------|-------------|
-| `ADMIN_TOKEN` | | string | Bearer token source for relay admin and policy APIs; set a long random value for production relays |
+| `ADMIN_TOKEN` | | string | Bearer token source for relay admin and policy APIs; set a long random value for production relays. Failed guesses block their source address for a while. A token of 32 or more characters still works from a blocked address, so visitors behind the same proxy cannot lock you out. It must be random, such as the output of `openssl rand -hex 32`, because guesses cannot block it |
 
 ### Cloudflare
 

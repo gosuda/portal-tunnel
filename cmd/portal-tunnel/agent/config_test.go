@@ -239,7 +239,7 @@ func saveConfigFixture(t *testing.T, path string, mode os.FileMode, cfg Config) 
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(staged, path); err != nil {
+	if err := staged.commit(); err != nil {
 		t.Fatal(err)
 	}
 }

@@ -1,14 +1,17 @@
 package agent
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"unicode"
 
 	"github.com/pelletier/go-toml/v2"
@@ -162,37 +165,70 @@ func parseConfigDocument(data []byte, absPath string) (Config, error) {
 	return cfg, nil
 }
 
-// stageConfigDocument leaves a complete, closed file for the caller to rename
-// or remove. The live file must remain untouched until retiring tunnels join.
-func stageConfigDocument(path string, mode os.FileMode, cfg Config) (string, error) {
+// stagedConfig is a complete document that is ready to become the live config.
+type stagedConfig struct {
+	// source is the configured path, and path the actual file behind a symlink.
+	source, path string
+	// temp is the document beside path, or empty to write path in place.
+	temp string
+	// old is the live content that data replaces.
+	old, data []byte
+	mode      os.FileMode
+}
+
+// stageConfigDocument prepares a document for the caller to commit or discard.
+// The live file must remain untouched until retiring tunnels join.
+func stageConfigDocument(source string, mode os.FileMode, cfg Config) (*stagedConfig, error) {
 	// Rename needs directory permissions, not write access to the config.
 	// Honor both the read-only bits (even as root) and filesystem ACLs.
 	if mode&0o222 == 0 {
-		return "", &os.PathError{Op: "write", Path: path, Err: os.ErrPermission}
+		return nil, &os.PathError{Op: "write", Path: source, Err: os.ErrPermission}
 	}
-	current, err := os.OpenFile(path, os.O_WRONLY, 0)
+	// Publish beside the actual file without replacing a config symlink.
+	path, err := filepath.EvalSymlinks(source)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	if err := current.Close(); err != nil {
-		return "", err
+	current, err := os.OpenFile(path, os.O_RDWR, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer current.Close()
+	info, err := current.Stat()
+	if err != nil {
+		return nil, err
+	}
+	old, err := io.ReadAll(current)
+	if err != nil {
+		return nil, err
 	}
 
 	data, err := toml.Marshal(cfg)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if slices.ContainsFunc(cfg.Tunnels, TunnelConfig.holdsSecret) {
 		mode &^= 0o077
 	}
+	staged := &stagedConfig{source: source, path: path, old: old, data: data, mode: mode}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".agent-config-*")
-	if err != nil {
-		return "", err
+	inPlace := folderRefusesReplacement(err)
+	if err == nil && runtime.GOOS != "windows" && (utils.CopyOwner(tmp, info) != nil || tmp.Chmod(mode) != nil) {
+		// A replacement would take the config away from its owner.
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+		inPlace = true
 	}
+	if inPlace {
+		// A refusal here still leaves every tunnel running.
+		return staged, staged.restrict(current)
+	}
+	if err != nil {
+		return nil, err
+	}
+	staged.temp = tmp.Name()
 	if runtime.GOOS == "windows" {
 		err = utils.EnsurePrivateFile(tmp.Name())
-	} else {
-		err = tmp.Chmod(mode)
 	}
 	if err == nil {
 		_, err = tmp.Write(data)
@@ -201,10 +237,86 @@ func stageConfigDocument(path string, mode os.FileMode, cfg Config) (string, err
 		err = tmp.Sync()
 	}
 	if err = errors.Join(err, tmp.Close()); err != nil {
-		_ = os.Remove(tmp.Name())
-		return "", err
+		staged.discard()
+		return nil, err
 	}
-	return tmp.Name(), nil
+	return staged, nil
+}
+
+func (s *stagedConfig) discard() {
+	if s.temp != "" {
+		_ = os.Remove(s.temp)
+	}
+}
+
+func (s *stagedConfig) commit() error {
+	// Someone may have edited the file, or switched the symlink to it, while
+	// the tunnels stopped.
+	path, err := filepath.EvalSymlinks(s.source)
+	if err != nil {
+		return err
+	}
+	live, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if path != s.path || !bytes.Equal(live, s.old) {
+		return errors.New("agent config changed on disk during the update; try again")
+	}
+	if s.temp != "" {
+		if err := os.Rename(s.temp, s.path); !folderRefusesReplacement(err) {
+			return err
+		}
+	}
+	return s.overwrite()
+}
+
+// restrict removes the access of others before a secret enters the live file.
+func (s *stagedConfig) restrict(file *os.File) error {
+	// Loading the config already made it private on Windows.
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	info, err := file.Stat()
+	if err == nil && info.Mode().Perm()&^s.mode != 0 {
+		err = file.Chmod(info.Mode().Perm() & s.mode)
+	}
+	if err != nil {
+		return fmt.Errorf("restrict agent config that holds a secret: %w", err)
+	}
+	return nil
+}
+
+// overwrite serves a config that cannot be replaced. It is not atomic, so a
+// failed write, such as on a full disk, puts the old content back.
+func (s *stagedConfig) overwrite() error {
+	file, err := os.OpenFile(s.path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	if err := s.restrict(file); err != nil {
+		return err
+	}
+	write := func(data []byte) error {
+		if _, err := file.WriteAt(data, 0); err != nil {
+			return err
+		}
+		if err := file.Truncate(int64(len(data))); err != nil {
+			return err
+		}
+		return file.Sync()
+	}
+	if err := write(s.data); err != nil {
+		return errors.Join(err, write(s.old))
+	}
+	return nil
+}
+
+// folderRefusesReplacement reports an error that concerns the folder of the
+// config, not the file: a read-only folder, or a container mount of the one file.
+func folderRefusesReplacement(err error) bool {
+	return errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS) || errors.Is(err, syscall.EBUSY)
 }
 
 func (cfg TunnelConfig) holdsSecret() bool {

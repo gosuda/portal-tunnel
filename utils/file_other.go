@@ -29,6 +29,15 @@ func EnsurePrivateFile(path string) error {
 	return nil
 }
 
+// CopyOwner gives file the owner and group of the file that info describes.
+func CopyOwner(file *os.File, info os.FileInfo) error {
+	stat, ok := info.Sys().(*syscall.Stat_t)
+	if !ok {
+		return errors.ErrUnsupported
+	}
+	return file.Chown(int(stat.Uid), int(stat.Gid))
+}
+
 // CreatePrivateFile never replaces an existing identity.
 func CreatePrivateFile(path string, data []byte) error {
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)

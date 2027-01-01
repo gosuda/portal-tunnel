@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"maps"
 	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -345,17 +344,13 @@ func (m *manager) writeConfigAndApply(path string, mode os.FileMode, cfg Config)
 	}
 	m.mu.RUnlock()
 
-	// Publish beside the actual file without replacing a config symlink.
-	// Relative settings still resolve against the configured source path.
-	target, err := filepath.EvalSymlinks(path)
+	// Relative settings still resolve against the configured path, not against
+	// the file behind a symlink.
+	staged, err := stageConfigDocument(path, mode, cfg)
 	if err != nil {
 		return err
 	}
-	staged, err := stageConfigDocument(target, mode, cfg)
-	if err != nil {
-		return err
-	}
-	defer os.Remove(staged)
+	defer staged.discard()
 
 	if len(toStop) > 0 {
 		ctx, cancel := context.WithTimeout(root, 15*time.Second)
@@ -370,7 +365,7 @@ func (m *manager) writeConfigAndApply(path string, mode os.FileMode, cfg Config)
 	if err := root.Err(); err != nil {
 		return err
 	}
-	if err := os.Rename(staged, target); err != nil {
+	if err := staged.commit(); err != nil {
 		for _, tunnel := range toStop {
 			tunnel.Start(root)
 		}
