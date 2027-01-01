@@ -93,13 +93,11 @@ func (r *offerReservation) Commit() error {
 	}
 	r.finished = true
 	p.reserved--
-	if p.paused || p.closing {
+	if p.paused {
 		p.cond.Broadcast()
-		if p.closing {
-			return net.ErrClosed
-		}
 		return errPoolPaused
 	}
+	// Close drains acknowledged reservations after their ownership transfers.
 	var nextKeepalive time.Time
 	if p.idleInterval > 0 {
 		nextKeepalive = time.Now().Add(p.idleInterval)
@@ -155,7 +153,7 @@ func (p *ReversePool) acquire(ctx context.Context, wait bool) (net.Conn, error) 
 			}
 			return c.Conn, nil
 		}
-		if !wait && p.probing == 0 {
+		if !wait {
 			p.mu.Unlock()
 			return nil, nil
 		}
@@ -271,46 +269,55 @@ func (p *ReversePool) runKeepalive(stop <-chan struct{}, done chan<- struct{}) {
 }
 
 func (p *ReversePool) probeDueIdle(now time.Time) {
-	for {
-		p.mu.Lock()
-		if p.closing || p.paused || len(p.ready) == 0 {
-			p.mu.Unlock()
+	const maxConcurrentProbes = 4
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for p.probing < maxConcurrentProbes {
+		c := p.takeDueLocked(now)
+		if c == nil {
 			return
 		}
-		dueIdx := -1
-		for i, c := range p.ready {
-			if !now.Before(c.nextKeepalive) {
-				dueIdx = i
-				break
-			}
-		}
-		if dueIdx < 0 {
-			p.mu.Unlock()
-			return
-		}
-		c := p.ready[dueIdx]
-		copy(p.ready[dueIdx:], p.ready[dueIdx+1:])
-		p.ready[len(p.ready)-1] = nil
-		p.ready = p.ready[:len(p.ready)-1]
-		gen := p.pauseGen
 		p.probing++
-		p.mu.Unlock()
+		go p.probeIdle(c, p.pauseGen, now)
+	}
+}
 
+// Offers and successful probes append under mu with the same idle interval.
+// The oldest deadline is always at the front; acquisitions pop from the back.
+func (p *ReversePool) takeDueLocked(now time.Time) *pooledConn {
+	if p.closing || p.paused || len(p.ready) == 0 || now.Before(p.ready[0].nextKeepalive) {
+		return nil
+	}
+	c := p.ready[0]
+	p.ready[0] = nil
+	p.ready = p.ready[1:]
+	return c
+}
+
+func (p *ReversePool) probeIdle(c *pooledConn, gen uint64, now time.Time) {
+	for {
 		err := WriteKeepalive(c.Conn)
-
 		p.mu.Lock()
-		p.probing--
-		if p.probing == 0 {
-			p.cond.Broadcast()
-		}
-		if err != nil || p.closing || p.paused || p.pauseGen != gen || (p.readyLimit > 0 && len(p.ready)+p.reserved+p.probing >= p.readyLimit) {
+		if err == nil && !p.closing && !p.paused && p.pauseGen == gen {
+			c.nextKeepalive = time.Now().Add(p.idleInterval)
+			p.ready = append(p.ready, c)
+			p.signalLocked()
+		} else {
 			p.mu.Unlock()
 			_ = c.Close()
-			continue
+			p.mu.Lock()
 		}
-		c.nextKeepalive = time.Now().Add(p.idleInterval)
-		p.ready = append(p.ready, c)
-		p.signalLocked()
+		if p.pauseGen != gen {
+			c = nil
+		} else {
+			c = p.takeDueLocked(now)
+		}
+		if c == nil {
+			p.probing--
+			p.cond.Broadcast()
+			p.mu.Unlock()
+			return
+		}
 		p.mu.Unlock()
 	}
 }

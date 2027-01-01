@@ -147,7 +147,6 @@ const (
 
 type BPSManager struct {
 	defaultBPS       int64
-	anyLimit         atomic.Bool
 	identityBPS      *utils.Snapshot[map[types.ServiceIdentityKey]int64]
 	identityLimiters map[types.ServiceIdentityKey]*bpsLimiter
 	lastPruned       time.Time
@@ -155,20 +154,15 @@ type BPSManager struct {
 }
 
 func NewBPSManager(defaultBPS int64) *BPSManager {
-	m := &BPSManager{
+	return &BPSManager{
 		defaultBPS:       defaultBPS,
 		identityBPS:      utils.NewSnapshot(map[types.ServiceIdentityKey]int64{}),
 		identityLimiters: make(map[types.ServiceIdentityKey]*bpsLimiter),
 	}
-	m.anyLimit.Store(defaultBPS > 0)
-	return m
 }
 
 func (m *BPSManager) IdentityBPS(key types.ServiceIdentityKey) int64 {
-	if m == nil || !m.anyLimit.Load() || !key.Valid() {
-		return 0
-	}
-	if m.identityBPS == nil {
+	if m == nil || !key.Valid() {
 		return 0
 	}
 	if bps, configured := m.identityBPS.Load()[key]; configured {
@@ -193,20 +187,13 @@ func (m *BPSManager) SetServiceIdentityBPSLimits(next map[types.ServiceIdentityK
 		return
 	}
 	limits := make(map[types.ServiceIdentityKey]int64, len(next))
-	hasPositive := m.defaultBPS > 0
 	for key, bps := range next {
 		if key.Valid() && bps >= 0 {
 			limits[key] = bps
-			if bps > 0 {
-				hasPositive = true
-			}
 		}
 	}
-	if m.identityBPS != nil {
-		m.identityBPS.Store(limits)
-	}
-	m.anyLimit.Store(hasPositive)
 	m.mu.Lock()
+	m.identityBPS.Store(limits)
 	for key := range m.identityLimiters {
 		bps, configured := limits[key]
 		if !configured {
@@ -223,7 +210,7 @@ func (m *BPSManager) ThrottleIdentityBPS(ctx context.Context, key types.ServiceI
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if m == nil || !m.anyLimit.Load() || !key.Valid() || maxBytes <= 0 {
+	if maxBytes <= 0 {
 		return maxBytes, nil
 	}
 

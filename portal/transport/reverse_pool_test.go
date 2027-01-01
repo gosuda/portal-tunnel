@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gosuda/portal-tunnel/v2/types"
@@ -198,6 +199,9 @@ func setupReservationRace(t *testing.T) (*ReversePool, net.Conn, net.Conn, *offe
 	}
 	closed := make(chan struct{})
 	go func() { pool.Close(); close(closed) }()
+	if _, err := pool.Acquire(t.Context()); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Acquire during shutdown: %v, want net.ErrClosed", err)
+	}
 	return pool, conn, peer, reservation, closed
 }
 
@@ -370,6 +374,42 @@ func TestReversePoolPauseBeatsAnOutstandingReservation(t *testing.T) {
 		t.Fatal("a paused pool parked a reserved connection")
 	}
 	reservation.Cancel()
+}
+
+func TestReversePoolTryAcquireSkipsBusyProbes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := NewReversePool(time.Second, 2)
+		defer pool.Close()
+		slow, blocked := net.Pipe()
+		defer blocked.Close()
+		fast, peer := net.Pipe()
+		defer peer.Close()
+		for _, c := range []net.Conn{slow, fast} {
+			if err := pool.Offer(c); err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		defer cancel()
+		if c, err := pool.TryAcquire(ctx); c != nil || err != nil {
+			t.Fatalf("busy pool must allow immediate replica fallback: %v, %v", c, err)
+		}
+		if err := peer.SetReadDeadline(time.Now().Add(time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		var marker [1]byte
+		if _, err := io.ReadFull(peer, marker[:]); err != nil || marker[0] != types.ReverseMarkerKeepalive {
+			t.Fatalf("healthy probe blocked by slow peer: %x, %v", marker, err)
+		}
+		synctest.Wait()
+		c, err := pool.TryAcquire(ctx)
+		if err != nil || c != fast {
+			t.Fatalf("healthy connection unavailable: %v, %v", c, err)
+		}
+		_ = c.Close()
+	})
 }
 
 func TestReversePoolKeepaliveReparksHealthyAndEvictsBroken(t *testing.T) {
