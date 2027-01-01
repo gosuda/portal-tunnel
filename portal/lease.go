@@ -984,14 +984,15 @@ func (r *leaseRegistry) reservePortsLocked(record, owner *leaseRecord, req types
 	}
 	if req.UDPEnabled {
 		switch {
-		case owner == nil || owner.datagram == nil:
+		case owner != nil && owner.datagram != nil && !owner.datagram.Stopped():
+		case owner != nil && owner.datagram != nil && r.udpPorts.claimStopped(owner.datagram.UDPPort(), owner, record):
+			record.datagram = transport.NewRelayDatagram(record.ServiceKey(), owner.datagram.UDPPort())
+		default:
 			port, err := r.udpPorts.allocate(record)
 			if err != nil {
 				return errUDPPortExhausted
 			}
 			record.datagram = transport.NewRelayDatagram(record.ServiceKey(), port)
-		case owner.datagram.Stopped():
-			record.datagram = transport.NewRelayDatagram(record.ServiceKey(), owner.datagram.UDPPort())
 		}
 	}
 	if req.TCPEnabled && (owner == nil || owner.tcpPort == 0) {
@@ -1007,18 +1008,18 @@ func (r *leaseRegistry) reservePortsLocked(record, owner *leaseRecord, req types
 // Only the owner observed before binding may donate sockets. A competing
 // registration, expiry cleanup or unregister must never be undone by a late commit.
 func (r *leaseRegistry) handoffPortsLocked(record, owner *leaseRecord, req types.RegisterChallengeRequest) error {
-	if r.portOwnerLocked(record.ServiceKey()) != owner {
+	needsUDPHandoff := req.UDPEnabled && record.datagram == nil
+	needsTCPHandoff := req.TCPEnabled && record.tcpPort == 0
+	currentOwner := r.portOwnerLocked(record.ServiceKey())
+	if currentOwner != owner && (currentOwner != nil || needsUDPHandoff || needsTCPHandoff) {
 		return errRegistrationStale
 	}
 	if (record.tcpPort != 0 && r.tcpPorts.inUse[record.tcpPort].discard) ||
 		(record.datagram != nil && r.udpPorts.inUse[record.datagram.UDPPort()].discard) {
 		return errLeaseRejected
 	}
-	if owner == nil {
-		return nil
-	}
-	if req.UDPEnabled && owner.datagram != nil {
-		if record.datagram == nil {
+	if req.UDPEnabled {
+		if needsUDPHandoff {
 			next, err := owner.datagram.Handoff()
 			if err != nil {
 				return errRegistrationStale
@@ -1027,7 +1028,7 @@ func (r *leaseRegistry) handoffPortsLocked(record, owner *leaseRecord, req types
 		}
 		r.udpPorts.inUse[record.datagram.UDPPort()] = portAllocation{record: record}
 	}
-	if req.TCPEnabled && owner.tcpPort > 0 {
+	if needsTCPHandoff {
 		owner.mu.Lock()
 		record.tcpPort, record.tcpListener, record.tcpServing = owner.tcpPort, owner.tcpListener, owner.tcpServing
 		owner.tcpListener = nil
@@ -1204,7 +1205,7 @@ func (r *leaseRegistry) prepareRegister(req types.RegisterChallengeRequest, sour
 	return registration, nil
 }
 
-func (r *leaseRegistry) commitRegister(req types.RegisterChallengeRequest, registration preparedRegistration, suspendExclusive bool) (*leaseRecord, []*leaseRecord, types.RegisterResponse, error) {
+func (r *leaseRegistry) commitRegister(req types.RegisterChallengeRequest, registration preparedRegistration) (*leaseRecord, []*leaseRecord, types.RegisterResponse, error) {
 	record := registration.record
 	identityKey := record.ServiceKey()
 	var resume func()
@@ -1231,9 +1232,7 @@ func (r *leaseRegistry) commitRegister(req types.RegisterChallengeRequest, regis
 	var retired []*leaseRecord
 	if !req.Replica {
 		retired = r.retireIdentityRecordsLocked(identityKey)
-		if suspendExclusive {
-			r.applyIdentityAccessLocked(identityKey, types.LeasePending)
-		}
+		r.applyIdentityAccessLocked(identityKey, types.LeasePending)
 	}
 	r.cache.Register(record.cacheLeaseLocked(), req)
 	r.attachSessionLocked(record, now)

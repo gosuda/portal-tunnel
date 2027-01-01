@@ -1254,6 +1254,49 @@ func TestCacheFallbackRevocationInterruptsDownstreamWrite(t *testing.T) {
 	}
 }
 
+func TestServeHTTPBridgeRetainsBridgeSlotUntilWorkerExits(t *testing.T) {
+	registry := newTestRegistry(t, false, false)
+	record, _, _, err := registry.Register(types.RegisterChallengeRequest{
+		Identity: newTestLeaseIdentity(t, "slot-hold"), Cache: true,
+	}, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridge, err := registry.admitBridge(t.Context(), record, netip.Prefix{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p proxy
+	entered, releaseWorker, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "https://localhost/", nil)
+		p.serveHTTPBridge(rec, req, record, bridge, http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
+			close(entered)
+			<-req.Context().Done()
+			<-releaseWorker
+		}))
+	}()
+	<-entered
+	bridge.cancel()
+	time.Sleep(20 * time.Millisecond)
+	record.mu.Lock()
+	inFlight := len(record.bridges)
+	record.mu.Unlock()
+	close(releaseWorker)
+	<-done
+	if inFlight != 1 {
+		t.Fatalf("revoked fallback worker released bridge slot before exiting: len(record.bridges) = %d, want 1", inFlight)
+	}
+	record.mu.Lock()
+	remaining := len(record.bridges)
+	record.mu.Unlock()
+	if remaining != 0 || p.activeConnectionCount() != 0 {
+		t.Fatalf("finished fallback worker retained capacity: bridges=%d active=%d", remaining, p.activeConnectionCount())
+	}
+}
+
 func TestCacheFallbackCancellationEndsUploadAndDeliversError(t *testing.T) {
 	registry := newTestRegistry(t, false, false)
 	record, _, _, err := registry.Register(types.RegisterChallengeRequest{

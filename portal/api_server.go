@@ -388,7 +388,7 @@ func (s *Server) HandleRegister(w http.ResponseWriter, r *http.Request, begin fu
 	// keep the existing identity decision so joining a service cannot interrupt
 	// its siblings. Mux publishes the current decision before returning either
 	// kind of token.
-	record, retired, resp, err := s.registry.commitRegister(challenge.Request, registration, true)
+	record, retired, resp, err := s.registry.commitRegister(challenge.Request, registration)
 	if err != nil {
 		writeAPIErrorResponse(w, err)
 		return identityKey, types.RegisterResponse{}, false
@@ -734,7 +734,7 @@ func (p *proxy) serveHTTPBridge(w http.ResponseWriter, req *http.Request, record
 	p.activeConns.Add(1)
 	defer p.activeConns.Add(-1)
 	// A canceled request context alone cannot interrupt a blocked ResponseWriter.
-	// Finish the callback before net/http can reuse the writer.
+	// Keep the bridge slot counted until ServeHTTP and the callback both finish.
 	closed := make(chan struct{})
 	stop := context.AfterFunc(bridge.ctx, func() {
 		defer close(closed)
@@ -742,14 +742,13 @@ func (p *proxy) serveHTTPBridge(w http.ResponseWriter, req *http.Request, record
 		_ = controller.SetReadDeadline(time.Now())
 		// Allow a pending 502 to flush, but bound a stalled response writer.
 		_ = controller.SetWriteDeadline(time.Now().Add(250 * time.Millisecond))
-		record.releaseBridge(bridge)
+		record.abortBridge(bridge)
 	})
 	defer func() {
-		if stop() {
-			record.releaseBridge(bridge)
-		} else {
+		if !stop() {
 			<-closed
 		}
+		record.releaseBridge(bridge)
 	}()
 	origin.ServeHTTP(w, req.WithContext(bridge.ctx))
 }

@@ -69,6 +69,19 @@ func (a *portPool) allocate(record *leaseRecord) (int, error) {
 	return port, nil
 }
 
+func (a *portPool) claimStopped(port int, owner, next *leaseRecord) bool {
+	allocation, ok := a.inUse[port]
+	if !ok || allocation.record != owner || allocation.discard {
+		return false
+	}
+	if allocation.reservation.port == 0 {
+		allocation.reservation = portReservation{port: port, expiresAt: time.Now().Add(a.grace)}
+	}
+	allocation.record = next
+	a.inUse[port] = allocation
+	return true
+}
+
 func (a *portPool) rollback(port int, record *leaseRecord) {
 	allocation, ok := a.inUse[port]
 	if !ok || allocation.record != record {

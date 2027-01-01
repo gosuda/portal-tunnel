@@ -182,7 +182,7 @@ func (r *leaseRecord) sourceAtLimitLocked(source netip.Prefix) bool {
 	return held >= defaultLeaseBridgesPerSource || waiting >= defaultLeaseWaitersPerSource
 }
 
-func (r *leaseRecord) releaseBridge(bridge *leaseBridge) {
+func (r *leaseRecord) abortBridge(bridge *leaseBridge) {
 	r.mu.Lock()
 	bridge.cancel()
 	inbound, reverse := bridge.inbound, bridge.reverse
@@ -195,6 +195,10 @@ func (r *leaseRecord) releaseBridge(bridge *leaseBridge) {
 		_ = reverse.SetDeadline(time.Now())
 		_ = reverse.Close()
 	}
+}
+
+func (r *leaseRecord) releaseBridge(bridge *leaseBridge) {
+	r.abortBridge(bridge)
 	r.mu.Lock()
 	delete(r.bridges, bridge)
 	r.mu.Unlock()

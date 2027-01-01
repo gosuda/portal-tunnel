@@ -2003,11 +2003,20 @@ func signLeaseRequest(t *testing.T, token string) *http.Request {
 }
 
 func (r *leaseRegistry) Register(req types.RegisterChallengeRequest, sourceAddr netip.Addr, reportedIP string, self types.RelayDescriptor, descriptors []types.RelayDescriptor, served *acme.TLSMaterial) (*leaseRecord, []*leaseRecord, types.RegisterResponse, error) {
+	key := req.Identity.ServiceKey()
+	routable := r.isRoutable(key)
 	registration, err := r.prepareRegister(req, sourceAddr, reportedIP, self, descriptors, served)
 	if err != nil {
 		return nil, nil, types.RegisterResponse{}, err
 	}
-	return r.commitRegister(req, registration, false)
+	record, retired, resp, err := r.commitRegister(req, registration)
+	if err == nil && routable {
+		r.mu.RLock()
+		revision := r.accessRevision
+		r.mu.RUnlock()
+		r.setIdentityAccess(key, types.LeaseRoutable, revision)
+	}
+	return record, retired, resp, err
 }
 
 func newTestRegistry(t *testing.T, udpEnabled, tcpPortEnabled bool) *leaseRegistry {
@@ -3028,7 +3037,7 @@ func TestFailedPortUpgradePreservesLiveLeaseAndBridge(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, replaced, _, err := r.commitRegister(req, staged, true); !errors.Is(err, errUDPCapacityExceeded) || replaced != nil {
+	if _, replaced, _, err := r.commitRegister(req, staged); !errors.Is(err, errUDPCapacityExceeded) || replaced != nil {
 		t.Fatalf("late capacity rejection replaced %p: %v", replaced, err)
 	}
 	if current, err := r.admitLeaseByToken(first.AccessToken, false); err != nil || current != live {
@@ -3059,7 +3068,7 @@ func TestShutdownRejectsPreparedRegistration(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.CloseAll()
-	if _, _, _, err := r.commitRegister(req, staged, true); !errors.Is(err, errFeatureUnavailable) {
+	if _, _, _, err := r.commitRegister(req, staged); !errors.Is(err, errFeatureUnavailable) {
 		t.Fatalf("commit after shutdown: %v", err)
 	}
 	tcp, err := net.ListenTCP("tcp", &net.TCPAddr{Port: staged.record.tcpPort})
@@ -3104,7 +3113,7 @@ func TestStaleUDPRegistration(t *testing.T) {
 			case "expired candidate":
 				staged.record.ExpiresAt = time.Now()
 			}
-			_, retired, _, err := r.commitRegister(req, staged, true)
+			_, retired, _, err := r.commitRegister(req, staged)
 			checkRegistrationRetry(t, err)
 			if len(retired) != 0 {
 				t.Fatal("stale commit retired a lease")
@@ -3141,7 +3150,7 @@ func TestLatePortHandoffCannotReplaceConcurrentWinner(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkBridge := checkLeaseTCPBridge(t, winner, dialLeaseTCP(t, winner))
-	_, replaced, _, err := r.commitRegister(upgrade, staged, true)
+	_, replaced, _, err := r.commitRegister(upgrade, staged)
 	checkRegistrationRetry(t, err)
 	if replaced != nil {
 		t.Fatalf("stale handoff replaced %p", replaced)
@@ -3151,4 +3160,34 @@ func TestLatePortHandoffCannotReplaceConcurrentWinner(t *testing.T) {
 	}
 	checkBridge()
 	checkLeaseTCPBridge(t, winner, dialLeaseTCP(t, winner))()
+}
+
+func TestStoppedUDPPortRebindSurvivesConcurrentExpiredCleanup(t *testing.T) {
+	r := newTestRegistry(t, true, false)
+	port, _ := testPortRange(t, 1)
+	r.udpPorts = newPortPool(port, port, defaultPortReservationGrace)
+	req := types.RegisterChallengeRequest{Identity: newTestLeaseIdentity(t, "udp-cleanup-race"), UDPEnabled: true}
+	owner, _, first, err := r.Register(req, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner.datagram.Close()
+
+	staged, err := r.prepareRegister(req, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { staged.record.Close() })
+
+	// Sweeping the already-stopped owner after the candidate bound the OS UDP
+	// socket must neither return the port to the pool prematurely nor abort commit.
+	r.cleanupExpired(time.Now())
+	if len(r.udpPorts.available) != 0 || len(r.udpPorts.reserved) != 0 {
+		t.Fatalf("cleanup released a port already claimed by staged registration: available=%v reserved=%v", r.udpPorts.available, r.udpPorts.reserved)
+	}
+
+	_, _, second, err := r.commitRegister(req, staged)
+	if err != nil || second.UDPAddr != first.UDPAddr {
+		t.Fatalf("commitRegister after stopped owner cleanup = %q, %v (want %q)", second.UDPAddr, err, first.UDPAddr)
+	}
 }
