@@ -433,8 +433,8 @@ same as an empty value.
 
 Browser runtime limits:
 
-- HTTPS handler exposure only
-- no raw TCP or UDP exposure
+- HTTPS and raw TCP (`WithTCP()`) exposure only
+- no UDP exposure
 - no overlay transport
 - no native MITM self-probe or `WithMITMProtection(true)`
 - lifetime bound to the page and application context

@@ -38,7 +38,7 @@ var (
 	errReplicaRequiresDirectHTTP           = errors.New("replicas require direct HTTP tunnels without dedicated TCP/UDP ports, relay cache, or overlay")
 	errReplicaServiceNameRequired          = errors.New("keyless HTTP replicas require an explicit service name")
 	errPortalSDKContextIsNil               = errors.New("portal sdk: context is nil")
-	errPortalSDKThisRuntimeSupportsHTTPS   = errors.New("portal sdk: this runtime supports HTTPS exposure only")
+	errPortalSDKThisRuntimeSupportsHTTPS   = errors.New("portal sdk: this runtime supports HTTPS and raw TCP exposure only")
 	errRelayStaticCacheCannotCombinedUDP   = errors.New("relay static cache cannot be combined with UDP, raw TCP, or MITM blocking")
 	errPortalSDKIdentityMustIncludeAddress = errors.New("portal sdk: identity must include address, public key, and private key")
 	errPortalSDKLeastOneInitialRelay       = errors.New("portal sdk: at least one initial relay is required")
@@ -463,7 +463,7 @@ func validateExposeConfig(cfg options) error {
 	if cfg.UDPEnabled && cfg.OverlayRequire {
 		return errors.New("strict relay overlay cannot be combined with UDP transport")
 	}
-	requiresSocketTransport := cfg.Overlay || cfg.OverlayRequire || cfg.UDPEnabled || cfg.TCPEnabled || cfg.BanMITM
+	requiresSocketTransport := cfg.Overlay || cfg.OverlayRequire || cfg.UDPEnabled || cfg.BanMITM
 	if runtime.GOOS == "js" && requiresSocketTransport {
 		return errPortalSDKThisRuntimeSupportsHTTPS
 	}
