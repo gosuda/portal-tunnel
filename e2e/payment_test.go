@@ -181,7 +181,7 @@ type suiNode struct {
 	ledger map[string]suiTransfer
 }
 
-func newSuiSigner(t *testing.T) *sui.Ed25519Signer {
+func newSuiSigner(t testing.TB) *sui.Ed25519Signer {
 	t.Helper()
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -195,7 +195,7 @@ func newSuiSigner(t *testing.T) *sui.Ed25519Signer {
 }
 
 // sign adds a transfer from a new account to the ledger and returns its proof.
-func (n suiNode) sign(t *testing.T, network string, transfer suiTransfer) map[string]any {
+func (n suiNode) sign(t testing.TB, network string, transfer suiTransfer) map[string]any {
 	t.Helper()
 	signer := newSuiSigner(t)
 	expiration, err := sui.TransactionExpirationValidDuring(sui.GetNetworkInfo(network).ChainDigest, 1, 2, 1)
@@ -289,7 +289,7 @@ func testPayment(t *testing.T, start startTunnel, config gateway.X402Config, pri
 }
 
 // askedPrice reads the one price that an unpaid request is answered with.
-func askedPrice(t *testing.T, response *http.Response) x402types.PaymentRequirements {
+func askedPrice(t testing.TB, response *http.Response) x402types.PaymentRequirements {
 	t.Helper()
 	var challenge struct {
 		Accepts []x402types.PaymentRequirements `json:"accepts"`
