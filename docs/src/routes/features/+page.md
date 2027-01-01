@@ -5,7 +5,7 @@ description: Canonical inventory of supported Portal product capabilities, inter
 
 # Feature Inventory
 
-Each capability lists its supported interfaces (**CLI**, **Agent**, **SDK**, **Relay**, **Browser**, **Plugins**), its trust boundaries and key constraints, and links directly to its authoritative guide or reference. How well each one is proven and how fast it is stands on the [feature scoreboard](https://github.com/gosuda/portal-tunnel/blob/main/docs/maintainer/scoreboard.md).
+Each capability lists its supported interfaces (**CLI**, **Agent**, **SDK**, **Relay**, **Browser**, **Plugins**), its trust boundaries and key constraints, and links directly to its authoritative guide or reference.
 
 ---
 

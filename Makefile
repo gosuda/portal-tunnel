@@ -1,4 +1,4 @@
-.PHONY: scoreboard scoreboard-check verify-merge help install install-lint install-ggui fmt vet lint lint-auto test test-unit test-go-unit test-e2e tidy all run build build-frontend build-docs build-tunnel build-desktop build-wasm build-server build-server-bin clean check-env-example check-charts env-reference
+.PHONY: verify-merge help install install-lint install-ggui fmt vet lint lint-auto test test-unit test-go-unit test-e2e tidy all run build build-frontend build-docs build-tunnel build-desktop build-wasm build-server build-server-bin clean check-env-example check-charts env-reference
 
 .DEFAULT_GOAL := help
 
@@ -27,8 +27,6 @@ help:
 	@echo "  make verify-merge      - Run Go CI checks on HEAD merged with origin/main"
 	@echo "  make check-env-example - Fail if .env.example is missing a configuration key"
 	@echo "  make check-charts      - Lint the Helm charts and validate the Kubernetes examples"
-	@echo "  make scoreboard        - Measure every feature and rewrite docs/maintainer/scoreboard.md"
-	@echo "  make scoreboard-check  - Measure the features that changes since origin/main can affect"
 	@echo "  make env-reference     - Print every configuration key, generated from the flags"
 	@echo "  make build             - Build Go tunnel and relay server artifacts"
 	@echo "  make build-frontend    - Build React frontend (Tailwind CSS 4)"
@@ -99,12 +97,6 @@ verify-merge:
 	git -C "$$wt" -c user.name="verify-merge" -c user.email="verify-merge@localhost" -c commit.gpgsign=false merge --no-gpg-sign --no-verify --no-edit --no-ff origin/main; \
 	(cd "$$wt" && GOTOOLCHAIN="$$(awk '/^go / { print "go" $$2; exit }' go.mod)" go mod tidy && git diff --exit-code -- go.mod go.sum); \
 	$(MAKE) -C "$$wt" vet lint test-go-unit
-
-scoreboard: build-wasm
-	go run ./cmd/internal/scoreboard
-
-scoreboard-check: build-wasm
-	go run ./cmd/internal/scoreboard -since origin/main
 
 tidy:
 	go get -u ./...
