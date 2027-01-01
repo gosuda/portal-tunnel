@@ -19,7 +19,18 @@ when offline and never fall back to cached content.
 
 # Release notes
 
-## Unreleased
+## v2.9.1
+
+### Relay: failed admin guesses block their address
+
+After ten wrong admin tokens in a row from one address, the relay answers `429`
+to that address for some seconds, also when a later token is right. Someone who
+keeps guessing keeps the block in place. Behind a TCP proxy, all visitors share
+the address of the proxy, so this can lock you out.
+
+A token of 32 or more characters still works during the block, so it must be
+random. If yours is shorter or is a phrase, replace `ADMIN_TOKEN` with the output
+of `openssl rand -hex 32`.
 
 ### Relay: large TCP/UDP lease ranges can run on the host network
 
@@ -39,6 +50,14 @@ it, the relay binds its ports on its node, and the chart creates no Service.
 Before switching back to a Service, shrink the lease range to fit the cluster
 and load balancer. Charts through v2.9.0 do not have this value. See
 [Run the relay on the node network](/kubernetes#run-the-relay-on-the-node-network).
+
+### Go packages: four exported names are gone
+
+`portal.BPSManager.SetIdentityBPS`, `portal.OverlayConfig.CarrierFactory`,
+`utils.HTTPDoJSON` and `utils.RandomServiceName` are removed.
+`BPSManager.SetServiceIdentityBPSLimits` replaces the first one and sets all
+limits at once. The `sdk`, `sdk/appauth` and `types` packages have no
+incompatible change.
 
 ## v2.9.0
 
