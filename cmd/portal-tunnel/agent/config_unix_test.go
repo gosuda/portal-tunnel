@@ -35,11 +35,17 @@ func TestFailedOverwriteKeepsConfig(t *testing.T) {
 	if err := syscall.Getrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
 		t.Fatal(err)
 	}
-	limit.Cur = uint64(len(before)) + 1
+	full := limit
+	full.Cur = uint64(len(before)) + 1
+	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &full); err != nil {
+		t.Fatal(err)
+	}
+	err := staged.commit()
+	// The child still writes its coverage data on exit.
 	if err := syscall.Setrlimit(syscall.RLIMIT_FSIZE, &limit); err != nil {
 		t.Fatal(err)
 	}
-	if err := staged.commit(); err == nil {
+	if err == nil {
 		t.Fatal("commit reported success on a full disk")
 	}
 	if after := readConfigFixture(t, path); !bytes.Equal(after, before) {
