@@ -122,7 +122,8 @@ Invoke-Expression $Function.Extent.Text
 	if err != nil {
 		t.Fatalf("%s: %v: %s", name, err, out)
 	}
-	return strings.TrimSpace(string(out))
+	// PowerShell on Windows ends each output line with CRLF.
+	return strings.ReplaceAll(strings.TrimSpace(string(out)), "\r\n", "\n")
 }
 
 // install.ps1 runs its installer at load, so tests cannot load the whole
@@ -159,7 +160,8 @@ Invoke-Expression (Get-Content -Raw $Snippet)
 	if err != nil {
 		t.Fatalf("snippet: %v: %s", err, out)
 	}
-	return strings.TrimSpace(string(out))
+	// PowerShell on Windows ends each output line with CRLF.
+	return strings.ReplaceAll(strings.TrimSpace(string(out)), "\r\n", "\n")
 }
 
 // A service whose move to Program Files failed, or was never reached

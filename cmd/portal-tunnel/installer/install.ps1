@@ -445,16 +445,11 @@ function Test-DirectoryWriter($Rights, $PropagationFlags) {
 }
 # Get-PrivilegedSids returns the SIDs that may hold an allow entry with the
 # rights that change files: SYSTEM, the Administrators group, and
-# TrustedInstaller. The rules carry SecurityIdentifier identities, so this
-# needs no Windows account lookup and runs on any platform.
+# TrustedInstaller. All three are well-known SIDs, and the SID of a service
+# comes from its name, so this needs no Windows account lookup and runs on
+# any platform.
 function Get-PrivilegedSids() {
-    $Privileged = @("S-1-5-18", "S-1-5-32-544")
-    try {
-        $Privileged += (New-Object Security.Principal.NTAccount "NT SERVICE\TrustedInstaller").Translate([Security.Principal.SecurityIdentifier]).Value
-    } catch {
-        $Privileged += "S-1-5-80-956008885-3418522649-1831038044-1853296211-2271478464"
-    }
-    $Privileged
+    @("S-1-5-18", "S-1-5-32-544", "S-1-5-80-956008885-3418522649-1831038044-1853296211-2271478464")
 }
 # Test-ProtectedAccess names the first access rule in $Access that lets a
 # program of the user change the directory, else nothing. Only SYSTEM, the
