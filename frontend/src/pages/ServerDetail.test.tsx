@@ -90,8 +90,11 @@ describe("ServerDetail reputation gate", () => {
         {
           relay_url: "https://relay.example.com",
           url: "https://remote-svc.example.com/",
+          current_relay: false,
           reported_ready: true,
+          observed_at: new Date().toISOString(),
           expires_at: new Date(Date.now() + 60_000).toISOString(),
+          verification: "relay-reported",
         },
       ],
     });
@@ -110,8 +113,11 @@ describe("ServerDetail reputation gate", () => {
           relay_url: "https://relay.example.com",
           url: "https://tcp-only.example.com/",
           tcp_addr: "relay.example.com:40001",
+          current_relay: false,
           reported_ready: true,
+          observed_at: new Date().toISOString(),
           expires_at: new Date(Date.now() + 60_000).toISOString(),
+          verification: "relay-reported",
         },
       ],
     });
