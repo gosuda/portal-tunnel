@@ -145,5 +145,5 @@ gopkg.in/fsnotify.v1 v1.4.7/go.mod h1:Tz8NjZHkW78fSQdbUxIjBTcgA1z1m8ZHf0WmKUhAMy
 gopkg.in/tomb.v1 v1.0.0-20141024135613-dd632973f1e7/go.mod h1:dt/ZhP58zS4L8KSrWDmTeBkI65Dw0HsyUHuEVlX15mw=
 gopkg.in/yaml.v2 v2.2.1/go.mod h1:hI93XBmqTisBFMUTm0b8Fm+jr3Dg1NNxqwp+5A1VGuI=
 gopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
-gosuda.org/ivnp v0.14.0 h1:/DOXQIiDB7rdo+HWuYQQYmZo0ARexIhJiBDYzOhICAE=
-gosuda.org/ivnp v0.14.0/go.mod h1:GOmLmnbId++bBZYZ2hZPZZHqN42YPj6JidEup9kH6UA=
+gosuda.org/ivnp v0.21.0 h1:1eBzdJkLtSMKsnxKyl/4nqzigusMPYZcEItu4k1GunA=
+gosuda.org/ivnp v0.21.0/go.mod h1:sKFQpszH8sym/iAZ8oq2/2Mfu6EW8gv2EFgIgNbHBJE=
