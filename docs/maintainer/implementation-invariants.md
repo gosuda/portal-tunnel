@@ -247,7 +247,6 @@ This file records constraints the implementation must keep whose reason lies out
 - api_test top (sdk/appauth/api_test.go): `json.Marshal` drops the token secret of an identity. A random secret would end every session at each start without a word, so a gate refuses to run without one.
 - `TestApplicationAuthSIWEAndIdentityHeaders` (sdk/appauth/appauth_test.go): A verified challenge is a short-lived proof: replaying it re-authenticates the same wallet and issues a fresh session. SIWE challenges keep no replay state.
 - `TestSanitizeApplicationAuthNext` (sdk/appauth/appauth_test.go): Browsers drop tabs and newlines from URLs, so these would become `//evil.example`.
-- frontend rules (sdk/appauth/appauth_test.go): The command builder in `frontend/src/lib/tunnelAuth.ts` repeats the rules below, because the browser cannot call Go. Both languages run the same rows, so a change on one side that the other does not follow fails a test here or in the frontend.
 - `TestCheckApplicationAuthProviderSAML` (sdk/appauth/saml_test.go): The certificate expired before the check, as with an IdP that keeps a self-signed certificate past its NotAfter.
 
 ## utils
@@ -349,21 +348,9 @@ This file records constraints the implementation must keep whose reason lies out
 ## frontend
 
 - `buildTunnelCommandParts` (frontend/src/lib/tunnelCommand.ts): bash runs the installer in a subshell, so add its install dirs to this shell PATH.
-- `buildTunnelPreviewURL` (frontend/src/lib/tunnelUrls.ts): The short URL keeps the relay port (`relayAuthority` in `sdk/listener.go`); a browser leaves out the default 443.
-- `mailAtom` and `visitorEmail` (frontend/src/lib/tunnelAuth.ts): `normalizeVisitorEmail` (`sdk/appauth/email.go`) takes a bare address that net/mail reads back unchanged, without the `%` and `!` that mail servers route on.
-- `senderName` and `emailSender` (frontend/src/lib/tunnelAuth.ts): `parseSMTPFrom` (`sdk/appauth/email.go`) takes one address the way net/mail reads it: bare, or in angle brackets after a display name.
-- `isOIDCIssuer` (frontend/src/lib/tunnelAuth.ts): `normalizeOIDCIssuerURL` also accepts http on a loopback host, which the builder does not offer.
-- `isSAMLMetadataURL` (frontend/src/lib/tunnelAuth.ts): `normalizeSAMLMetadataURL` (`sdk/appauth/saml.go`) also accepts http on a loopback host, which the builder does not offer. Unlike an issuer, the metadata URL may carry a query.
-- `isEmailSMTPAddr` (frontend/src/lib/tunnelAuth.ts): `validateSMTPAddr` (`sdk/appauth/email.go`) reads host:port the way net.SplitHostPort and strconv.Atoi do: an IPv6 host in brackets, a host without control characters, and a port from 1 to 65535.
-- `validateTunnelAuth` (frontend/src/lib/tunnelAuth.ts): This reports what stops the generated command from being run as shown; empty when ready. It is the one owner of these rules: the copy gate and the notices next to each field both render from it.
-- `buildAuthRedirectURLs` (frontend/src/lib/tunnelUrls.ts): These are the addresses, paths to register at an identity provider for the short URL on each relay in the command: the OIDC redirect address, or the SAML ACS or metadata address. They stay empty until the name is known. The gateway builds these from the host the visitor arrived on, so the address-bound URL Portal prints, and every relay discovery adds, need their own; those hosts are known only once Portal prints them.
-- `applicationAuthHost` (frontend/src/lib/tunnelUrls.ts): This is the host a private link is bound to, read from the URL handed to the visitor the way `normalizeHost` (`sdk/appauth/config.go`) reads it: an https URL or a bare host, without a path, query, or fragment. The URL parser also drops the `:443` Portal prints, as a browser leaves it out of the Host it sends. Empty when the address is unusable.
-- `quotePowerShellValue` (frontend/src/lib/tunnelShell.ts): PowerShell also reads the typographic quotes U+2018 to U+201B as a single quote, so double each of them like the ASCII one.
-- `classifyAuthAllow` (frontend/src/lib/tunnelAuth.ts): This mirrors what `portal expose --auth-allow` and `--auth-email-list` accept for each method. The Go owners are `normalizeApplicationAuthSubject` and `normalizeAllowed` (`sdk/appauth/config.go`), `normalizeProviderPrincipal` (`sdk/appauth/appauth.go`), and `identity.NormalizeEVMAddress`. Email takes the email and `@domain` entries of oidc and saml, but no `sub:<id>`, because a mailbox has no other id. The browser has no Keccak, so a mixed-case wallet address is not checked against its EIP-55 checksum here; the tunnel rejects a bad one at start.
-- `CANONICAL_SHAPE_PATTERN` (frontend/src/lib/exposeName.ts): The relay rejects names shaped like a canonical label: a 40-character hex address, alone or after a hyphen (`namespace.NormalizeServiceName` in `portal/namespace`).
-- `toASCIILabel` (frontend/src/lib/exposeName.ts): The URL parser maps some characters to ASCII punctuation before this check runs, for example "⑴" to "(1)".
-- `AUTH_CALLBACK_PATH`, `AUTH_SAML_ACS_PATH`, `AUTH_SAML_METADATA_PATH` (frontend/src/lib/apiPaths.ts): Application callback paths mirror the `PathApplicationAuth*` constants in `types/paths.go`.
-- `VisitorPreview` (frontend/src/components/tunnel-auth/VisitorPreview.tsx): The credential, wallet, and email texts are those of the sign-in pages; the gate test (`sdk/appauth/signin_page_test.go`) fails when a page and `signinCopy.json` differ. OIDC and SAML leave for the provider at once and have no page of their own.
+- `quotePowerShellValue` (shared/tunnel/shell.ts): PowerShell also reads the typographic quotes U+2018 to U+201B as a single quote, so double each of them like the ASCII one.
+- `CANONICAL_SHAPE_PATTERN` (shared/tunnel/expose-name.ts): The relay rejects names shaped like a canonical label: a 40-character hex address, alone or after a hyphen (`namespace.NormalizeServiceName` in `portal/namespace`).
+- `toASCIILabel` (shared/tunnel/expose-name.ts): The URL parser maps some characters to ASCII punctuation before this check runs, for example "⑴" to "(1)".
 - `servers` memo (frontend/src/hooks/useServerList.ts): Deps are plain state, array plus record, so the compiler can preserve this memo; a function identity dep would bail compilation out.
 - `copy` (frontend/src/hooks/useCopy.ts): Clipboard access can be denied outside a secure, user-initiated context.
 - `LEFT_FOR_SERVICE_KEY` (frontend/src/pages/ServerDetail.tsx): Set this right before this page leaves for the service. Session storage keeps it to this tab, so a service opened in one tab does not bounce another tab detail page back to the directory.
@@ -372,9 +359,7 @@ This file records constraints the implementation must keep whose reason lies out
 
 ### Tests
 
-- ssgoi mock (frontend/src/pages/ServerDetail.test.tsx): The gate behavior is what matters here; the transition wrapper is a passthrough so tests do not depend on ssgoi browser internals.
 - `createMemoryStorage` (frontend/src/test/setup.ts): Node 25 and later ships a global Web Storage that shadows jsdom and lacks methods without `--localstorage-file`, so tests get an in-memory Storage instead.
-- Gateway pact (frontend/src/lib/tunnelAuth.test.ts): The builder repeats rules of the Go gateway, because the browser cannot call it. `sdk/appauth/appauth_test.go` runs the same rows against the Go functions, so a rule changed on one side alone fails a test.
 
 ## docs site
 
