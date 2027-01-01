@@ -45,11 +45,21 @@ func WriteFileAtomic(path string, data []byte, mode os.FileMode) error {
 	tmpName := tmp.Name()
 	defer func() { _ = os.Remove(tmpName) }()
 
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if mode.Perm()&0o077 == 0 {
+		if err := EnsurePrivateFile(tmpName); err != nil {
+			_ = tmp.Close()
+			return err
+		}
+	}
 	if _, err := tmp.Write(data); err != nil {
 		_ = tmp.Close()
 		return err
 	}
-	if err := tmp.Chmod(mode); err != nil {
+	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -120,13 +130,14 @@ func ResolveStaticSite(input string) (root string, index string, err error) {
 }
 
 // StaticSiteRequestPath strips the route prefix from a request path and returns
-// a clean, root-relative path. It reports false for parent-directory traversal.
+// a clean, root-relative path. It reports false for parent-directory traversal,
+// backslash path separators, or paths outside prefix.
 func StaticSiteRequestPath(prefix, urlPath string) (string, bool) {
-
-	if containsDotDot(urlPath) {
+	if strings.ContainsRune(urlPath, '\\') || containsDotDot(urlPath) {
 		return "", false
 	}
 
+	prefix = NormalizeURLPath(prefix)
 	p := NormalizeURLPath(urlPath)
 	if prefix != "/" {
 		switch {
@@ -134,6 +145,8 @@ func StaticSiteRequestPath(prefix, urlPath string) (string, bool) {
 			p = "/"
 		case strings.HasPrefix(p, prefix+"/"):
 			p = strings.TrimPrefix(p, prefix)
+		default:
+			return "", false
 		}
 	}
 	return p, true

@@ -17,7 +17,7 @@ import (
 
 func postReputationVote(t *testing.T, api *RelayAPI, body string) *httptest.ResponseRecorder {
 	t.Helper()
-	req := httptest.NewRequest(http.MethodPost, pathReputationVote, strings.NewReader(body))
+	req := httptest.NewRequest(http.MethodPost, types.PathReputationVote, strings.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
 	req.RemoteAddr = "203.0.113.11:2000"
 	rec := httptest.NewRecorder()
@@ -153,6 +153,10 @@ func checkRemovedIPEndpoints(t *testing.T, api *RelayAPI) {
 		if response.Code != http.StatusNotFound {
 			t.Fatalf("removed IP policy endpoint: %d", response.Code)
 		}
+		var envelope types.APIEnvelope[any]
+		if err := json.Unmarshal(response.Body.Bytes(), &envelope); err != nil || envelope.OK || envelope.Error == nil || envelope.Error.Code != types.APIErrorCodeNotFound {
+			t.Fatalf("removed IP policy endpoint envelope = %+v (err=%v, body=%s)", envelope, err, response.Body.String())
+		}
 	}
 }
 
@@ -244,6 +248,26 @@ func TestServeLLMs(t *testing.T) {
 	}
 }
 
+func TestUnknownInstallAssetReturnsJSONNotFound(t *testing.T) {
+	api, _, err := newTestRelayAPI(t, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := api.Handler()
+	for _, slug := range []string{"unknown", "unknown.sha256"} {
+		req := httptest.NewRequest(http.MethodGet, types.PathInstallBinPrefix+slug, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusNotFound || !strings.HasPrefix(rec.Header().Get("Content-Type"), "application/json") {
+			t.Fatalf("%s: status %d, headers %v", slug, rec.Code, rec.Header())
+		}
+		var envelope types.APIEnvelope[any]
+		if err := json.Unmarshal(rec.Body.Bytes(), &envelope); err != nil || envelope.OK || envelope.Error == nil || envelope.Error.Code != types.APIErrorCodeNotFound {
+			t.Fatalf("%s: expected not_found envelope, got %s (err=%v)", slug, rec.Body, err)
+		}
+	}
+}
+
 func TestServeInstallScript_NoCRLF(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/api/install.sh", nil)
 	rec := httptest.NewRecorder()
@@ -259,4 +283,149 @@ func TestServeInstallScript_NoCRLF(t *testing.T) {
 	if strings.Contains(rec.Body.String(), "\r") {
 		t.Errorf("install.sh output contains carriage returns (\\r)")
 	}
+}
+
+func TestAdminLoginRateLimitsBruteForceAttempts(t *testing.T) {
+	api, _, err := newTestRelayAPI(t, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	handler := api.Handler()
+	var limited bool
+	for range 15 {
+		req := httptest.NewRequest(http.MethodPost, types.PathAdminAuthLogin, strings.NewReader(`{"token":"wrong"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.RemoteAddr = "203.0.113.44:5000"
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code == http.StatusTooManyRequests {
+			limited = rec.Header().Get("Retry-After") != ""
+			break
+		}
+		if rec.Code != http.StatusUnauthorized {
+			t.Fatalf("unexpected status = %d, body = %s", rec.Code, rec.Body.String())
+		}
+	}
+	if !limited {
+		t.Fatal("admin login source limit was not enforced")
+	}
+}
+
+func TestAdminBearerEndpointsRateLimitFailedGuessesWithoutThrottlingValidPolls(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		path   string
+		status int
+	}{
+		{name: "auth status", path: types.PathAdminAuthStatus, status: http.StatusOK},
+		{name: "policy", path: types.PathPolicy, status: http.StatusUnauthorized},
+		{name: "metrics", path: types.PathAdmin + "/metrics", status: http.StatusUnauthorized},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api, _, err := newTestRelayAPI(t, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			handler := api.Handler()
+
+			// Anonymous status probes and valid admin Bearer polling must not spend budget.
+			for range 25 {
+				anon := httptest.NewRequest(http.MethodGet, types.PathAdminAuthStatus, nil)
+				anon.RemoteAddr = "203.0.113.10:5000"
+				anonRec := httptest.NewRecorder()
+				handler.ServeHTTP(anonRec, anon)
+				if anonRec.Code != http.StatusOK {
+					t.Fatalf("anonymous auth status = %d, body = %s", anonRec.Code, anonRec.Body.String())
+				}
+
+				valid := httptest.NewRequest(http.MethodGet, tc.path, nil)
+				valid.Header.Set("Authorization", "Bearer admin-test")
+				valid.RemoteAddr = "203.0.113.10:5000"
+				validRec := httptest.NewRecorder()
+				handler.ServeHTTP(validRec, valid)
+				if validRec.Code != http.StatusOK {
+					t.Fatalf("valid admin bearer poll on %s = %d, body = %s", tc.path, validRec.Code, validRec.Body.String())
+				}
+			}
+
+			var limited bool
+			for range 15 {
+				req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+				req.Header.Set("Authorization", "Bearer wrong-token")
+				req.RemoteAddr = "203.0.113.55:5000"
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+				if rec.Code == http.StatusTooManyRequests {
+					limited = rec.Header().Get("Retry-After") != ""
+					break
+				}
+				if rec.Code != tc.status {
+					t.Fatalf("unexpected status = %d, want %d (body = %s)", rec.Code, tc.status, rec.Body.String())
+				}
+			}
+			if !limited {
+				t.Fatalf("%s did not rate-limit repeated failed Bearer guesses", tc.path)
+			}
+
+			// A throttled source must stay blocked during cooldown even if a subsequent
+			// guess carries the valid token, preventing an unlimited guessing oracle.
+			probe := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			probe.Header.Set("Authorization", "Bearer admin-test")
+			probe.RemoteAddr = "203.0.113.55:5000"
+			probeRec := httptest.NewRecorder()
+			handler.ServeHTTP(probeRec, probe)
+			if probeRec.Code != http.StatusTooManyRequests {
+				t.Fatalf("%s allowed valid token from throttled source during cooldown: status=%d", tc.path, probeRec.Code)
+			}
+		})
+	}
+
+	// Global failed-guess saturation across attacker IPs must still accumulate
+	// per-source lockout while allowing a clean admin IP to use its valid token.
+	t.Run("global saturation preserves clean admin and locks out third attacker", func(t *testing.T) {
+		api, _, err := newTestRelayAPI(t, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		handler := api.Handler()
+		for _, attacker := range []string{"203.0.113.61:5000", "203.0.113.62:5000"} {
+			for range 10 {
+				req := httptest.NewRequest(http.MethodGet, types.PathPolicy, nil)
+				req.Header.Set("Authorization", "Bearer wrong-token")
+				req.RemoteAddr = attacker
+				rec := httptest.NewRecorder()
+				handler.ServeHTTP(rec, req)
+			}
+		}
+
+		// Clean admin IP still authenticates despite global login saturation.
+		adminReq := httptest.NewRequest(http.MethodGet, types.PathPolicy, nil)
+		adminReq.Header.Set("Authorization", "Bearer admin-test")
+		adminReq.RemoteAddr = "203.0.113.10:5000"
+		adminRec := httptest.NewRecorder()
+		handler.ServeHTTP(adminRec, adminReq)
+		if adminRec.Code != http.StatusOK {
+			t.Fatalf("clean admin DoS'd by external failed-auth flood: status=%d", adminRec.Code)
+		}
+
+		// Third attacker gets 429 on wrong guesses immediately and cannot probe valid tokens after 10 failures.
+		for range 11 {
+			req := httptest.NewRequest(http.MethodGet, types.PathPolicy, nil)
+			req.Header.Set("Authorization", "Bearer wrong-token")
+			req.RemoteAddr = "203.0.113.63:5000"
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusTooManyRequests {
+				t.Fatalf("third attacker during global saturation got %d, want 429", rec.Code)
+			}
+		}
+		oracle := httptest.NewRequest(http.MethodGet, types.PathPolicy, nil)
+		oracle.Header.Set("Authorization", "Bearer admin-test")
+		oracle.RemoteAddr = "203.0.113.63:5000"
+		oracleRec := httptest.NewRecorder()
+		handler.ServeHTTP(oracleRec, oracle)
+		if oracleRec.Code != http.StatusTooManyRequests {
+			t.Fatalf("third attacker bypassed per-source lockout under global saturation: status=%d", oracleRec.Code)
+		}
+	})
 }

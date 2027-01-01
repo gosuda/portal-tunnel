@@ -3,7 +3,6 @@ package directstatement
 import (
 	"bytes"
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,8 +12,8 @@ import (
 	"time"
 
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
-	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
 	"github.com/gosuda/portal-tunnel/v2/types"
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 const (
@@ -72,7 +71,7 @@ func Normalize(stmt Statement) (Statement, error) {
 	if len(stmt.Name) > 64 {
 		return Statement{}, fmt.Errorf("%w: name exceeds 64 bytes", ErrInvalidStatement)
 	}
-	dest, err := ivnpnet.ParseDestination(stmt.IVNPDestination)
+	dest, err := utils.ParseIVNPDestination(stmt.IVNPDestination)
 	if err != nil {
 		return Statement{}, fmt.Errorf("%w: %w", ErrInvalidStatement, err)
 	}
@@ -157,6 +156,28 @@ func Verify(stmt Statement, now time.Time) (Statement, error) {
 	return verify(stmt, now, true)
 }
 
+// VerifyForService decodes raw, verifies its cryptographic signature and
+// validity window at now, and checks that it matches address (when non-empty)
+// and name.
+func VerifyForService(raw, address, name string, now time.Time) (Statement, error) {
+	stmt, err := Decode(raw)
+	if err != nil {
+		return Statement{}, err
+	}
+	verified, err := Verify(stmt, now)
+	if err != nil {
+		return Statement{}, err
+	}
+	if addr := strings.TrimSpace(address); addr != "" && !strings.EqualFold(verified.Address, addr) {
+		return Statement{}, fmt.Errorf("%w: statement signed by %s, service claims %s", ErrStatementMismatch, verified.Address, addr)
+	}
+	expectedName := strings.TrimSpace(name)
+	if !strings.EqualFold(verified.Name, expectedName) {
+		return Statement{}, fmt.Errorf("%w: statement name %q does not match service name %q", ErrStatementMismatch, verified.Name, expectedName)
+	}
+	return verified, nil
+}
+
 func verify(stmt Statement, now time.Time, checkTime bool) (Statement, error) {
 	rawSig := strings.TrimSpace(stmt.Signature)
 	if rawSig == "" {
@@ -183,13 +204,9 @@ func verify(stmt Statement, now time.Time, checkTime bool) (Statement, error) {
 	if err != nil {
 		return Statement{}, err
 	}
-	pubKey, err := identity.RecoverSHA256Secp256k1Compact(canonical, sigBytes)
+	derivedAddr, err := identity.RecoverSHA256Secp256k1Address(canonical, sigBytes)
 	if err != nil {
 		return Statement{}, fmt.Errorf("%w: recover signature: %w", ErrInvalidStatement, err)
-	}
-	derivedAddr, err := identity.AddressFromCompressedPublicKeyHex(hex.EncodeToString(pubKey.SerializeCompressed()))
-	if err != nil {
-		return Statement{}, fmt.Errorf("%w: derive address: %w", ErrInvalidStatement, err)
 	}
 	if !strings.EqualFold(derivedAddr, normalized.Address) {
 		return Statement{}, ErrStatementMismatch

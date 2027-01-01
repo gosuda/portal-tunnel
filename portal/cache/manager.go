@@ -459,6 +459,7 @@ func (c *Manager) Serve(w http.ResponseWriter, req *http.Request, host string) b
 	}
 	w.Header().Set("ETag", `"`+file.SHA256+`"`)
 	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	reader := &siteReader{File: input, size: info.Size()}
 	http.ServeContent(w, req, file.Path, time.Time{}, reader)
 	if reader.failed {

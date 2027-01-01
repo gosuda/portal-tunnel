@@ -1,6 +1,7 @@
 import { useState, type JSX, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import clsx from "clsx";
+import { buildServerDetailPath } from "@/lib/apiPaths";
+import { cn } from "@/lib/utils";
 import {
   BadgeDollarSign,
   Globe,
@@ -8,7 +9,7 @@ import {
   ThumbsDown,
   ThumbsUp,
 } from "lucide-react";
-import { isLocationAvailable, isLocationLive, type BaseServer } from "@/lib/server";
+import { isLocationLive, resolveRepresentativeLink, type BaseServer } from "@/lib/server";
 import type { ReputationVoteAction } from "@/types/api";
 import { useCopy } from "@/hooks/useCopy";
 import { isHiddenByVotes, isReputationWarning } from "@/utils/reputation";
@@ -31,7 +32,7 @@ function VoteButton({ direction, pressed, count, disabled, interactive, onSelect
       aria-label={recommend ? "Recommend app" : "Do not recommend app"}
       aria-pressed={pressed}
       title={`${recommend ? "Recommend" : "Do not recommend"}: ${count}`}
-      className={clsx(
+      className={cn(
         "inline-flex h-full items-center gap-1 rounded-md px-2 text-[11px] font-medium transition-all active:scale-95",
         interactive ? "cursor-pointer" : "cursor-default",
         pressed
@@ -124,7 +125,7 @@ function ServerHoverDetails({ description, tags, isTransportService, endpointCou
 }): JSX.Element {
   return (
     <div
-      className={clsx(
+      className={cn(
         "pointer-events-none absolute inset-0 z-20 flex flex-col justify-end bg-gradient-to-t from-black/95 via-black/85 to-black/40 p-3.5 opacity-0 transition-opacity duration-200 group-hover/cover:opacity-100 group-focus-within/cover:opacity-100",
         isTransportService ? (endpointCount > 1 ? "pb-24" : "pb-18") : ""
       )}
@@ -142,7 +143,7 @@ function ServerHoverDetails({ description, tags, isTransportService, endpointCou
         </>
       )}
       {tags && tags.length > 0 && (
-        <div className={clsx("flex flex-wrap gap-1", description ? "mt-2" : "")}>
+        <div className={cn("flex flex-wrap gap-1", description ? "mt-2" : "")}>
           {tags.slice(0, 4).map((tag) => (
             <span
               key={tag}
@@ -208,16 +209,6 @@ function formatEndpointAddress(address: string, fallbackHost?: string): string {
   return trimmed;
 }
 
-function resolveRepresentativeLink(server: BaseServer): string {
-  if (server.link) {
-    return server.link;
-  }
-  // Navigate only to a relay that is ready, unexpired, and serves HTTPS. A
-  // TCP/UDP lease hostname is not a web app, as in leaseToServer, so its URL
-  // is not a link.
-  return server.locations?.find((location) => !location.tcp_addr && !location.udp_addr && isLocationAvailable(location))?.url ?? "";
-}
-
 // The card's own endpoints come from its local lease. Without one, take the
 // endpoint of a live remote relay so it can still be copied.
 function resolveTransportAddrs(server: BaseServer): { tcpAddr?: string; udpAddr?: string } {
@@ -247,7 +238,7 @@ function resolveVoteRequest(server: BaseServer, targetVote: "up" | "down"): { ta
 
 function resolveDetailPath(serverId: string, isWarning: boolean, effectiveLink: string): string {
   if (isWarning && serverId) {
-    return `/server/${encodeURIComponent(serverId)}`;
+    return buildServerDetailPath(serverId);
   }
   return effectiveLink;
 }
@@ -371,7 +362,7 @@ function CoverPanel({
       )}
       {showPaymentBadge && (
         <span
-          className={clsx(
+          className={cn(
             "absolute inline-flex max-w-[80%] items-center gap-1 rounded bg-black/80 px-2 py-0.5 text-xs font-medium text-white backdrop-blur-xs",
             isTransportService ? "top-2.5 left-2.5" : "bottom-2.5 left-2.5"
           )}

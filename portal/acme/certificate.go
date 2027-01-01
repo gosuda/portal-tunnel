@@ -29,6 +29,8 @@ import (
 	"github.com/go-acme/lego/v4/registration"
 	"github.com/rs/zerolog/log"
 
+	"github.com/gosuda/portal-tunnel/v2/portal/acme/internal/dnsrecord"
+
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
@@ -58,7 +60,7 @@ func (m *Manager) shouldRenew(ctx context.Context) (bool, string, time.Duration)
 	if err != nil {
 		return false, "", defaultRenewInterval
 	}
-	domains := certificateDomains(m.cfg.BaseDomain)
+	domains := dnsrecord.ApexWildcard(m.cfg.BaseDomain)
 	now := time.Now().UTC()
 	var ari *certificate.RenewalInfoResponse
 	if certificateUsable(cert, domains, now) {
@@ -71,10 +73,6 @@ func (m *Manager) shouldRenew(ctx context.Context) (bool, string, time.Duration)
 		}
 	}
 	return evaluateRenewal(cert, domains, ari, now)
-}
-
-func certificateDomains(baseDomain string) []string {
-	return []string{baseDomain, "*." + baseDomain}
 }
 
 func evaluateRenewal(cert *x509.Certificate, domains []string, ari *certificate.RenewalInfoResponse, now time.Time) (renew bool, replacesCertID string, recheck time.Duration) {
@@ -92,15 +90,21 @@ func evaluateRenewal(cert *x509.Certificate, domains []string, ari *certificate.
 		}
 		return true, certID, recheck
 	}
-	remaining := cert.NotAfter.Sub(now)
+	remaining, lifetime := cert.NotAfter.Sub(now), cert.NotAfter.Sub(cert.NotBefore)
 	if ari == nil || ari.SuggestedWindow.Start.IsZero() || !ari.SuggestedWindow.End.After(ari.SuggestedWindow.Start) {
-		return remaining < defaultRenewThreshold, "", recheck
+		threshold := min(defaultRenewThreshold, lifetime/3)
+		if remaining < threshold {
+			return true, "", recheck
+		}
+		return false, "", min(recheck, remaining-threshold)
 	}
 
 	certID, _ := certificate.MakeARICertID(cert)
 	if ari.RetryAfter > 0 {
 		recheck = min(max(ari.RetryAfter, minARIRecheckDelay), defaultRenewInterval)
 	}
+	// Looking further ahead would find a new one-day certificate due at once.
+	recheck = min(recheck, lifetime/3)
 	floor := renewExpiryFloor(cert)
 	if remaining < floor || ari.ShouldRenewAt(now, recheck) != nil {
 		return true, certID, recheck
@@ -140,7 +144,7 @@ func (m *Manager) reusableCertificate(now time.Time) (certFile, keyFile string, 
 	if err != nil {
 		return "", "", false
 	}
-	return certFile, keyFile, certificateUsable(cert, certificateDomains(m.cfg.BaseDomain), now)
+	return certFile, keyFile, certificateUsable(cert, dnsrecord.ApexWildcard(m.cfg.BaseDomain), now)
 }
 
 func certificateUsable(cert *x509.Certificate, domains []string, now time.Time) bool {

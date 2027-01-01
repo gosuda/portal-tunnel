@@ -5,18 +5,26 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/gosuda/portal-tunnel/v2/portal/cache"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
+	"github.com/gosuda/portal-tunnel/v2/portal/localtls"
 	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
+	"github.com/gosuda/portal-tunnel/v2/portal/transport"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
@@ -203,6 +211,41 @@ func TestMITMProbeDetectionBansListener(t *testing.T) {
 	}
 }
 
+// The failure is the reason people see for a banned relay. Sessions still open
+// and close at that moment, and none of their reports may replace it.
+func TestMITMBanIsTheLastReport(t *testing.T) {
+	for range 200 {
+		l, _, _ := newRefusalListener(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		l.cancel, l.doneCh = cancel, ctx.Done()
+		l.statusUpdates = make(chan listenerStatus)
+		var last listenerStatus
+		var running sync.WaitGroup
+		running.Go(func() {
+			for {
+				select {
+				case last = <-l.statusUpdates:
+				case <-l.doneCh:
+					return
+				}
+			}
+		})
+		for range 8 {
+			running.Go(func() {
+				for ctx.Err() == nil {
+					l.reportStreamReady()
+					l.reportStreamClosed()
+				}
+			})
+		}
+		newMITMManager(l, true).logResult(mitmProbeReport{Detected: true}, nil)
+		running.Wait()
+		if last.state != RelayFailed || !errors.Is(last.err, errMITMDetected) {
+			t.Fatalf("last report = %+v, want the ban", last)
+		}
+	}
+}
+
 func TestMITMProbeDetectionWarnsWithoutBanningListener(t *testing.T) {
 	doneCh := make(chan struct{})
 	relayURL, err := url.Parse("https://relay.example")
@@ -352,6 +395,92 @@ func newStalledClientFixture(t *testing.T) *stalledAdmissionFixture {
 	}
 }
 
+func TestCanceledLocalTLSPeekDoesNotWaitForCloseNotify(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const host = "tenant.example.com"
+		cert, roots := generateSelfSignedTenantCert(t, host, 1)
+		key, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		cfg := localtls.ClientConfig{RelayURL: "https://relay.example", Hostname: host,
+			CertFile: filepath.Join(dir, "cert.pem"), KeyFile: filepath.Join(dir, "key.pem")}
+		if err := os.WriteFile(cfg.CertFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfg.KeyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}), 0600); err != nil {
+			t.Fatal(err)
+		}
+		local, err := localtls.NewClient(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer local.Close()
+		l := newStalledClientFixture(t).listener
+		client, server := net.Pipe()
+		defer client.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		l.admitting <- struct{}{}
+		go l.admit(ctx, server, &namespaceTLS{local: local, hostname: host}, make([]byte, types.TLSBindingSize))
+		peer := tls.Client(client, &tls.Config{RootCAs: roots, ServerName: host, MinVersion: tls.VersionTLS13})
+		if err := peer.HandshakeContext(ctx); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if len(l.admitting) == 0 {
+			t.Fatal("TLS connection did not reach the pending probe")
+		}
+		cancel()
+		synctest.Wait()
+		if len(l.admitting) != 0 || len(l.accepted) != 0 {
+			t.Fatal("canceled TLS admission waited for a non-reading peer or delivered the stream")
+		}
+	})
+}
+
+func TestLeaseCancellationInterruptsStalledAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		binding []byte
+	}{
+		{"probe peek", nil},
+		{"local TLS ClientHello", make([]byte, types.TLSBindingSize)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fx := newStalledClientFixture(t)
+				client, server := net.Pipe()
+				defer client.Close()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				l := fx.listener
+				l.admitting <- struct{}{}
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					l.admit(ctx, &testExporterConn{Conn: server, exported: fx.exporter}, &namespaceTLS{}, tc.binding)
+				}()
+				synctest.Wait()
+				cancel()
+				synctest.Wait()
+				select {
+				case <-done:
+				default:
+					t.Fatal("canceled admission still waiting for the client")
+				}
+				if len(l.accepted) != 0 {
+					t.Fatal("canceled admission delivered a connection")
+				}
+				if _, err := client.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+					t.Fatalf("client read = %v, want EOF", err)
+				}
+			})
+		})
+	}
+}
+
 func (fx *stalledAdmissionFixture) admitStalledClient(t *testing.T, first []byte) net.Conn {
 	t.Helper()
 	clientRaw, serverRaw := net.Pipe()
@@ -405,6 +534,60 @@ func TestAcceptIsNotHeldUpByClientsThatStallDuringAdmission(t *testing.T) {
 			verifyStalledClientCase(t, tc.prefix)
 		})
 	}
+}
+
+func (fx *stalledAdmissionFixture) claimRawSession(t *testing.T) net.Conn {
+	t.Helper()
+	relay, tunnel := net.Pipe()
+	var admitWG sync.WaitGroup
+	t.Cleanup(admitWG.Wait)
+	go func() {
+		if err := fx.listener.claimReverseSession(t.Context(), &testExporterConn{Conn: tunnel, exported: fx.exporter}, nil, &admitWG); err != nil {
+			t.Errorf("claimReverseSession() error = %v", err)
+		}
+	}()
+	if err := transport.WriteRawStart(relay); err != nil {
+		t.Fatal(err)
+	}
+	return relay
+}
+
+func TestRawTCPClientThatWaitsForTheServerIsAcceptedAtOnce(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fx := newStalledClientFixture(t)
+		fx.listener.tcpEnabled = true
+		start := time.Now()
+		defer fx.claimRawSession(t).Close()
+		conn, err := fx.listener.Accept()
+		if err != nil {
+			t.Fatalf("Accept() error = %v", err)
+		}
+		defer conn.Close()
+		if elapsed := time.Since(start); elapsed != 0 {
+			t.Fatalf("Accept() took %v for a raw TCP client that waits for the server to speak; want no wait", elapsed)
+		}
+	})
+}
+
+// A relay that ends TLS itself can pass a self-probe on as raw TCP.
+func TestSelfProbePassedOnAsRawTCPIsDetected(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fx := newStalledClientFixture(t)
+		nonce := mitmProbeNonce{6}
+		result := fx.listener.mitmManager.reserveProbe(nonce)
+		fx.listener.mitmManager.attachExpected(nonce, bytes.Repeat([]byte{0xAA}, 32))
+		relay := fx.claimRawSession(t)
+		defer relay.Close()
+		go func() { _, _ = relay.Write(nonce[:]) }()
+		select {
+		case reason := <-result:
+			if reason != types.MITMProbeReasonExporterMismatch {
+				t.Fatalf("probe reason = %q, want %q", reason, types.MITMProbeReasonExporterMismatch)
+			}
+		case <-time.After(defaultMITMProbeTimeout):
+			t.Fatal("the probe was not recognized")
+		}
+	})
 }
 
 type testExporterConn struct {

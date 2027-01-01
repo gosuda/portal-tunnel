@@ -1,5 +1,4 @@
 import type { JSX } from "react";
-import { SsgoiTransition } from "@ssgoi/react";
 import { AdminHeader } from "@/components/AdminHeader";
 import { useAdmin } from "@/hooks/useAdmin";
 import { useAuth } from "@/hooks/useAuth";
@@ -38,9 +37,7 @@ export function Admin(): JSX.Element {
     handleTCPPortSettingsChange,
     handleApproveStatus,
     handleDenyStatus,
-    handleBulkApprove,
-    handleBulkDeny,
-    handleBulkBan,
+    handleBulkAction,
   } = useAdmin(isAuthenticated);
 
   if (authLoading) {
@@ -49,20 +46,18 @@ export function Admin(): JSX.Element {
 
   if (!isAuthenticated) {
     return (
-      <SsgoiTransition id="admin">
-        <div className="relative flex min-h-screen w-full flex-col bg-background">
-          <div className="sticky top-0 z-10 w-full bg-background pb-4 pt-5">
-            <div className="flex w-full flex-col px-4 sm:px-6 lg:px-8">
-              <AdminHeader auth={auth} />
-            </div>
+      <div className="relative flex min-h-screen w-full flex-col bg-background">
+        <div className="sticky top-0 z-10 w-full bg-background pb-4 pt-5">
+          <div className="flex w-full flex-col px-4 sm:px-6 lg:px-8">
+            <AdminHeader auth={auth} />
           </div>
-          <main className="mx-auto flex w-full max-w-6xl flex-1 items-center justify-center px-6 py-16">
-            <div className="rounded-lg border border-border bg-card px-6 py-5 text-center text-sm text-muted-foreground shadow-sm">
-              Enter the admin token from the header to view admin controls.
-            </div>
-          </main>
         </div>
-      </SsgoiTransition>
+        <main className="mx-auto flex w-full max-w-6xl flex-1 items-center justify-center px-6 py-16">
+          <div className="rounded-lg border border-border bg-card px-6 py-5 text-center text-sm text-muted-foreground shadow-sm">
+            Enter the admin token from the header to view admin controls.
+          </div>
+        </main>
+      </div>
     );
   }
 
@@ -77,7 +72,7 @@ export function Admin(): JSX.Element {
   }
 
   return (
-    <SsgoiTransition id="admin">
+    <>
       {error && <p role="alert" className="p-4 text-red-500">Error: {error}</p>}
       <AdminServerList
         pending={pending}
@@ -105,11 +100,9 @@ export function Admin(): JSX.Element {
         onTCPPortSettingsChange={handleTCPPortSettingsChange}
         onApproveStatusChange={handleApproveStatus}
         onDenyStatusChange={handleDenyStatus}
-        onBulkApprove={handleBulkApprove}
-        onBulkDeny={handleBulkDeny}
-        onBulkBan={handleBulkBan}
+        onBulkAction={handleBulkAction}
         auth={auth}
       />
-    </SsgoiTransition>
+    </>
   );
 }

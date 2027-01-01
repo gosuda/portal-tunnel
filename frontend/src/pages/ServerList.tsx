@@ -1,6 +1,5 @@
 import { useEffect, useRef, useState, type JSX } from "react";
 import { useSearchParams } from "react-router-dom";
-import { SsgoiTransition } from "@ssgoi/react";
 import { useServerList } from "@/hooks/useServerList";
 import { ServerListView } from "@/components/ServerListView";
 import { ServerCommentsPanel } from "@/components/ServerCommentsPanel";
@@ -107,7 +106,7 @@ export function ServerList(): JSX.Element {
     : relayDiscovery;
 
   return (
-    <SsgoiTransition id="/">
+    <>
       <ServerListView
         onOpenRelays={(server) => setRelayServerId(server.id)}
         thisRelayActive={!networkScope}
@@ -148,7 +147,7 @@ export function ServerList(): JSX.Element {
           onVoteApp={onVote}
         />
       )}
-    </SsgoiTransition>
+    </>
   );
 }
 

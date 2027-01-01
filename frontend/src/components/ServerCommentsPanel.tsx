@@ -1,9 +1,9 @@
 import type { JSX } from "react";
 import { useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
-import clsx from "clsx";
 import { MessageSquare, RefreshCw, ThumbsDown, ThumbsUp, Trash2, X } from "lucide-react";
 import type { BaseServer } from "@/lib/server";
+import { cn } from "@/lib/utils";
 import type { useFederatedComments } from "@/hooks/useFederatedComments";
 import type { useServerComments } from "@/hooks/useServerComments";
 import type { AppComment, FederatedComment, ReputationVote, ReputationVoteAction } from "@/types/api";
@@ -32,7 +32,7 @@ function CommentVoteButton({ direction, pressed, count, disabled, onSelect }: {
       disabled={disabled}
       aria-label={recommend ? "Recommend comment" : "Do not recommend comment"}
       aria-pressed={pressed}
-      className={clsx(
+      className={cn(
         "inline-flex h-6 items-center gap-1 rounded-md px-1.5 text-xs font-medium transition-colors disabled:opacity-50",
         pressed
           ? recommend
@@ -136,7 +136,7 @@ function AppVoteSection({ reputation, isVoting, error, onVote }: {
             disabled={isVoting}
             aria-label="Recommend app"
             aria-pressed={reputation.viewer_vote === "up"}
-            className={clsx(
+            className={cn(
               "inline-flex h-full items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors disabled:opacity-50",
               reputation.viewer_vote === "up"
                 ? "bg-primary text-primary-foreground shadow-xs"
@@ -153,7 +153,7 @@ function AppVoteSection({ reputation, isVoting, error, onVote }: {
             disabled={isVoting}
             aria-label="Do not recommend app"
             aria-pressed={reputation.viewer_vote === "down"}
-            className={clsx(
+            className={cn(
               "inline-flex h-full items-center gap-1.5 rounded-md px-2.5 text-xs font-medium transition-colors disabled:opacity-50",
               reputation.viewer_vote === "down"
                 ? "bg-destructive text-destructive-foreground shadow-xs"

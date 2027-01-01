@@ -14,7 +14,9 @@ import (
 // concrete file is served as-is, while the root and any unknown path return
 // index. File access stays within root even when a path contains symlinks.
 func NewHandler(prefix, root, index string) http.Handler {
-	if strings.TrimSpace(index) == "" {
+	prefix = utils.NormalizeURLPath(prefix)
+	index = strings.TrimLeft(strings.TrimSpace(index), "/")
+	if index == "" {
 		index = utils.DefaultStaticIndex
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {

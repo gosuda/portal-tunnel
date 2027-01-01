@@ -30,6 +30,7 @@ jobs:
       go: >-
         ${{ github.event_name != 'pull_request' ||
         steps.filter.outputs.backend == 'true' ||
+        steps.filter.outputs.shared == 'true' ||
         steps.filter.outputs.appauth == 'true' }}
       frontend: ${{ github.event_name != 'pull_request' || steps.filter.outputs.frontend == 'true' }}
       charts: ${{ github.event_name != 'pull_request' || steps.filter.outputs.charts == 'true' }}
@@ -47,12 +48,21 @@ jobs:
               - '!frontend/**'
               - '!docs/**'
               - '!extensions/**'
-              - '!*.md'
+              - '!plugins/**'
+              - '!.agents/**'
+              - '!.claude-plugin/**'
+              - '!.cursor-plugin/**'
+              - '!shared/**'
+              - '!**/*.md'
+            # Shared command-contract files are inputs to the Go and TypeScript tests.
+            shared:
+              - 'shared/**'
             # Shared JSON fixtures are also inputs to sdk/appauth's Go tests.
             appauth:
               - 'frontend/src/lib/*.json'
             frontend:
               - 'frontend/**'
+              - 'shared/**'
               - 'Makefile'
               - '.github/workflows/ci.yml'
             charts:
@@ -94,7 +104,7 @@ jobs:
 
       - name: Restore Go cache
         if: needs.changes.outputs.go == 'true'
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ steps.go-cache-paths.outputs.build }}
@@ -112,7 +122,7 @@ jobs:
       - name: Restore CI linter cache
         if: needs.changes.outputs.go == 'true'
         id: cache-tools
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/go/bin/golangci-lint
           key: ${{ runner.os }}-${{ runner.arch }}-go-${{ steps.go.outputs.go-version }}-lint-${{ hashFiles('Makefile') }}
@@ -130,7 +140,7 @@ jobs:
 
       - name: Save Go cache
         if: needs.changes.outputs.go == 'true' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ steps.go-cache-paths.outputs.build }}
@@ -139,14 +149,14 @@ jobs:
 
       - name: Save CI linter cache
         if: needs.changes.outputs.go == 'true' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/go/bin/golangci-lint
           key: ${{ runner.os }}-${{ runner.arch }}-go-${{ steps.go.outputs.go-version }}-lint-${{ hashFiles('Makefile') }}
 
       - name: Set up Node.js
         if: needs.changes.outputs.backend == 'true' || needs.changes.outputs.frontend == 'true'
-        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: 24
 
@@ -156,7 +166,7 @@ jobs:
 
       - name: Restore npm cache
         if: needs.changes.outputs.frontend == 'true'
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.npm
           key: ${{ runner.os }}-${{ runner.arch }}-node-24-npm-${{ hashFiles('frontend/package-lock.json') }}
@@ -178,7 +188,7 @@ jobs:
 
       - name: Save npm cache
         if: needs.changes.outputs.frontend == 'true' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.npm
           key: ${{ runner.os }}-${{ runner.arch }}-node-24-npm-${{ hashFiles('frontend/package-lock.json') }}
@@ -207,7 +217,7 @@ jobs:
           echo "module=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
 
       - name: Restore Go cache
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ steps.go-cache-paths.outputs.build }}
@@ -225,7 +235,7 @@ jobs:
 
       - name: Save Go cache
         if: github.ref == 'refs/heads/main'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ steps.go-cache-paths.outputs.build }}
@@ -313,7 +323,7 @@ jobs:
           echo "module=$(go env GOMODCACHE)" >> "$GITHUB_OUTPUT"
 
       - name: Restore Go cache
-        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ steps.go-cache-paths.outputs.build }}
@@ -331,7 +341,7 @@ jobs:
 
       - name: Save Go cache
         if: github.ref == 'refs/heads/main'
-        uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ${{ steps.go-cache-paths.outputs.build }}

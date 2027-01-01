@@ -1,10 +1,58 @@
 package utils
 
 import (
+	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 )
+
+func TestWriteFileAtomicAndEnsurePrivateFile(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	missing := filepath.Join(dir, "missing.json")
+	if err := EnsurePrivateFile(missing); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("EnsurePrivateFile(missing) = %v, want os.ErrNotExist", err)
+	}
+	if err := EnsurePrivateFile(dir); err == nil {
+		t.Fatal("EnsurePrivateFile(directory) succeeded, want error")
+	}
+
+	secretPath := filepath.Join(dir, "secret.json")
+	if err := WriteFileAtomic(secretPath, []byte("v1"), 0o600); err != nil {
+		t.Fatalf("WriteFileAtomic(v1): %v", err)
+	}
+	if err := WriteFileAtomic(secretPath, []byte("v2"), 0o600); err != nil {
+		t.Fatalf("WriteFileAtomic(v2): %v", err)
+	}
+	got, err := os.ReadFile(secretPath)
+	if err != nil || !bytes.Equal(got, []byte("v2")) {
+		t.Fatalf("ReadFile(secret) = %q, %v; want %q", got, err, "v2")
+	}
+	if err := EnsurePrivateFile(secretPath); err != nil {
+		t.Fatalf("EnsurePrivateFile(secret): %v", err)
+	}
+
+	if runtime.GOOS != "windows" {
+		openPath := filepath.Join(dir, "open.key")
+		if err := os.WriteFile(openPath, []byte("key"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := EnsurePrivateFile(openPath); err != nil {
+			t.Fatalf("EnsurePrivateFile(open): %v", err)
+		}
+		info, err := os.Stat(openPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if perm := info.Mode().Perm(); perm != 0o600 {
+			t.Fatalf("EnsurePrivateFile mode = %o, want 0600", perm)
+		}
+	}
+}
 
 func newStaticSite(t *testing.T, files map[string]string) string {
 	t.Helper()
@@ -80,7 +128,11 @@ func TestStaticSiteRequestPathStripsPrefixAndRejectsTraversal(t *testing.T) {
 	}{
 		{name: "root prefix", prefix: "/", urlPath: "/assets/app.css", want: "/assets/app.css", wantOK: true},
 		{name: "prefix exact", prefix: "/app", urlPath: "/app", want: "/", wantOK: true},
+		{name: "prefix with trailing slash", prefix: "/app/", urlPath: "/app/assets/app.css", want: "/assets/app.css", wantOK: true},
 		{name: "prefix stripped", prefix: "/app", urlPath: "/app/assets/app.css", want: "/assets/app.css", wantOK: true},
+		{name: "outside prefix sibling", prefix: "/app", urlPath: "/application/app.css", want: "", wantOK: false},
+		{name: "outside prefix root", prefix: "/app", urlPath: "/other.txt", want: "", wantOK: false},
+		{name: "backslash separator", prefix: "/", urlPath: `/assets\app.css`, want: "", wantOK: false},
 		{name: "traversal", prefix: "/", urlPath: "/../secret.txt", want: "", wantOK: false},
 		{name: "nested traversal", prefix: "/", urlPath: "/sub/../../secret.txt", want: "", wantOK: false},
 	}

@@ -2,9 +2,12 @@ package portal
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -42,7 +45,8 @@ type leaseRecord struct {
 
 	datagram    *transport.RelayDatagram
 	tcpPort     int
-	tcpListener net.Listener
+	tcpListener *net.TCPListener
+	tcpServing  bool
 	reverse     *transport.ReversePool
 
 	mu         sync.Mutex
@@ -76,22 +80,29 @@ func (r *leaseRecord) hostnames() []string {
 }
 
 func (r *leaseRecord) isExpired(now time.Time) bool {
-	return r != nil && !now.IsZero() && !now.Before(r.ExpiresAt)
+	return r != nil && ((!now.IsZero() && !now.Before(r.ExpiresAt)) || (r.datagram != nil && r.datagram.Stopped()))
 }
 
-func (r *leaseRecord) Start() error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed {
-		return net.ErrClosed
+// Only newly reserved ports are bound here, before publication. Existing
+// sockets stay with their live lease until the registry commits the handoff.
+func (r *leaseRecord) bindPorts() error {
+	addressInUse := syscall.EADDRINUSE
+	if runtime.GOOS == "windows" {
+		addressInUse = syscall.Errno(10048) // WSAEADDRINUSE
 	}
 	if r.datagram != nil {
 		if err := r.datagram.Start(); err != nil {
+			if errors.Is(err, addressInUse) {
+				return errUDPPortExhausted
+			}
 			return err
 		}
 	}
-	if r.tcpPort > 0 && r.tcpListener == nil {
+	if r.tcpPort > 0 {
 		listener, err := net.ListenTCP("tcp", &net.TCPAddr{Port: r.tcpPort})
+		if errors.Is(err, addressInUse) {
+			return errTCPPortExhausted
+		}
 		if err != nil {
 			return err
 		}
@@ -171,8 +182,9 @@ func (r *leaseRecord) sourceAtLimitLocked(source netip.Prefix) bool {
 	return held >= defaultLeaseBridgesPerSource || waiting >= defaultLeaseWaitersPerSource
 }
 
-func (r *leaseRecord) releaseBridge(bridge *leaseBridge) {
+func (r *leaseRecord) abortBridge(bridge *leaseBridge) {
 	r.mu.Lock()
+	aborted := bridge.ctx.Err() != nil
 	bridge.cancel()
 	inbound, reverse := bridge.inbound, bridge.reverse
 	r.mu.Unlock()
@@ -182,8 +194,16 @@ func (r *leaseRecord) releaseBridge(bridge *leaseBridge) {
 	}
 	if reverse != nil {
 		_ = reverse.SetDeadline(time.Now())
-		_ = reverse.Close()
+		if aborted {
+			transport.AbortReverseStream(reverse)
+		} else {
+			_ = reverse.Close()
+		}
 	}
+}
+
+func (r *leaseRecord) releaseBridge(bridge *leaseBridge) {
+	r.abortBridge(bridge)
 	r.mu.Lock()
 	delete(r.bridges, bridge)
 	r.mu.Unlock()
@@ -246,7 +266,7 @@ func (s *Server) syncLeaseDNS(ctx context.Context, record *leaseRecord) error {
 	defer registry.mu.RUnlock()
 
 	if registry.recordByLease(record.ServiceKey(), record.id, time.Now()) != record {
-		return nil
+		return errRegistrationStale
 	}
 	return record.syncENSGaslessDNS(ctx, s.acmeManager)
 }

@@ -13,12 +13,14 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
+	"github.com/gosuda/portal-tunnel/v2/portal/internal/directstatement"
 	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
@@ -64,13 +66,13 @@ func TestDirectStatementSignVerifyAndTamperRejection(t *testing.T) {
 	}
 
 	// Expired statement must be rejected.
-	if _, err := VerifyStatement(signed, now.Add(2*time.Hour)); !errors.Is(err, errStatementExpired) {
-		t.Fatalf("expired VerifyStatement() = %v, want %v", err, errStatementExpired)
+	if _, err := VerifyStatement(signed, now.Add(2*time.Hour)); !errors.Is(err, directstatement.ErrStatementExpired) {
+		t.Fatalf("expired VerifyStatement() = %v, want %v", err, directstatement.ErrStatementExpired)
 	}
 
 	// Tampered destination must fail signature recovery check.
 	tampered := signed
-	tampered.IVNPDestination = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.b32.i2p"
+	tampered.IVNPDestination = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba.b32.i2p"
 	if _, err := VerifyStatement(tampered, now.Add(time.Minute)); err == nil {
 		t.Fatal("tampered destination unexpectedly passed verification")
 	}
@@ -358,6 +360,19 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 	localFwdConn, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen local UDP forwarder: %v", err)
+	}
+	// An expired deadline must return to the caller, not spin on the socket.
+	if err := localFwdConn.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	deadlineCtx, stop := context.WithTimeout(ctx, time.Second)
+	err = dialer.ServeUDPForward(deadlineCtx, localFwdConn, target)
+	stop()
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expired forwarder deadline: got %v", err)
+	}
+	if err := localFwdConn.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
 	}
 	fwdCtx, fwdCancel := context.WithCancel(ctx)
 	defer fwdCancel()

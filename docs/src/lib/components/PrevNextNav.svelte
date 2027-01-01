@@ -1,6 +1,5 @@
 <script lang="ts">
-	import { resolve } from '$app/paths';
-	import type { FlatNavItem } from '#lib/nav';
+	import { resolveNavHref, type FlatNavItem } from '#lib/nav';
 
 	interface Props {
 		prev: FlatNavItem | null;
@@ -14,7 +13,7 @@
 	<nav class="not-prose mt-12 grid grid-cols-1 gap-4 {prev && next ? 'sm:grid-cols-2' : ''}" aria-label="Page navigation">
 		{#if prev}
 			<a
-				href={resolve(prev.href)}
+				href={resolveNavHref(prev.href)}
 				class="group flex items-center gap-4 rounded-lg border border-border/70 px-5 py-5 transition-colors hover:border-primary/40"
 			>
 				<svg
@@ -40,7 +39,7 @@
 
 		{#if next}
 			<a
-				href={resolve(next.href)}
+				href={resolveNavHref(next.href)}
 				class="group flex items-center justify-end gap-4 rounded-lg border border-border/70 px-5 py-5 text-right transition-colors hover:border-primary/40"
 			>
 				<div class="min-w-0">

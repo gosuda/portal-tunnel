@@ -3,6 +3,7 @@
 package e2e_test
 
 import (
+	"os"
 	"os/exec"
 	"syscall"
 )
@@ -35,4 +36,13 @@ func (b *browserTree) kill() error {
 
 func browserSysProcAttr() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{Setpgid: true}
+}
+
+func portalCommandSysProcAttr() *syscall.SysProcAttr { return nil }
+
+func interruptPortalCommand(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	return cmd.Process.Signal(os.Interrupt)
 }

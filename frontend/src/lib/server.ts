@@ -5,6 +5,8 @@ import {
 } from "@/lib/metadata";
 import type { DiscoveredService, Lease, ObservedReputation, ReputationSummary, ServiceLocation } from "@/types/api";
 
+export const LOCAL_TLS_NAMESPACE = "local-tls-v1";
+
 export interface BaseServer {
   id: string;
   name: string;
@@ -59,6 +61,16 @@ export function isLocationAvailable(location: ServiceLocation, now: number = Dat
   } catch {
     return false;
   }
+}
+
+export function resolveRepresentativeLink(server: BaseServer): string {
+  if (server.link) {
+    return server.link;
+  }
+  // Navigate only to a relay that is ready, unexpired, and serves HTTPS. A
+  // TCP/UDP lease hostname is not a web app, as in leaseToServer, so its URL
+  // is not a link.
+  return server.locations?.find((location) => !location.tcp_addr && !location.udp_addr && isLocationAvailable(location))?.url ?? "";
 }
 
 // The directory groups observations by name and owner. Prefer local card data
@@ -137,7 +149,7 @@ export function leaseToServer(row: Lease): BaseServer {
   const hostname = row.hostname || "";
   const routeHostname = row.canonical_hostname || hostname;
   const canonicalAvailable =
-    row.namespace === "local-tls-v1" && row.canonical_ready === true;
+    row.namespace === LOCAL_TLS_NAMESPACE && row.canonical_ready === true;
   const publicHostname =
     hostname ||
     (canonicalAvailable ? routeHostname : "");

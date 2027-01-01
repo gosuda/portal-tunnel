@@ -60,7 +60,6 @@ type OverlayConfig struct {
 	// exposed as relay CLI flags or environment variables.
 	AllowPrivatePeers bool
 	DisableReseed     bool
-	CarrierFactory    overlay.CarrierFactory
 }
 
 func (c OverlayConfig) enabled(discoveryEnabled bool) bool {
@@ -585,9 +584,9 @@ func attachOverlay(server *Server, cfg ServerConfig, relayAuthority identity.Aut
 		return nil
 	}
 	overlayRuntime, err := overlay.New(overlay.Config{
-		IVNP:           buildRelayIVNPConfig(cfg),
-		Authority:      relayAuthority,
-		CarrierFactory: cfg.Overlay.CarrierFactory,
+		IVNP:      buildRelayIVNPConfig(cfg),
+		Authority: relayAuthority,
+		Relays:    server.relaySet,
 	})
 	if err != nil {
 		return err
@@ -677,7 +676,8 @@ const (
 	defaultClaimTimeout          = 10 * time.Second
 	replicaWaitSlice             = 250 * time.Millisecond
 	defaultClientHelloWait       = 2 * time.Second
-	defaultControlBodyLimit      = 4 << 20
+	defaultControlBodyLimit      = 64 << 10
+	leaseTokenBodyLimit          = 4 << 20 // Issued tokens include the full configured relay URL.
 	reverseOfferAdmissionWorkers = 16
 	quicBackhaulPendingLimit     = 64
 	quicBackhaulAuthTimeout      = 3 * time.Second
@@ -770,7 +770,10 @@ func (s *Server) runPublicIngress(ctx context.Context) error {
 			if ctxErr := ctx.Err(); ctxErr != nil {
 				return ctxErr
 			}
-			return fmt.Errorf("accept sni connection: %w", err)
+			log.Warn().Err(err).Msg("accept public sni connection failed; retrying")
+			if !utils.SleepOrDone(ctx, 50*time.Millisecond) {
+				return ctx.Err()
+			}
 		}
 	}
 }
@@ -1093,16 +1096,14 @@ func (s *Server) emitStartLog(cfg ServerConfig) {
 		logEvent = logEvent.Str("internal_quic_backhaul_addr", s.quicBackhaul.Addr().String())
 	}
 	if s.overlay != nil {
-		ivnpCfg, err := buildRelayIVNPConfig(cfg).Normalize()
-		if err == nil {
-			logEvent = logEvent.
-				Str("overlay_mode", string(cfg.Overlay.Mode)).
-				Str("overlay_participation", string(ivnpCfg.Participation)).
-				Int("overlay_max_transit_tunnels", ivnpCfg.MaxTransitTunnels).
-				Int64("overlay_max_transit_bps", ivnpCfg.MaxTransitBPS).
-				Int("overlay_hops", ivnpCfg.Hops).
-				Bool("overlay_i2p_fallback", ivnpCfg.I2PFallback)
-		}
+		ivnpCfg := s.overlay.IVNPConfig()
+		logEvent = logEvent.
+			Str("overlay_mode", string(cfg.Overlay.Mode)).
+			Str("overlay_participation", string(ivnpCfg.Participation)).
+			Int("overlay_max_transit_tunnels", ivnpCfg.MaxTransitTunnels).
+			Int64("overlay_max_transit_bps", ivnpCfg.MaxTransitBPS).
+			Int("overlay_hops", ivnpCfg.Hops).
+			Bool("overlay_i2p_fallback", ivnpCfg.I2PFallback)
 	}
 	logEvent.Msg("relay server started")
 }
@@ -1408,9 +1409,18 @@ func (s *Server) admitReverseOffer(offer overlay.ReverseOffer) {
 	s.completeAdmitReverseOffer(lease, offer)
 }
 
-func (s *Server) serveTCP(record *leaseRecord) {
+func (s *Server) startTCP(record *leaseRecord) {
+	s.registry.mu.Lock()
+	defer s.registry.mu.Unlock()
+	if record.tcpListener != nil && !record.tcpServing {
+		record.tcpServing = true
+		go s.serveTCP(record.tcpListener, record.ServiceKey())
+	}
+}
+
+func (s *Server) serveTCP(listener *net.TCPListener, key types.ServiceIdentityKey) {
 	for {
-		inbound, err := record.tcpListener.Accept()
+		inbound, err := listener.Accept()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
@@ -1422,7 +1432,16 @@ func (s *Server) serveTCP(record *leaseRecord) {
 			_ = inbound.Close()
 			continue
 		}
-		bridge, err := s.registry.admitBridge(s.ingressCtx, record, s.visitorSource(inbound), inbound)
+		// Resolve ownership after Accept, in the same critical section as
+		// admission. The listener may have changed hands while we waited.
+		source := s.visitorSource(inbound)
+		s.registry.mu.RLock()
+		record := s.registry.portOwnerLocked(key)
+		if record != nil && record.tcpListener != listener {
+			record = nil
+		}
+		bridge, err := s.registry.admitBridgeLocked(s.ingressCtx, record, source, inbound)
+		s.registry.mu.RUnlock()
 		if err != nil {
 			_ = inbound.Close()
 			s.releaseIngress(inbound, false)
@@ -1457,11 +1476,6 @@ func (s *Server) bridgeTCPConn(record *leaseRecord, bridge *leaseBridge, inbound
 	}
 }
 
-// SetServiceIdentityAccess applies the relay's current access decision for one
-// identity to the portal data path. The relay owns the decision; this only
-// carries the result across the boundary, including revoking cached content.
-// False means a newer relay snapshot has already reached Portal: the caller
-// must reload the committed snapshot before retrying. Stale values never apply.
 func (s *Server) admitIngress(conn net.Conn, inspecting bool) bool {
 	s.ingressMu.Lock()
 	defer s.ingressMu.Unlock()
@@ -1741,7 +1755,11 @@ func (s *Server) runQUICBackhaulListener(ctx context.Context) error {
 			if ctx.Err() != nil || errors.Is(err, quic.ErrServerClosed) || errors.Is(err, net.ErrClosed) {
 				return nil
 			}
-			return err
+			log.Warn().Err(err).Msg("accept quic backhaul connection failed; retrying")
+			if !utils.SleepOrDone(ctx, 50*time.Millisecond) {
+				return nil
+			}
+			continue
 		}
 		if !sources.acquire(conn.RemoteAddr()) {
 			_ = conn.CloseWithError(1, "backhaul authentication busy")

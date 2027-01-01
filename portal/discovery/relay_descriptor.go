@@ -2,7 +2,6 @@ package discovery
 
 import (
 	"encoding/base64"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -92,14 +91,9 @@ func VerifyRelayDescriptor(desc types.RelayDescriptor) (types.RelayDescriptor, e
 	if err != nil {
 		return types.RelayDescriptor{}, fmt.Errorf("canonicalize relay descriptor: %w", err)
 	}
-	publicKey, err := identity.RecoverSHA256Secp256k1Compact(canonical, signature)
+	derivedAddress, err := identity.RecoverSHA256Secp256k1Address(canonical, signature)
 	if err != nil {
 		return types.RelayDescriptor{}, fmt.Errorf("relay descriptor signature is invalid: %w", err)
-	}
-	publicKeyHex := hex.EncodeToString(publicKey.SerializeCompressed())
-	derivedAddress, err := identity.AddressFromCompressedPublicKeyHex(publicKeyHex)
-	if err != nil {
-		return types.RelayDescriptor{}, fmt.Errorf("derive address from recovered key: %w", err)
 	}
 	if !strings.EqualFold(strings.TrimSpace(derivedAddress), strings.TrimSpace(normalized.Address)) {
 		return types.RelayDescriptor{}, errRelayDescriptorAddressDoesNotMatchRecovered
@@ -124,6 +118,14 @@ func NormalizeRelayDescriptor(desc types.RelayDescriptor) (types.RelayDescriptor
 	desc.Address = strings.TrimSpace(desc.Address)
 	desc.Version = strings.TrimSpace(desc.Version)
 	desc.APIHTTPSAddr = strings.TrimSpace(desc.APIHTTPSAddr)
+	desc.IVNPDestination = strings.TrimSpace(desc.IVNPDestination)
+	if desc.IVNPDestination != "" {
+		normalized, err := utils.ParseIVNPDestination(desc.IVNPDestination)
+		if err != nil {
+			return types.RelayDescriptor{}, fmt.Errorf("normalize ivnp destination: %w", err)
+		}
+		desc.IVNPDestination = normalized
+	}
 	if desc.Version == "" {
 		desc.Version = types.DiscoveryVersion
 	}

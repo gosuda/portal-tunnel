@@ -174,7 +174,7 @@ TCP 80 in the firewall; binding privileged ports may require OS permissions.
 | `APPROVAL_MODE` | `auto` | string | Initial lease approval mode (`auto` \| `manual`). A mode saved in `policy.json` wins; see [Private relay](/self-hosting#private-relay) |
 | `DEFAULT_IDENTITY_BPS` | `1048576` | int | Stream bytes/second per service identity without an individual admin override (`--default-identity-bps`); shared across all connections and both directions; `0` is unlimited |
 | `UNAPPROVED_LEASES_PER_SOURCE` | `64` | int | Per-source unapproved lease or pending request budget (0 disables the per-source limit); see [Private relay](/self-hosting#private-relay) |
-| `INSPECTIONS_PER_SOURCE` | `32` | int | Public sockets one IPv4 address or IPv6 /64 can hold while the relay reads their TLS ClientHello; `0` leaves only the 128-socket server-wide budget and also lifts the per-visitor share of a tunnel (96 of its 128 connections, 32 of them waiting) and of the relay (512 of its 1024 tunnel connections). Behind a TCP proxy every visitor shares the proxy's address; see [Source addresses](/relay-replacement#source-addresses-and-operational-verification) |
+| `INSPECTIONS_PER_SOURCE` | `32` | int | Public sockets one IPv4 address or IPv6 /64 can hold while the relay reads their TLS ClientHello; `0` leaves only the 128-socket server-wide budget and also lifts the per-visitor share of a tunnel (96 of its 128 connections, 32 of them waiting) and of the relay (512 of its 1024 tunnel connections). Behind a TCP proxy every visitor shares the proxy's address; see [Source addresses](/relay-replacement#source-addresses-and-operational-verification). Tunnel clients behind a router's hairpin NAT also share the router's address. See [Troubleshooting](/self-hosting#troubleshooting) |
 | `TUNNEL_SOURCE_CIDRS` | `""` | string | Networks that may register tunnels (comma-separated CIDRs); a tunnel from anywhere else gets `403 source_not_allowed`; empty allows every network, and a value that names no network is a startup error; see [Accept tunnels only from your networks](/self-hosting#accept-tunnels-only-from-your-networks) |
 
 `TUNNEL_SOURCE_CIDRS` limits tunnel registration and renewal, not discovery
@@ -283,7 +283,7 @@ is the proxy when one sits in front. The trusted proxy must overwrite
 | Variable | Default | Type | Description |
 |----------|---------|------|-------------|
 | `TENANT_CERTIFICATES` | `false` | bool | Opt into tenant CSR issuance with the relay ACME account and DNS provider. Public issuance requires an existing relay ACME account key, an explicitly approved service identity, and shared durable budget state. Relays serving operator-managed certificate files without a relay ACME account key do not offer automatic tenant issuance. Auto-mode registration alone is not an issuance grant. Local development CAs are exempt from approval and public quota accounting. |
-| `TENANT_ISSUANCE_STATE_DIR` | (empty) | string | Required for public tenant issuance: operator-created shared durable directory with coherent operating-system file locks across all relay instances consuming the same CA quota. Startup rejects missing state or a journal that cannot be opened for reading and writing. Unavailable state suppresses issuance capability. Corrupt, locked, or full state fails closed during issuance; an active order does not disable the capability. Local development issuance requires no public quota state. |
+| `TENANT_ISSUANCE_STATE_DIR` | (empty) | string | Required for public tenant issuance: operator-created shared durable directory with coherent file locks and atomic file replacement across all relay instances consuming the same CA quota. Startup rejects a missing directory or an unusable journal or lock file. Corrupt, locked, or full state fails closed during issuance; an active order does not disable the capability. Local development issuance requires no public quota state. |
 | `ACME_CA_DIR_URL` | `""` | string | Optional ACME CA directory URL (https) for managed certificate issuance; empty defaults to Let's Encrypt production. Account registrations and managed certificates are stored per directory: Let's Encrypt production keeps `fullchain.pem` and `privatekey.pem`, while other CAs use `fullchain-<id>.pem` and `privatekey-<id>.pem`. Switching back reuses that CA's saved state. A private CA can be trusted with lego's `LEGO_CA_CERTIFICATES` PEM file path (mount the file in Docker). See [GTS setup](/deployment#google-trust-services-with-external-account-binding) for an EAB-required CA. |
 | `ACME_EAB_KID` | `""` | string | External Account Binding key ID for new ACME accounts. Provide together with `ACME_EAB_HMAC` when the CA requires EAB or you want to bind a new account. Existing CA-specific registrations are reused without EAB credentials. |
 | `ACME_EAB_HMAC` | `""` | secret | Base64url HMAC secret paired with `ACME_EAB_KID`. Unpadded and padded URL encoding are accepted by lego. Credentials are checked when registering a new account; missing, incomplete, malformed, or rejected credentials fail registration without CA fallback. Both EAB values are redacted from config reports. |
@@ -327,14 +327,16 @@ other tenant orders and relay renewal after cancellation. Tenant issuance
 remains disabled by default. The same cancellation and cleanup behavior applies
 to relay certificates without shortening the configured propagation budget.
 
-Scheduled relay certificate renewal gives the ARI lookup a separate two-minute
-budget. The certificate order itself uses the provider's configured propagation
-timeout and the existing HTTP request timeouts, rather than sharing the
-two-minute DNS synchronization limit. Relay shutdown still cancels the order.
+The relay checks its certificate for renewal a minute after it starts and at
+least once a day after that, while it keeps serving the current one. The ARI
+lookup has a separate two-minute budget. The certificate order itself uses the
+provider's configured propagation timeout and the existing HTTP request
+timeouts, rather than sharing the two-minute DNS synchronization limit. Relay
+shutdown still cancels the order.
 
 Managed relay certificates use RSA-4096 keys. The relay replaces a managed
 certificate that has an RSA key below 3072 bits or an ECDSA P-256 or P-224 key at
-its first renewal check, 24 hours after start. It serves the old certificate
+its first renewal check, a minute after start. It serves the old certificate
 until the new one is ready. Operator-managed certificates are not replaced. New
 local development certificates, for hosts such as `localhost`, use ECDSA P-384,
 which v2.8.0 clients do not accept. Existing local certificates stay in use until
@@ -532,7 +534,7 @@ relay's `TENANT_CERTIFICATES`, explicit service approval, and
 | `--auth-smtp-from` | `AUTH_SMTP_FROM` | string | | Fixed sender address of every login link for `--auth email` |
 | `--auth-identity-headers` | | bool | `false` | Inject verified `X-Portal-User` and `X-Portal-Auth` upstream headers; requires `--auth` |
 | `--auth-identity-proof` | `AUTH_IDENTITY_PROOF` | string | | Secret sent as `X-Portal-Proof` with the identity headers; at least 16 visible ASCII characters; requires `--auth-identity-headers`; set it by environment variable, not on the command line, because process lists show arguments |
-| `--strip-request-header` | | string | | Client request header removed before routed HTTP forwards it upstream; repeatable; case-insensitive, and the underscore spelling of a name (`X_Custom` for `X-Custom`) goes with it; applies to HTTP and WebSocket upgrades; `Host` and `X-Forwarded-Proto` cannot be stripped (always regenerated before this middleware runs); `X-Forwarded-Prefix` and `X-Portal-User`/`Auth`/`Proof` are allowed; requires `--http-route`, `--target`, or `--auth` |
+| `--strip-request-header` | | string | | Client request header removed before routed HTTP forwards it upstream; repeatable; case-insensitive, and the underscore spelling of a name (`X_Custom` for `X-Custom`) goes with it; applies to HTTP and WebSocket upgrades; `Host` and `X-Forwarded-Proto` cannot be stripped (always regenerated before this middleware runs); `X-Forwarded-Prefix` and `X-Portal-User`/`Auth`/`Proof` are allowed; requires a positional HTTP target or `--http-route` |
 | `--x402-pay-to` | | string | | Payment recipient address for this tunnel |
 | `--x402-testnet` | | bool | `false` | Use Sui testnet when `--x402-network` is omitted |
 | `--x402-network` | | string | | Optional Sui, Casper, or Nano CAIP-2 network |
@@ -692,7 +694,7 @@ The agent supports `serve` for static sites. It does not support `cache` or `cac
 | `identity_json` | string | In-memory identity JSON; takes precedence over `identity_path` without reading or writing that file |
 | `tls_auto` | bool | Obtain and renew exact canonical certificates through the relay; defaults to `false` |
 | `tls_state_dir` | string | Automatic certificate/key directory; requires `tls_auto`; defaults to resolved `identity_path` plus `.tls`; must be explicit with `identity_json` |
-| `tls_require_local` | bool | Require namespace support and, in automatic mode, usable canonical readiness; defaults to `false`; requires automatic or manual Local TLS; manual mode already rejects legacy-only relays |
+| `tls_require_local` | bool | Require relay support for the Local TLS namespace; the tunnel does not wait for the canonical certificate; defaults to `false`; requires automatic or manual Local TLS, which already refuse a relay without it |
 | `tls_cert`, `tls_key` | string | Manual certificate-chain and matching private-key PEM files; supply both; cannot be combined with `tls_auto` |
 | `tls_monitor_state_dir` | string | Opt into warning-only CT/CAA observations and persist public evidence; omitted disables monitoring |
 | `tls_monitor_baseline` | string | Operator-maintained CAA/SPKI baseline JSON; requires `tls_monitor_state_dir`; omitted leaves CAA unconfigured |
@@ -832,7 +834,9 @@ Explicit names do not rewrite the shared identity file. Automatic mode requires
 relay operator [issuance admission](#public-tenant-issuance-admission); it
 persists and reuses each hostname's key across restart and renewal. Protect and
 back up this state. Deleting it loses the leaf key and can require a new CA order.
-Without `tls_require_local`, older relays may still provide friendly aliases.
+A relay without Local TLS support is refused, with or without
+`tls_require_local`. On a supported relay, a granted friendly alias can serve
+while issuance is pending.
 Canonical certificate failure never changes that hostname to Keyless.
 
 For manual mode, set `tls_cert` and `tls_key` instead of `tls_auto` and
@@ -1003,7 +1007,7 @@ portal expose 127.0.0.1:3000 \
   --strip-request-header X-Remote-User
 ```
 
-`--strip-request-header` works with `--http-route`, `--target`, or `--auth`.
+`--strip-request-header` works with a positional HTTP target or `--http-route`.
 It cannot be combined with `--serve` because static sites do not proxy request
 headers. `Host` and `X-Forwarded-Proto` are always regenerated before this
 middleware runs and cannot be suppressed through this option.
@@ -1023,9 +1027,10 @@ shedding before authentication protects CPU and request processing only; it is
 not CA quota protection. Durable issuance reservations happen only after live
 lease authentication, operator approval, ownership, and CSR validation.
 
-`TENANT_ISSUANCE_STATE_DIR/tenant-orders.jsonl` is an append-only, fsynced journal
-protected by an operating-system exclusive file lock, released when the process
-exits. Every reservation is durable before an ACME client can place an order.
+Relays append reservations to `TENANT_ISSUANCE_STATE_DIR/tenant-orders.jsonl`
+under an exclusive lock on `tenant-orders.jsonl.lock` in the same directory.
+The lock spans the order and its result, even when compaction replaces the
+journal. Every reservation is durable before an ACME client can place an order.
 Failures, cancellations, incomplete replies, and crash-ambiguous orders consume
 capacity for the full rolling seven-day window. Success appends validated public
 certificate validity dates; it never refunds a reservation. Corrupt or truncated
@@ -1041,12 +1046,22 @@ renewals still consume total CA and hostname capacity. This is local admission,
 not a claim of exemption from any CA's renewal or duplicate-certificate rules.
 
 All replicas, including replicas with different ACME accounts or base subdomains,
-must point at the same pre-existing, durably provisioned, lock-coherent directory. Independent local disks
-are not a supported shared-quota deployment. Do not delete, truncate, restore an
-older copy of, or rotate this journal to recover capacity. The 16 MiB journal
-ceiling requires operator maintenance that preserves reservations and successful
-issuance history; there is no automatic reset. Filesystem locking and durable
-writes must work across the deployment. Operators must reserve additional quota
-for relay certificates and other issuers outside this endpoint and keep tenant
-issuance disabled if their CA's limits or external consumption leave insufficient
-headroom. No filesystem-local mechanism coordinates independent installations.
+must point at the same pre-existing, durably provisioned, lock-coherent directory.
+Independent local disks are not supported. For different service accounts, provision
+both files for shared writes and configure group or ACL inheritance on the directory
+so replacement files remain accessible. At 1 MiB the next admitted reservation
+compacts expired history, retaining active charges and the latest unexpired
+certificate per CA and hostname. The relay syncs the replacement before renaming
+it and syncs the directory where supported. The volume must support atomic,
+durable replacement, including on Windows where directory sync is unavailable.
+The 16 MiB ceiling fails closed; never delete or rotate the lock file, truncate
+the journal, or restore an older copy to recover capacity.
+
+**Upgrading from relays that lock the journal itself:** Stop tenant issuance on
+all replicas and drain outstanding orders before switching versions. Keep the
+existing journal in place. Never run both locking schemes at the same time.
+
+Operators must reserve additional quota for relay certificates and other
+issuers outside this endpoint and keep tenant issuance disabled if their CA's
+limits or external consumption leave insufficient headroom. No filesystem-local
+mechanism coordinates independent installations.

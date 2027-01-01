@@ -20,17 +20,13 @@ func TestIdentityBPSDefaultAndOverrides(t *testing.T) {
 	if got := manager.IdentityBPS(key); got != types.DefaultIdentityBPS {
 		t.Fatalf("new identity limit = %d, want %d", got, types.DefaultIdentityBPS)
 	}
-	manager.SetIdentityBPS(key, 4*types.DefaultIdentityBPS)
+	manager.SetServiceIdentityBPSLimits(map[types.ServiceIdentityKey]int64{key: 4 * types.DefaultIdentityBPS})
 	if manager.IdentityBPS(key) != 4*types.DefaultIdentityBPS || manager.IdentityBPS(other) != types.DefaultIdentityBPS {
 		t.Fatal("individual override changed the default for other identities")
 	}
-	manager.SetIdentityBPS(key, 0)
-	if got := manager.IdentityBPS(key); got != 0 {
-		t.Fatalf("explicit unlimited inherited default: %d", got)
-	}
 	manager.SetServiceIdentityBPSLimits(map[types.ServiceIdentityKey]int64{key: 0})
 	if got := manager.IdentityBPS(key); got != 0 {
-		t.Fatalf("bulk policy update lost explicit unlimited: %d", got)
+		t.Fatalf("explicit unlimited inherited default: %d", got)
 	}
 	manager.SetServiceIdentityBPSLimits(nil)
 	if got := manager.IdentityBPS(key); got != types.DefaultIdentityBPS {
@@ -140,7 +136,7 @@ func TestReplacingBPSLimitsPreservesAccruedCredit(t *testing.T) {
 		defer cancel()
 		manager := NewBPSManager(0)
 		key := types.NewServiceIdentityKey("tenant", "address")
-		manager.SetIdentityBPS(key, 100)
+		manager.SetServiceIdentityBPSLimits(map[types.ServiceIdentityKey]int64{key: 100})
 		done := make(chan int, 1)
 		go func() {
 			n, err := manager.ThrottleIdentityBPS(ctx, key, 10)
@@ -174,7 +170,7 @@ func TestBridgeCancellationInterruptsThrottle(t *testing.T) {
 		defer peer.Close()
 		bps := NewBPSManager(0)
 		key := types.NewServiceIdentityKey("lease", "0x1")
-		bps.SetIdentityBPS(key, 1)
+		bps.SetServiceIdentityBPSLimits(map[types.ServiceIdentityKey]int64{key: 1})
 		done := make(chan struct{})
 		go func() { defer close(done); var p proxy; p.bridge(ctx, left, right, key, bps) }()
 		go func() { _, _ = client.Write([]byte("throttled")) }()
@@ -209,15 +205,17 @@ func TestCopyProxyZeroWriteReturnsShortWrite(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- p.copyProxyDrain(ctx, dst, key, bps, []byte("proxy-short-write"))
+		conn := throttledConn{dst, ctx, &p, key, bps}
+		_, err := conn.Write([]byte("proxy-short-write"))
+		done <- err
 	}()
 	select {
 	case err := <-done:
 		if !errors.Is(err, io.ErrShortWrite) {
-			t.Fatalf("copyProxyDrain() error = %v, want %v", err, io.ErrShortWrite)
+			t.Fatalf("Write() error = %v, want %v", err, io.ErrShortWrite)
 		}
 	case <-ctx.Done():
-		t.Fatal("copyProxyDrain() did not return on zero-byte write")
+		t.Fatal("Write() did not return on zero-byte write")
 	}
 }
 

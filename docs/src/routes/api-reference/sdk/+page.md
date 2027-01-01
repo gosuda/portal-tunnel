@@ -21,6 +21,11 @@ that upgrades from ordinary HTTP into the reverse transport.
    the returned endpoint using its opaque capability.
 6. `POST /sdk/unregister` removes the lease.
 
+JSON requests to `/sdk/register/challenge` and `/sdk/register` are limited to
+64 KiB each. `/sdk/renew`, `/sdk/reverse`, and `/sdk/unregister` retain the
+4 MiB limit because the relay-issued token includes the configured relay URL.
+Static cache uploads have separate limits.
+
 A relay that sets `TUNNEL_SOURCE_CIDRS` answers `/sdk/register/challenge`,
 `/sdk/register` and `/sdk/renew` from any other network with
 `403 source_not_allowed`, before it spends any pre-auth budget. The SDK treats it
@@ -156,7 +161,7 @@ Keyless HTTP replicas are rejected. Replicas must supply
 the same explicit name and signing identity to share a service. Negotiating `local-tls-v1`
 adds the independent canonical Local TLS endpoint. Old one-label canonical
 URLs and `legacy_canonical_hostname` / `LegacyURL` have been removed, without
-redirects. SDK v2.7.3 and v2.7.4 require the removed canonical field even when
+redirects. SDK v2.6.1 to v2.7.4 require the removed canonical field even when
 their caller wants only an alias. They pass protocol negotiation but fail at
 registration, so upgrade them or keep a relay that still returns that field. See [Upgrading](/deployment#upgrading).
 

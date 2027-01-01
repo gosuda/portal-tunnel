@@ -1,11 +1,15 @@
 package transport
 
 import (
+	"bufio"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -150,5 +154,32 @@ func TestReadStartCancellationInterruptsIdleRead(t *testing.T) {
 		}
 	case <-time.After(time.Second):
 		t.Fatal("cancellation did not interrupt framing")
+	}
+}
+
+type failedHijacker struct {
+	*httptest.ResponseRecorder
+	err error
+}
+
+func (w failedHijacker) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	return nil, nil, w.err
+}
+
+func TestHijackRawUpgradeFailure(t *testing.T) {
+	w := failedHijacker{httptest.NewRecorder(), net.ErrClosed}
+	if _, _, ok := HijackRawUpgrade(w); ok {
+		t.Fatal("unexpected upgrade")
+	}
+	var response types.APIEnvelope[any]
+	if err := json.Unmarshal(w.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if w.Code != http.StatusInternalServerError || response.Error == nil || response.Error.Code != types.APIErrorCodeHijackFailed {
+		t.Fatalf("unexpected response %d: %s", w.Code, w.Body)
+	}
+	w = failedHijacker{httptest.NewRecorder(), http.ErrHijacked}
+	if _, _, ok := HijackRawUpgrade(w); ok || w.Body.Len() != 0 {
+		t.Fatal("unexpected response on hijacked connection")
 	}
 }

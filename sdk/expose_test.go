@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
@@ -243,11 +244,38 @@ func (hidingTenantTLS) TerminateConn(_ context.Context, conn net.Conn, _ []byte)
 type heldTLS struct {
 	tenantTLSClient
 	release <-chan struct{}
+	err     error
 }
 
 func (h heldTLS) Close() error {
 	<-h.release
-	return nil
+	return h.err
+}
+
+func TestExposureClosePreservesListenerErrorAfterParentCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		e := &Exposure{cancel: cancel, done: ctx.Done(), relayListeners: make(map[string]*listener)}
+		relay := &url.URL{Scheme: "https", Host: "relay.example"}
+		want := errors.New("tenant TLS cleanup failed")
+		l := &listener{
+			api:      &apiClient{relayURL: relay},
+			doneCh:   ctx.Done(),
+			accepted: make(chan net.Conn),
+			lease:    utils.NewSnapshot(listenerSnapshot{tenantTLS: heldTLS{release: ctx.Done(), err: want}}),
+		}
+		if !e.publishCreatedListener(relay.String(), l) {
+			t.Fatal("listener was not published")
+		}
+		cancel()
+		synctest.Wait() // Let the accept loop close the listener first.
+		for range 2 {
+			if err := e.Close(); !errors.Is(err, want) {
+				t.Fatalf("Close() = %v, want %v", err, want)
+			}
+		}
+	})
 }
 
 func TestCloseWaitsForAListenerClosingItself(t *testing.T) {
@@ -432,6 +460,38 @@ func checkListenerRefusalReconnecting(t *testing.T, fixture *listenerRefusalFixt
 	fixture.l.clearLease("")
 	fixture.l.reportRefusal(fixture.pending)
 	fixture.quiet()
+}
+
+// Sessions open and close on their own goroutines. The last report is what
+// people see until something else changes, so it must count all of them.
+func TestLastAvailabilityReportIsCurrent(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		open  int32
+		other func(*listener)
+		want  RelayState
+	}{
+		{"the last two sessions close", 2, (*listener).reportStreamClosed, RelayConnecting},
+		{"one session closes while another opens", 1, (*listener).reportStreamReady, RelayReady},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			l, _, _ := newRefusalListener(t)
+			for range 20000 {
+				l.readySessions.Store(tc.open)
+				var reports sync.WaitGroup
+				reports.Go(l.reportStreamClosed)
+				reports.Go(func() { tc.other(l) })
+				reports.Wait()
+				var last listenerStatus
+				for len(l.statusUpdates) > 0 {
+					last = <-l.statusUpdates
+				}
+				if last.state != tc.want {
+					t.Fatalf("last report = %s, want %s", last.state, tc.want)
+				}
+			}
+		})
+	}
 }
 
 func TestRegisterDenialEndsTheListenerAsRefused(t *testing.T) {
@@ -634,6 +694,7 @@ func TestTerminalRelayErrorsPreserveTransportRetries(t *testing.T) {
 		terminal bool
 	}{
 		{fmt.Errorf("manual TLS: %w", localtls.ErrLocalCertificate), true},
+		{&types.APIRequestError{StatusCode: http.StatusServiceUnavailable, Code: types.APIErrorCodeInternal}, false},
 		{context.Canceled, false},
 		{context.DeadlineExceeded, false},
 		{io.EOF, false},
@@ -757,7 +818,7 @@ func TestOverlayReportedIPSuppressionAndStrictValidation(t *testing.T) {
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	gatewayDesc, err := discovery.SignRelayDescriptor(types.RelayDescriptor{
 		APIHTTPSAddr:    gatewayURL,
-		IVNPDestination: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.b32.i2p",
+		IVNPDestination: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbba.b32.i2p",
 		IssuedAt:        now,
 		ExpiresAt:       now.Add(time.Hour),
 	}, identity.NewLocalAuthority(gatewayID))

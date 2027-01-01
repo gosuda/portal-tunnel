@@ -409,7 +409,7 @@ func newHeldSessionClient(sniAddr string) *http.Client {
 	}
 }
 
-func sendSessionRequest(t *testing.T, client *http.Client, req *http.Request) *http.Response {
+func sendSessionRequest(t testing.TB, client *http.Client, req *http.Request) *http.Response {
 	t.Helper()
 	response, err := client.Do(req)
 	if err != nil {
@@ -419,7 +419,7 @@ func sendSessionRequest(t *testing.T, client *http.Client, req *http.Request) *h
 	return response
 }
 
-func signInSession(t *testing.T, ctx context.Context, client *http.Client, id types.Identity, publicURL string) *http.Cookie {
+func signInSession(t testing.TB, ctx context.Context, client *http.Client, id types.Identity, publicURL string) *http.Cookie {
 	t.Helper()
 	parsed, err := url.Parse(publicURL)
 	if err != nil {

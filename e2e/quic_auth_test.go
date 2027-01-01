@@ -172,6 +172,7 @@ func shutdownRelayAndAssertClosed(t *testing.T, relay *portal.Server, peers []*q
 }
 
 func TestQUICPendingAuthenticationBoundAndShutdown(t *testing.T) {
+	requireLoopbackAlias(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	relay, addr := startQUICRelay(t, ctx)
@@ -184,6 +185,7 @@ func TestQUICPendingAuthenticationBoundAndShutdown(t *testing.T) {
 
 func TestQUICPendingAuthPerSourceBoundAndTimeoutRelease(t *testing.T) {
 	t.Parallel()
+	requireLoopbackAlias(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	_, addr := startQUICRelay(t, ctx)

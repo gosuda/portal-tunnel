@@ -1,9 +1,9 @@
-.PHONY: help install install-lint fmt vet lint lint-auto test test-unit test-go-unit test-wasm test-e2e tidy all run build build-frontend build-docs build-tunnel build-wasm build-server build-server-bin clean check-env-example check-charts env-reference
+.PHONY: verify-merge help install install-lint fmt vet lint lint-auto test test-unit test-go-unit test-wasm test-e2e tidy all run build build-frontend build-docs build-tunnel build-wasm build-server build-server-bin clean check-env-example check-charts env-reference
 
 .DEFAULT_GOAL := help
 
-GO_PACKAGES := . ./cmd/... ./e2e/... ./portal/... ./sdk/... ./types/... ./utils/...
-GO_UNIT_PACKAGES := . ./cmd/... ./portal/... ./sdk/... ./types/... ./utils/...
+GO_PACKAGES := . ./cmd/... ./e2e/... ./portal/... ./sdk/... ./shared/... ./types/... ./utils/...
+GO_UNIT_PACKAGES := . ./cmd/... ./portal/... ./sdk/... ./shared/... ./types/... ./utils/...
 GO_BUILD_FLAGS := -trimpath -ldflags "-s -w"
 GO_TOOLCHAIN_VERSION := $(shell awk '/^go / { print "go" $$2; exit }' go.mod)
 GOIMPORTS_VERSION := v0.52.0
@@ -19,6 +19,7 @@ help:
 	@echo "  make fmt               - Apply gofmt/goimports"
 	@echo "  make lint-auto         - Run autofix lint/format pipeline"
 	@echo "  make test              - Run Go and frontend tests"
+	@echo "  make verify-merge      - Run Go CI checks on HEAD merged with origin/main"
 	@echo "  make check-env-example - Fail if .env.example is missing a configuration key"
 	@echo "  make check-charts      - Lint the Helm charts and validate the Kubernetes examples"
 	@echo "  make env-reference     - Print every configuration key, generated from the flags"
@@ -70,6 +71,23 @@ test-wasm:
 test-e2e:
 	go test -count=1 -v -parallel=4 ./e2e/...
 
+verify-merge:
+	@set -e; \
+	if [ -n "$$(git status --porcelain)" ]; then \
+		echo "[verify-merge] working tree is dirty; commit or clean changes first" >&2; \
+		exit 1; \
+	fi; \
+	git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main; \
+	wt="$$(mktemp -d "$${TMPDIR:-/tmp}/portal-verify-merge.XXXXXX")"; \
+	cleanup() { git worktree remove --force "$$wt" >/dev/null 2>&1 || { rm -rf "$$wt"; git worktree prune >/dev/null 2>&1 || true; }; }; \
+	trap cleanup EXIT; \
+	trap 'exit 130' INT; \
+	trap 'exit 143' TERM; \
+	git worktree add --detach "$$wt" HEAD >/dev/null; \
+	git -C "$$wt" -c user.name="verify-merge" -c user.email="verify-merge@localhost" -c commit.gpgsign=false merge --no-gpg-sign --no-verify --no-edit --no-ff origin/main; \
+	(cd "$$wt" && GOTOOLCHAIN="$$(awk '/^go / { print "go" $$2; exit }' go.mod)" go mod tidy && git diff --exit-code -- go.mod go.sum); \
+	$(MAKE) -C "$$wt" vet lint test-go-unit
+
 tidy:
 	go get -u ./...
 	go mod tidy
@@ -102,11 +120,20 @@ check-env-example:
 		for name in $$missing; do echo "  - $$name"; done; \
 		status=1; \
 	fi; \
+	missing=""; \
+	while read -r name; do \
+		grep -qE "^ +$$name:" docker-compose.yml || missing="$$missing $$name"; \
+	done < /tmp/portal-env-names.txt; \
+	if [ -n "$$missing" ]; then \
+		echo "[env] docker-compose.yml does not forward:"; \
+		for name in $$missing; do echo "  - $$name"; done; \
+		status=1; \
+	fi; \
 	if [ "$$status" -ne 0 ]; then \
 		echo "[env] run 'make env-reference' to see each key with its usage text"; \
 		exit 1; \
 	fi; \
-	echo "[env] .env.example and $(CONFIG_DOC) document every configuration key"
+	echo "[env] .env.example, $(CONFIG_DOC), and docker-compose.yml cover every configuration key"
 
 env-reference:
 	@go run ./cmd/relay-server config --format env
@@ -128,10 +155,18 @@ check-charts:
 		helm lint --strict --quiet "$$chart" -f "$$values"; \
 		helm template example "$$chart" -f "$$values" | kubeconform -strict -summary; \
 	done; \
-	echo "[charts] portal-relay with lease ports, HTTP redirect and PodMonitor"; \
+	echo "[charts] portal-relay on the node network with lease ports, HTTP redirect and PodMonitor"; \
 	helm template example $(HELM_CHARTS_DIR)/portal-relay -f $(K8S_EXAMPLES_DIR)/relay-embedded-dns.values.yaml \
-		--set env.TCP_ENABLED=true,env.UDP_ENABLED=true,env.HTTP_REDIRECT_ENABLED=true,env.MIN_PORT=40000,env.MAX_PORT=40009,podMonitor.enabled=true \
+		--set env.TCP_ENABLED=true,env.UDP_ENABLED=true,env.HTTP_REDIRECT_ENABLED=true,env.MIN_PORT=40000,env.MAX_PORT=49000,podMonitor.enabled=true \
 		| kubeconform -strict -summary -skip PodMonitor; \
+	echo "[charts] portal-relay with lease ports on the Service"; \
+	helm template example $(HELM_CHARTS_DIR)/portal-relay -f $(K8S_EXAMPLES_DIR)/relay-embedded-dns.values.yaml \
+		--set hostNetwork=false,env.TCP_ENABLED=true,env.UDP_ENABLED=true,env.MIN_PORT=40000,env.MAX_PORT=40009 \
+		| kubeconform -strict -summary; \
+	echo "[charts] portal-relay upgrade with reused values that lack hostNetwork"; \
+	helm template example $(HELM_CHARTS_DIR)/portal-relay --is-upgrade -f $(K8S_EXAMPLES_DIR)/relay-embedded-dns.values.yaml \
+		--set hostNetwork=null,env.TCP_ENABLED=true,env.UDP_ENABLED=true,env.MIN_PORT=40000,env.MAX_PORT=40009 \
+		| grep -F 'name: udp-40009'; \
 	echo "[charts] portal-tunnel with PodMonitor"; \
 	helm template example $(HELM_CHARTS_DIR)/portal-tunnel -f $(K8S_EXAMPLES_DIR)/tunnel.values.yaml \
 		--set metrics.podMonitor.enabled=true \
@@ -172,7 +207,7 @@ build-wasm:
 	@test "$$(go env GOVERSION)" = "$(GO_TOOLCHAIN_VERSION)"
 	@CGO_ENABLED=0 GOOS=js GOARCH=wasm go build $(GO_BUILD_FLAGS) -o cmd/relay-server/dist/tunnel/portal-js-wasm.wasm ./cmd/portal-tunnel/wasm
 	@cp cmd/portal-tunnel/wasm/portal-sockets.js cmd/relay-server/dist/tunnel/portal-sockets.js
-	@cp "$$(go env GOROOT)/lib/wasm/wasm_exec.js" cmd/relay-server/dist/tunnel/wasm_exec.js
+	@cp -f "$$(go env GOROOT)/lib/wasm/wasm_exec.js" cmd/relay-server/dist/tunnel/wasm_exec.js
 
 # Build portal-tunnel binaries for installer distribution
 build-tunnel: build-wasm
@@ -198,6 +233,5 @@ build-server-bin:
 
 clean:
 	rm -rf bin
-	rm -rf cmd/relay-server/dist/tunnel
-	rm -rf cmd/relay-server/dist/app
+	find cmd/relay-server/dist -mindepth 1 ! -name .gitkeep -exec rm -rf {} +
 	rm -rf frontend/dist

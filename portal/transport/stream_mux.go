@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/coder/websocket"
-	"github.com/hashicorp/yamux"
+	"github.com/libp2p/go-yamux/v5"
 
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
@@ -27,6 +27,8 @@ var (
 
 const (
 	reverseStreamAuthTimeout    = 10 * time.Second
+	yamuxOpenCleanupTimeout     = time.Second
+	reverseHalfCloseIdleTimeout = 5 * time.Minute
 	reverseCapabilityLimit      = 8 << 10
 	reverseStreamStatusAccepted = byte(0)
 	reverseStreamStatusRejected = byte(1)
@@ -58,76 +60,205 @@ func ReverseMuxCapability(r *http.Request) string {
 	return capabilities[0]
 }
 
+// HalfCloseConn is a stream connection that supports half-closing its write
+// side while still receiving remaining peer bytes until EOF.
+type HalfCloseConn interface {
+	net.Conn
+	CloseWrite() error
+}
+
+// WrapYamuxStream bounds idle time after either FIN without interrupting
+// traffic in the remaining direction or resetting sibling streams.
+func WrapYamuxStream(stream *yamux.Stream) HalfCloseConn {
+	if stream == nil {
+		return nil
+	}
+	return &reverseMuxConn{Stream: stream}
+}
+
 // ReverseMux is one connector's reverse connections, multiplexed over a WebSocket.
 // The connector Opens each reverse connection; the relay Accepts them.
 type ReverseMux struct {
-	session       *yamux.Session
+	session       *MuxSession
 	browserSocket *websocket.Conn
 }
 
 type reverseMuxConn struct {
 	*yamux.Stream
 	mu     sync.Mutex
+	idle   *time.Timer
+	until  time.Time
 	closed bool
 }
 
 func (c *reverseMuxConn) CloseWrite() error {
-	return c.Stream.Close()
+	if err := c.Stream.CloseWrite(); err != nil {
+		return err
+	}
+	c.startIdle()
+	return nil
 }
 
 func (c *reverseMuxConn) TransportDone() <-chan struct{} {
 	return c.Stream.Session().CloseChan()
 }
 
-func (c *reverseMuxConn) Close() error {
+func (c *reverseMuxConn) startIdle() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if !c.closed && c.idle == nil {
+		c.until = time.Now().Add(reverseHalfCloseIdleTimeout)
+		c.idle = time.AfterFunc(reverseHalfCloseIdleTimeout, c.expire)
+	}
+}
+
+func (c *reverseMuxConn) progress() {
+	c.mu.Lock()
+	if c.idle != nil {
+		c.until = time.Now().Add(reverseHalfCloseIdleTimeout)
+	}
+	c.mu.Unlock()
+}
+
+func (c *reverseMuxConn) Read(p []byte) (int, error) {
+	n, err := c.Stream.Read(p)
+	if n > 0 {
+		c.progress()
+	}
+	if errors.Is(err, io.EOF) {
+		// A peer that finished its response may no longer be draining
+		// our upload. A blocked writer will get no more window updates.
+		c.startIdle()
+	}
+	return n, err
+}
+
+func (c *reverseMuxConn) Write(p []byte) (int, error) {
+	n, err := c.Stream.Write(p)
+	if n > 0 {
+		c.progress()
+	}
+	return n, err
+}
+
+func (c *reverseMuxConn) expire() {
 	c.mu.Lock()
 	if c.closed {
 		c.mu.Unlock()
-		return nil
+		return
+	}
+	if remaining := time.Until(c.until); remaining > 0 {
+		c.idle.Reset(remaining)
+		c.mu.Unlock()
+		return
 	}
 	c.closed = true
-	_ = c.Stream.SetDeadline(time.Now())
 	c.mu.Unlock()
+	_ = c.Reset()
+}
+
+func (c *reverseMuxConn) stopIdle() {
+	c.mu.Lock()
+	c.closed = true
+	if c.idle != nil {
+		c.idle.Stop()
+		c.idle = nil
+	}
+	c.mu.Unlock()
+}
+
+func (c *reverseMuxConn) Close() error {
+	c.stopIdle()
+	// Send FIN only. Older yamux readers discard buffered data on RST,
+	// even when the FIN arrived first.
 	return c.Stream.Close()
 }
 
-func (c *reverseMuxConn) SetDeadline(deadline time.Time) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		return net.ErrClosed
+// AbortReverseStream interrupts both directions of an abandoned stream,
+// including a peer blocked writing beyond its remaining window.
+func AbortReverseStream(conn net.Conn) {
+	if mux, ok := conn.(*reverseMuxConn); ok {
+		mux.stopIdle()
+		_ = mux.Reset()
+		return
 	}
-	return c.Stream.SetDeadline(deadline)
+	_ = conn.Close()
 }
 
-func (c *reverseMuxConn) SetReadDeadline(deadline time.Time) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		return net.ErrClosed
-	}
-	return c.Stream.SetReadDeadline(deadline)
+// MuxSession serializes SYN publication, not authentication or stream traffic.
+// A stalled session retains at most one abandoned open while callers cancel.
+type MuxSession struct {
+	*yamux.Session
+	opening chan struct{}
 }
 
-func (c *reverseMuxConn) SetWriteDeadline(deadline time.Time) error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		return net.ErrClosed
+func NewMuxClient(conn net.Conn, config *yamux.Config) (*MuxSession, error) {
+	session, err := yamux.Client(conn, config, nil)
+	if err != nil {
+		return nil, err
 	}
-	return c.Stream.SetWriteDeadline(deadline)
+	return &MuxSession{Session: session, opening: make(chan struct{}, 1)}, nil
+}
+
+// OpenYamuxStream gives a canceled SYN time to reach the send queue so we
+// can reset just that stream without closing other streams on the session.
+func (session *MuxSession) OpenYamuxStream(ctx context.Context) (HalfCloseConn, error) {
+	select {
+	case session.opening <- struct{}{}:
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-session.CloseChan():
+		return nil, net.ErrClosed
+	}
+	release := func() { <-session.opening }
+	openCtx, cancel := context.WithCancel(context.Background())
+	var stream *yamux.Stream
+	var err error
+	done := make(chan struct{})
+	go func() {
+		stream, err = session.OpenStream(openCtx)
+		close(done)
+	}()
+	select {
+	case <-done:
+		cancel()
+		if ctx.Err() == nil {
+			release()
+			return WrapYamuxStream(stream), err
+		}
+	case <-ctx.Done():
+	}
+
+	go func() {
+		defer release()
+		timer := time.AfterFunc(yamuxOpenCleanupTimeout, cancel)
+		<-done
+		timer.Stop()
+		cancel()
+		// A canceled backlog wait returns context.Canceled and is harmless.
+		// go-yamux v5.1.0 returns ErrTimeout for a canceled send instead,
+		// leaving an unreachable registered stream on a stalled session.
+		if errors.Is(err, yamux.ErrTimeout) {
+			_ = session.Close()
+		} else if stream != nil {
+			// Reset also needs space on the send queue.
+			stop := time.AfterFunc(yamuxOpenCleanupTimeout, func() { _ = session.Close() })
+			_ = stream.Reset()
+			stop.Stop()
+		}
+	}()
+	return nil, ctx.Err()
 }
 
 // Open starts a reverse connection from the connector end and authenticates it
 // with the capability current at the time the logical stream is opened.
 func (m *ReverseMux) Open(ctx context.Context, capability string) (net.Conn, error) {
-	stream, err := m.session.OpenStream()
+	conn, err := m.session.OpenYamuxStream(ctx)
 	if err != nil {
 		return nil, err
 	}
-	conn := &reverseMuxConn{Stream: stream}
 	if err := authenticateReverseStream(ctx, conn, capability); err != nil {
-		_ = conn.Close()
+		AbortReverseStream(conn)
 		return nil, err
 	}
 	return conn, nil
@@ -141,7 +272,7 @@ func (m *ReverseMux) Accept() (net.Conn, string, error) {
 		if err != nil {
 			return nil, "", err
 		}
-		conn := &reverseMuxConn{Stream: stream}
+		conn := WrapYamuxStream(stream)
 		capability, err := readReverseStreamCapability(conn)
 		if err != nil {
 			_ = conn.Close()
@@ -186,7 +317,7 @@ func authenticateReverseStream(ctx context.Context, conn net.Conn, capability st
 	if err := conn.SetDeadline(deadline); err != nil {
 		return err
 	}
-	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	stopClose := context.AfterFunc(ctx, func() { AbortReverseStream(conn) })
 	defer stopClose()
 	defer conn.SetDeadline(time.Time{})
 	return exchangeReverseCapability(conn, capability)
@@ -226,7 +357,7 @@ func readReverseStreamCapability(conn net.Conn) (string, error) {
 	}
 	length := int(binary.BigEndian.Uint16(size[:]))
 	if length == 0 || length > reverseCapabilityLimit {
-		_, _ = conn.Write([]byte{reverseStreamStatusRejected})
+		_ = RejectReverseStream(conn, reverseStreamStatusRejected)
 		return "", errReverseCapabilityIsInvalid
 	}
 	raw := make([]byte, length)
@@ -236,17 +367,26 @@ func readReverseStreamCapability(conn net.Conn) (string, error) {
 	return string(raw), nil
 }
 
+// RejectReverseStream finishes with FIN rather than RST so the peer can
+// consume the status byte even if it has not started reading.
+func RejectReverseStream(conn net.Conn, status byte) error {
+	_, err := conn.Write([]byte{status})
+	if mux, ok := conn.(*reverseMuxConn); ok {
+		_ = mux.Close()
+	}
+	return err
+}
+
 // ConfirmReverseStream reports the caller's authorization decision to the connector.
 // The stream carries application bytes only after an accepted response.
 func ConfirmReverseStream(conn net.Conn, accepted bool) error {
 	if conn == nil {
 		return errReverseStreamIsRequired
 	}
-	status := reverseStreamStatusRejected
-	if accepted {
-		status = reverseStreamStatusAccepted
+	if !accepted {
+		return RejectReverseStream(conn, reverseStreamStatusRejected)
 	}
-	_, err := conn.Write([]byte{status})
+	_, err := conn.Write([]byte{reverseStreamStatusAccepted})
 	_ = conn.SetDeadline(time.Time{})
 	return err
 }
@@ -262,12 +402,12 @@ func AcceptReverseMux(w http.ResponseWriter, r *http.Request) (*ReverseMux, erro
 		return nil, err
 	}
 	conn := websocket.NetConn(context.Background(), socket, websocket.MessageBinary)
-	session, err := yamux.Server(conn, reverseMuxConfig())
+	session, err := yamux.Server(conn, ReverseMuxConfig(), nil)
 	if err != nil {
 		_ = conn.Close()
 		return nil, err
 	}
-	return &ReverseMux{session: session}, nil
+	return &ReverseMux{session: &MuxSession{Session: session, opening: make(chan struct{}, 1)}}, nil
 }
 
 // DialReverseMux opens the WebSocket to the reverse endpoint and starts the connector
@@ -291,7 +431,7 @@ func DialReverseMux(ctx context.Context, reverseURL *url.URL, capability string)
 		return nil, fmt.Errorf("dial reverse websocket: %w", err)
 	}
 	conn := websocket.NetConn(context.Background(), socket, websocket.MessageBinary)
-	session, err := yamux.Client(conn, reverseMuxConfig())
+	session, err := NewMuxClient(conn, ReverseMuxConfig())
 	if err != nil {
 		_ = conn.Close()
 		return nil, fmt.Errorf("start reverse session: %w", err)
@@ -303,8 +443,10 @@ func DialReverseMux(ctx context.Context, reverseURL *url.URL, capability string)
 	return mux, nil
 }
 
-func reverseMuxConfig() *yamux.Config {
+// ReverseMuxConfig keeps both reverse carriers on the original yamux window.
+func ReverseMuxConfig() *yamux.Config {
 	config := yamux.DefaultConfig()
 	config.LogOutput = io.Discard
+	config.MaxStreamWindowSize = config.InitialStreamWindowSize
 	return config
 }

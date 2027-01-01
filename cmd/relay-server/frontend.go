@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/gosuda/portal-tunnel/v2/types"
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 const embeddedFrontendRoot = "dist/app"
@@ -110,15 +111,15 @@ func selectServeFrontendBody(w http.ResponseWriter, r *http.Request, asset *fron
 }
 
 func (api *RelayAPI) serveFrontend(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		w.Header().Set("Allow", http.MethodGet+", "+http.MethodHead)
-		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+	requestPath := path.Clean("/" + strings.TrimSpace(r.URL.Path))
+	if isServeFrontendReservedPath(requestPath) {
+		utils.WriteAPIError(w, http.StatusNotFound, types.APIErrorCodeNotFound, "not found")
 		return
 	}
 
-	requestPath := path.Clean("/" + strings.TrimSpace(r.URL.Path))
-	if isServeFrontendReservedPath(requestPath) {
-		http.NotFound(w, r)
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", http.MethodGet+", "+http.MethodHead)
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
 

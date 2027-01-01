@@ -32,6 +32,8 @@ const (
 	defaultHTTPReadHeaderTimeout = 30 * time.Second
 	defaultHTTPShutdownTimeout   = 5 * time.Second
 	defaultHTTPIdleTimeout       = 90 * time.Second
+	upstreamIdleTimeout          = time.Second
+	upstreamIdleConnections      = 100
 )
 
 // RunHTTP serves handler on the relay listener and, when localAddr is set, on
@@ -118,7 +120,15 @@ func relayHTTPServer(relayListener net.Listener, handler http.Handler) *http.Ser
 				http.Error(w, "authority does not match TLS server name", http.StatusMisdirectedRequest)
 				return
 			}
-			utils.DelHeaderSpellings(r.Header, "X-Forwarded-Proto")
+			utils.DelHeaderSpellings(
+				r.Header,
+				"X-Forwarded-Proto",
+				"X-Forwarded-For",
+				"X-Forwarded-Host",
+				"X-Forwarded-Prefix",
+				"X-Real-IP",
+				"Forwarded",
+			)
 			r.Header.Set("X-Forwarded-Proto", "https")
 			utils.DelHeaderSpellings(r.Header, types.PortalIdentityHeaders...)
 			handler.ServeHTTP(w, r)
@@ -238,7 +248,10 @@ type HTTPRoutes struct {
 	routes []*httpRoute
 }
 
-// NewHTTPRoutes creates routed HTTP handling for the given route configs.
+// NewHTTPRoutes creates routed HTTP handling for the given route configs. Each
+// upstream gets a copy of http.DefaultTransport as it is at the time of the call,
+// with more idle connections that close after a second. A remote HTTPS upstream
+// therefore costs a new handshake after a second without requests.
 func NewHTTPRoutes(routeConfigs []HTTPRouteConfig) (*HTTPRoutes, error) {
 	if len(routeConfigs) == 0 {
 		return nil, errLeastOneHTTPRouteRequired
@@ -347,6 +360,7 @@ func (r *httpRoute) baseHandler() http.Handler {
 		return staticsite.NewHandler(r.prefix, r.staticRoot, r.staticIndex)
 	}
 	return &httputil.ReverseProxy{
+		Transport:      newUpstreamTransport(),
 		Rewrite:        r.rewriteProxyRequest,
 		ModifyResponse: r.rewriteProxyResponse,
 		ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
@@ -357,6 +371,23 @@ func (r *httpRoute) baseHandler() http.Handler {
 			http.Error(w, "bad gateway", http.StatusBadGateway)
 		},
 	}
+}
+
+// newUpstreamTransport adapts http.DefaultTransport to a proxy in front of one
+// local app: many connections under load, and none left idle for long.
+func newUpstreamTransport() http.RoundTripper {
+	base, ok := http.DefaultTransport.(*http.Transport)
+	if !ok {
+		return http.DefaultTransport
+	}
+	transport := base.Clone()
+	if transport.MaxIdleConnsPerHost == 0 {
+		transport.MaxIdleConnsPerHost = upstreamIdleConnections
+	}
+	if transport.IdleConnTimeout == 0 || transport.IdleConnTimeout > upstreamIdleTimeout {
+		transport.IdleConnTimeout = upstreamIdleTimeout
+	}
+	return transport
 }
 
 func (r *httpRoute) rewriteProxyRequest(pr *httputil.ProxyRequest) {
@@ -388,7 +419,15 @@ func (r *httpRoute) rewriteProxyRequest(pr *httputil.ProxyRequest) {
 
 	pr.Out.Host = pr.In.Host
 
-	utils.DelHeaderSpellings(pr.Out.Header, "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Forwarded-Prefix")
+	utils.DelHeaderSpellings(
+		pr.Out.Header,
+		"X-Forwarded-For",
+		"X-Forwarded-Host",
+		"X-Forwarded-Proto",
+		"X-Forwarded-Prefix",
+		"X-Real-IP",
+		"Forwarded",
+	)
 	pr.SetXForwarded()
 
 	if pr.In.TLS == nil {

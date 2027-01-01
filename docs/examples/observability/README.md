@@ -30,6 +30,30 @@ and make that name resolve to the relay inside the container. For a production
 certificate, also set `insecure_skip_verify: false` and configure the issuing
 CA if the container does not already trust it.
 
+If the relay runs with `network_mode: host`, Prometheus shares the host network
+too. It then listens on port 9090 on all host addresses, without a login, and
+Grafana cannot reach it at `http://portal:9090`. Before you start the profile
+on the host network, keep Prometheus on loopback and run Grafana on the host
+network. For example, save this as `observability-host.yml`:
+
+```yaml
+services:
+  prometheus:
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.path=/prometheus
+      - --web.listen-address=127.0.0.1:9090
+  grafana:
+    network_mode: host
+    ports: !reset []
+    environment:
+      GF_SERVER_HTTP_ADDR: 127.0.0.1
+```
+
+Add `-f observability-host.yml` after the other two files in the command above.
+Change `url` in `grafana/provisioning/datasources/datasources.yml` to
+`http://127.0.0.1:9090`.
+
 Open Grafana at <http://localhost:3000>; its host port binds to loopback.
 Prometheus is available to Grafana within the Compose network. In Grafana
 Explore, check that `up{job="portal-relay"}` is `1`. The `Portal Relay`
