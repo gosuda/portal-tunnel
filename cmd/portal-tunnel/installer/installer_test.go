@@ -2,7 +2,9 @@ package installer
 
 import (
 	"archive/tar"
+	"crypto/sha1"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -12,8 +14,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
+	"unicode/utf16"
 )
 
 func TestRelayScriptShell(t *testing.T) {
@@ -278,7 +282,7 @@ func TestPowerShellInstallerProtectedAccessNamesUnprivilegedWriters(t *testing.T
 $Privileged = @(
     (New-AccessRule "S-1-5-18" "FullControl" "None" "Allow"),
     (New-AccessRule "S-1-5-32-544" "FullControl" "None" "Allow"),
-    (New-AccessRule "S-1-5-80-956008885-3418522649-1831038044-1853296211-2271478464" "FullControl" "None" "Allow")
+    (New-AccessRule "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" "FullControl" "None" "Allow")
 )
 $Cases = @(
     @("privileged", ($Privileged), ""),
@@ -306,6 +310,25 @@ $Results -join [Environment]::NewLine
 	}
 }
 
+// Windows makes the SID of a service from the SHA-1 of its upper-case name
+// in UTF-16LE. Program Files gives TrustedInstaller full control, so a wrong
+// SID in the allowlist refuses Portal\bin on every run after the first. The
+// test derives the SID instead of repeating the one in install.ps1.
+func TestPowerShellInstallerTrustsTrustedInstaller(t *testing.T) {
+	var name []byte
+	for _, c := range utf16.Encode([]rune("TRUSTEDINSTALLER")) {
+		name = binary.LittleEndian.AppendUint16(name, c)
+	}
+	sum := sha1.Sum(name)
+	sid := "S-1-5-80"
+	for i := 0; i < len(sum); i += 4 {
+		sid += fmt.Sprintf("-%d", binary.LittleEndian.Uint32(sum[i:]))
+	}
+	if got := strings.Split(runInstallerFunction(t, "Get-PrivilegedSids"), "\n"); !slices.Contains(got, sid) {
+		t.Fatalf("Get-PrivilegedSids = %q, want it to contain TrustedInstaller %s", got, sid)
+	}
+}
+
 // install.ps1 checks each staged file itself after verifying its checksum.
 // The staged files inherit their access list from Portal, where an
 // inherit-only entry for an unprivileged program, which Assert-ProtectedDir
@@ -316,7 +339,7 @@ func TestPowerShellInstallerStagedFileRejectsInheritedWriter(t *testing.T) {
 $Privileged = @(
     (New-AccessRule "S-1-5-18" "FullControl" "None" "Allow"),
     (New-AccessRule "S-1-5-32-544" "FullControl" "None" "Allow"),
-    (New-AccessRule "S-1-5-80-956008885-3418522649-1831038044-1853296211-2271478464" "FullControl" "None" "Allow")
+    (New-AccessRule "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464" "FullControl" "None" "Allow")
 )
 $Cases = @(
     @("privileged", ($Privileged), ""),

@@ -147,6 +147,21 @@ esac`)
 	if on, err := platform.OpenAtLogin(appID); err != nil || !on || !p.Read(m.OpenAtLogin) {
 		t.Fatalf("the setup did not open Portal Desktop at login: %v, %v", on, err)
 	}
+
+	// Turned off in the next setup, the switch removes the login item.
+	openStopDialog(t, p, m)
+	p.Tap("Stop and disable")
+	waitFor(t, p, "stop", func() bool { return !p.Read(m.Busy) })
+	p.Advance(time.Second)
+	answer(p, m, agent.AgentStatusResponse{}, agent.ErrNotRunning)
+	p.Tap("Set up and start")
+	p.Advance(time.Second)
+	p.Set(m.SetupOpenAtLogin, false)
+	p.Tap("Install and start")
+	waitFor(t, p, "restart", func() bool { return p.Read(m.Connection) == connected })
+	if on, err := platform.OpenAtLogin(appID); err != nil || on || p.Read(m.OpenAtLogin) {
+		t.Fatalf("with the switch off, the setup kept Portal Desktop opening at login: %v, %v", on, err)
+	}
 	answer(p, m, agent.AgentStatusResponse{}, agent.ErrNotRunning)
 	if !slices.Contains(notificationIDs(p), "agent") {
 		t.Fatal("a later, unexpected outage was suppressed")

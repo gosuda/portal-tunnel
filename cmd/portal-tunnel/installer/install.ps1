@@ -449,7 +449,7 @@ function Test-DirectoryWriter($Rights, $PropagationFlags) {
 # comes from its name, so this needs no Windows account lookup and runs on
 # any platform.
 function Get-PrivilegedSids() {
-    @("S-1-5-18", "S-1-5-32-544", "S-1-5-80-956008885-3418522649-1831038044-1853296211-2271478464")
+    @("S-1-5-18", "S-1-5-32-544", "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464")
 }
 # Test-ProtectedAccess names the first access rule in $Access that lets a
 # program of the user change the directory, else nothing. Only SYSTEM, the

@@ -426,6 +426,21 @@ func TestDesktopNotifiesAnAgentMissingAfterAHiddenStart(t *testing.T) {
 	}
 }
 
+// A tunnel can fail while the agent starts at login, before the hidden
+// desktop first asks. No window shows that first answer, so it notifies the
+// failure.
+func TestDesktopNotifiesTunnelsThatFailedBeforeAHiddenStart(t *testing.T) {
+	t.Parallel()
+	m := newModel(t.TempDir(), "", "")
+	p := newProbe(t, m)
+	m.noticeAfter = time.Now().Add(time.Hour)
+	failed := agent.AgentStatusResponse{Tunnels: []agent.AgentTunnelStatus{{ID: "site", State: "error", Serve: "site", LastError: "missing index.html"}}}
+	answer(p, m, failed, nil)
+	if ids := notificationIDs(p); !slices.Equal(ids, []string{"tunnel/site"}) {
+		t.Fatalf("a tunnel that failed before a hidden start was not notified: %v", ids)
+	}
+}
+
 // The switch in the window registers Portal Desktop to open at login and
 // removes it again. Windows does not offer it.
 func TestDesktopOpensAtLogin(t *testing.T) {

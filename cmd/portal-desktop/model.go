@@ -184,6 +184,7 @@ func (m *model) apply(u ggui.UI, status agent.AgentStatusResponse, err error) {
 	}
 	last := u.Peek(m.Status)
 	m.answered = true
+	hidden := !m.noticeAfter.IsZero()
 	m.noticeAfter = time.Time{}
 	u.Set(m.Connection, connected)
 	u.Set(m.SettingUp, false)
@@ -192,9 +193,11 @@ func (m *model) apply(u ggui.UI, status agent.AgentStatusResponse, err error) {
 	if previous == stopping {
 		u.Set(m.Problem, "The agent is still running after portal agent stop. Check the service manager.")
 	}
-	// A requested stop suppresses only the outage. On return the first
-	// status may already contain a new tunnel failure.
-	if previous == connecting {
+	// The first answer after launch is the baseline, because the window
+	// shows it. After a start at login no window shows it, so it notifies
+	// what already failed. A requested stop suppresses only the outage: on
+	// return the first status may already contain a new tunnel failure.
+	if previous == connecting && !hidden {
 		return
 	}
 	if previous == unreachable {
@@ -363,8 +366,10 @@ func (m *model) startAgent(u ggui.UI, port ggui.Port) {
 			u.Set(m.FormError, "The agent did not answer after startup. Check the service and try again.")
 			return
 		}
-		if u.Peek(m.SetupOpenAtLogin) {
-			m.setOpenAtLogin(u, true)
+		// The switch of the setup decides, so turning it off also removes
+		// the login item of an earlier setup.
+		if want := u.Peek(m.SetupOpenAtLogin); want || u.Peek(m.OpenAtLogin) {
+			m.setOpenAtLogin(u, want)
 		}
 	})
 }
