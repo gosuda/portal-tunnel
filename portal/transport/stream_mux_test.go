@@ -215,6 +215,29 @@ func TestReverseMuxDeliversFinishedResponseAfterSessionClose(t *testing.T) {
 	})
 }
 
+func TestReverseMuxClearedDeadlineKeepsFinishedUpload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		relay, connector := newReverseMuxPair(t)
+		conn, peer := openReverseMuxStream(t.Context(), t, relay, connector)
+		if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		upload := bytes.Repeat([]byte("x"), 200<<10)
+		if _, err := peer.Write(upload); err != nil {
+			t.Fatal(err)
+		}
+		_ = peer.Close()
+		synctest.Wait()
+		if err := conn.SetReadDeadline(time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Second)
+		if got, err := io.ReadAll(conn); err != nil || !bytes.Equal(got, upload) {
+			t.Fatalf("read %d of %d bytes, %v", len(got), len(upload), err)
+		}
+	})
+}
+
 func TestReverseMuxReadReportsPassedDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		relay, connector := newReverseMuxPair(t)
