@@ -33,6 +33,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/portal/internal/directstatement"
 	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
 	"github.com/gosuda/portal-tunnel/v2/portal/transport"
+	"github.com/gosuda/portal-tunnel/v2/shared/testports"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
@@ -2045,47 +2046,76 @@ func newTestRegistry(t *testing.T, udpEnabled, tcpPortEnabled bool) *leaseRegist
 	return registry
 }
 
+var (
+	testPortsMu   sync.Mutex
+	usedTestPorts = map[int]struct{}{}
+)
+
 func testPortRange(t *testing.T, size int) (int, int) {
 	t.Helper()
-	for range 100 {
-		first, err := net.ListenTCP("tcp", &net.TCPAddr{Port: 0})
-		if err != nil {
-			t.Fatalf("reserve ephemeral TCP port: %v", err)
-		}
-		minPort := first.Addr().(*net.TCPAddr).Port
-		maxPort := minPort + size - 1
-		listeners, available := reserveEphemeralListeners(minPort, maxPort, first)
-		for _, listener := range listeners {
-			_ = listener.Close()
-		}
-		if available {
-			return minPort, maxPort
-		}
+	if size <= 0 {
+		t.Fatalf("invalid raw transport test port range size %d", size)
 	}
-	t.Fatal("could not find an ephemeral port range for raw transport test")
+	testPortsMu.Lock()
+	defer testPortsMu.Unlock()
+
+	start, end := testports.Portal()
+	for minPort := start; minPort+size-1 <= end; minPort++ {
+		maxPort := minPort + size - 1
+		if hasClaimedTestPortLocked(minPort, maxPort) {
+			continue
+		}
+		if !probeRawTransportPortRange(minPort, maxPort) {
+			continue
+		}
+		for port := minPort; port <= maxPort; port++ {
+			usedTestPorts[port] = struct{}{}
+		}
+		t.Cleanup(func() {
+			testPortsMu.Lock()
+			defer testPortsMu.Unlock()
+			for port := minPort; port <= maxPort; port++ {
+				delete(usedTestPorts, port)
+			}
+		})
+		return minPort, maxPort
+	}
+	t.Fatalf("could not find %d contiguous non-ephemeral ports in [%d, %d]", size, start, end)
 	return 0, 0
 }
 
-func reserveEphemeralListeners(minPort, maxPort int, first io.Closer) ([]io.Closer, bool) {
-	listeners := []io.Closer{first}
-	available := maxPort <= 65535
-	for port := minPort; available && port <= maxPort; port++ {
-		if port != minPort {
-			listener, listenErr := net.ListenTCP("tcp", &net.TCPAddr{Port: port})
-			if listenErr != nil {
-				available = false
-				break
-			}
-			listeners = append(listeners, listener)
+func hasClaimedTestPortLocked(minPort, maxPort int) bool {
+	for port := minPort; port <= maxPort; port++ {
+		if _, claimed := usedTestPorts[port]; claimed {
+			return true
 		}
-		packet, listenErr := net.ListenUDP("udp", &net.UDPAddr{Port: port})
-		if listenErr != nil {
-			available = false
-			break
-		}
-		listeners = append(listeners, packet)
 	}
-	return listeners, available
+	return false
+}
+
+func probeRawTransportPortRange(minPort, maxPort int) bool {
+	listeners := make([]io.Closer, 0, (maxPort-minPort+1)*2)
+	defer func() {
+		for _, listener := range listeners {
+			_ = listener.Close()
+		}
+	}()
+	if maxPort > 65535 {
+		return false
+	}
+	for port := minPort; port <= maxPort; port++ {
+		tcpLn, err := net.ListenTCP("tcp", &net.TCPAddr{Port: port})
+		if err != nil {
+			return false
+		}
+		listeners = append(listeners, tcpLn)
+		udpConn, err := net.ListenUDP("udp", &net.UDPAddr{Port: port})
+		if err != nil {
+			return false
+		}
+		listeners = append(listeners, udpConn)
+	}
+	return true
 }
 
 func newTestLeaseIdentity(t *testing.T, name string) types.Identity {
@@ -3215,5 +3245,59 @@ func TestStoppedUDPPortRebindSurvivesConcurrentExpiredCleanup(t *testing.T) {
 	_, _, second, err := r.commitRegister(req, staged)
 	if err != nil || second.UDPAddr != first.UDPAddr {
 		t.Fatalf("commitRegister after stopped owner cleanup = %q, %v (want %q)", second.UDPAddr, err, first.UDPAddr)
+	}
+}
+
+func TestPortRangeIsolatesNonEphemeralDisjointRangesUnderConcurrentChurn(t *testing.T) {
+	stopChurn := make(chan struct{})
+	var churnWG sync.WaitGroup
+	for range 4 {
+		churnWG.Go(func() {
+			for {
+				select {
+				case <-stopChurn:
+					return
+				default:
+				}
+				if l, lErr := net.ListenTCP("tcp", &net.TCPAddr{Port: 0}); lErr == nil {
+					_ = l.Close()
+				}
+				if u, uErr := net.ListenUDP("udp", &net.UDPAddr{Port: 0}); uErr == nil {
+					_ = u.Close()
+				}
+			}
+		})
+	}
+	defer func() {
+		close(stopChurn)
+		churnWG.Wait()
+	}()
+
+	type portInterval struct {
+		minPort int
+		maxPort int
+	}
+	const allocations = 24
+	got := make([]portInterval, allocations)
+	var allocWG sync.WaitGroup
+	for idx := range allocations {
+		allocWG.Go(func() {
+			minPort, maxPort := testPortRange(t, 2)
+			got[idx] = portInterval{minPort: minPort, maxPort: maxPort}
+		})
+	}
+	allocWG.Wait()
+
+	claimed := make(map[int]int, allocations*2)
+	for idx, rng := range got {
+		if rng.maxPort-rng.minPort != 1 {
+			t.Fatalf("allocation %d size = [%d, %d], want contiguous pair", idx, rng.minPort, rng.maxPort)
+		}
+		for port := rng.minPort; port <= rng.maxPort; port++ {
+			if prev, exists := claimed[port]; exists {
+				t.Fatalf("testPortRange reused port %d across allocations %d and %d without isolation", port, prev, idx)
+			}
+			claimed[port] = idx
+		}
 	}
 }
