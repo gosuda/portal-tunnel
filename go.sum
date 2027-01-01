@@ -160,6 +160,8 @@ github.com/iotaledger/bcs-go v0.0.0-20250716100925-71f848cac593 h1:gfl7sPlhXPd+9
 github.com/iotaledger/bcs-go v0.0.0-20250716100925-71f848cac593/go.mod h1:yTxBDTSAbTPf9Xz0JAiBTVRM9RlJCCZd6amEA85L6ac=
 github.com/iotaledger/hive.go/constraints v0.0.0-20240520064018-c635e5900894 h1:T8Ajx7h46fbyrd+G8aJZdHJkX2S7Rc/fNe5yXtGB1mQ=
 github.com/iotaledger/hive.go/constraints v0.0.0-20240520064018-c635e5900894/go.mod h1:JF7jjkL6tSUOXm23SWadBzBrl7eJk1DQRLc/fNoVZ+o=
+github.com/ironpark/homun v0.15.1 h1:3+MDNYZvP4sM9BNbwbwA6KVp7NmpXVSWuVuqGW27KdM=
+github.com/ironpark/homun v0.15.1/go.mod h1:9nU0G+83QVNIdiuObS5MezPN37cqVbGhhs5cFnwIUNk=
 github.com/jessevdk/go-flags v0.0.0-20141203071132-1679536dcc89/go.mod h1:4FA24M0QyGHXBuZZK/XkWh8h0e1EYbRYJSGM75WSRxI=
 github.com/jonboulle/clockwork v0.5.0 h1:Hyh9A8u51kptdkR+cqRpT1EebBwTn1oK9YfGYbdFz6I=
 github.com/jonboulle/clockwork v0.5.0/go.mod h1:3mZlmanh0g2NDKO5TWZVJAfofYk64M7XN3SzBPjZF60=
@@ -357,5 +359,5 @@ gopkg.in/yaml.v2 v2.4.0 h1:D8xgwECY7CYvx+Y2n4sBz93Jn9JRvxdiyyo8CTfuKaY=
 gopkg.in/yaml.v2 v2.4.0/go.mod h1:RDklbk79AGWmwhnvt/jBztapEOGDOx6ZbXqjP6csGnQ=
 gopkg.in/yaml.v3 v3.0.0-20200313102051-9f266ea9e77c/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
 gopkg.in/yaml.v3 v3.0.0-20200615113413-eeeca48fe776/go.mod h1:K4uyk7z7BCEPqu6E+C64Yfv1cQ7kz7rIZviUmN+EgEM=
-gosuda.org/ivnp v0.14.0 h1:/DOXQIiDB7rdo+HWuYQQYmZo0ARexIhJiBDYzOhICAE=
-gosuda.org/ivnp v0.14.0/go.mod h1:GOmLmnbId++bBZYZ2hZPZZHqN42YPj6JidEup9kH6UA=
+gosuda.org/ivnp v0.21.0 h1:1eBzdJkLtSMKsnxKyl/4nqzigusMPYZcEItu4k1GunA=
+gosuda.org/ivnp v0.21.0/go.mod h1:sKFQpszH8sym/iAZ8oq2/2Mfu6EW8gv2EFgIgNbHBJE=

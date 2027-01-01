@@ -2,9 +2,11 @@ package portal
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/rs/zerolog/log"
@@ -85,11 +87,17 @@ func (r *leaseRecord) isExpired(now time.Time) bool {
 func (r *leaseRecord) bindPorts() error {
 	if r.datagram != nil {
 		if err := r.datagram.Start(); err != nil {
+			if errors.Is(err, syscall.EADDRINUSE) {
+				return errUDPPortExhausted
+			}
 			return err
 		}
 	}
 	if r.tcpPort > 0 {
 		listener, err := net.ListenTCP("tcp", &net.TCPAddr{Port: r.tcpPort})
+		if errors.Is(err, syscall.EADDRINUSE) {
+			return errTCPPortExhausted
+		}
 		if err != nil {
 			return err
 		}

@@ -43,7 +43,7 @@ require (
 	golang.org/x/time v0.16.0
 	google.golang.org/api v0.316.0
 	google.golang.org/grpc v1.85.0
-	gosuda.org/ivnp v0.14.0
+	gosuda.org/ivnp v0.21.0
 )
 
 require (

@@ -845,14 +845,16 @@ func TestLeaseRegistrationFailureReleasesPorts(t *testing.T) {
 			registry := newTestRegistry(t, true, true)
 			request := types.RegisterChallengeRequest{Identity: newTestLeaseIdentity(t, "retry"), UDPEnabled: true, TCPEnabled: true}
 			port := registry.tcpPorts.available[0]
+			wantErr := errTCPPortExhausted
 			var occupied io.Closer
 			if network == "tcp" {
 				occupied = listenOccupiedTCPPort(t, port)
 			} else {
+				wantErr = errUDPPortExhausted
 				occupied = listenOccupiedUDPPort(t, port)
 			}
 			defer occupied.Close()
-			rejectOccupiedPortWithoutReserve(t, registry, request)
+			rejectOccupiedPortWithoutReserve(t, registry, request, wantErr)
 			registerOtherIdentitySucceeds(t, registry, request)
 			_ = occupied.Close()
 			reuseRecoveredPortAfterClose(t, registry, request, port)
@@ -878,10 +880,10 @@ func listenOccupiedUDPPort(t *testing.T, port int) io.Closer {
 	return occupied
 }
 
-func rejectOccupiedPortWithoutReserve(t *testing.T, registry *leaseRegistry, request types.RegisterChallengeRequest) {
+func rejectOccupiedPortWithoutReserve(t *testing.T, registry *leaseRegistry, request types.RegisterChallengeRequest, wantErr error) {
 	t.Helper()
-	if _, _, _, err := registry.Register(request, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil); err == nil {
-		t.Fatal("registration succeeded with an occupied port")
+	if _, _, _, err := registry.Register(request, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil); !errors.Is(err, wantErr) {
+		t.Fatalf("Register() error = %v, want %v", err, wantErr)
 	}
 	if len(registry.udpPorts.reserved) != 0 || len(registry.tcpPorts.reserved) != 0 {
 		t.Fatal("socket start failure created sticky port reservations")
