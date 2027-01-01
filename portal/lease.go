@@ -1008,7 +1008,7 @@ func (r *leaseRegistry) reservePortsLocked(record, owner *leaseRecord, req types
 // registration, expiry cleanup or unregister must never be undone by a late commit.
 func (r *leaseRegistry) handoffPortsLocked(record, owner *leaseRecord, req types.RegisterChallengeRequest) error {
 	if r.portOwnerLocked(record.ServiceKey()) != owner {
-		return errLeaseNotFound
+		return errRegistrationStale
 	}
 	if (record.tcpPort != 0 && r.tcpPorts.inUse[record.tcpPort].discard) ||
 		(record.datagram != nil && r.udpPorts.inUse[record.datagram.UDPPort()].discard) {
@@ -1021,7 +1021,7 @@ func (r *leaseRegistry) handoffPortsLocked(record, owner *leaseRecord, req types
 		if record.datagram == nil {
 			next, err := owner.datagram.Handoff()
 			if err != nil {
-				return err
+				return errRegistrationStale
 			}
 			record.datagram = next
 		}
@@ -1147,7 +1147,7 @@ func (r *leaseRegistry) validateRegisterLocked(record *leaseRecord, identityKey 
 		return errFeatureUnavailable
 	}
 	if record.isExpired(now) {
-		return errLeaseNotFound
+		return errRegistrationStale
 	}
 	if err := r.joinRegisterReplicasLocked(record, identityKey, req, now); err != nil {
 		return err

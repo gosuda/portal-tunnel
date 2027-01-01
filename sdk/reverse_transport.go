@@ -270,10 +270,6 @@ type leaseReverseTransport struct {
 	mux *transport.ReverseMux
 }
 
-func newLeaseReverseTransport(l *listener) *leaseReverseTransport {
-	return &leaseReverseTransport{listener: l}
-}
-
 func (t *leaseReverseTransport) Open(ctx context.Context) (net.Conn, error) {
 	if runtime.GOOS == "js" {
 		return t.openMux(ctx)
@@ -302,26 +298,44 @@ func (t *leaseReverseTransport) openRaw(ctx context.Context) (net.Conn, error) {
 }
 
 func (t *leaseReverseTransport) openMux(ctx context.Context) (net.Conn, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	reverseURL, capability, err := t.listener.reverseTarget()
+	mux, capability, err := t.session(ctx)
 	if err != nil {
 		return nil, err
+	}
+	stream, err := mux.Open(ctx, capability)
+	if err != nil {
+		return nil, fmt.Errorf("open reverse stream: %w", err)
+	}
+	return stream, nil
+}
+
+// Serialize session creation, not stream opens: Close must be able to
+// interrupt an open waiting on the peer.
+func (t *leaseReverseTransport) session(ctx context.Context) (*transport.ReverseMux, string, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
+	reverseURL, capability, err := t.listener.reverseTarget()
+	if err != nil {
+		return nil, "", err
 	}
 	if t.mux == nil || reverseMuxEnded(t.mux) {
 		handshakeCtx, cancel := context.WithTimeout(ctx, defaultHandshakeTimeout)
 		mux, err := transport.DialReverseMux(handshakeCtx, reverseURL, capability)
 		cancel()
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		t.mux = mux
+		// The lease can renew while the WebSocket handshake is pending.
+		_, capability, err = t.listener.reverseTarget()
+		if err != nil {
+			return nil, "", err
+		}
 	}
-	stream, err := t.mux.Open(ctx, capability)
-	if err != nil {
-		return nil, fmt.Errorf("open reverse stream: %w", err)
-	}
-	return stream, nil
+	return t.mux, capability, nil
 }
 
 func reverseMuxEnded(mux *transport.ReverseMux) bool {

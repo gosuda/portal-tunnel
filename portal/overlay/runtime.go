@@ -115,7 +115,7 @@ func (r *Runtime) exchangeHandleConnectUpstream(w http.ResponseWriter, request *
 			utils.WriteAPIError(w, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay route is unavailable")
 			return nil, false
 		}
-		upstream, err = transport.OpenYamuxStream(ctx, session)
+		upstream, err = session.OpenYamuxStream(ctx)
 		cancel()
 		if err == nil {
 			response, err = transactHandleConnectHandshake(upstream, capability)
@@ -782,14 +782,14 @@ func (r *Runtime) acceptReverseVerify(conn net.Conn, peer string, raw []byte) (c
 	return claims, true
 }
 
-func (r *Runtime) getOrDialMuxSession(ctx context.Context, destination string) (*yamux.Session, error) {
+func (r *Runtime) getOrDialMuxSession(ctx context.Context, destination string) (*transport.MuxSession, error) {
 	r.muxMu.Lock()
 	if r.muxClosed {
 		r.muxMu.Unlock()
 		return nil, net.ErrClosed
 	}
 	if r.muxSessions == nil {
-		r.muxSessions = make(map[string]*yamux.Session)
+		r.muxSessions = make(map[string]*transport.MuxSession)
 	}
 	if existing := r.muxSessions[destination]; existing != nil && !existing.IsClosed() {
 		r.muxMu.Unlock()
@@ -823,7 +823,7 @@ func (r *Runtime) completeMuxDialAttempt(parentCtx context.Context, destination 
 	session, err := r.dialMuxSession(dialCtx, destination)
 	dialCancel()
 
-	var toClose []*yamux.Session
+	var toClose []*transport.MuxSession
 	installed := false
 
 	r.muxMu.Lock()
@@ -872,14 +872,14 @@ func (r *Runtime) completeMuxDialAttempt(parentCtx context.Context, destination 
 		_ = s.Close()
 	}
 	if installed {
-		go func(dest string, s *yamux.Session) {
+		go func(dest string, s *transport.MuxSession) {
 			<-s.CloseChan()
 			r.evictMuxSession(dest, s)
 		}(destination, session)
 	}
 }
 
-func (r *Runtime) evictMuxSession(destination string, session *yamux.Session) {
+func (r *Runtime) evictMuxSession(destination string, session *transport.MuxSession) {
 	r.muxMu.Lock()
 	if r.muxSessions[destination] == session {
 		delete(r.muxSessions, destination)
@@ -887,7 +887,7 @@ func (r *Runtime) evictMuxSession(destination string, session *yamux.Session) {
 	r.muxMu.Unlock()
 }
 
-func (r *Runtime) dialMuxSession(ctx context.Context, destination string) (*yamux.Session, error) {
+func (r *Runtime) dialMuxSession(ctx context.Context, destination string) (*transport.MuxSession, error) {
 	node := r.activeNode()
 	if node == nil {
 		return nil, errOverlayEndpointIsUnavailable
@@ -899,13 +899,13 @@ func (r *Runtime) dialMuxSession(ctx context.Context, destination string) (*yamu
 	return verifyAndOpenMuxSession(conn, destination)
 }
 
-func verifyAndOpenMuxSession(conn net.Conn, destination string) (*yamux.Session, error) {
+func verifyAndOpenMuxSession(conn net.Conn, destination string) (*transport.MuxSession, error) {
 	peer, err := peerDestination(conn)
 	if err != nil || peer != destination {
 		closeNow(conn)
 		return nil, errOverlayPeerDoesNotMatchDestination
 	}
-	session, err := yamux.Client(conn, overlayYamuxConfig(), nil)
+	session, err := transport.NewMuxClient(conn, overlayYamuxConfig())
 	if err != nil {
 		closeNow(conn)
 		return nil, err
@@ -913,7 +913,7 @@ func verifyAndOpenMuxSession(conn net.Conn, destination string) (*yamux.Session,
 	return session, nil
 }
 
-func (r *Runtime) dropMuxSession(destination string, session *yamux.Session) {
+func (r *Runtime) dropMuxSession(destination string, session *transport.MuxSession) {
 	r.muxMu.Lock()
 	if r.muxSessions[destination] == session {
 		delete(r.muxSessions, destination)
@@ -927,7 +927,7 @@ func (r *Runtime) dropMuxSession(destination string, session *yamux.Session) {
 func (r *Runtime) closeAllMuxSessions() {
 	r.muxMu.Lock()
 	r.muxClosed = true
-	sessions := make([]*yamux.Session, 0, len(r.muxSessions))
+	sessions := make([]*transport.MuxSession, 0, len(r.muxSessions))
 	for _, s := range r.muxSessions {
 		sessions = append(sessions, s)
 	}
@@ -1009,7 +1009,7 @@ type Config struct {
 
 type muxDialAttempt struct {
 	done    chan struct{}
-	session *yamux.Session
+	session *transport.MuxSession
 	err     error
 }
 
@@ -1043,7 +1043,7 @@ type Runtime struct {
 
 	muxMu       sync.Mutex
 	muxClosed   bool
-	muxSessions map[string]*yamux.Session
+	muxSessions map[string]*transport.MuxSession
 	muxDialing  map[string]*muxDialAttempt
 
 	inboundMuxMu     sync.Mutex
@@ -1073,7 +1073,7 @@ func New(config Config) (*Runtime, error) {
 		activeSources: make(map[netip.Prefix]int),
 		assignments:   make(map[string]string),
 		failures:      make(map[string]map[string]time.Time),
-		muxSessions:   make(map[string]*yamux.Session),
+		muxSessions:   make(map[string]*transport.MuxSession),
 		muxDialing:    make(map[string]*muxDialAttempt),
 	}, nil
 }

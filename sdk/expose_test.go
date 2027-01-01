@@ -622,6 +622,7 @@ func TestTerminalRelayErrorsPreserveTransportRetries(t *testing.T) {
 		terminal bool
 	}{
 		{fmt.Errorf("manual TLS: %w", localtls.ErrLocalCertificate), true},
+		{&types.APIRequestError{StatusCode: http.StatusServiceUnavailable, Code: types.APIErrorCodeInternal}, false},
 		{context.Canceled, false},
 		{context.DeadlineExceeded, false},
 		{io.EOF, false},

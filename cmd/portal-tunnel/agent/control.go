@@ -265,8 +265,9 @@ func (s *controlHandler) serveStatus(w http.ResponseWriter, r *http.Request, cre
 			tunnel.SAMLConfig = appauth.SAMLConfig{}
 			tunnel.EmailConfig, tunnel.AuthSMTPPasswordSet = appauth.EmailConfig{}, false
 			tunnel.X402Config, tunnel.X402FacilitatorTokenSet = gateway.X402Config{}, false
-			if tunnel.Provider == appauth.ProviderEmail && tunnel.AuthProviderError != "" {
-				tunnel.AuthProviderError = "smtp server check failed"
+			tunnel.LastError = ""
+			if tunnel.AuthProviderError != "" {
+				tunnel.AuthProviderError = "authentication provider check failed"
 			}
 		}
 	}

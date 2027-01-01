@@ -257,7 +257,7 @@ func (s *Server) syncLeaseDNS(ctx context.Context, record *leaseRecord) error {
 	defer registry.mu.RUnlock()
 
 	if registry.recordByLease(record.ServiceKey(), record.id, time.Now()) != record {
-		return errLeaseNotFound
+		return errRegistrationStale
 	}
 	return record.syncENSGaslessDNS(ctx, s.acmeManager)
 }

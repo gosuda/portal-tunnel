@@ -128,9 +128,7 @@ func TestNamespaceReplacementDNSOwnership(t *testing.T) {
 	if !retained {
 		t.Fatal("same-namespace replacement would delete live DNS")
 	}
-	if err := server.syncLeaseDNS(t.Context(), original); !errors.Is(err, errLeaseNotFound) {
-		t.Fatalf("superseded DNS owner acknowledged: %v", err)
-	}
+	checkRegistrationRetry(t, server.syncLeaseDNS(t.Context(), original))
 	aliasOnly, replaced := register("")
 	if len(replaced) != 1 || replaced[0] != replacement {
 		t.Fatal("downgrade lost retired canonical DNS owner")

@@ -611,7 +611,7 @@ The new tunnel must pass the same validation as `config.toml`. For example, `nam
 
 With a bearer token, `GET /agent/status` reports the resolved authentication and payment settings. `auth_oidc_client_secret_set`, `auth_smtp_password_set`, and `x402_facilitator_token_set` indicate configured secrets without returning them.
 
-Wallet sessions omit `config_path`, `serve`, `inspector_url`, allowlists, OIDC, SAML, SMTP and x402 settings, and the secret indicators. An omitted field does not mean that a feature is disabled. The fixed message `smtp server check failed` replaces the SMTP check error.
+Wallet sessions omit `config_path`, `serve`, `inspector_url`, `last_error`, allowlists, OIDC, SAML, SMTP and x402 settings, and the secret indicators. An omitted field does not mean that a feature is disabled. Wallet users see the tunnel state and a generic message if an authentication provider check fails. Use the control token to read detailed errors.
 
 A running OIDC, SAML or email tunnel also reports the provider check it runs once when it starts: `auth_provider_checked` is true once the check has finished, and `auth_provider_error` says why the provider was not usable. Before SAML support, these fields were named `auth_oidc_provider_checked` and `auth_oidc_provider_error`. The check is not repeated: once the provider recovers, visitors can sign in again, but the error stays in the status until the tunnel restarts.
 

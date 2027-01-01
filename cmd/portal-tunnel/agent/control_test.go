@@ -158,6 +158,7 @@ func TestWalletSessionDoesNotSeeTunnelAllowlists(t *testing.T) {
 	oidcCfg.EmailList = []string{"@corp.example"}
 	oidcCfg.OIDCConfig = appauth.OIDCConfig{OIDCIssuerURL: "https://idp.corp.example", OIDCClientID: "portal-sso", OIDCClientSecret: "oidc-secret"}
 	m, _ := testManager(t, tunnelCfg, paidCfg, mailCfg, oidcCfg)
+	m.tunnels["web"].lastError = "resolve static site " + siteDir
 
 	auth, err := newWalletAuthenticator(walletAuthConfig{AllowAnyAddress: true})
 	if err != nil {
@@ -175,7 +176,40 @@ func TestWalletSessionDoesNotSeeTunnelAllowlists(t *testing.T) {
 	if signedInResp.ConfigPath != "" {
 		t.Fatalf("wallet session sees ConfigPath %q, want empty", signedInResp.ConfigPath)
 	}
+	if token["web"].LastError == "" || signedIn["web"].LastError != "" || signedIn["web"].State != "error" {
+		t.Fatal("wallet status must retain the failure state without the local diagnostic")
+	}
 	checkTunnelAllowlistViews(t, token, signedIn)
+}
+
+func TestWalletStatusPreservesProviderFailureWithoutDiagnostics(t *testing.T) {
+	saml := testTunnel("saml")
+	saml.Provider = appauth.ProviderSAML
+	saml.Allow = []string{"@example.com"}
+	saml.SAMLMetadataURL = unreachableIssuer + "/metadata"
+	saml.SAMLEntityID = "urn:portal:sso"
+	saml.SAMLSubjectAttribute = "email"
+	m, _ := testManager(t, oidcTunnel("oidc", unreachableIssuer, ""), saml)
+	startManager(t, m)
+	eventually(t, "failed provider checks", func() bool {
+		return tunnelStatus(t, m, "oidc").AuthProviderError != "" && tunnelStatus(t, m, "saml").AuthProviderError != ""
+	})
+	auth, err := newWalletAuthenticator(walletAuthConfig{AllowAnyAddress: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const domain = "127.0.0.1:4018"
+	session := testWalletSession(t, auth, domain)
+	handler := &controlHandler{manager: m, auth: auth, authority: domain, localhostAuthority: "localhost:4018"}
+	_, wallet := fetchTunnelStatusResponse(t, handler, domain, func(r *http.Request) {
+		r.AddCookie(&http.Cookie{Name: agentCookieName, Value: session})
+	})
+	for _, id := range []string{"oidc", "saml"} {
+		status := wallet[id]
+		if !status.AuthProviderChecked || status.AuthProviderError == "" || status.AuthProviderError == tunnelStatus(t, m, id).AuthProviderError || strings.Contains(status.AuthProviderError, "127.0.0.1") {
+			t.Fatalf("%s check lost failure status or exposed diagnostics: %q", id, status.AuthProviderError)
+		}
+	}
 }
 
 func fetchTunnelStatusResponse(t *testing.T, handler *controlHandler, domain string, authorize func(*http.Request)) (AgentStatusResponse, map[string]AgentTunnelStatus) {

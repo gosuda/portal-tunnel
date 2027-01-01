@@ -62,6 +62,7 @@ func (e *apiError) Error() string { return e.msg }
 
 var (
 	errFeatureUnavailable       = &apiError{types.APIErrorCodeFeatureUnavailable, "feature unavailable", http.StatusServiceUnavailable}
+	errRegistrationStale        = &apiError{types.APIErrorCodeInternal, "registration expired or superseded; retry registration", http.StatusServiceUnavailable}
 	errOverlayUnavailable       = &apiError{types.APIErrorCodeFeatureUnavailable, "relay overlay is unavailable", http.StatusServiceUnavailable}
 	errHostnameConflict         = &apiError{types.APIErrorCodeHostnameConflict, "hostname conflict", http.StatusConflict}
 	errUnnamedHTTPNeedsLocalTLS = &apiError{types.APIErrorCodeInvalidRequest, "unnamed HTTP services require Local TLS", http.StatusBadRequest}

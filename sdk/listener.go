@@ -613,6 +613,7 @@ func (l *listener) Accept() (net.Conn, error) {
 // visitor that stalls its handshake must not occupy one of the few sessions.
 func (l *listener) admit(ctx context.Context, conn net.Conn, tenantTLS tenantTLSClient, binding []byte) {
 	defer func() { <-l.admitting }()
+	raw := conn
 
 	if len(binding) != 0 {
 		handshakeCtx, cancel := context.WithTimeout(ctx, defaultHandshakeTimeout)
@@ -632,18 +633,12 @@ func (l *listener) admit(ctx context.Context, conn net.Conn, tenantTLS tenantTLS
 	// A raw TCP port carries no probe, and looking for one delays a server that
 	// speaks first.
 	if !l.tcpEnabled || len(binding) != 0 {
-		stopPeek := context.AfterFunc(ctx, func() {
-			_ = conn.SetDeadline(time.Unix(1, 0))
-		})
+		// Abort below TLS: a graceful Close can wait for close_notify.
+		stopPeek := context.AfterFunc(ctx, func() { _ = raw.Close() })
 		var handled bool
 		var err error
 		nextConn, handled, err = l.mitmManager.maybeHandleConn(conn)
 		if !stopPeek() {
-			if nextConn != nil {
-				_ = nextConn.Close()
-			} else {
-				_ = conn.Close()
-			}
 			return
 		}
 		if err != nil {
@@ -778,12 +773,12 @@ func (l *listener) runLease(ctx context.Context) error {
 	errCh := make(chan error, defaultReadyTarget+1)
 	var workers sync.WaitGroup
 	var admitWG sync.WaitGroup
-	reverseTransport := newLeaseReverseTransport(l)
+	reverseTransport := &leaseReverseTransport{listener: l}
 	defer func() {
 		cancel()
+		_ = reverseTransport.Close()
 		workers.Wait()
 		admitWG.Wait()
-		_ = reverseTransport.Close()
 	}()
 
 	workers.Go(func() { l.mitmManager.run(leaseCtx, probeReady) })

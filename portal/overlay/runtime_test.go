@@ -27,6 +27,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
+	"github.com/gosuda/portal-tunnel/v2/portal/transport"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
@@ -67,7 +68,7 @@ func TestGatewayKeepsTheRefusalReason(t *testing.T) {
 func seedHandshakeResponseSession(t *testing.T, gate *Runtime, response []byte) {
 	t.Helper()
 	local, remote := net.Pipe()
-	clientSession, err := yamux.Client(local, overlayYamuxConfig(), nil)
+	clientSession, err := transport.NewMuxClient(local, overlayYamuxConfig())
 	if err != nil {
 		_ = local.Close()
 		_ = remote.Close()
@@ -173,7 +174,7 @@ func testGateway(t *testing.T) (*Runtime, string) {
 		dest:          testDestination("gateway"),
 		networks:      []string{ivnpnet.NetworkNameIVNP},
 		activeSources: make(map[netip.Prefix]int),
-		muxSessions:   make(map[string]*yamux.Session),
+		muxSessions:   make(map[string]*transport.MuxSession),
 		muxDialing:    make(map[string]*muxDialAttempt),
 	}
 	runtime.ready.Store(true)

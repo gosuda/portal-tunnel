@@ -77,7 +77,7 @@ func newReverseMuxPair(t *testing.T) (*ReverseMux, *ReverseMux) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := yamux.Client(clientConn, ReverseMuxConfig(), nil)
+	client, err := NewMuxClient(clientConn, ReverseMuxConfig())
 	if err != nil {
 		_ = server.Close()
 		t.Fatal(err)
@@ -86,7 +86,83 @@ func newReverseMuxPair(t *testing.T) (*ReverseMux, *ReverseMux) {
 		_ = server.Close()
 		_ = client.Close()
 	})
-	return &ReverseMux{session: server}, &ReverseMux{session: client}
+	return &ReverseMux{session: &MuxSession{Session: server, opening: make(chan struct{}, 1)}}, &ReverseMux{session: client}
+}
+
+func TestOpenYamuxStreamCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		backlog, pending int
+	}{
+		{"full SYN backlog", 1, 1},
+		// The initial RTT ping blocks on the pipe, leaving 64 queue slots.
+		{"full send queue", 128, 64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				local, remote := net.Pipe()
+				defer remote.Close()
+				cfg := ReverseMuxConfig()
+				cfg.AcceptBacklog = tc.backlog
+				client, err := NewMuxClient(local, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer client.Close()
+				synctest.Wait()
+				var sibling *yamux.Stream
+				for i := range tc.pending {
+					stream, err := client.OpenStream(t.Context())
+					if err != nil {
+						t.Fatal(err)
+					}
+					if i == 0 {
+						sibling = stream
+					}
+				}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				result := make(chan error, 1)
+				go func() {
+					_, err := client.OpenYamuxStream(ctx)
+					result <- err
+				}()
+				synctest.Wait()
+				cancel()
+				synctest.Wait()
+				select {
+				case err := <-result:
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("open returned %v, want cancellation", err)
+					}
+				default:
+					t.Fatal("open still blocked after cancellation")
+				}
+
+				server, err := yamux.Server(remote, ReverseMuxConfig(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer server.Close()
+				peer, err := server.AcceptStream()
+				if err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if got := client.NumStreams(); got != tc.pending {
+					t.Fatalf("after queue drained: %d streams, want %d", got, tc.pending)
+				}
+				if _, err := sibling.Write([]byte("x")); err != nil {
+					t.Fatal(err)
+				}
+				var b [1]byte
+				if _, err := io.ReadFull(peer, b[:]); err != nil || b[0] != 'x' {
+					t.Fatalf("sibling read: %q, %v", b, err)
+				}
+			})
+		})
+	}
 }
 
 func TestReverseMuxHalfClosePreservesResponse(t *testing.T) {

@@ -337,6 +337,9 @@ func TestVoteChangesAreDurableForAppsAndComments(t *testing.T) {
 				}
 			}
 
+			if empty, issued, err := store.Vote(identity, commentID, VoteClear, "", source); err != nil || issued != "" || empty.Total != 0 {
+				t.Fatalf("empty clear changed voter state: %+v, issued=%t, err=%v", empty, issued != "", err)
+			}
 			first, cookie, err := store.Vote(identity, commentID, VoteUp, "", source)
 			if err != nil || first.Up != 1 || first.Total != 1 || cookie == "" {
 				t.Fatalf("first vote: %+v, cookie=%q, err=%v", first, cookie, err)

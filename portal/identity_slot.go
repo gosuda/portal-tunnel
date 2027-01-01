@@ -23,12 +23,15 @@ func (r *leaseRegistry) attachSessionLocked(record *leaseRecord, now time.Time) 
 func (r *leaseRegistry) detachSessionLocked(record *leaseRecord) {
 	key := record.ServiceKey()
 	sessions := r.sessions[key]
+	i := slices.Index(sessions, record)
+	if i < 0 {
+		return
+	}
 	if len(sessions) == 1 {
 		delete(r.sessions, key)
 		r.bps.ResetIdentityLimiter(key)
 		return
 	}
-	i := slices.Index(sessions, record)
 	r.sessions[key] = slices.Delete(sessions, i, i+1)
 }
 

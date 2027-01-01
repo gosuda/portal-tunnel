@@ -3074,6 +3074,53 @@ func TestShutdownRejectsPreparedRegistration(t *testing.T) {
 	defer udp.Close()
 }
 
+func checkRegistrationRetry(t *testing.T, err error) {
+	t.Helper()
+	ae, ok := errors.AsType[*apiError](err)
+	if !ok || ae.status != http.StatusServiceUnavailable || ae.code != types.APIErrorCodeInternal {
+		t.Fatalf("expected retryable registration failure (503 internal), got %#v", err)
+	}
+}
+
+func TestStaleUDPRegistration(t *testing.T) {
+	for _, cause := range []string{"stopped", "cleaned", "expired candidate"} {
+		t.Run(cause, func(t *testing.T) {
+			r := newTestRegistry(t, true, false)
+			req := types.RegisterChallengeRequest{Identity: newTestLeaseIdentity(t, "udp"), UDPEnabled: true}
+			owner, _, first, err := r.Register(req, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			staged, err := r.prepareRegister(req, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch cause {
+			case "stopped":
+				owner.datagram.Close()
+			case "cleaned":
+				owner.datagram.Close()
+				r.cleanupExpired(time.Now())
+			case "expired candidate":
+				staged.record.ExpiresAt = time.Now()
+			}
+			_, retired, _, err := r.commitRegister(req, staged, true)
+			checkRegistrationRetry(t, err)
+			if len(retired) != 0 {
+				t.Fatal("stale commit retired a lease")
+			}
+			if cause == "expired candidate" {
+				if current, err := r.admitLeaseByToken(first.AccessToken, true); err != nil || current != owner {
+					t.Fatalf("expired candidate disrupted live owner: %p, %v", current, err)
+				}
+			}
+			if _, _, _, err := r.Register(req, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil); err != nil {
+				t.Fatalf("retry: %v", err)
+			}
+		})
+	}
+}
+
 func TestLatePortHandoffCannotReplaceConcurrentWinner(t *testing.T) {
 	r := newTestRegistry(t, true, true)
 	req := types.RegisterChallengeRequest{Identity: newTestLeaseIdentity(t, "winner"), TCPEnabled: true}
@@ -3094,8 +3141,10 @@ func TestLatePortHandoffCannotReplaceConcurrentWinner(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkBridge := checkLeaseTCPBridge(t, winner, dialLeaseTCP(t, winner))
-	if _, replaced, _, err := r.commitRegister(upgrade, staged, true); err == nil || replaced != nil {
-		t.Fatalf("stale handoff replaced %p: %v", replaced, err)
+	_, replaced, _, err := r.commitRegister(upgrade, staged, true)
+	checkRegistrationRetry(t, err)
+	if replaced != nil {
+		t.Fatalf("stale handoff replaced %p", replaced)
 	}
 	if current, err := r.admitLeaseByToken(response.AccessToken, false); err != nil || current != winner || response.AliasEpoch != first.AliasEpoch {
 		t.Fatalf("lost winner: %p, %v", current, err)
