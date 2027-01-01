@@ -55,16 +55,20 @@ type RelayDatagram struct {
 }
 
 func NewRelayDatagram(identityKey types.ServiceIdentityKey, port int) *RelayDatagram {
-	return &RelayDatagram{
+	d := &RelayDatagram{
 		identityKey: identityKey,
 		port:        port,
-		session:     NewDatagramSession(256, true),
 		flowTable:   make(map[uint32]*flowState),
 		addrIndex:   make(map[netip.AddrPort]uint32),
 		nextFlow:    1,
 		newFlows:    rate.NewLimiter(defaultUDPNewFlowsPerSecond, defaultUDPNewFlowBurst),
 		dropLogs:    rate.NewLimiter(rate.Every(time.Second), 1),
 	}
+	d.session = NewDatagramSessionWithHandler(func(_, _ <-chan struct{}, frame types.DatagramFrame) bool {
+		d.dispatch(frame)
+		return false
+	})
+	return d
 }
 
 // Start acquires UDP ingress and starts the owned workers once. Construction
@@ -102,7 +106,6 @@ func (d *RelayDatagram) Start() error {
 
 func (d *RelayDatagram) startWorkers() {
 	d.started = true
-	go d.runDispatchLoop()
 	go d.runCleanupLoop()
 }
 
@@ -238,17 +241,6 @@ func (d *RelayDatagram) SetEnabled(enabled bool) {
 		return
 	}
 	d.enabled.Store(enabled)
-}
-
-func (d *RelayDatagram) runDispatchLoop() {
-	for {
-		select {
-		case <-d.session.Done():
-			return
-		case frame := <-d.session.incoming:
-			d.dispatch(frame)
-		}
-	}
 }
 
 func (d *RelayDatagram) dispatch(frame types.DatagramFrame) {

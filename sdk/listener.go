@@ -1,7 +1,6 @@
 package sdk
 
 import (
-	"bytes"
 	"cmp"
 	"context"
 	"crypto/tls"
@@ -62,6 +61,7 @@ type listenerConfig struct {
 	OverlayRequire     bool
 	Discovery          bool // another relay can replace this one after a failure
 	UDPEnabled         bool
+	OnDatagram         transport.DatagramReceiveHandler
 	TCPEnabled         bool
 	BanMITM            bool
 	Metadata           types.LeaseMetadata
@@ -236,7 +236,19 @@ func newListener(ctx context.Context, relayURL string, cfg listenerConfig) (*lis
 	l.accepted = make(chan net.Conn, defaultReadyTarget*2)
 	l.admitting = make(chan struct{}, maxAdmitting)
 	if l.udpEnabled {
-		l.datagram = transport.NewDatagramSession(256, false)
+		relayStr := l.api.relayURL.String()
+		onDatagram := cfg.OnDatagram
+		l.datagram = transport.NewDatagramSessionWithHandler(func(sessionDone, connDone <-chan struct{}, frame types.DatagramFrame) bool {
+			if onDatagram == nil {
+				return false
+			}
+			if lease, ok := l.leaseSnapshot(); ok {
+				frame.UDPAddr = lease.udpAddr
+			}
+			frame.Address = l.identity.Address
+			frame.RelayURL = relayStr
+			return onDatagram(sessionDone, connDone, frame)
+		})
 	}
 	l.running.Go(func() { l.run(listenerCtx) })
 	return l, nil
@@ -654,27 +666,6 @@ func (l *listener) admit(ctx context.Context, conn net.Conn, tenantTLS tenantTLS
 	}
 
 	l.enqueueAccepted(ctx, nextConn)
-}
-
-func (l *listener) acceptDatagram() (types.DatagramFrame, error) {
-	if l.datagram == nil {
-		return types.DatagramFrame{}, net.ErrClosed
-	}
-
-	frame, err := l.datagram.Accept(l.doneCh)
-	if err != nil {
-		return types.DatagramFrame{}, err
-	}
-
-	frame.Payload = bytes.Clone(frame.Payload)
-	if lease, ok := l.leaseSnapshot(); ok {
-		frame.UDPAddr = lease.udpAddr
-	}
-	frame.Address = l.identity.Address
-	if l.api != nil && l.api.relayURL != nil {
-		frame.RelayURL = l.api.relayURL.String()
-	}
-	return frame, nil
 }
 
 func (l *listener) sendDatagram(frame types.DatagramFrame) error {

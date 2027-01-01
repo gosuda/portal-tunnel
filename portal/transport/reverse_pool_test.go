@@ -371,3 +371,51 @@ func TestReversePoolPauseBeatsAnOutstandingReservation(t *testing.T) {
 	}
 	reservation.Cancel()
 }
+
+func TestReversePoolKeepaliveReparksHealthyAndEvictsBroken(t *testing.T) {
+	pool := NewReversePool(20*time.Millisecond, 2)
+	t.Cleanup(pool.Close)
+
+	goodLocal, goodRemote := net.Pipe()
+	t.Cleanup(func() { _ = goodRemote.Close() })
+	badLocal, badRemote := net.Pipe()
+	_ = badRemote.Close()
+
+	if err := pool.Offer(badLocal); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Offer(goodLocal); err != nil {
+		t.Fatal(err)
+	}
+
+	seenKeepalive := make(chan byte, 1)
+	go func() {
+		var buf [1]byte
+		if _, err := io.ReadFull(goodRemote, buf[:]); err == nil {
+			seenKeepalive <- buf[0]
+		}
+	}()
+
+	select {
+	case marker := <-seenKeepalive:
+		if marker != types.ReverseMarkerKeepalive {
+			t.Fatalf("keepalive marker = %#x, want %#x", marker, types.ReverseMarkerKeepalive)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("did not observe idle keepalive frame")
+	}
+
+	for deadline := time.Now().Add(2 * time.Second); pool.ReadyCount() != 1; time.Sleep(2 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("ready count = %d, want 1 healthy connection after evicting broken peer", pool.ReadyCount())
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	acquired, err := pool.Acquire(ctx)
+	if err != nil || acquired != goodLocal {
+		t.Fatalf("Acquire() = %v, %v; want goodLocal", acquired, err)
+	}
+	_ = acquired.Close()
+}

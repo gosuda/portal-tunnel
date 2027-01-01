@@ -23,10 +23,13 @@ var (
 
 var errNoConnection = errors.New("no quic backhaul connection registered")
 
+type DatagramReceiveHandler func(sessionDone, connDone <-chan struct{}, frame types.DatagramFrame) (stop bool)
+
 // DatagramSession owns one active QUIC DATAGRAM connection and exposes decoded frames.
 type DatagramSession struct {
 	incoming     chan types.DatagramFrame
 	dropIncoming bool
+	onReceive    DatagramReceiveHandler
 	done         chan struct{}
 
 	mu        sync.Mutex
@@ -44,6 +47,14 @@ func NewDatagramSession(bufferSize int, dropIncoming bool) *DatagramSession {
 		dropIncoming: dropIncoming,
 		done:         make(chan struct{}),
 		leaseDone:    make(chan struct{}),
+	}
+}
+
+func NewDatagramSessionWithHandler(onReceive DatagramReceiveHandler) *DatagramSession {
+	return &DatagramSession{
+		onReceive: onReceive,
+		done:      make(chan struct{}),
+		leaseDone: make(chan struct{}),
 	}
 }
 
@@ -221,6 +232,9 @@ func (s *DatagramSession) receiveLoop(conn *quic.Conn, leaseDone <-chan struct{}
 }
 
 func (s *DatagramSession) forwardDatagramFrame(conn *quic.Conn, frame types.DatagramFrame) bool {
+	if s.onReceive != nil {
+		return s.onReceive(s.done, conn.Context().Done(), frame)
+	}
 	if s.dropIncoming {
 		select {
 		case s.incoming <- frame:
