@@ -581,3 +581,86 @@ func TestExpiredRelayCertificateRecovers(t *testing.T) {
 		t.Fatalf("next handshake: leaf %v, error %v; want the renewed certificate", leaf, err)
 	}
 }
+
+// Property: when a TLS 1.3 visitor sends application bytes followed by a standard
+// RFC 8446 close_notify alert (CloseWrite), TerminateConn delivers the plaintext
+// followed by io.EOF while keeping the server write direction open for the reply.
+// Seam: (*Client).TerminateConn returned net.Conn.
+// Fault detected: t13server errClosedRecord ("tls connection closed by peer")
+// leaking past TerminateConn instead of io.EOF, breaking io.ReadAll and half-close proxies.
+func TestTerminatedConnTranslatesCloseNotifyToEOFWhileStillWritable(t *testing.T) {
+	t.Parallel()
+	issuer := newTestIssuer(t)
+	relay := newRelayStandIn(t, issuer.issue(t, 2))
+	client := relay.newClient(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	binding := relay.bindings.Issue("lease", nil)
+	relayEnd, tenantEnd := net.Pipe()
+	t.Cleanup(func() { _ = relayEnd.Close() })
+
+	visitor := tls.Client(relay.bindings.FixHelloOnWrite(relayEnd, binding), &tls.Config{
+		ServerName: tenantHostname,
+		RootCAs:    issuer.pool,
+		MinVersion: tls.VersionTLS13,
+	})
+	t.Cleanup(func() { _ = visitor.Close() })
+
+	visitorErrCh := make(chan error, 1)
+	const (
+		requestPayload  = "ping-before-close-notify"
+		responsePayload = "pong-after-client-close-notify"
+	)
+	visitorReplyCh := make(chan readResult, 1)
+	go func() {
+		if err := visitor.HandshakeContext(ctx); err != nil {
+			visitorErrCh <- fmt.Errorf("visitor handshake: %w", err)
+			return
+		}
+		if _, err := visitor.Write([]byte(requestPayload)); err != nil {
+			visitorErrCh <- fmt.Errorf("visitor write: %w", err)
+			return
+		}
+		if err := visitor.CloseWrite(); err != nil {
+			visitorErrCh <- fmt.Errorf("visitor CloseWrite: %w", err)
+			return
+		}
+		visitorErrCh <- nil
+		reply, err := io.ReadAll(visitor)
+		visitorReplyCh <- readResult{data: string(reply), err: err}
+	}()
+
+	terminated, err := client.TerminateConn(ctx, tenantEnd, binding[:])
+	if err != nil {
+		t.Fatalf("TerminateConn() error = %v", err)
+	}
+	t.Cleanup(func() { _ = terminated.Close() })
+
+	gotReq, readErr := io.ReadAll(terminated)
+	if err := <-visitorErrCh; err != nil {
+		t.Fatal(err)
+	}
+	if readErr != nil {
+		t.Fatalf("io.ReadAll(terminated) after peer CloseWrite = (%q, %v), want (%q, nil)", gotReq, readErr, requestPayload)
+	}
+	if string(gotReq) != requestPayload {
+		t.Fatalf("terminated request = %q, want %q", gotReq, requestPayload)
+	}
+
+	if _, err := terminated.Write([]byte(responsePayload)); err != nil {
+		t.Fatalf("terminated.Write() after peer CloseWrite error = %v", err)
+	}
+	if err := terminated.Close(); err != nil {
+		t.Fatalf("terminated.Close() error = %v", err)
+	}
+
+	select {
+	case res := <-visitorReplyCh:
+		if res.err != nil || res.data != responsePayload {
+			t.Fatalf("visitor reply = (%q, %v), want (%q, nil)", res.data, res.err, responsePayload)
+		}
+	case <-ctx.Done():
+		t.Fatal("timed out waiting for visitor reply after CloseWrite")
+	}
+}

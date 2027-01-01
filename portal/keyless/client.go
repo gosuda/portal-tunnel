@@ -33,11 +33,28 @@ var (
 	errKeylessCertificateChainIsRequired            = errors.New("keyless certificate chain is required")
 )
 
-// unlimitedHandshakes lifts the TLS engine's admission limits, where zero means
-// a small default. The engine counts per peer address, and here the peer is
-// always the relay, so its limits would let one visitor spend the budget of all.
-// The relay bounds each visitor and the SDK bounds handshakes in progress.
-const unlimitedHandshakes = math.MaxInt32
+const (
+	// unlimitedHandshakes lifts the TLS engine's admission limits, where zero means
+	// a small default. The engine counts per peer address, and here the peer is
+	// always the relay, so its limits would let one visitor spend the budget of all.
+	// The relay bounds each visitor and the SDK bounds handshakes in progress.
+	unlimitedHandshakes = math.MaxInt32
+
+	// keylessPeerCloseNotifyMessage is t13server's non-fatal close_notify sentinel.
+	keylessPeerCloseNotifyMessage = "tls connection closed by peer"
+)
+
+type terminatedConn struct {
+	*t13server.Conn
+}
+
+func (c *terminatedConn) Read(b []byte) (int, error) {
+	n, err := c.Conn.Read(b)
+	if err != nil && err.Error() == keylessPeerCloseNotifyMessage {
+		return n, io.EOF
+	}
+	return n, err
+}
 
 // ClientConfig contains the lease-scoped inputs for a tenant TLS client.
 type ClientConfig struct {
@@ -188,7 +205,7 @@ func (c *Client) TerminateConn(ctx context.Context, raw net.Conn, binding []byte
 		conn := pin.server.NewConn(raw, binding)
 		err = conn.HandshakeContext(ctx)
 		if err == nil {
-			return conn, nil
+			return &terminatedConn{Conn: conn}, nil
 		}
 		_ = conn.Close()
 	}

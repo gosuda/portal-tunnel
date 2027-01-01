@@ -3,12 +3,15 @@ package e2e_test
 import (
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -435,4 +438,125 @@ func TestChosenRandomShapedName(t *testing.T) {
 		t.Fatalf("explicit name collision = %v, want hostname conflict without renaming", err)
 	}
 	waitServesMarker(t, "explicit owner remains available", relay, publicURL, 15*time.Second)
+}
+
+// Property: when a TLS 1.3 visitor writes a request and half-closes its write
+// side with RFC 8446 close_notify (CloseWrite), Keyless TLS propagates clean
+// EOF (CloseWrite) to the local origin without aborting the reverse direction,
+// delivering the origin's full response back to the visitor.
+// Seam: sdk.Expose + sdk.Proxy over a real Keyless TLS relay.
+// Fault detected: TerminateConn returning non-EOF errClosedRecord on
+// close_notify, causing sdk.Proxy copyHalf to call abort() and drop the reply.
+func TestKeylessTLSTunnelPreservesResponseAfterClientCloseWrite(t *testing.T) {
+	originLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer originLn.Close()
+
+	originErrCh := make(chan error, 1)
+	go func() {
+		conn, acceptErr := originLn.Accept()
+		if acceptErr != nil {
+			originErrCh <- acceptErr
+			return
+		}
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+		reqBytes, readErr := io.ReadAll(conn)
+		if readErr != nil {
+			originErrCh <- fmt.Errorf("origin ReadAll: %w", readErr)
+			return
+		}
+		if !strings.HasPrefix(string(reqBytes), "GET /marker HTTP/1.1\r\n") {
+			originErrCh <- fmt.Errorf("unexpected origin request: %q", reqBytes)
+			return
+		}
+		resp := fmt.Sprintf("HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", len(marker), marker)
+		_, writeErr := io.WriteString(conn, resp)
+		originErrCh <- writeErr
+	}()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	relay := startMembershipRelay(t, ctx)
+	id, err := identity.Generate("halfclose-tls")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exposure, err := sdk.Expose(ctx, id, []string{relay.relayURL})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxyDone := make(chan error, 1)
+	go func() { proxyDone <- sdk.Proxy(ctx, exposure, originLn.Addr().String()) }()
+	t.Cleanup(func() {
+		_ = exposure.Close()
+		select {
+		case <-proxyDone:
+		case <-time.After(5 * time.Second):
+			t.Error("half-close proxy did not stop")
+		}
+	})
+
+	readyCtx, stop := context.WithTimeout(ctx, 15*time.Second)
+	defer stop()
+	ready, err := exposure.WaitReady(readyCtx)
+	if err != nil || len(ready) == 0 || ready[0].PublicURL == "" {
+		t.Fatalf("WaitReady() = (%+v, %v)", ready, err)
+	}
+	parsed, err := url.Parse(ready[0].PublicURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	certPEM, err := os.ReadFile(relay.certPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	if !roots.AppendCertsFromPEM(certPEM) {
+		t.Fatal("append relay cert PEM failed")
+	}
+
+	rawConn, err := net.DialTimeout("tcp", relay.sniAddr, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rawConn.Close()
+	_ = rawConn.SetDeadline(time.Now().Add(10 * time.Second))
+
+	tlsConn := tls.Client(rawConn, &tls.Config{
+		ServerName: parsed.Hostname(),
+		RootCAs:    roots,
+		MinVersion: tls.VersionTLS13,
+		NextProtos: []string{"http/1.1"},
+	})
+	defer tlsConn.Close()
+	if err := tlsConn.Handshake(); err != nil {
+		t.Fatalf("TLS handshake failed: %v", err)
+	}
+	reqText := "GET /marker HTTP/1.1\r\nHost: " + parsed.Hostname() + "\r\nConnection: close\r\n\r\n"
+	if _, err := io.WriteString(tlsConn, reqText); err != nil {
+		t.Fatalf("write HTTP request: %v", err)
+	}
+	if err := tlsConn.CloseWrite(); err != nil {
+		t.Fatalf("tlsConn.CloseWrite(): %v", err)
+	}
+
+	rawResp, err := io.ReadAll(tlsConn)
+	if err != nil {
+		t.Fatalf("read HTTP response after TLS CloseWrite: %v (partial=%q)", err, rawResp)
+	}
+	if !strings.Contains(string(rawResp), "200 OK") || !strings.HasSuffix(string(rawResp), marker) {
+		t.Fatalf("unexpected HTTP response after TLS CloseWrite: %q", rawResp)
+	}
+	select {
+	case originErr := <-originErrCh:
+		if originErr != nil {
+			t.Fatalf("origin error: %v", originErr)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for origin handler completion")
+	}
 }
