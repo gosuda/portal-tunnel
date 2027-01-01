@@ -14,31 +14,6 @@
     throw new TypeError("Write chunk must be a Uint8Array, ArrayBufferView, or ArrayBuffer");
   }
 
-  function normalizeRelays(options, defaults) {
-    const out = [];
-    const seen = new Set();
-    const add = (value) => {
-      if (typeof value !== "string") return;
-      for (const part of value.split(",")) {
-        const trimmed = part.trim();
-        if (trimmed === "" || seen.has(trimmed)) continue;
-        seen.add(trimmed);
-        out.push(trimmed);
-      }
-    };
-    add(options.relayURL);
-    if (Array.isArray(options.relays)) {
-      for (const r of options.relays) add(r);
-    }
-    if (out.length === 0) {
-      add(defaults.relayURL);
-      if (Array.isArray(defaults.relays)) {
-        for (const r of defaults.relays) add(r);
-      }
-    }
-    return out;
-  }
-
   class PortalConnection {
     constructor(bridge, listener, id, tls) {
       this._bridge = bridge;
@@ -61,7 +36,6 @@
       this._readCancelled = false;
       this._readSettled = false;
       this._writeController = null;
-      this._writeEnded = false;
       this._writeCloseSettled = false;
       this._closed = false;
       this._error = null;
@@ -79,7 +53,7 @@
             if (this._readQueue.length > 0) {
               const chunk = this._readQueue.shift();
               controller.enqueue(chunk);
-              this._bridge.readCredit(this.id, chunk.byteLength);
+              this._bridge.readCredit(this._listener.id, this.id, chunk.byteLength);
               if (this._readQueue.length === 0 && this._readEnded && !this._error) {
                 this._settleRead(null);
               }
@@ -115,14 +89,13 @@
           },
           write: async (chunk) => {
             if (this._closed) throw this._error || new Error("Socket is closed");
-            if (this._writeEnded) throw new Error("Socket write side is closed");
             try {
               const bytes = toUint8Array(chunk);
               if (bytes.byteLength === 0) return;
               for (let offset = 0; offset < bytes.byteLength; offset += MAX_WRITE_CHUNK) {
                 const end = Math.min(offset + MAX_WRITE_CHUNK, bytes.byteLength);
                 const slice = offset === 0 && end === bytes.byteLength ? bytes : bytes.subarray(offset, end);
-                await this._bridge.writeConn(this.id, slice);
+                await this._bridge.writeConn(this._listener.id, this.id, slice);
               }
             } catch (err) {
               this._writeCloseSettled = true;
@@ -131,7 +104,12 @@
             }
           },
           close: async () => {
-            await this._closeWrite();
+            try {
+              await this._bridge.closeWriteConn(this._listener.id, this.id);
+            } finally {
+              this._writeCloseSettled = true;
+              this._maybeTerminateWhenDrained();
+            }
           },
         },
         new CountQueuingStrategy({ highWaterMark: 1 })
@@ -150,7 +128,7 @@
       }
       this._readQueue.length = 0;
       if (grantCredit && bytes > 0 && !this._closed) {
-        this._bridge.readCredit(this.id, bytes);
+        this._bridge.readCredit(this._listener.id, this.id, bytes);
       }
     }
 
@@ -171,13 +149,13 @@
     _pushData(chunk) {
       if (this._closed) return;
       if (this._readCancelled || this._readSettled) {
-        this._bridge.readCredit(this.id, chunk.byteLength);
+        this._bridge.readCredit(this._listener.id, this.id, chunk.byteLength);
         return;
       }
       if (this._pullPending && this._readController) {
         this._pullPending = false;
         this._readController.enqueue(chunk);
-        this._bridge.readCredit(this.id, chunk.byteLength);
+        this._bridge.readCredit(this._listener.id, this.id, chunk.byteLength);
         if (this._readEnded && !this._error) {
           this._settleRead(null);
         }
@@ -206,7 +184,6 @@
     _terminate(err, notifyBridge) {
       if (this._closed) return;
       this._closed = true;
-      this._writeEnded = true;
       this._readEnded = true;
       if (err && !this._error) this._error = err;
 
@@ -223,7 +200,7 @@
       }
 
       if (notifyBridge) {
-        this._bridge.closeConn(this.id);
+        this._bridge.closeConn(this._listener.id, this.id);
       }
       this._resolveClosed();
     }
@@ -234,37 +211,21 @@
       }
     }
 
-    async _closeWrite() {
-      if (this._closed || this._writeEnded) return;
-      this._writeEnded = true;
-      try {
-        await this._bridge.closeWriteConn(this.id);
-        this._writeCloseSettled = true;
-        this._maybeTerminateWhenDrained();
-      } catch (err) {
-        this._writeCloseSettled = true;
-        this._maybeTerminateWhenDrained();
-        throw err;
-      }
-    }
-
     async close() {
       this._terminate(null, true);
     }
   }
 
   class PortalListener {
-    constructor(bridge, core, id, options) {
+    constructor(bridge, id, tls) {
       this._bridge = bridge;
-      this._core = core;
       this.id = id;
-      this._options = options;
 
       this.tcpAddr = "";
       this.publicURL = "";
       this.aliasURL = "";
       this.relayURL = "";
-      this.tls = Boolean(options.tls);
+      this.tls = tls;
       this.state = "opening";
       this.closeError = null;
 
@@ -309,18 +270,6 @@
       );
     }
 
-    metadata() {
-      return {
-        id: this.id,
-        tcpAddr: this.tcpAddr,
-        publicURL: this.publicURL,
-        aliasURL: this.aliasURL,
-        relayURL: this.relayURL,
-        tls: this.tls,
-        state: this.state,
-      };
-    }
-
     _deleteConnection(connID) {
       this._conns.delete(connID);
       if (this._acceptQueue.delete(connID)) {
@@ -354,22 +303,22 @@
       }
 
       this._settleAccept(this.closeError);
-      this._core._unregisterListener(this);
       this._resolveClosed();
     }
 
-    async _open(signal) {
+    async _open(options, signal) {
       signal?.throwIfAborted();
       const callbacks = {
         onEndpoint: (tcpAddr, publicURL, aliasURL, relayURL) => {
-          this.tcpAddr = typeof tcpAddr === "string" ? tcpAddr : "";
-          this.publicURL = typeof publicURL === "string" ? publicURL : "";
-          this.aliasURL = typeof aliasURL === "string" ? aliasURL : "";
-          this.relayURL = typeof relayURL === "string" ? relayURL : this._options.relays[0] || "";
+          if (this.state === "closed" || this.state === "closing") return;
+          this.tcpAddr = tcpAddr;
+          this.publicURL = publicURL;
+          this.aliasURL = aliasURL;
+          this.relayURL = relayURL;
         },
-        onAccept: (connID, _rawLocal, _rawRemote, tls) => {
+        onAccept: (connID, tls) => {
           if (this.state === "closed" || this.state === "closing") {
-            this._bridge.closeConn(connID);
+            this._bridge.closeConn(this.id, connID);
             this._bridge.acceptAck(this.id);
             return;
           }
@@ -404,7 +353,7 @@
           const conn = this._conns.get(connID);
           if (conn) conn._pushClose(this.closeError);
         },
-        onListenerClose: (_id, errMsg) => {
+        onListenerClose: (errMsg) => {
           const err = typeof errMsg === "string" && errMsg !== "" ? new Error(errMsg) : null;
           this._finalize(err);
         },
@@ -412,9 +361,8 @@
 
       const abort = () => { void this.close(); };
       signal?.addEventListener("abort", abort, { once: true });
-      let ready;
       try {
-        ready = await this._bridge.openListener(this.id, this._options, callbacks);
+        await this._bridge.openListener(this.id, options, callbacks);
         signal?.throwIfAborted();
       } catch (err) {
         if (signal?.aborted) {
@@ -428,12 +376,7 @@
       if (this.state === "closed" || this.state === "closing") {
         throw this.closeError || new Error("Listener closed before becoming ready");
       }
-      this.tcpAddr = ready.tcpAddr || "";
-      this.publicURL = ready.publicURL || "";
-      this.aliasURL = ready.aliasURL || "";
-      this.relayURL = ready.relayURL || this._options.relays[0] || "";
       this.state = "listening";
-      this._core._registerListener(this);
       return this;
     }
 
@@ -460,69 +403,9 @@
     }
   }
 
-  class PortalCore {
-    constructor(bridge) {
-      this._bridge = bridge;
-      this._defaults = { relayURL: "", relays: [], name: "" };
-      this._nextListenerID = 1;
-      this._listeners = new Map();
-      this._observers = new Set();
-    }
-
-    configure(options) {
-      if (!options || typeof options !== "object") return;
-      if (typeof options.relayURL === "string") {
-        this._defaults.relayURL = options.relayURL.trim();
-      }
-      if (Array.isArray(options.relays)) {
-        this._defaults.relays = options.relays
-          .filter((r) => typeof r === "string" && r.trim() !== "")
-          .map((r) => r.trim());
-      }
-      if (typeof options.name === "string") {
-        this._defaults.name = options.name.trim();
-      }
-    }
-
-    _registerListener(listener) {
-      this._listeners.set(listener.id, listener);
-      const meta = listener.metadata();
-      for (const fn of this._observers) {
-        try {
-          fn("open", meta);
-        } catch (_) {}
-      }
-    }
-
-    _unregisterListener(listener) {
-      if (!this._listeners.delete(listener.id)) return;
-      const meta = listener.metadata();
-      for (const fn of this._observers) {
-        try {
-          fn("close", meta);
-        } catch (_) {}
-      }
-    }
-
-    listeners() {
-      const out = [];
-      for (const listener of this._listeners.values()) {
-        out.push(listener.metadata());
-      }
-      return out;
-    }
-
-    onListener(fn) {
-      if (typeof fn !== "function") {
-        throw new TypeError("Listener observer must be a function");
-      }
-      this._observers.add(fn);
-      return () => {
-        this._observers.delete(fn);
-      };
-    }
-
-    async listen(options) {
+  function install(bridge) {
+    let nextListenerID = 1;
+    async function listen(options) {
       const opts = options && typeof options === "object" ? options : {};
       for (const forbidden of ["localAddress", "host", "hostname"]) {
         if (typeof opts[forbidden] === "string" && opts[forbidden].trim() !== "") {
@@ -531,37 +414,25 @@
           );
         }
       }
-      const relays = normalizeRelays(opts, this._defaults);
-      if (relays.length === 0) {
-        throw new Error("relay URL is required");
-      }
-      if (relays.length !== 1) {
-        throw new Error("Portal socket listeners require exactly one relay URL so accepted connection endpoint metadata is unambiguous");
-      }
-      const name = typeof opts.name === "string" ? opts.name.trim() : this._defaults.name;
-      const backlog = Number.isInteger(opts.backlog) && opts.backlog > 0 ? opts.backlog : 128;
-      const id = this._nextListenerID;
-      this._nextListenerID += 1;
-      const listener = new PortalListener(this._bridge, this, id, {
-        name,
-        relays,
-        tls: Boolean(opts.tls),
-        backlog,
-      });
+      const { name, relayURL, relays, backlog, signal } = opts;
+      const tls = Boolean(opts.tls);
+      const listener = new PortalListener(bridge, nextListenerID++, tls);
+      // Keep unsupported JS values (notably BigInt) out of syscall/js.
+      const config = {
+        name: typeof name === "string" ? name : "",
+        relayURL: typeof relayURL === "string" ? relayURL : "",
+        relays: Array.isArray(relays) ? [...relays].filter((r) => typeof r === "string") : [],
+        tls,
+        backlog: Number.isSafeInteger(backlog) ? backlog : undefined,
+      };
       // Other users of a shared signal can stop propagation of its abort event.
-      return listener._open(opts.signal == null ? undefined : AbortSignal.any([opts.signal]));
+      return listener._open(config, signal == null ? undefined : AbortSignal.any([signal]));
     }
-  }
 
-  function install(bridge) {
-    const core = new PortalCore(bridge);
     root.portalTunnel = {
       start: (options) => bridge.start(options),
       stop: () => bridge.stop(),
-      configure: (options) => core.configure(options),
-      listen: (options) => core.listen(options),
-      listeners: () => core.listeners(),
-      onListener: (fn) => core.onListener(fn),
+      listen,
     };
   }
 

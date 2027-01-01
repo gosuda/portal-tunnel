@@ -84,6 +84,26 @@ func TestSocketCarrierLossAtFullReadWindow(t *testing.T) {
 	}
 }
 
+func TestListenerCloseReleasesQueuedSocket(t *testing.T) {
+	listener, queue := pipeListener(t)
+	local, peer := net.Pipe()
+	defer peer.Close()
+	if err := peer.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	queue(local)
+	if _, err := peer.Write([]byte{42}); err != nil {
+		t.Fatal(err)
+	}
+	awaitSocket(t, listener.Call("close"), nil)
+	if !awaitSocket(t, listener.Call("accept"), nil).IsNull() {
+		t.Fatal("closed listener delivered a queued socket")
+	}
+	if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("queued peer read after listener shutdown = %v, want EOF", err)
+	}
+}
+
 func TestSocketCarrierLossBeforeAccept(t *testing.T) {
 	listener, queue := pipeListener(t)
 	local, peer := net.Pipe()
@@ -174,24 +194,26 @@ func acceptPipeSocket(t *testing.T, transport net.Conn) js.Value {
 
 func pipeListener(t *testing.T) (js.Value, func(net.Conn)) {
 	t.Helper()
-	listener := &socketListener{acceptSlots: make(chan struct{}, 1), conns: make(map[uint64]*socketConn)}
-	c := &browserConnector{
-		listeners: make(map[uint64]*socketListener),
-		conns:     make(map[uint64]*socketConn),
+	ctx, cancel := context.WithCancel(t.Context())
+	listener := &socketListener{
+		ctx: ctx, cancel: cancel, acceptSlots: make(chan struct{}, 1), conns: make(map[uint64]*socketConn),
 	}
+	c := &browserConnector{listeners: make(map[uint64]*socketListener)}
 	bridge := map[string]any{
 		"openListener": js.FuncOf(func(_ js.Value, args []js.Value) any {
 			listener.id = uint64(args[0].Int())
 			c.listeners[listener.id] = listener
 			listener.callbacks = args[2]
-			return map[string]any{}
+			return nil
 		}),
-		"acceptAck":  js.FuncOf(c.acceptAck),
-		"readCredit": js.FuncOf(c.readCredit),
-		"writeConn":  js.FuncOf(c.writeConn),
-		"closeConn":  js.FuncOf(c.closeConn),
+		"closeListener": js.FuncOf(c.closeListener),
+		"acceptAck":     js.FuncOf(c.acceptAck),
+		"readCredit":    js.FuncOf(c.readCredit),
+		"writeConn":     js.FuncOf(c.writeConn),
+		"closeConn":     js.FuncOf(c.closeConn),
 	}
 	t.Cleanup(func() {
+		c.shutdownListener(listener, "")
 		js.Global().Delete("portalTunnel")
 		for _, fn := range bridge {
 			fn.(js.Func).Release()
@@ -207,17 +229,16 @@ func pipeListener(t *testing.T) (js.Value, func(net.Conn)) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("accept backlog remained full")
 		}
-		ctx, cancel := context.WithCancel(t.Context())
+		ctx, cancel := context.WithCancel(listener.ctx)
 		sc := &socketConn{
 			id: c.nextConnID.Add(1), listener: listener, conn: transport, ctx: ctx, cancel: cancel,
 			creditSignal: make(chan struct{}, 1), writeSignal: make(chan struct{}, 1),
 		}
-		if !c.registerSocketConn(listener, sc) {
+		if !c.registerSocketConn(sc) {
 			cancel()
 			t.Fatal("pipe listener closed before accept")
 		}
-		t.Cleanup(func() { c.closeSocketConn(sc, false) })
-		listener.callbacks.Call("onAccept", float64(sc.id), "", "", sc.useTLS)
+		listener.callbacks.Call("onAccept", float64(sc.id), sc.useTLS)
 		go c.runConnReadLoop(sc)
 		go c.runConnWriteLoop(sc)
 	}

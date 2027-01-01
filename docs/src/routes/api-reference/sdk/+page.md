@@ -436,8 +436,6 @@ Consumers of older connector artifacts should treat a missing `aliasURL` the
 same as an empty value. Beyond static HTTP handler responses, the connector
 provides a Portal-native browser socket API:
 
-- `portalTunnel.configure({ relayURL, relays, name })` sets default listener
-  options.
 - `await portalTunnel.listen({ relayURL, relays, name, tls, backlog, signal })` opens a
   public relay listener and resolves to a `PortalListener` with granted endpoint
   metadata (`tcpAddr`, `publicURL`, `aliasURL`, `relayURL`, `tls`), a
@@ -454,8 +452,6 @@ provides a Portal-native browser socket API:
   `close()`, `closed`, `endpoint`, and `remoteAddress` / `remotePort` (currently
   `null` because reverse framing does not carry verified peer metadata).
   `writer.abort()` interrupts a blocked write and closes both directions.
-- `portalTunnel.listeners()` and `portalTunnel.onListener(fn)` observe active
-  public listeners.
 
 By default, `portalTunnel.listen()` allocates a public raw TCP port on the relay
 (`sdk.WithTCP()`); passing `tls: true` accepts end-to-end Keyless TLS streams on

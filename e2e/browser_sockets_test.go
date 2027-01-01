@@ -49,7 +49,7 @@ function progress(stage) {
   fetch("/progress", { method: "POST", body: stage }).catch(() => {});
 }
 
-async function bootPortalWasm(relayURL) {
+async function bootPortalWasm() {
   const previous = window.portalTunnel;
   const go = new Go();
   const exit = go.exit;
@@ -63,7 +63,6 @@ async function bootPortalWasm(relayURL) {
   void go.run(result.instance);
   for (let attempt = 0; attempt < 200; attempt += 1) {
     if (window.portalTunnel && window.portalTunnel !== previous) {
-      window.portalTunnel.configure({ relayURL });
       return;
     }
     await new Promise((resolve) => setTimeout(resolve, 10));
@@ -94,13 +93,9 @@ async function readAll(readable) {
 async function startUnderStrictCSP(relayURL) {
   assert(typeof window.portalTunnel.start === "function", "portalTunnel.start must be a function under strict CSP");
   assert(typeof window.portalTunnel.stop === "function", "portalTunnel.stop must be a function under strict CSP");
-  assert(
-    Array.isArray(window.portalTunnel.listeners()) && window.portalTunnel.listeners().length === 0,
-    "listeners() must return an empty array under strict CSP",
-  );
   let strictCSPError = null;
   try {
-    await window.portalTunnel.listen({ name: "strict-csp" });
+    await window.portalTunnel.listen({ relayURL, name: "strict-csp" });
   } catch (err) {
     strictCSPError = err;
   }
@@ -114,7 +109,7 @@ async function startUnderStrictCSP(relayURL) {
 async function runStrictCSPMode(relayURL) {
   await startUnderStrictCSP(relayURL);
   await window.portalTunnel.stop();
-  await bootPortalWasm(relayURL);
+  await bootPortalWasm();
   const ready = await startUnderStrictCSP(relayURL);
   await fetch("/socket-ready", {
     method: "POST",
@@ -129,20 +124,20 @@ async function runStrictCSPMode(relayURL) {
   await fetch("/socket-done", { method: "POST" });
 }
 
-async function runCoreTCPMode() {
+async function runCoreTCPMode(relayURL) {
   // Verify local-only bind options are explicitly rejected rather than silently exposed publicly.
   for (const forbidden of [{ host: "127.0.0.1" }, { localAddress: "::1" }, { hostname: "localhost" }]) {
     let rejected = false;
     try {
-      await window.portalTunnel.listen(forbidden);
+      await window.portalTunnel.listen({ relayURL, ...forbidden });
     } catch (err) {
       rejected = err instanceof TypeError;
     }
     assert(rejected, "local-only bind option must reject with TypeError: " + JSON.stringify(forbidden));
   }
 
-  const relayBase = new URLSearchParams(window.location.search).get("relay") || window.location.origin;
-  for (const multiRelayOpts of [{relays:[relayBase, relayBase+"/other"]}, {relayURL: relayBase+","+relayBase+"/other"}, {relays:[relayBase+","+relayBase+"/other"]}, {relayURL: relayBase, relays:[relayBase+"/other"]}]) {
+  const other = "https://other.example";
+  for (const multiRelayOpts of [{ relays: [relayURL, other] }, { relayURL: relayURL + "," + other }, { relays: [relayURL + "," + other] }, { relayURL, relays: [other] }]) {
     let multiRelayRejected = false;
     try {
       await window.portalTunnel.listen(multiRelayOpts);
@@ -152,11 +147,6 @@ async function runCoreTCPMode() {
     assert(multiRelayRejected, "multi-relay socket listener must reject because endpoint metadata would be ambiguous");
   }
 
-  const events = [];
-  const unsub = window.portalTunnel.onListener((type, meta) => {
-    events.push({ type, tcpAddr: meta.tcpAddr, tls: meta.tls });
-  });
-
   for (const stage of ["before", "pending", "shared"]) {
     const controller = new AbortController();
     const reason = new Error("cancel " + stage);
@@ -164,20 +154,25 @@ async function runCoreTCPMode() {
       controller.signal.addEventListener("abort", (event) => event.stopImmediatePropagation());
     }
     if (stage === "before") controller.abort(reason);
-    const opening = window.portalTunnel.listen({ name: "cancel-" + stage, signal: controller.signal });
+    const opening = window.portalTunnel.listen({ relayURL, name: "cancel-" + stage, signal: controller.signal });
     if (stage !== "before") controller.abort(reason);
     const [result] = await Promise.allSettled([opening]);
     assert(result.status === "rejected" && result.reason === reason, "listen must preserve the abort reason");
-    assert(events.length === 0 && window.portalTunnel.listeners().length === 0, "cancelled listen published an endpoint");
   }
 
   const opening = new AbortController();
-  const listener = await window.portalTunnel.listen({ name: "core-tcp", signal: opening.signal });
+  const listener = await window.portalTunnel.listen({ relayURL, name: "core-tcp", signal: opening.signal });
   opening.abort();
   assert(typeof listener.tcpAddr === "string" && listener.tcpAddr.includes(":"), "listener must expose public tcpAddr");
   assert(listener.tls === false, "raw TCP listener tls flag must be false");
-  assert(window.portalTunnel.listeners().some((l) => l.id === listener.id), "listener must appear in listeners()");
-  assert(events.some((e) => e.type === "open" && e.tcpAddr === listener.tcpAddr), "onListener must observe open");
+  assert(listener.relayURL === relayURL, "listener must identify the configured relay");
+
+  // Invalid values must not interrupt the active listener or leave a new lease.
+  const [invalid] = await Promise.allSettled([
+    window.portalTunnel.listen({ name: 1n, relayURL: 2n, relays: [3n] }),
+  ]);
+  assert(invalid.status === "rejected" && /relay URL is required/.test(invalid.reason.message),
+    "non-string relay options must not reach the WASM runtime");
 
   await fetch("/socket-ready", {
     method: "POST",
@@ -301,14 +296,12 @@ async function runCoreTCPMode() {
   await fetch("/wait-client-done");
   await listener.close();
   await listener.closed;
-  unsub();
-  assert(events.some((e) => e.type === "close" && e.tcpAddr === listener.tcpAddr), "onListener must observe close");
   assert(await listener.accept() === null, "accept after clean close must return null");
   await fetch("/socket-done", { method: "POST" });
 }
 
-async function runBackpressureMode() {
-  const listener = await window.portalTunnel.listen({ name: "core-backpressure" });
+async function runBackpressureMode(relayURL) {
+  const listener = await window.portalTunnel.listen({ relayURL, name: "core-backpressure" });
   await fetch("/socket-ready", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -340,12 +333,12 @@ async function runBackpressureMode() {
   await fetch("/socket-done", { method: "POST" });
 }
 
-async function runLeaseLossMode() {
+async function runLeaseLossMode(relayURL) {
   // Part A: listener.close() must propagate to active streams (with pending reads),
   // queued unaccepted streams, and pending listener.accept() calls.
-  const listener1 = await window.portalTunnel.listen({ name: "core-shutdown-prop" });
+  const listener1 = await window.portalTunnel.listen({ relayURL, name: "core-shutdown-prop" });
   // Part B: abrupt relay shutdown must settle active stream reads without hanging.
-  const listener2 = await window.portalTunnel.listen({ name: "core-lease-loss" });
+  const listener2 = await window.portalTunnel.listen({ relayURL, name: "core-lease-loss" });
 
   await fetch("/socket-ready", {
     method: "POST",
@@ -382,6 +375,7 @@ async function runLeaseLossMode() {
   assert(nextConn1 === null, "pending listener.accept() must resolve to null on clean shutdown");
   assert(active1.isClosed === true, "active child stream must transition to closed on listener shutdown");
   assert(await listener1.accept() === null, "accept after listener close must return null");
+  assert(!active2.isClosed, "closing a listener must not close a sibling listener's stream");
 
   // Part B: Tell Go harness to abruptly shut down the relay server; active2's pending read must settle.
   await fetch("/armed", { method: "POST" });
@@ -400,9 +394,9 @@ async function runLeaseLossMode() {
   await fetch("/socket-done", { method: "POST" });
 }
 
-async function runKeylessTLSMode(mode) {
+async function runKeylessTLSMode(mode, relayURL) {
   const mixed = mode === "mixed-tcp-tls";
-  const listener = await window.portalTunnel.listen({ name: "core-tls", tls: !mixed });
+  const listener = await window.portalTunnel.listen({ relayURL, name: "core-tls", tls: !mixed });
   assert(typeof listener.publicURL === "string" && listener.publicURL.startsWith("https://"), "TLS listener must expose publicURL");
   if (mixed) {
     assert(listener.tls === false, "TCP listener tls flag must be false");
@@ -507,17 +501,17 @@ async function runKeylessTLSMode(mode) {
   const params = new URLSearchParams(window.location.search);
   const mode = params.get("mode") || "core-tcp";
   const relayURL = params.get("relay") || window.location.origin;
-  await bootPortalWasm(relayURL);
+  await bootPortalWasm();
   if (mode === "core-tcp") {
-    await runCoreTCPMode();
+    await runCoreTCPMode(relayURL);
   } else if (mode === "backpressure") {
-    await runBackpressureMode();
+    await runBackpressureMode(relayURL);
   } else if (mode === "lease-loss") {
-    await runLeaseLossMode();
+    await runLeaseLossMode(relayURL);
   } else if (mode === "strict-csp") {
     await runStrictCSPMode(relayURL);
   } else if (mode === "keyless-tls" || mode === "mixed-tcp-tls") {
-    await runKeylessTLSMode(mode);
+    await runKeylessTLSMode(mode, relayURL);
   } else {
     throw new Error("unknown socket mode: " + mode);
   }
@@ -580,6 +574,9 @@ func TestBrowserWASMSocketCore(t *testing.T) {
 
 	t.Run("raw_tcp_binary_half_close_and_concurrent", func(t *testing.T) {
 		h := startBrowserSocketHarness(t, browser, wasmPath, socketsJSPath, wasmExecPath, "core-tcp", true)
+		if leases := h.relay.PolicyLeases(); len(leases) != 1 {
+			t.Fatalf("relay leases after cancelled opens and one listener = %d, want 1", len(leases))
+		}
 
 		// 1. Arbitrary binary bytes (0x00..0xFF repeated) over half-closed TCP.
 		binPayload := make([]byte, 256*4)

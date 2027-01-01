@@ -54,8 +54,8 @@ type browserConnector struct {
 	cancel   context.CancelFunc
 	exposure *sdk.Exposure
 
+	// mu protects listener membership, its exposure and its child sockets.
 	listeners  map[uint64]*socketListener
-	conns      map[uint64]*socketConn
 	nextConnID atomic.Uint64
 }
 
@@ -66,11 +66,8 @@ type socketListener struct {
 	callbacks   js.Value
 	acceptSlots chan struct{}
 
-	mu         sync.Mutex
-	closed     bool
-	exposure   *sdk.Exposure
-	conns      map[uint64]*socketConn
-	notifyOnce sync.Once
+	exposure *sdk.Exposure
+	conns    map[uint64]*socketConn
 }
 
 type writeRequest struct {
@@ -99,15 +96,10 @@ type socketConn struct {
 	writeClosed       bool
 	connClosed        bool
 	writeSignal       chan struct{}
-
-	closeOnce sync.Once
 }
 
 func main() {
-	connector := &browserConnector{
-		listeners: make(map[uint64]*socketListener),
-		conns:     make(map[uint64]*socketConn),
-	}
+	connector := &browserConnector{listeners: make(map[uint64]*socketListener)}
 	bridge := map[string]any{
 		"start":          js.FuncOf(connector.start),
 		"stop":           js.FuncOf(connector.stop),
@@ -157,19 +149,11 @@ func evaluatePortalSockets() (installFn js.Value) {
 }
 
 func installStrictCSPFallback(bridge map[string]any) {
-	noop := js.FuncOf(func(_ js.Value, _ []js.Value) any { return nil })
 	js.Global().Set("portalTunnel", map[string]any{
-		"start":     bridge["start"],
-		"stop":      bridge["stop"],
-		"configure": noop,
+		"start": bridge["start"],
+		"stop":  bridge["stop"],
 		"listen": js.FuncOf(func(_ js.Value, _ []js.Value) any {
 			return rejectedPromise(errSocketAPIUnavailable)
-		}),
-		"listeners": js.FuncOf(func(_ js.Value, _ []js.Value) any {
-			return js.Global().Get("Array").New()
-		}),
-		"onListener": js.FuncOf(func(_ js.Value, _ []js.Value) any {
-			return noop
 		}),
 		"socketAPIError": errSocketAPIUnavailable.Error(),
 	})
@@ -306,12 +290,8 @@ func (c *browserConnector) openListener(_ js.Value, args []js.Value) any {
 	}
 
 	c.mu.Lock()
-	previous := c.listeners[listenerID]
 	c.listeners[listenerID] = listener
 	c.mu.Unlock()
-	if previous != nil {
-		go c.shutdownListener(previous, "")
-	}
 
 	return promise(func() (any, error) {
 		normalizedRelays, err := utils.NormalizeRelayURLs(relays...)
@@ -342,10 +322,15 @@ func (c *browserConnector) openListener(_ js.Value, args []js.Value) any {
 			c.removeListener(listener)
 			return nil, err
 		}
-		if !listener.attachExposure(exposure) {
+		c.mu.Lock()
+		if c.listeners[listenerID] != listener {
+			c.mu.Unlock()
 			_ = exposure.Close()
 			return nil, context.Canceled
 		}
+
+		listener.exposure = exposure
+		c.mu.Unlock()
 
 		var ready []sdk.RelayStatus
 		if useTLS {
@@ -376,14 +361,9 @@ func (c *browserConnector) openListener(_ js.Value, args []js.Value) any {
 		}
 
 		emitListenerEndpoint(listener, first)
-		go c.runEndpointUpdates(listener, exposure, first.RelayURL, useTLS)
+		go c.runEndpointUpdates(listener, exposure)
 		go c.runAcceptLoop(listener, exposure)
-		return map[string]any{
-			"tcpAddr":   first.TCPAddr,
-			"publicURL": first.PublicURL,
-			"aliasURL":  first.AliasURL,
-			"relayURL":  first.RelayURL,
-		}, nil
+		return nil, nil
 	})
 }
 
@@ -391,44 +371,30 @@ func emitListenerEndpoint(listener *socketListener, status sdk.RelayStatus) {
 	listener.callbacks.Call("onEndpoint", status.TCPAddr, status.PublicURL, status.AliasURL, status.RelayURL)
 }
 
-func (c *browserConnector) runEndpointUpdates(listener *socketListener, exposure *sdk.Exposure, relayURL string, useTLS bool) {
+func (c *browserConnector) runEndpointUpdates(listener *socketListener, exposure *sdk.Exposure) {
 	updates := exposure.Updates()
 	for {
 		select {
 		case <-listener.ctx.Done():
 			return
-		case status, ok := <-updates:
+		case _, ok := <-updates:
 			if !ok {
 				return
 			}
-			if status.RelayURL != relayURL {
-				continue
-			}
-			if status.Deselected || status.State == sdk.RelayFailed {
-				reason := "relay listener failed"
-				if status.Err != nil {
-					reason = status.Err.Error()
-				}
-				go c.shutdownListener(listener, reason)
-				return
-			}
-			if endpointStatusValid(status, useTLS) {
-				emitListenerEndpoint(listener, status)
-			} else {
-				listener.callbacks.Call("onEndpoint", "", "", "", relayURL)
-			}
 		}
+		// Updates may be coalesced or predate WaitReady. Only the single
+		// configured relay's current snapshot describes the live endpoint.
+		relays := exposure.Relays()
+		if len(relays) == 0 || relays[0].Deselected || relays[0].State == sdk.RelayFailed {
+			reason := "relay listener failed"
+			if len(relays) > 0 && relays[0].Err != nil {
+				reason = relays[0].Err.Error()
+			}
+			c.shutdownListener(listener, reason)
+			return
+		}
+		emitListenerEndpoint(listener, relays[0])
 	}
-}
-
-func endpointStatusValid(status sdk.RelayStatus, useTLS bool) bool {
-	if status.Deselected || status.State == sdk.RelayFailed {
-		return false
-	}
-	if useTLS {
-		return status.PublicURL != ""
-	}
-	return status.TCPAddr != ""
 }
 
 func (c *browserConnector) closeListener(_ js.Value, args []js.Value) any {
@@ -441,7 +407,6 @@ func (c *browserConnector) closeListener(_ js.Value, args []js.Value) any {
 	}
 	c.mu.Lock()
 	listener := c.listeners[listenerID]
-	delete(c.listeners, listenerID)
 	c.mu.Unlock()
 	return promise(func() (any, error) {
 		if listener == nil {
@@ -473,43 +438,41 @@ func (c *browserConnector) acceptAck(_ js.Value, args []js.Value) any {
 	return nil
 }
 
-func (c *browserConnector) readCredit(_ js.Value, args []js.Value) any {
+func (c *browserConnector) socket(args []js.Value) *socketConn {
 	if len(args) < 2 {
 		return nil
 	}
-	connID, ok := jsUint64(args[0])
+	listenerID, ok := jsUint64(args[0])
 	if !ok {
 		return nil
 	}
-	delta := jsInt(args[1], 0)
-	if delta <= 0 {
+	connID, ok := jsUint64(args[1])
+	if !ok {
 		return nil
 	}
 	c.mu.Lock()
-	sc := c.conns[connID]
-	c.mu.Unlock()
-	if sc == nil {
-		return nil
+	defer c.mu.Unlock()
+	if listener := c.listeners[listenerID]; listener != nil {
+		return listener.conns[connID]
 	}
-	sc.grantReadCredit(delta)
+	return nil
+}
+
+func (c *browserConnector) readCredit(_ js.Value, args []js.Value) any {
+	if sc := c.socket(args); sc != nil && len(args) == 3 {
+		if delta := jsInt(args[2], 0); delta > 0 {
+			sc.grantReadCredit(delta)
+		}
+	}
 	return nil
 }
 
 func (c *browserConnector) writeConn(_ js.Value, args []js.Value) any {
-	if len(args) < 2 {
+	sc := c.socket(args)
+	if sc == nil || len(args) != 3 {
 		return rejectedPromise(errSocketClosed)
 	}
-	connID, ok := jsUint64(args[0])
-	if !ok {
-		return rejectedPromise(errSocketClosed)
-	}
-	chunk := args[1]
-	c.mu.Lock()
-	sc := c.conns[connID]
-	c.mu.Unlock()
-	if sc == nil {
-		return rejectedPromise(errSocketClosed)
-	}
+	chunk := args[2]
 	length, err := inspectJSBytes(chunk)
 	if err != nil {
 		return rejectedPromise(err)
@@ -534,20 +497,9 @@ func (c *browserConnector) writeConn(_ js.Value, args []js.Value) any {
 }
 
 func (c *browserConnector) closeWriteConn(_ js.Value, args []js.Value) any {
-	if len(args) < 1 {
-		return rejectedPromise(errSocketClosed)
-	}
-	connID, ok := jsUint64(args[0])
-	if !ok {
-		return rejectedPromise(errSocketClosed)
-	}
-	c.mu.Lock()
-	sc := c.conns[connID]
-	c.mu.Unlock()
+	sc := c.socket(args)
 	if sc == nil {
-		p, resolve, _ := newDeferredPromise()
-		resolve.Invoke(js.Undefined())
-		return p
+		return rejectedPromise(errSocketClosed)
 	}
 	p, resolve, reject := newDeferredPromise()
 	sc.enqueueCloseWrite(writeRequest{
@@ -559,40 +511,37 @@ func (c *browserConnector) closeWriteConn(_ js.Value, args []js.Value) any {
 }
 
 func (c *browserConnector) closeConn(_ js.Value, args []js.Value) any {
-	if len(args) < 1 {
-		return nil
-	}
-	connID, ok := jsUint64(args[0])
-	if !ok {
-		return nil
-	}
-	c.mu.Lock()
-	sc := c.conns[connID]
-	c.mu.Unlock()
-	if sc != nil {
-		c.closeSocketConn(sc, false)
+	if sc := c.socket(args); sc != nil && c.removeSocket(sc) {
+		sc.close()
 	}
 	return nil
 }
 
 func (c *browserConnector) removeListener(listener *socketListener) {
-	listener.cancel()
 	c.mu.Lock()
-	if c.listeners[listener.id] == listener {
-		delete(c.listeners, listener.id)
-	}
+	delete(c.listeners, listener.id)
 	c.mu.Unlock()
+	listener.cancel()
 }
 
 func (c *browserConnector) shutdownListener(listener *socketListener, reason string) {
-	c.removeListener(listener)
-	exposure, conns := listener.detach()
-	listener.emitClose(reason)
-	for _, sc := range conns {
-		c.closeSocketConn(sc, true)
+	c.mu.Lock()
+	if c.listeners[listener.id] != listener {
+		c.mu.Unlock()
+		return
 	}
-	if exposure != nil {
-		_ = exposure.Close()
+	delete(c.listeners, listener.id)
+	conns := listener.conns
+	listener.conns = nil
+	c.mu.Unlock()
+
+	listener.cancel()
+	listener.callbacks.Call("onListenerClose", reason)
+	for _, sc := range conns {
+		sc.close()
+	}
+	if listener.exposure != nil {
+		_ = listener.exposure.Close()
 	}
 }
 
@@ -628,67 +577,52 @@ func (c *browserConnector) runAcceptLoop(listener *socketListener, exposure *sdk
 			writeSignal:  make(chan struct{}, 1),
 		}
 
-		if !c.registerSocketConn(listener, sc) {
+		if !c.registerSocketConn(sc) {
 			connCancel()
 			_ = conn.Close()
-			continue
+			return
 		}
 
-		listener.callbacks.Call("onAccept", float64(connID), addrString(conn.LocalAddr()), addrString(conn.RemoteAddr()), sc.useTLS)
+		listener.callbacks.Call("onAccept", float64(connID), sc.useTLS)
 		go c.runConnReadLoop(sc)
 		go c.runConnWriteLoop(sc)
 	}
 }
 
-func (c *browserConnector) registerSocketConn(listener *socketListener, sc *socketConn) bool {
-	listener.mu.Lock()
-	if listener.closed {
-		listener.mu.Unlock()
+func (c *browserConnector) registerSocketConn(sc *socketConn) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.listeners[sc.listener.id] != sc.listener {
 		return false
 	}
-	listener.conns[sc.id] = sc
-	listener.mu.Unlock()
-
-	c.mu.Lock()
-	c.conns[sc.id] = sc
-	c.mu.Unlock()
+	sc.listener.conns[sc.id] = sc
 	return true
 }
 
-func (c *browserConnector) closeSocketConn(sc *socketConn, notifyJS bool) {
-	sc.closeOnce.Do(func() {
-		sc.cancel()
-		go func() { _ = sc.conn.Close() }()
+func (c *browserConnector) removeSocket(sc *socketConn) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if sc.listener.conns[sc.id] == nil {
+		return false
+	}
+	delete(sc.listener.conns, sc.id)
+	return true
+}
 
-		sc.creditMu.Lock()
-		sc.buffered = 0
-		sc.creditMu.Unlock()
+func (c *browserConnector) closeSocketConn(sc *socketConn) {
+	if c.removeSocket(sc) {
+		sc.close()
+		sc.listener.callbacks.Call("onConnClose", float64(sc.id))
+	}
+}
 
-		sc.writeMu.Lock()
-		sc.connClosed = true
-		sc.writeMu.Unlock()
-
-		select {
-		case sc.creditSignal <- struct{}{}:
-		default:
-		}
-		select {
-		case sc.writeSignal <- struct{}{}:
-		default:
-		}
-
-		c.mu.Lock()
-		delete(c.conns, sc.id)
-		c.mu.Unlock()
-
-		sc.listener.mu.Lock()
-		delete(sc.listener.conns, sc.id)
-		sc.listener.mu.Unlock()
-
-		if notifyJS {
-			sc.listener.callbacks.Call("onConnClose", float64(sc.id))
-		}
-	})
+// Only the owner that removed the socket or detached its listener closes it.
+func (sc *socketConn) close() {
+	sc.writeMu.Lock()
+	sc.connClosed = true
+	sc.writeMu.Unlock()
+	sc.cancel()
+	go func() { _ = sc.conn.Close() }()
 }
 
 func (c *browserConnector) runConnReadLoop(sc *socketConn) {
@@ -702,7 +636,7 @@ func (c *browserConnector) runConnReadLoop(sc *socketConn) {
 		credit := sc.waitReadWindow(transportDone)
 		if credit == 0 {
 			if sc.ctx.Err() == nil {
-				c.closeSocketConn(sc, true)
+				c.closeSocketConn(sc)
 			}
 			return
 		}
@@ -721,7 +655,7 @@ func (c *browserConnector) runConnReadLoop(sc *socketConn) {
 				if transportDone != nil {
 					select {
 					case <-transportDone:
-						c.closeSocketConn(sc, true)
+						c.closeSocketConn(sc)
 						return
 					default:
 					}
@@ -733,11 +667,11 @@ func (c *browserConnector) runConnReadLoop(sc *socketConn) {
 				return
 			}
 			if errors.Is(err, net.ErrClosed) {
-				c.closeSocketConn(sc, true)
+				c.closeSocketConn(sc)
 				return
 			}
 			sc.listener.callbacks.Call("onConnError", float64(sc.id), err.Error())
-			c.closeSocketConn(sc, true)
+			c.closeSocketConn(sc)
 			return
 		}
 	}
@@ -746,7 +680,7 @@ func (c *browserConnector) runConnReadLoop(sc *socketConn) {
 func (c *browserConnector) closeConnWhenTransportDone(sc *socketConn, transportDone <-chan struct{}) {
 	select {
 	case <-transportDone:
-		c.closeSocketConn(sc, true)
+		c.closeSocketConn(sc)
 	case <-sc.ctx.Done():
 	}
 }
@@ -801,37 +735,6 @@ func (c *browserConnector) executeWriteRequest(sc *socketConn, req writeRequest)
 		written += n
 	}
 	req.resolve.Invoke(js.Undefined())
-}
-
-func (l *socketListener) attachExposure(exposure *sdk.Exposure) bool {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	if l.closed {
-		return false
-	}
-	l.exposure = exposure
-	return true
-}
-
-func (l *socketListener) detach() (*sdk.Exposure, []*socketConn) {
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	l.closed = true
-	l.cancel()
-	exposure := l.exposure
-	l.exposure = nil
-	conns := make([]*socketConn, 0, len(l.conns))
-	for _, sc := range l.conns {
-		conns = append(conns, sc)
-	}
-	clear(l.conns)
-	return exposure, conns
-}
-
-func (l *socketListener) emitClose(message string) {
-	l.notifyOnce.Do(func() {
-		l.callbacks.Call("onListenerClose", float64(l.id), message)
-	})
 }
 
 func (sc *socketConn) addBuffered(n int) {
@@ -1004,13 +907,6 @@ func clampBacklog(backlog int) int {
 		return defaultListenerBacklog
 	}
 	return min(backlog, maxListenerBacklog)
-}
-
-func addrString(addr net.Addr) string {
-	if addr == nil {
-		return ""
-	}
-	return addr.String()
 }
 
 func jsRelayList(options js.Value) []string {
