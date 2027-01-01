@@ -112,7 +112,8 @@ func supportedTenantCSRPublicKey(pub any) bool {
 	}
 }
 
-// TenantIssuanceConfigured reports whether the relay can offer issuance.
+// TenantIssuanceConfigured reports whether the relay can offer issuance
+// without acquiring the issuance lock or opening the journal.
 func (m *Manager) TenantIssuanceConfigured() bool {
 	if m == nil {
 		return false
@@ -120,8 +121,8 @@ func (m *Manager) TenantIssuanceConfigured() bool {
 	if utils.IsLocalRelayHost(m.cfg.BaseDomain) {
 		return true
 	}
-	_, err := os.Stat(filepath.Join(m.cfg.KeyDir, accountKeyFileName))
-	return err == nil && m.cfg.ValidateTenantIssuanceState() == nil
+	info, err := os.Stat(filepath.Join(m.cfg.KeyDir, accountKeyFileName))
+	return err == nil && info.Mode().IsRegular() && m.cfg.tenantIssuanceStateAvailable()
 }
 
 // ObtainTenantCertificate completes a lease-authorized CSR using the relay's
@@ -247,8 +248,29 @@ type tenantOrderReservation struct {
 	entry tenantOrderEntry
 }
 
-// ValidateTenantIssuanceState must not hold the journal open while another
-// replica replaces it. An active issuer is not a configuration error.
+func (cfg Config) tenantIssuanceStateAvailable() bool {
+	if cfg.TenantIssuanceStateDir == "" {
+		return false
+	}
+	dirInfo, err := os.Stat(cfg.TenantIssuanceStateDir)
+	if err != nil || !dirInfo.IsDir() {
+		return false
+	}
+	path := filepath.Join(cfg.TenantIssuanceStateDir, tenantJournalFile)
+	for _, candidate := range []string{path, path + ".lock"} {
+		info, err := os.Stat(candidate)
+		if err == nil && !info.Mode().IsRegular() {
+			return false
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateTenantIssuanceState checks local directory, lock-file, and journal
+// usability at startup without holding the journal open while another replica replaces it.
 func (cfg Config) ValidateTenantIssuanceState() error {
 	if utils.IsLocalRelayHost(cfg.BaseDomain) {
 		return nil
@@ -256,8 +278,36 @@ func (cfg Config) ValidateTenantIssuanceState() error {
 	if cfg.TenantIssuanceStateDir == "" {
 		return errTenantStateRequired
 	}
+	dirInfo, err := os.Stat(cfg.TenantIssuanceStateDir)
+	if err != nil {
+		return fmt.Errorf("stat tenant issuance state: %w", err)
+	}
+	if !dirInfo.IsDir() {
+		return fmt.Errorf("tenant issuance state %q is not a directory", cfg.TenantIssuanceStateDir)
+	}
+	probe, err := os.CreateTemp(cfg.TenantIssuanceStateDir, ".probe-*")
+	if err != nil {
+		return fmt.Errorf("write tenant issuance state: %w", err)
+	}
+	probeName := probe.Name()
+	if err := errors.Join(probe.Close(), os.Remove(probeName)); err != nil {
+		return fmt.Errorf("clean tenant issuance state probe: %w", err)
+	}
 	path := filepath.Join(cfg.TenantIssuanceStateDir, tenantJournalFile)
-	lock, err := utils.TryLockFile(path + ".lock")
+	lockPath := path + ".lock"
+	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
+	if err != nil {
+		return fmt.Errorf("open tenant issuance lock: %w", err)
+	}
+	if err := lockFile.Close(); err != nil {
+		return fmt.Errorf("close tenant issuance lock: %w", err)
+	}
+	if info, err := os.Stat(path); err == nil && !info.Mode().IsRegular() {
+		return fmt.Errorf("tenant issuance journal %q is not a regular file", path)
+	} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("stat tenant issuance state: %w", err)
+	}
+	lock, err := utils.TryLockFile(lockPath)
 	if errors.Is(err, utils.ErrFileLocked) {
 		return nil
 	}

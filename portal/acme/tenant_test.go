@@ -20,6 +20,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -636,5 +638,77 @@ func TestTenantBudgetCompactionFailurePreservesJournal(t *testing.T) {
 	}
 	if _, err := manager.reserveTenantOrder(charge.Host, now); !errors.Is(err, ErrTenantOrderLimited) {
 		t.Fatalf("journal no longer enforces the previous reservation: %v", err)
+	}
+}
+
+func TestTenantIssuanceConfiguredDoesNotContendWithActiveOrders(t *testing.T) {
+	stateDir := t.TempDir()
+	manager := &Manager{cfg: Config{BaseDomain: "example.com", KeyDir: t.TempDir(), CADirURL: "https://ca.example/directory", TenantIssuanceStateDir: stateDir}}
+	if _, err := loadOrCreateAccountKey(filepath.Join(manager.cfg.KeyDir, accountKeyFileName)); err != nil {
+		t.Fatal(err)
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var started atomic.Int32
+	for range 4 {
+		wg.Go(func() {
+			started.Add(1)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					if !manager.TenantIssuanceConfigured() {
+						t.Error("concurrent capability probe saw disabled issuance")
+						return
+					}
+				}
+			}
+		})
+	}
+	for started.Load() < 4 {
+		time.Sleep(time.Millisecond)
+	}
+	defer func() {
+		close(stop)
+		wg.Wait()
+	}()
+
+	now := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	for i := range 30 {
+		host := fmt.Sprintf("tenant%d.org%d.com", i, i)
+		reservation, err := manager.reserveTenantOrder(host, now.Add(time.Duration(i)*time.Second))
+		if err != nil {
+			t.Fatalf("reserveTenantOrder(%s) failed under concurrent capability probes: %v", host, err)
+		}
+		if err := reservation.lock.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestValidateTenantIssuanceStateRejectsUnusableStateWhileLocked(t *testing.T) {
+	stateDir := t.TempDir()
+	cfg := Config{BaseDomain: "example.com", CADirURL: "https://ca.example/directory", TenantIssuanceStateDir: stateDir}
+	active, err := (&Manager{cfg: cfg}).reserveTenantOrder("active.example.com", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer active.lock.Close()
+
+	if err := cfg.ValidateTenantIssuanceState(); err != nil {
+		t.Fatalf("ValidateTenantIssuanceState() rejected active healthy state: %v", err)
+	}
+
+	journalPath := filepath.Join(stateDir, tenantJournalFile)
+	if err := os.Remove(journalPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(journalPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.ValidateTenantIssuanceState(); err == nil {
+		t.Fatal("ValidateTenantIssuanceState() accepted directory journal while .lock was held")
 	}
 }
