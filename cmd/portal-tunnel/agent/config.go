@@ -179,7 +179,7 @@ func stageConfigDocument(source string, mode os.FileMode, cfg Config) (*stagedCo
 	staged := &stagedConfig{source: source, path: path, old: old, data: data, mode: mode}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".agent-config-*")
 	inPlace := folderRefusesReplacement(err)
-	if err == nil && utils.CopyOwner(tmp, info) != nil {
+	if err == nil && runtime.GOOS != "windows" && (utils.CopyOwner(tmp, info) != nil || tmp.Chmod(mode) != nil) {
 		// A replacement would take the config away from its owner.
 		_ = tmp.Close()
 		_ = os.Remove(tmp.Name())
@@ -195,8 +195,6 @@ func stageConfigDocument(source string, mode os.FileMode, cfg Config) (*stagedCo
 	staged.temp = tmp.Name()
 	if runtime.GOOS == "windows" {
 		err = utils.EnsurePrivateFile(tmp.Name())
-	} else {
-		err = tmp.Chmod(mode)
 	}
 	if err == nil {
 		_, err = tmp.Write(data)
@@ -220,11 +218,15 @@ func (s *stagedConfig) discard() {
 func (s *stagedConfig) commit() error {
 	// Someone may have edited the file, or switched the symlink to it, while
 	// the tunnels stopped.
-	live, err := os.ReadFile(s.source)
+	path, err := filepath.EvalSymlinks(s.source)
 	if err != nil {
 		return err
 	}
-	if !bytes.Equal(live, s.old) {
+	live, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if path != s.path || !bytes.Equal(live, s.old) {
 		return errors.New("agent config changed on disk during the update; try again")
 	}
 	if s.temp != "" {

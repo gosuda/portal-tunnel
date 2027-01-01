@@ -43,7 +43,7 @@ func TestAgentUpdateKeepsConfigGroup(t *testing.T) {
 func TestUpdateRefusesSwitchedConfigSymlink(t *testing.T) {
 	m, first := testManager(t, testTunnel("web"))
 	second := filepath.Join(t.TempDir(), "second.toml")
-	writeConfigFixture(t, second, string(readConfigFixture(t, first))+"# second\n")
+	writeConfigFixture(t, second, string(readConfigFixture(t, first)))
 	link := filepath.Join(t.TempDir(), "config.toml")
 	if err := os.Symlink(first, link); err != nil {
 		t.Fatal(err)
