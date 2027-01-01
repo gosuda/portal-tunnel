@@ -27,19 +27,11 @@ export default defineConfig({
           if (!id.includes("node_modules")) {
             return undefined;
           }
-          if (
-            id.includes("/react/") ||
-            id.includes("/react-dom/") ||
-            id.includes("/react-router") ||
-            id.includes("/scheduler/") ||
-            id.includes("\\react\\") ||
-            id.includes("\\react-dom\\") ||
-            id.includes("\\react-router") ||
-            id.includes("\\scheduler\\")
-          ) {
+          const path = id.replace(/\\/g, "/");
+          if (/\/node_modules\/(react|react-dom|react-router|react-router-dom|scheduler)\//.test(path)) {
             return "react-vendor";
           }
-          if (id.includes("@radix-ui") || id.includes("lucide-react") || id.includes("@ssgoi")) {
+          if (/\/node_modules\/(@radix-ui|lucide-react|@ssgoi)\//.test(path)) {
             return "ui-vendor";
           }
           return undefined;
