@@ -12,12 +12,22 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
 
 func TestNativeInstallerChecksNamedPublisherChecksum(t *testing.T) {
+	for _, isWin := range []bool{false, true} {
+		rendered, renderedName, _ := Script(isWin)
+		if !strings.Contains(rendered, types.ReleaseVersion) || strings.Contains(rendered, "@PORTAL_VERSION@") {
+			t.Fatalf("%s did not embed %s cleanly", renderedName, types.ReleaseVersion)
+		}
+		if !isWin && strings.Contains(rendered, "\r") {
+			t.Fatalf("%s contains carriage returns", renderedName)
+		}
+	}
 	binary, ok := AssetFilename(runtime.GOOS + "-" + runtime.GOARCH)
 	if !ok {
 		t.Skip("no native release for this platform")
@@ -54,6 +64,11 @@ func TestNativeInstallerChecksNamedPublisherChecksum(t *testing.T) {
 	t.Setenv("PATH", work+string(os.PathListSeparator)+os.Getenv("PATH"))
 	// If verification regresses, even the Windows installer must stop before modifying the user PATH.
 	if windows {
+		emptyModules := filepath.Join(work, "empty-ps-modules")
+		if err := os.Mkdir(emptyModules, 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PSModulePath", emptyModules)
 		if err := os.WriteFile(filepath.Join(work, "portal"), []byte("not a directory"), 0600); err != nil {
 			t.Fatal(err)
 		}
@@ -115,6 +130,43 @@ func TestNativeInstallerChecksNamedPublisherChecksum(t *testing.T) {
 		output, err := run(t)
 		if err == nil || !strings.Contains(string(output), "Checksum mismatch") {
 			t.Fatalf("expected checksum mismatch for percent-encoded plus tag, got err=%v: %s", err, output)
+		}
+	})
+	t.Run("untrusted checksum URL", func(t *testing.T) {
+		t.Setenv("PORTAL_INSTALL_VERSION", "")
+		t.Setenv("CHECKSUM_URL", "https://127.0.0.1:1/"+types.ReleaseVersion+"/"+binary+".sha256")
+		output, err := run(t)
+		if err == nil || !strings.Contains(string(output), "Use the tagged publisher checksum") {
+			t.Fatalf("expected untrusted checksum URL rejection, got err=%v: %s", err, output)
+		}
+	})
+	t.Run("default checksum uses publisher", func(t *testing.T) {
+		if err := os.WriteFile(source+".sha256", []byte(digest+"  "+binary+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		wantPath := "/download/" + types.ReleaseVersion + "/" + binary + ".sha256"
+		var publisherHits atomic.Int32
+		publisher := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != wantPath {
+				http.NotFound(w, r)
+				return
+			}
+			publisherHits.Add(1)
+			_, _ = fmt.Fprintf(w, "%064x  %s\n", 0, binary)
+		}))
+		defer publisher.Close()
+
+		t.Setenv("PORTAL_INSTALL_VERSION", "")
+		t.Setenv("PORTAL_RELEASE_BASE_URL", publisher.URL)
+		t.Setenv("BASE_URL", strings.TrimSuffix(fileURL(source), "/"+binary))
+		t.Setenv("BIN_URL", "")
+		t.Setenv("CHECKSUM_URL", "")
+		output, err := run(t)
+		if err == nil || !strings.Contains(string(output), "Checksum mismatch") {
+			t.Fatalf("expected checksum mismatch from publisher checksum, got err=%v: %s", err, output)
+		}
+		if got := publisherHits.Load(); got != 1 {
+			t.Fatalf("publisher checksum hits = %d, want 1 (path %s)", got, wantPath)
 		}
 	})
 }

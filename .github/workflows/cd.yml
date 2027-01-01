@@ -117,6 +117,9 @@ jobs:
             helm push "$package" "oci://$REGISTRY/gosuda/charts"
           done
 
+  # Push the matching v* tag immediately after merging a config.toml [release].version
+  # bump to main: main publishes :latest images with that tag embedded in /api/install.*,
+  # whereas release-binaries below only uploads GitHub Release assets on v* tag pushes.
   release-binaries:
     name: Build and Release Tunnel Binaries
     if: startsWith(github.ref, 'refs/tags/v')

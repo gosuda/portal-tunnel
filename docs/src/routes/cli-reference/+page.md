@@ -30,9 +30,10 @@ The release installer adds `portal` to your `PATH`. Its embedded release tag
 selects the matching binary and SHA-256 sidecar from the publisher. Select the
 relay for a tunnel afterwards with `portal expose 3000 --relays <relay-url>`.
 
-To install both files from a mirror, obtain `install_from_relay.py` from the
-official Portal release or a trusted checkout and choose the release tag mirrored by the
-relay. Run this with Python 3.8 or later (on Windows use `py -3`).
+To install both files from a mirror running `v2.9.1` or later, obtain
+`install_from_relay.py` from that Portal release or a trusted checkout and
+choose the release tag mirrored by the relay. Run this with Python 3.8 or later
+(on Windows use `py -3`).
 
 ```sh
 python3 install_from_relay.py --version <release-tag> https://relay.example.com
@@ -54,14 +55,17 @@ a local directory containing the release assets under their published names.
 python3 install_from_relay.py --version <release-tag> --metadata /trusted/release.json /media/portal
 ```
 
-**Older relays.** To mirror just the binary, get the platform installer directly
-from the trusted publisher's exact tag. For example, on Linux amd64, run the
-publisher's `install.sh` from a private directory with these settings. This
-also works with the original v2.8.0 installer. A binary from a different build
-is rejected.
+**Relays on `v2.9.0` and older.** Releases through `v2.9.0` do not ship
+`install_from_relay.py`, and relays on `v2.9.0` and older insert relay-specific
+defaults into `/api/install.sh` and `/api/install.ps1`, so the launcher rejects
+their scripts. To mirror just the binary from a `v2.9.0` or older relay, get the
+platform installer directly from the trusted publisher's exact tag. For example,
+on Linux amd64, run the publisher's `install.sh` from a private directory with
+these settings. This also works with the `v2.8.0` and `v2.9.0` installers. A
+binary from a different build is rejected.
 
 ```sh
-tag=v2.8.0
+tag=v2.9.0
 release="https://github.com/gosuda/portal-tunnel/releases/download/$tag"
 curl -fsSL "$release/install.sh" -o install.sh &&
   PORTAL_INSTALL_VERSION="$tag" \
@@ -73,12 +77,13 @@ On Windows amd64 use the publisher's `install.ps1`, set `$env:PORTAL_INSTALL_VER
 to the tag, `$env:BIN_URL` to the relay's `/api/install/bin/windows-amd64?version=<tag>`,
 and `$env:CHECKSUM_URL` to the publisher's tagged `portal-windows-amd64.exe.sha256`.
 
-Official `ghcr.io/gosuda/portal:2.8.0` container relays embedded binaries built
-without `.git`, whereas the `v2.8.0` GitHub Release binaries include Go VCS
-build info, so verification rejects that container's embedded binary with a
-checksum mismatch. It passes when a `v2.8.0` relay redirects to GitHub Releases
-or serves binaries built from the `v2.8.0` Git checkout, and matches container
-relays starting with the next tagged release.
+Official `ghcr.io/gosuda/portal` container images for `v2.9.0` and older
+embedded binaries built without `.git`, whereas the `v2.9.0` and older GitHub
+Release binaries include Go VCS build info, so verification rejects those
+containers' embedded binaries with a checksum mismatch. It passes when such a
+relay redirects to GitHub Releases or serves binaries built from the matching
+Git checkout, and matches official container relays starting in `v2.9.1` (and
+`v2.10.0`).
 
 For current native installers, `PORTAL_RELEASE_BASE_URL` selects an explicitly
 trusted HTTPS publisher with the same `/download/<tag>/<asset>` layout.

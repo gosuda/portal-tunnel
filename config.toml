@@ -1,5 +1,8 @@
 # Build-time manifest, embedded into the binary via go:embed.
 # Additive optional features do not bump protocols. See docs/maintainer/sdk-compatibility.md.
+# Push the matching vX.Y.Z git tag immediately after merging a [release].version bump
+# to main so ghcr.io/gosuda/portal:latest never serves /api/install.{sh,ps1} for an
+# unpublished GitHub Release.
 
 [release]
 version  = "v2.9.0"

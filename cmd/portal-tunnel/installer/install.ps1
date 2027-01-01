@@ -205,6 +205,21 @@ function Invoke-PortalDownload([string]$Uri, [string]$OutFile) {
     return Invoke-PortalDownloadLegacy -Uri $Uri -OutFile $OutFile
 }
 
+function Get-PortalFileSha256([string]$Path) {
+    $Sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $Stream = [System.IO.File]::OpenRead($Path)
+        try {
+            $HashBytes = $Sha256.ComputeHash($Stream)
+        } finally {
+            $Stream.Dispose()
+        }
+        return [System.BitConverter]::ToString($HashBytes).Replace("-", "").ToLowerInvariant()
+    } finally {
+        $Sha256.Dispose()
+    }
+}
+
 function Install-PortalBinary([string]$Source, [string]$Destination) {
     # Stage on the destination volume before touching the live executable.
     $Stage = "$Destination.$([Guid]::NewGuid()).tmp"
@@ -242,15 +257,7 @@ try {
     }
 
     $Filename = "portal-windows-$PortalArch.exe"
-    $BinPathPrefix = if ($env:BIN_PATH_PREFIX) { $env:BIN_PATH_PREFIX.Trim() } else { "" }
-    if ($env:BIN_URL) {
-        $BinUrl = $env:BIN_URL
-    } elseif ([string]::IsNullOrWhiteSpace($BinPathPrefix)) {
-        $BinUrl = "$BaseUrl/$Filename"
-    } else {
-        $QueryVersion = [uri]::EscapeDataString($Version)
-        $BinUrl = "$BaseUrl/$BinPathPrefix/windows-${PortalArch}?version=$QueryVersion"
-    }
+    $BinUrl = if ($env:BIN_URL) { $env:BIN_URL } else { "$BaseUrl/$Filename" }
     $PublishedChecksum = "$ReleaseUrl/$Filename.sha256"
     $ChecksumUrl = if ($env:CHECKSUM_URL) { $env:CHECKSUM_URL } else { $PublishedChecksum }
     $ChecksumUri = [uri]$ChecksumUrl
@@ -290,7 +297,7 @@ try {
         throw "Expected a SHA-256 checksum for $Filename from $ChecksumUrl."
     }
     $ExpectedHash = $ChecksumMatch.Groups[1].Value.ToLowerInvariant()
-    $ActualHash = (Get-FileHash -Algorithm SHA256 -Path $BinPath).Hash.ToLowerInvariant()
+    $ActualHash = Get-PortalFileSha256 -Path $BinPath
     if ($ActualHash -ne $ExpectedHash) {
         throw "Checksum mismatch for portal binary."
     }

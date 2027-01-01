@@ -21,6 +21,21 @@ when offline and never fall back to cached content.
 
 ## Unreleased
 
+### Installer: relay and mirror installs verify against publisher releases
+
+The relay website command, `/llms.txt`, and `/api/install.sh` /
+`/api/install.ps1` now install the release named in `config.toml` from GitHub
+Releases and require access to GitHub by default. Setting
+`BASE_URL=https://mirror.example.com` still downloads the binary from the
+mirror, but verifies it against the tagged publisher checksum
+(`PORTAL_RELEASE_BASE_URL`, GitHub Releases by default) or an explicitly
+supplied local `file:///` checksum rather than `<mirror>/<asset>.sha256`.
+
+To install both the script and binary from a relay mirror or an offline
+directory without trusting the mirror, run `install_from_relay.py --version <tag>`
+(with `--metadata <release.json>` when disconnected). See
+[Verified relay mirrors](/cli-reference#verified-relay-mirrors).
+
 ### Relay: large TCP/UDP lease ranges can run on the host network
 
 The bundled `docker-compose.yml` keeps bridge networking and the `40000-40009`
