@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -606,6 +607,44 @@ func TestZeroModeConfigCannotBeStaged(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
 	if _, err := stageConfigDocument(path, 0, Config{}); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("stage mode-000 config: %v, want permission error", err)
+	}
+}
+
+// A service often owns its config but not the folder, such as a file in /etc
+// or a container mount of the one file.
+func TestAgentUpdatesConfigInReadOnlyFolder(t *testing.T) {
+	folder := t.TempDir()
+	path := filepath.Join(folder, "config.toml")
+	writeConfigFixture(t, path, "")
+	saveConfigFixture(t, path, 0o644, Config{Agent: AgentConfig{StateDir: t.TempDir()}, Tunnels: []TunnelConfig{testTunnel("web")}})
+	m := newManager(loadConfigFixture(t, path), DefaultControlAddr)
+	t.Cleanup(func() { _ = m.Stop(context.Background()) })
+	if err := os.Chmod(folder, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(folder, 0o755) })
+	if probe, err := os.Create(filepath.Join(folder, "probe")); err == nil {
+		_ = probe.Close()
+		t.Skip("this user can write to a read-only folder")
+	}
+
+	description := "new"
+	if err := m.UpdateTunnel("web", AgentTunnelUpdateRequest{Metadata: &AgentMetadataRequest{Description: &description}}); err != nil {
+		t.Fatal(err)
+	}
+	if got := loadConfigFixture(t, path).Tunnels[0].Description; got != description {
+		t.Fatalf("saved description = %q, want %q", got, description)
+	}
+	discovery := false
+	if err := m.AddTunnel(AgentTunnelRequest{ID: "secret", RelayURLs: []string{unreachableRelay}, Discovery: &discovery, X402FacilitatorToken: "token"}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		t.Fatalf("mode of a config with a secret = %o, want 600", info.Mode().Perm())
 	}
 }
 

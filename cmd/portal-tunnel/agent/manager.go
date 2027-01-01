@@ -355,7 +355,7 @@ func (m *manager) writeConfigAndApply(path string, mode os.FileMode, cfg Config)
 	if err != nil {
 		return err
 	}
-	defer os.Remove(staged)
+	defer staged.discard()
 
 	if len(toStop) > 0 {
 		ctx, cancel := context.WithTimeout(root, 15*time.Second)
@@ -370,7 +370,7 @@ func (m *manager) writeConfigAndApply(path string, mode os.FileMode, cfg Config)
 	if err := root.Err(); err != nil {
 		return err
 	}
-	if err := os.Rename(staged, target); err != nil {
+	if err := staged.commit(); err != nil {
 		for _, tunnel := range toStop {
 			tunnel.Start(root)
 		}

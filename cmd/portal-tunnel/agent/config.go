@@ -4,11 +4,13 @@ import (
 	"cmp"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"unicode"
 
 	"github.com/pelletier/go-toml/v2"
@@ -128,33 +130,47 @@ func parseConfigDocument(data []byte, absPath string) (Config, error) {
 	return cfg, nil
 }
 
-// stageConfigDocument leaves a complete, closed file for the caller to rename
-// or remove. The live file must remain untouched until retiring tunnels join.
-func stageConfigDocument(path string, mode os.FileMode, cfg Config) (string, error) {
+// stagedConfig is a complete document that is ready to become the live config.
+type stagedConfig struct {
+	path string
+	// temp is the document beside path, or empty where the folder refuses it.
+	temp string
+	data []byte
+	mode os.FileMode
+}
+
+// stageConfigDocument prepares a document for the caller to commit or discard.
+// The live file must remain untouched until retiring tunnels join.
+func stageConfigDocument(path string, mode os.FileMode, cfg Config) (*stagedConfig, error) {
 	// Rename needs directory permissions, not write access to the config.
 	// Honor both the read-only bits (even as root) and filesystem ACLs.
 	if mode&0o222 == 0 {
-		return "", &os.PathError{Op: "write", Path: path, Err: os.ErrPermission}
+		return nil, &os.PathError{Op: "write", Path: path, Err: os.ErrPermission}
 	}
 	current, err := os.OpenFile(path, os.O_WRONLY, 0)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if err := current.Close(); err != nil {
-		return "", err
+		return nil, err
 	}
 
 	data, err := toml.Marshal(cfg)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
 	if slices.ContainsFunc(cfg.Tunnels, TunnelConfig.holdsSecret) {
 		mode &^= 0o077
 	}
+	staged := &stagedConfig{path: path, data: data, mode: mode}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".agent-config-*")
-	if err != nil {
-		return "", err
+	if folderRefusesReplacement(err) {
+		return staged, nil
 	}
+	if err != nil {
+		return nil, err
+	}
+	staged.temp = tmp.Name()
 	if runtime.GOOS == "windows" {
 		err = utils.EnsurePrivateFile(tmp.Name())
 	} else {
@@ -167,10 +183,68 @@ func stageConfigDocument(path string, mode os.FileMode, cfg Config) (string, err
 		err = tmp.Sync()
 	}
 	if err = errors.Join(err, tmp.Close()); err != nil {
-		_ = os.Remove(tmp.Name())
-		return "", err
+		staged.discard()
+		return nil, err
 	}
-	return tmp.Name(), nil
+	return staged, nil
+}
+
+func (s *stagedConfig) discard() {
+	if s.temp != "" {
+		_ = os.Remove(s.temp)
+	}
+}
+
+func (s *stagedConfig) commit() error {
+	if s.temp != "" {
+		if err := os.Rename(s.temp, s.path); !folderRefusesReplacement(err) {
+			return err
+		}
+	}
+	return s.overwrite()
+}
+
+// overwrite serves a config whose folder refuses a replacement. It is not atomic,
+// so a failed write, such as on a full disk, puts the old content back.
+func (s *stagedConfig) overwrite() error {
+	file, err := os.OpenFile(s.path, os.O_RDWR, 0)
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	old, err := io.ReadAll(file)
+	if err != nil {
+		return err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		return err
+	}
+	// Loading the config already made it private on Windows.
+	if runtime.GOOS != "windows" && info.Mode().Perm() != s.mode {
+		if err := file.Chmod(s.mode); err != nil {
+			return fmt.Errorf("restrict agent config that holds a secret: %w", err)
+		}
+	}
+	write := func(data []byte) error {
+		if _, err := file.WriteAt(data, 0); err != nil {
+			return err
+		}
+		if err := file.Truncate(int64(len(data))); err != nil {
+			return err
+		}
+		return file.Sync()
+	}
+	if err := write(s.data); err != nil {
+		return errors.Join(err, write(old))
+	}
+	return nil
+}
+
+// folderRefusesReplacement reports an error that concerns the folder of the
+// config, not the file: a read-only folder, or a container mount of the one file.
+func folderRefusesReplacement(err error) bool {
+	return errors.Is(err, os.ErrPermission) || errors.Is(err, syscall.EROFS) || errors.Is(err, syscall.EBUSY)
 }
 
 func (cfg TunnelConfig) holdsSecret() bool {
