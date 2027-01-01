@@ -506,7 +506,7 @@ func (s *Server) HandleRenew(w http.ResponseWriter, r *http.Request, sourceAddr 
 		return
 	}
 
-	req, ok := utils.DecodeJSONRequest[types.RenewRequest](w, r, defaultControlBodyLimit)
+	req, ok := utils.DecodeJSONRequest[types.RenewRequest](w, r, leaseTokenBodyLimit)
 	if !ok {
 		return
 	}
@@ -525,7 +525,7 @@ func (s *Server) HandleUnregister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	req, ok := utils.DecodeJSONRequest[types.UnregisterRequest](w, r, defaultControlBodyLimit)
+	req, ok := utils.DecodeJSONRequest[types.UnregisterRequest](w, r, leaseTokenBodyLimit)
 	if !ok {
 		return
 	}
@@ -545,7 +545,7 @@ func (s *Server) HandleReverseEndpoint(w http.ResponseWriter, r *http.Request) {
 	if !utils.RequireMethod(w, r, http.MethodPost) {
 		return
 	}
-	req, ok := utils.DecodeJSONRequest[types.ReverseEndpointRequest](w, r, defaultControlBodyLimit)
+	req, ok := utils.DecodeJSONRequest[types.ReverseEndpointRequest](w, r, leaseTokenBodyLimit)
 	if !ok {
 		return
 	}

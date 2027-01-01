@@ -130,17 +130,19 @@ func TestAccessRevisionRejectsInFlightAllow(t *testing.T) {
 
 func TestAccessRevisionSurvivesIdleCleanupAndRegistration(t *testing.T) {
 	registry := newTestRegistry(t, false, false)
-	key := types.NewServiceIdentityKey("revision", "identity")
+	owner := newTestLeaseIdentity(t, "revision")
+	key := owner.ServiceKey()
 	registry.setIdentityAccess(key, types.LeasePending, 2)
 	registry.cleanupExpired(time.Now().Add(defaultRegisterChallengeTTL + time.Second))
 	if registry.setIdentityAccess(key, types.LeaseRoutable, 1) {
 		t.Fatal("idle cleanup forgot the revision fence")
 	}
 	registry.setIdentityAccess(key, types.LeaseRoutable, 3)
-	registry.suspendIdentity(key)
-	if registry.isRoutable(key) {
-		t.Fatal("registration was not fail-closed")
+	_, _, lease, err := registry.Register(types.RegisterChallengeRequest{Identity: owner}, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
+	checkHiddenPushedViews(t, registry, lease.AccessToken)
 	if registry.setIdentityAccess(key, types.LeaseRoutable, 2) {
 		t.Fatal("registration accepted an older revision")
 	}
@@ -350,9 +352,11 @@ func seedUnapprovedSlotLeases(t *testing.T, registry *leaseRegistry, source neti
 	second := newTestLeaseIdentity(t, "second")
 	registry.setIdentityAccess(second.ServiceKey(), types.LeaseDenied, 2)
 	registerUnapprovedSlotLease(t, registry, second, source)
+	registry.setIdentityAccess(second.ServiceKey(), types.LeaseDenied, 2)
 	approved := newTestLeaseIdentity(t, "approved")
 	registry.setIdentityAccess(approved.ServiceKey(), types.LeaseRoutable, 3)
 	registerUnapprovedSlotLease(t, registry, approved, source)
+	registry.setIdentityAccess(approved.ServiceKey(), types.LeaseRoutable, 3)
 	return first, second, firstLease
 }
 
@@ -946,12 +950,13 @@ func TestLeaseRegistryLifecycle(t *testing.T) {
 
 func registerLeaseRegistryLifecycleDemo(t *testing.T, registry *leaseRegistry) types.RegisterResponse {
 	t.Helper()
-	_, _, resp, err := registry.Register(types.RegisterChallengeRequest{
+	record, _, resp, err := registry.Register(types.RegisterChallengeRequest{
 		Identity: newTestLeaseIdentity(t, "demo"),
 	}, netip.MustParseAddr("203.0.113.10"), "", types.RelayDescriptor{}, nil, nil)
 	if err != nil {
 		t.Fatalf("Register() error = %v", err)
 	}
+	registry.setIdentityAccess(record.ServiceKey(), types.LeaseRoutable, 1)
 	if resp.ReverseEndpoint.URL != "https://example.com/sdk/connect" || resp.ReverseEndpoint.Capability == "" {
 		t.Fatalf("Register() reverse endpoint = %#v, want direct capability", resp.ReverseEndpoint)
 	}
@@ -1180,6 +1185,7 @@ func registerUnnamedLease(t *testing.T, registry *leaseRegistry) (types.Identity
 	if err != nil {
 		t.Fatalf("Register() error = %v", err)
 	}
+	registry.setIdentityAccess(leasedIdentity.ServiceKey(), types.LeaseRoutable, 1)
 	return leasedIdentity, resp
 }
 
@@ -1231,6 +1237,7 @@ func replaceUnnamedLease(t *testing.T, registry *leaseRegistry, unnamedIdentity 
 	if err != nil {
 		t.Fatalf("second unnamed Register() error = %v", err)
 	}
+	registry.setIdentityAccess(unnamedIdentity.ServiceKey(), types.LeaseRoutable, 1)
 	if firstUnnamedResp.CanonicalHostname != secondUnnamedResp.CanonicalHostname {
 		t.Fatalf("canonical hostname changed across replacement: first=%q second=%q", firstUnnamedResp.CanonicalHostname, secondUnnamedResp.CanonicalHostname)
 	}
@@ -1250,6 +1257,7 @@ func checkNamedCoexistence(t *testing.T, registry *leaseRegistry, unnamedIdentit
 	if err != nil {
 		t.Fatalf("named Register() error = %v", err)
 	}
+	registry.setIdentityAccess(namedIdentity.ServiceKey(), types.LeaseRoutable, 1)
 	if namedResp.CanonicalHostname != "" || namedResp.Hostname != "myapp.example.com" {
 		t.Fatalf("named alias-only registration = %+v", namedResp)
 	}
@@ -1272,6 +1280,7 @@ func TestLeaseTokensAreBoundToLeaseInstance(t *testing.T) {
 	registry := newTestRegistry(t, false, false)
 	leaseIdentity := newTestLeaseIdentity(t, "replace")
 	firstResponse, secondResponse, second := registerInstancePair(t, registry, leaseIdentity)
+	registry.setIdentityAccess(leaseIdentity.ServiceKey(), types.LeaseRoutable, 1)
 	rejectStaleInstanceTokens(t, registry, firstResponse, second)
 	admitCurrentInstanceTokens(t, registry, secondResponse)
 }
@@ -1463,6 +1472,7 @@ func TestLeaseConcurrentRenewAndBridgeAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	registry.setIdentityAccess(record.ServiceKey(), types.LeaseRoutable, 1)
 	var workers sync.WaitGroup
 	workers.Go(func() {
 		renewLeaseConcurrently(t, registry, registered.AccessToken)
@@ -1635,17 +1645,21 @@ func TestPublicLeasesOmitsHiddenLease(t *testing.T) {
 	t.Parallel()
 
 	registry := newTestRegistry(t, false, false)
-	if _, _, _, err := registry.Register(types.RegisterChallengeRequest{
+	hidden, _, _, err := registry.Register(types.RegisterChallengeRequest{
 		Identity: newTestLeaseIdentity(t, "hidden-lease"),
 		Metadata: types.LeaseMetadata{Hide: true},
-	}, netip.MustParseAddr("203.0.113.10"), "", types.RelayDescriptor{}, nil, nil); err != nil {
+	}, netip.MustParseAddr("203.0.113.10"), "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
 		t.Fatalf("Register() error = %v", err)
 	}
-	if _, _, _, err := registry.Register(types.RegisterChallengeRequest{
+	registry.setIdentityAccess(hidden.ServiceKey(), types.LeaseRoutable, 1)
+	shown, _, _, err := registry.Register(types.RegisterChallengeRequest{
 		Identity: newTestLeaseIdentity(t, "shown-lease"),
-	}, netip.MustParseAddr("203.0.113.11"), "", types.RelayDescriptor{}, nil, nil); err != nil {
+	}, netip.MustParseAddr("203.0.113.11"), "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
 		t.Fatalf("Register() error = %v", err)
 	}
+	registry.setIdentityAccess(shown.ServiceKey(), types.LeaseRoutable, 1)
 	leases := registry.PublicLeases(time.Now())
 	if len(leases) != 1 {
 		t.Fatalf("PublicLeases() length = %d, want 1 with the hidden lease omitted", len(leases))
@@ -1879,6 +1893,7 @@ func checkInitialFirstSeen(t *testing.T, registry *leaseRegistry, id types.Ident
 	if err != nil {
 		t.Fatalf("Register() error = %v", err)
 	}
+	registry.setIdentityAccess(id.ServiceKey(), types.LeaseRoutable, 1)
 	if !record1.FirstSeenAt.Equal(clientStartedAt) {
 		t.Fatalf("FirstSeenAt = %v, want %v", record1.FirstSeenAt, clientStartedAt)
 	}
@@ -2003,20 +2018,11 @@ func signLeaseRequest(t *testing.T, token string) *http.Request {
 }
 
 func (r *leaseRegistry) Register(req types.RegisterChallengeRequest, sourceAddr netip.Addr, reportedIP string, self types.RelayDescriptor, descriptors []types.RelayDescriptor, served *acme.TLSMaterial) (*leaseRecord, []*leaseRecord, types.RegisterResponse, error) {
-	key := req.Identity.ServiceKey()
-	routable := r.isRoutable(key)
 	registration, err := r.prepareRegister(req, sourceAddr, reportedIP, self, descriptors, served)
 	if err != nil {
 		return nil, nil, types.RegisterResponse{}, err
 	}
-	record, retired, resp, err := r.commitRegister(req, registration)
-	if err == nil && routable {
-		r.mu.RLock()
-		revision := r.accessRevision
-		r.mu.RUnlock()
-		r.setIdentityAccess(key, types.LeaseRoutable, revision)
-	}
-	return record, retired, resp, err
+	return r.commitRegister(req, registration)
 }
 
 func newTestRegistry(t *testing.T, udpEnabled, tcpPortEnabled bool) *leaseRegistry {
@@ -2099,6 +2105,7 @@ func TestTenantCertificateOwnershipTracksLiveLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	registry.setIdentityAccess(owner.ServiceKey(), types.LeaseRoutable, 1)
 	names, err := registry.tenantCertificateNames(record)
 	if err != nil {
 		t.Fatal(err)
@@ -2116,6 +2123,7 @@ func TestTenantCertificateOwnershipTracksLiveLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	registry.setIdentityAccess(owner.ServiceKey(), types.LeaseRoutable, 1)
 	if _, err := registry.tenantCertificateNames(record); err == nil {
 		t.Fatal("replaced lease can issue")
 	}
@@ -2151,10 +2159,11 @@ func TestTenantCertificateEndpointRequiresOptInAndAuthentication(t *testing.T) {
 	if got := request("", "{}").Code; got != http.StatusForbidden {
 		t.Fatalf("unauthenticated status=%d", got)
 	}
-	_, _, registration, err := registry.Register(types.RegisterChallengeRequest{Namespace: types.LocalTLSNamespaceV1, Identity: newTestLeaseIdentity(t, "tenant")}, netip.MustParseAddr("203.0.113.1"), "", types.RelayDescriptor{}, nil, nil)
+	record, _, registration, err := registry.Register(types.RegisterChallengeRequest{Namespace: types.LocalTLSNamespaceV1, Identity: newTestLeaseIdentity(t, "tenant")}, netip.MustParseAddr("203.0.113.1"), "", types.RelayDescriptor{}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	registry.setIdentityAccess(record.ServiceKey(), types.LeaseRoutable, 1)
 	if got := request(registration.AccessToken, "{}").Code; got != http.StatusBadRequest {
 		t.Fatalf("invalid CSR status=%d", got)
 	}
@@ -2168,10 +2177,11 @@ func TestTenantCertificateRejectsReassignableAlias(t *testing.T) {
 	}
 	server := &Server{registry: registry, acmeManager: manager, cfg: utils.NewSnapshot(ServerConfig{TenantCertificates: true})}
 	server.identity.Name = "localhost"
-	_, _, registration, err := registry.Register(types.RegisterChallengeRequest{Namespace: types.LocalTLSNamespaceV1, Identity: newTestLeaseIdentity(t, "alias")}, netip.MustParseAddr("203.0.113.1"), "", types.RelayDescriptor{}, nil, nil)
+	record, _, registration, err := registry.Register(types.RegisterChallengeRequest{Namespace: types.LocalTLSNamespaceV1, Identity: newTestLeaseIdentity(t, "alias")}, netip.MustParseAddr("203.0.113.1"), "", types.RelayDescriptor{}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	registry.setIdentityAccess(record.ServiceKey(), types.LeaseRoutable, 1)
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -2207,6 +2217,7 @@ func TestPublicTenantCertificateRequiresExplicitApproval(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		registry.setIdentityAccess(owner.ServiceKey(), types.LeaseRoutable, 1)
 		request := func(approved []types.ServiceIdentityKey) *httptest.ResponseRecorder {
 			req := httptest.NewRequest(http.MethodPost, types.PathV1TenantCertificate, strings.NewReader("{}"))
 			req.Header.Set(types.HeaderAccessToken, registration.AccessToken)
@@ -2240,6 +2251,7 @@ func TestNamespaceSeparatesCanonicalAndAliasCache(t *testing.T) {
 		return record, resp
 	}
 	aliasOnly, old := register(owner, "")
+	registry.setIdentityAccess(owner.ServiceKey(), types.LeaseRoutable, 1)
 	if old.CanonicalHostname != "" || old.Hostname != "blog.example.com" {
 		t.Fatalf("alias-only metadata: %+v", old)
 	}
@@ -2247,6 +2259,7 @@ func TestNamespaceSeparatesCanonicalAndAliasCache(t *testing.T) {
 		t.Fatal("alias-only lease authorized local TLS issuance")
 	}
 	first, current := register(owner, types.LocalTLSNamespaceV1)
+	registry.setIdentityAccess(owner.ServiceKey(), types.LeaseRoutable, 1)
 	if current.Hostname != old.Hostname || current.CanonicalHostname == "" {
 		t.Fatal("canonical registration lost its alias")
 	}
@@ -2297,6 +2310,7 @@ func TestNamespaceNegotiationRejectsUnknownAndReservedNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	registry.setIdentityAccess(owner.ServiceKey(), types.LeaseRoutable, 1)
 	if record.Name != "" || response.Hostname != "" {
 		t.Fatal("unnamed service acquired a named identity or friendly alias")
 	}
@@ -2563,6 +2577,7 @@ func TestExclusiveRegistrationReplacesAllReplicas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkHiddenPushedViews(t, registry, exclusive.AccessToken)
 	for _, previous := range []types.RegisterResponse{first, second} {
 		if _, err := registry.renewWithEndpoint(types.RenewRequest{AccessToken: previous.AccessToken}, netip.Addr{}, nil, nil); !errors.Is(err, errUnauthorized) {
 			t.Fatalf("replaced token remains valid: %v", err)
@@ -2650,6 +2665,10 @@ func TestReplicaSelectionUsesReadyRoutableLeases(t *testing.T) {
 	registry.setIdentityAccess(key, types.LeaseDenied, 1)
 	if registry.selectReplica(key, "", nil, false) != nil || len(registry.PublicLeases(time.Now())) != 0 {
 		t.Fatal("identity denial did not cover all replicas")
+	}
+	_, added := registerHTTPReplica(t, registry, identity)
+	if _, err := registry.admitLeaseByToken(added.AccessToken, false); !errors.Is(err, errLeaseDenied) {
+		t.Fatalf("adding a replica changed the identity denial: %v", err)
 	}
 }
 
@@ -2914,6 +2933,7 @@ func TestExclusiveReRegistrationPreservesPortsAtSinglePortCapacity(t *testing.T)
 		t.Fatalf("initial endpoints = %+v", first)
 	}
 
+	registry.setIdentityAccess(firstRecord.ServiceKey(), types.LeaseRoutable, 1)
 	// A completed handshake still in the accept queue survives only if the
 	// listener itself survives, not merely the advertised port number.
 	queued := dialLeaseTCP(t, firstRecord)
@@ -2941,6 +2961,8 @@ func TestExclusiveReRegistrationPreservesPortsAtSinglePortCapacity(t *testing.T)
 		t.Fatalf("live port handoff left extra sticky port reservations: tcp=%+v udp=%+v", registry.tcpPorts.reserved, registry.udpPorts.reserved)
 	}
 	server := &Server{registry: registry, ingressCtx: t.Context(), cfg: utils.NewSnapshot(ServerConfig{})}
+	checkHiddenPushedViews(t, registry, second.AccessToken)
+	registry.setIdentityAccess(secondRecord.ServiceKey(), types.LeaseRoutable, 1)
 	server.startTCP(secondRecord)
 	checkLeaseTCPBridge(t, secondRecord, queued)()
 }
@@ -3015,6 +3037,7 @@ func TestFailedPortUpgradePreservesLiveLeaseAndBridge(t *testing.T) {
 		t.Fatal(err)
 	}
 	server := &Server{registry: r, ingressCtx: t.Context(), cfg: utils.NewSnapshot(ServerConfig{})}
+	r.setIdentityAccess(live.ServiceKey(), types.LeaseRoutable, 1)
 	server.startTCP(live)
 	checkBridge := checkLeaseTCPBridge(t, live, dialLeaseTCP(t, live))
 	checkBridge()
@@ -3055,6 +3078,7 @@ func TestFailedPortUpgradePreservesLiveLeaseAndBridge(t *testing.T) {
 	if err != nil || response.TCPAddr != first.TCPAddr || response.UDPAddr == "" || response.AliasEpoch != first.AliasEpoch {
 		t.Fatalf("upgrade after rollback lost ownership: %+v, %v", response, err)
 	}
+	r.setIdentityAccess(upgraded.ServiceKey(), types.LeaseRoutable, 1)
 	// No new accept worker: the one blocked on the original socket follows
 	// the successful handoff.
 	checkLeaseTCPBridge(t, upgraded, dialLeaseTCP(t, upgraded))()
@@ -3100,6 +3124,7 @@ func TestStaleUDPRegistration(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			r.setIdentityAccess(owner.ServiceKey(), types.LeaseRoutable, 1)
 			staged, err := r.prepareRegister(req, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
 			if err != nil {
 				t.Fatal(err)
@@ -3149,6 +3174,7 @@ func TestLatePortHandoffCannotReplaceConcurrentWinner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	r.setIdentityAccess(winner.ServiceKey(), types.LeaseRoutable, 1)
 	checkBridge := checkLeaseTCPBridge(t, winner, dialLeaseTCP(t, winner))
 	_, replaced, _, err := r.commitRegister(upgrade, staged)
 	checkRegistrationRetry(t, err)

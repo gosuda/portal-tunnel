@@ -2,7 +2,9 @@ package portal
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -25,6 +27,68 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
+
+func TestRegisterChallengeWireLimit(t *testing.T) {
+	// Exercise the full 8 KiB metadata budget with six-byte JSON escapes.
+	meta := types.LeaseMetadata{Description: strings.Repeat("<", 4096), Thumbnail: strings.Repeat("&", 2048)}
+	for range 16 {
+		meta.Tags = append(meta.Tags, strings.Repeat(">", 128))
+	}
+	payload, err := json.Marshal(types.RegisterChallengeRequest{
+		Identity: newTestLeaseIdentity(t, "wire-limit"), Metadata: meta,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const limit = 64 << 10
+	if len(payload) > limit {
+		t.Fatalf("valid SDK challenge exceeds 64 KiB: %d bytes", len(payload))
+	}
+	payload = append(payload, bytes.Repeat([]byte(" "), limit+1-len(payload))...)
+	server := &Server{registry: newTestRegistry(t, false, false)}
+	for _, size := range []int{limit, limit + 1} {
+		req := httptest.NewRequest(http.MethodPost, "https://example.com"+types.PathSDKRegisterChallenge, bytes.NewReader(payload[:size]))
+		w := httptest.NewRecorder()
+		_, _, ok := server.HandleRegisterChallenge(w, req, netip.MustParseAddr("203.0.113.10"))
+		if size == limit && !ok || size > limit && (ok || w.Code != http.StatusRequestEntityTooLarge) {
+			t.Fatalf("%d bytes: accepted=%v status=%d body=%s", size, ok, w.Code, w.Body)
+		}
+	}
+}
+
+func TestLongIssuerLeaseLifecycle(t *testing.T) {
+	registry := newTestRegistry(t, false, false)
+	registry.tokenIssuer = "https://example.com/" + strings.Repeat("a", 50_000)
+	server := &Server{registry: registry}
+	source := netip.MustParseAddr("203.0.113.10")
+	owner := newTestLeaseIdentity(t, "long-issuer")
+	_, _, lease, err := registry.Register(types.RegisterChallengeRequest{Identity: owner}, source, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry.setIdentityAccess(owner.ServiceKey(), types.LeaseRoutable, 1)
+
+	// All three requests accept a JSON object containing only the issued token.
+	body, err := json.Marshal(types.UnregisterRequest{AccessToken: lease.AccessToken})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{types.PathSDKReverse, types.PathSDKRenew, types.PathSDKUnregister} {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+		w := httptest.NewRecorder()
+		switch path {
+		case types.PathSDKReverse:
+			server.HandleReverseEndpoint(w, req)
+		case types.PathSDKRenew:
+			server.HandleRenew(w, req, source)
+		case types.PathSDKUnregister:
+			server.HandleUnregister(w, req)
+		}
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s with %d-byte request: HTTP %d", path, len(body), w.Code)
+		}
+	}
+}
 
 func TestServerRelayIdentityReturnsNamedWrapper(t *testing.T) {
 	var nilServer *Server
@@ -1049,12 +1113,13 @@ func newConnectTestRelay(t *testing.T) (*Server, *url.URL, string) {
 	t.Helper()
 
 	registry := newTestRegistry(t, false, false)
-	_, _, registered, err := registry.Register(types.RegisterChallengeRequest{
+	record, _, registered, err := registry.Register(types.RegisterChallengeRequest{
 		Identity: newTestLeaseIdentity(t, "browser"),
 	}, netip.MustParseAddr("203.0.113.10"), "", types.RelayDescriptor{}, nil, nil)
 	if err != nil {
 		t.Fatalf("Register() error = %v", err)
 	}
+	registry.setIdentityAccess(record.ServiceKey(), types.LeaseRoutable, 1)
 	server := &Server{registry: registry}
 	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		server.HandleConnect(w, r, netip.MustParseAddr("203.0.113.10"))
@@ -1209,6 +1274,7 @@ func TestCacheFallbackRevocationInterruptsDownstreamWrite(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	registry.setIdentityAccess(record.ServiceKey(), types.LeaseRoutable, 1)
 	bridge, err := registry.admitBridge(t.Context(), record, netip.Prefix{}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1262,6 +1328,7 @@ func TestServeHTTPBridgeRetainsBridgeSlotUntilWorkerExits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	registry.setIdentityAccess(record.ServiceKey(), types.LeaseRoutable, 1)
 	bridge, err := registry.admitBridge(t.Context(), record, netip.Prefix{}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1305,6 +1372,7 @@ func TestCacheFallbackCancellationEndsUploadAndDeliversError(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	registry.setIdentityAccess(record.ServiceKey(), types.LeaseRoutable, 1)
 	bridge, err := registry.admitBridge(t.Context(), record, netip.Prefix{}, nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1368,6 +1436,7 @@ func TestCacheFallbackDiscardsBindingAndHonorsBridgeRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	server.SetServiceIdentityAccess(record.ServiceKey(), types.LeaseRoutable, 1)
 	bridge, err := server.registry.admitBridge(t.Context(), record, netip.MustParsePrefix("198.51.100.1/32"), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -1415,7 +1484,7 @@ func TestCacheFallbackDiscardsBindingAndHonorsBridgeRevocation(t *testing.T) {
 		dialErr <- err
 	}()
 	time.Sleep(25 * time.Millisecond)
-	server.SetServiceIdentityAccess(record.ServiceKey(), types.LeaseDenied, 1)
+	server.SetServiceIdentityAccess(record.ServiceKey(), types.LeaseDenied, 2)
 	select {
 	case err := <-dialErr:
 		if err == nil {

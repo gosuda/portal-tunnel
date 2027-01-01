@@ -1,3 +1,4 @@
+// @vitest-environment-options {"url":"https://remote-svc.example.com/"}
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
@@ -58,6 +59,7 @@ describe("ServerDetail reputation gate", () => {
   });
 
   afterEach(() => {
+    window.history.replaceState(null, "", "/");
     vi.useRealTimers();
   });
 
@@ -89,7 +91,8 @@ describe("ServerDetail reputation gate", () => {
       locations: [
         {
           relay_url: "https://relay.example.com",
-          url: "https://remote-svc.example.com/",
+          // jsdom supports real same-document navigation via a fragment.
+          url: "https://remote-svc.example.com/#service",
           current_relay: false,
           reported_ready: true,
           observed_at: new Date().toISOString(),
@@ -99,9 +102,8 @@ describe("ServerDetail reputation gate", () => {
       ],
     });
 
-    expect(screen.getByRole("button", { name: /open anyway/i })).toBeTruthy();
     fireEvent.click(screen.getByRole("button", { name: /open anyway/i }));
-    expect(sessionStorage.getItem("isPush")).toBe("true");
+    expect(window.location.href).toBe("https://remote-svc.example.com/#service");
   });
 
   it("redirects to the directory when no navigable HTTPS link exists", () => {

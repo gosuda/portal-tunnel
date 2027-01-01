@@ -677,6 +677,7 @@ const (
 	replicaWaitSlice             = 250 * time.Millisecond
 	defaultClientHelloWait       = 2 * time.Second
 	defaultControlBodyLimit      = 64 << 10
+	leaseTokenBodyLimit          = 4 << 20 // Issued tokens include the full configured relay URL.
 	reverseOfferAdmissionWorkers = 16
 	quicBackhaulPendingLimit     = 64
 	quicBackhaulAuthTimeout      = 3 * time.Second

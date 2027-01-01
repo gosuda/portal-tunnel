@@ -126,7 +126,7 @@ func (r *Runtime) exchangeHandleConnectUpstream(w http.ResponseWriter, request *
 		}
 		// A failed handshake on one stream must not interrupt its siblings.
 		if session.IsClosed() {
-			r.dropMuxSession(destination, session)
+			r.evictMuxSession(destination, session)
 			if attempt == 0 && request.Context().Err() == nil {
 				continue
 			}
@@ -914,17 +914,6 @@ func verifyAndOpenMuxSession(conn net.Conn, destination string) (*transport.MuxS
 		return nil, err
 	}
 	return session, nil
-}
-
-func (r *Runtime) dropMuxSession(destination string, session *transport.MuxSession) {
-	r.muxMu.Lock()
-	if r.muxSessions[destination] == session {
-		delete(r.muxSessions, destination)
-	}
-	r.muxMu.Unlock()
-	if session != nil {
-		_ = session.Close()
-	}
 }
 
 func (r *Runtime) closeAllMuxSessions() {
