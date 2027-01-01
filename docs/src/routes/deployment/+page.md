@@ -54,7 +54,8 @@ Create `.env` next to `docker-compose.yml`:
 
 ```dotenv
 PORTAL_URL=https://portal.example.com
-ADMIN_TOKEN=replace-with-a-long-random-value
+# Paste the output of: openssl rand -hex 32
+ADMIN_TOKEN=
 APPROVAL_MODE=auto
 
 DISCOVERY=false
