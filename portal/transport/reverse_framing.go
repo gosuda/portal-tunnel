@@ -22,11 +22,11 @@ func ReadStart(ctx context.Context, conn net.Conn, timeout time.Duration) (bindi
 	if conn == nil {
 		return nil, net.ErrClosed
 	}
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	stop := context.AfterFunc(ctx, func() { AbortReverseStream(conn) })
 	defer func() {
 		stop()
 		if err != nil {
-			_ = conn.Close()
+			AbortReverseStream(conn)
 		}
 	}()
 	marker, markerErr := nextReverseMarker(ctx, conn, timeout)

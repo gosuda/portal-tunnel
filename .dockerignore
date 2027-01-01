@@ -14,9 +14,13 @@ docs/
 # Portal Desktop is not part of any image
 cmd/portal-desktop/
 
-# Local relay/tunnel state
+# Local relay/tunnel state and environment secrets
+.env
+.env.*
+!.env.example
 .portal-certs/
 *identity.json
+data/
 
 # IDE
 .vscode/
@@ -43,3 +47,6 @@ vendor/
 # Frontend deps/build artifacts
 node_modules/
 **/node_modules/
+frontend/dist/
+cmd/relay-server/dist/*
+!cmd/relay-server/dist/.gitkeep

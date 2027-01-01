@@ -235,7 +235,11 @@ func loadConfigFixture(t *testing.T, path string) Config {
 
 func saveConfigFixture(t *testing.T, path string, mode os.FileMode, cfg Config) {
 	t.Helper()
-	if err := writeConfigDocument(path, mode, cfg); err != nil {
+	staged, err := stageConfigDocument(path, mode, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(staged, path); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -436,9 +440,7 @@ func TestLocalTLSCertificateConfigRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writeConfigDocument(path, 0o600, cfg); err != nil {
-		t.Fatal(err)
-	}
+	saveConfigFixture(t, path, 0o600, cfg)
 	reloaded, err := LoadExistingConfig(path)
 	if err != nil {
 		t.Fatal(err)
@@ -463,9 +465,7 @@ func TestAutomaticTLSConfigRoundTrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writeConfigDocument(path, 0600, cfg); err != nil {
-		t.Fatal(err)
-	}
+	saveConfigFixture(t, path, 0o600, cfg)
 	cfg, err = LoadExistingConfig(path)
 	if err != nil {
 		t.Fatal(err)
@@ -504,9 +504,7 @@ tls_monitor_dns_resolver = "9.9.9.9:53"
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := writeConfigDocument(path, 0o600, cfg); err != nil {
-		t.Fatal(err)
-	}
+	saveConfigFixture(t, path, 0o600, cfg)
 	cfg, err = LoadExistingConfig(path)
 	if err != nil {
 		t.Fatal(err)

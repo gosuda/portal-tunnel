@@ -180,3 +180,36 @@ func TestPreAuthRejectionChargesNoFailurePenalty(t *testing.T) {
 		}
 	})
 }
+
+func TestSourceRetryAndPenalizeAccumulateUnderGlobalSaturation(t *testing.T) {
+	t.Parallel()
+	synctest.Test(t, func(t *testing.T) {
+		limiter := NewSourceLimiter(10, 2, 10, 2)
+		clean := netip.MustParseAddr("192.0.2.10")
+		firstAttacker := netip.MustParseAddr("192.0.2.21")
+		secondAttacker := netip.MustParseAddr("192.0.2.22")
+
+		if retry := limiter.SourceRetry(clean, 1); retry != 0 {
+			t.Fatalf("unseen source retry = %v, want 0", retry)
+		}
+		// Exhaust global budget with firstAttacker.
+		for range 2 {
+			if retry := limiter.Penalize(firstAttacker, 1); retry != 0 {
+				t.Fatalf("initial penalty retry = %v, want 0", retry)
+			}
+		}
+		// Clean source still has zero per-source retry despite global saturation.
+		if retry := limiter.SourceRetry(clean, 1); retry != 0 {
+			t.Fatalf("clean source throttled by global saturation: %v", retry)
+		}
+		// Second attacker gets immediate global retry AND accumulates per-source lockout.
+		for range 2 {
+			if retry := limiter.Penalize(secondAttacker, 1); retry == 0 {
+				t.Fatal("expected global retry during saturation")
+			}
+		}
+		if retry := limiter.SourceRetry(secondAttacker, 1); retry == 0 {
+			t.Fatal("second attacker bypassed per-source lockout during global saturation")
+		}
+	})
+}

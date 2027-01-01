@@ -5,6 +5,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -12,10 +13,20 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
 
+func bridgeRegistry(record *leaseRecord) *leaseRegistry {
+	r := &leaseRegistry{
+		sessions: make(map[types.ServiceIdentityKey][]*leaseRecord),
+		blocked:  make(map[types.ServiceIdentityKey]blockedIdentity),
+	}
+	r.attachSessionLocked(record, time.Now())
+	return r
+}
+
 func TestRawTCPRejectsConnectionWhileNotRoutable(t *testing.T) {
 	record := &leaseRecord{Identity: types.Identity{Name: "demo", Address: "0x1"}, ExpiresAt: time.Now().Add(time.Hour), reverse: transport.NewReversePool(time.Minute, 1)}
 	defer record.Close()
-	registry := &leaseRegistry{records: []*leaseRecord{record}, blocked: map[types.ServiceIdentityKey]blockedIdentity{record.ServiceKey(): {pushedAt: time.Now(), refusal: errLeaseRejected}}}
+	registry := bridgeRegistry(record)
+	registry.suspendIdentity(record.ServiceKey())
 	client, inbound := net.Pipe()
 	defer client.Close()
 	defer inbound.Close()
@@ -27,7 +38,7 @@ func TestRawTCPRejectsConnectionWhileNotRoutable(t *testing.T) {
 func TestLeaseCloseRejectsRawTCPStillStarting(t *testing.T) {
 	record := &leaseRecord{ExpiresAt: time.Now().Add(time.Hour), reverse: transport.NewReversePool(time.Minute, 1)}
 	defer record.Close()
-	registry := &leaseRegistry{records: []*leaseRecord{record}}
+	registry := bridgeRegistry(record)
 	inbound, client := net.Pipe()
 	defer client.Close()
 	bridge := admitClosingLeaseBridge(t, registry, record, inbound)
@@ -69,10 +80,35 @@ func checkClosedLeaseBlocksReactivate(t *testing.T, registry *leaseRegistry, rec
 	}
 }
 
+func TestExclusiveReplacementRetiresEveryReplicaDNSOwner(t *testing.T) {
+	r := newTestRegistry(t, false, false)
+	owner := newTestLeaseIdentity(t, "mixed")
+	alias, _ := registerHTTPReplica(t, r, owner)
+	canonical, _, _, err := r.Register(types.RegisterChallengeRequest{
+		Identity: owner, Namespace: types.LocalTLSNamespaceV1, Replica: true,
+	}, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, retired, _, err := r.Register(types.RegisterChallengeRequest{Identity: owner}, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(retired) != 2 || !slices.Contains(retired, canonical) || !slices.Contains(retired, alias) {
+		t.Fatal("exclusive replacement lost a retired namespace")
+	}
+	server := &Server{registry: r}
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	if server.isDNSHostnameOwnedLocked(canonical.CanonicalHostname, time.Now()) || !server.isDNSHostnameOwnedLocked(alias.Hostname, time.Now()) {
+		t.Fatal("replacement must withdraw only the retired canonical name")
+	}
+}
+
 func TestNamespaceReplacementDNSOwnership(t *testing.T) {
 	registry := newTestRegistry(t, false, false)
 	owner := newTestLeaseIdentity(t, "blog")
-	register := func(namespace string) (*leaseRecord, *leaseRecord) {
+	register := func(namespace string) (*leaseRecord, []*leaseRecord) {
 		t.Helper()
 		record, replaced, _, err := registry.Register(types.RegisterChallengeRequest{Identity: owner, Namespace: namespace}, netip.MustParseAddr("203.0.113.10"), "", types.RelayDescriptor{}, nil, nil)
 		if err != nil {
@@ -82,7 +118,7 @@ func TestNamespaceReplacementDNSOwnership(t *testing.T) {
 	}
 	original, _ := register(types.LocalTLSNamespaceV1)
 	replacement, replaced := register(types.LocalTLSNamespaceV1)
-	if replaced != original {
+	if len(replaced) != 1 || replaced[0] != original {
 		t.Fatal("registration lost replaced DNS owner")
 	}
 	server := &Server{registry: registry}
@@ -92,12 +128,13 @@ func TestNamespaceReplacementDNSOwnership(t *testing.T) {
 	if !retained {
 		t.Fatal("same-namespace replacement would delete live DNS")
 	}
+	checkRegistrationRetry(t, server.syncLeaseDNS(t.Context(), original))
 	aliasOnly, replaced := register("")
-	if replaced != replacement {
+	if len(replaced) != 1 || replaced[0] != replacement {
 		t.Fatal("downgrade lost retired canonical DNS owner")
 	}
 	registry.mu.RLock()
-	stale := server.isDNSHostnameOwnedLocked(replaced.CanonicalHostname, time.Now())
+	stale := server.isDNSHostnameOwnedLocked(replacement.CanonicalHostname, time.Now())
 	retained = server.isDNSHostnameOwnedLocked(aliasOnly.Hostname, time.Now())
 	registry.mu.RUnlock()
 	if stale || !retained || aliasOnly.CanonicalHostname != "" {
@@ -106,9 +143,9 @@ func TestNamespaceReplacementDNSOwnership(t *testing.T) {
 	// A newer concurrent registration reclaims the hostname before cleanup.
 	newest, _ := register(types.LocalTLSNamespaceV1)
 	registry.mu.RLock()
-	retained = server.isDNSHostnameOwnedLocked(replaced.CanonicalHostname, time.Now())
+	retained = server.isDNSHostnameOwnedLocked(replacement.CanonicalHostname, time.Now())
 	registry.mu.RUnlock()
-	if !retained || newest.CanonicalHostname != replaced.CanonicalHostname {
+	if !retained || newest.CanonicalHostname != replacement.CanonicalHostname {
 		t.Fatal("late cleanup could delete a reclaimed canonical hostname")
 	}
 }

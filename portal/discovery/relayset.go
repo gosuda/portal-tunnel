@@ -911,3 +911,42 @@ func (s *RelaySet) IsSuppressed(relayURL string, now time.Time) bool {
 	}
 	return !state.suppressActiveUntil.IsZero() && state.suppressActiveUntil.After(now)
 }
+
+// VerifiedRelay proves a RelayDescriptor belongs to an active, non-banned relay
+// that passed direct authoritative discovery verification in a RelaySet.
+type VerifiedRelay struct {
+	descriptor types.RelayDescriptor
+}
+
+func (v VerifiedRelay) Descriptor() types.RelayDescriptor {
+	return v.descriptor
+}
+
+// VerifyRelay returns the current discovery route matching a still-valid signed
+// descriptor. A later observation can refresh load and expiry without revoking
+// issued capabilities, but a capability cannot change the verified destination.
+func (s *RelaySet) VerifyRelay(desc types.RelayDescriptor, now time.Time) (VerifiedRelay, bool) {
+	if s == nil {
+		return VerifiedRelay{}, false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	} else {
+		now = now.UTC()
+	}
+	verified, err := verifyFreshRelayDescriptor(desc, now)
+	if err != nil || verified.IVNPDestination == "" {
+		return VerifiedRelay{}, false
+	}
+	s.mu.RLock()
+	state, ok := s.relays[verified.APIHTTPSAddr]
+	s.mu.RUnlock()
+	if !ok || state.Banned || state.Dead || state.Trust != relayVerified || !state.hasObservedDescriptor() {
+		return VerifiedRelay{}, false
+	}
+	current := state.Descriptor
+	if !current.ExpiresAt.After(now) || !strings.EqualFold(current.Address, verified.Address) || current.IVNPDestination != verified.IVNPDestination {
+		return VerifiedRelay{}, false
+	}
+	return VerifiedRelay{descriptor: current}, true
+}

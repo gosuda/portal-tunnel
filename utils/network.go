@@ -52,6 +52,23 @@ var (
 	}
 )
 
+// RetryUDPRead backs off after consecutive packet errors. A deadline remains
+// expired until the caller changes it; retrying it would spin indefinitely.
+func RetryUDPRead(err error, failures int, done <-chan struct{}) bool {
+	if errors.Is(err, net.ErrClosed) || failures > 5 {
+		return false
+	}
+	if e, ok := errors.AsType[net.Error](err); ok && e.Timeout() {
+		return false
+	}
+	select {
+	case <-done:
+		return false
+	case <-time.After(10 * time.Millisecond * time.Duration(failures)):
+		return true
+	}
+}
+
 // SourcePrefix groups admission budgets by IPv4 address or IPv6 /64. It does
 // not replace the original source used for authentication or diagnostics.
 func SourcePrefix(source netip.Addr) netip.Prefix {

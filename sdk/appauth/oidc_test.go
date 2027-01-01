@@ -441,6 +441,18 @@ func TestApplicationAuthOIDCCallbackRefusals(t *testing.T) {
 		{name: "audience is another client", configure: func(p *oidcTestIdP) {
 			p.mutate = func(c *oidcIDTokenClaims) { c.Audience = jwt.Audience{"someone-else"} }
 		}, want: http.StatusUnauthorized},
+		{name: "multi-audience id token without azp", configure: func(p *oidcTestIdP) {
+			p.mutate = func(c *oidcIDTokenClaims) { c.Audience = jwt.Audience{oidcTestClientID, "other-client"} }
+		}, want: http.StatusUnauthorized},
+		{name: "multi-audience id token with matching azp", configure: func(p *oidcTestIdP) {
+			p.mutate = func(c *oidcIDTokenClaims) {
+				c.Audience = jwt.Audience{oidcTestClientID, "other-client"}
+				c.AuthorizedParty = oidcTestClientID
+			}
+		}, want: http.StatusSeeOther},
+		{name: "id token with mismatched azp", configure: func(p *oidcTestIdP) {
+			p.mutate = func(c *oidcIDTokenClaims) { c.AuthorizedParty = "other-client" }
+		}, want: http.StatusUnauthorized},
 		{name: "issuer is another provider", configure: func(p *oidcTestIdP) {
 			p.mutate = func(c *oidcIDTokenClaims) { c.Issuer = "https://evil.example" }
 		}, want: http.StatusUnauthorized},

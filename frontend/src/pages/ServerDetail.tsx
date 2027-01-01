@@ -5,7 +5,7 @@ import { Link, Navigate, useLocation, useNavigate } from "react-router-dom";
 import { ROUTE_PATHS, buildServerDetailPath } from "@/lib/apiPaths";
 import { AlertTriangle, ThumbsDown, ThumbsUp } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import type { BaseServer } from "@/lib/server";
+import { resolveRepresentativeLink, type BaseServer } from "@/lib/server";
 import { isReputationWarning } from "@/utils/reputation";
 
 const LEFT_FOR_SERVICE_KEY = "isPush";
@@ -56,9 +56,14 @@ export function ServerDetail(): JSX.Element {
     return <Navigate to={ROUTE_PATHS.home} replace />;
   }
 
+  const targetLink = resolveRepresentativeLink(server);
+  if (!targetLink) {
+    return <Navigate to={ROUTE_PATHS.home} replace />;
+  }
+
   const { id, reputation } = server;
 
-  const openService = () => leaveForService(server.link);
+  const openService = () => leaveForService(targetLink);
 
   const handleBack = () => {
     navigate(-1);

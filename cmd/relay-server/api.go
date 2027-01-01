@@ -59,6 +59,7 @@ type RelayAPI struct {
 	frontendCache        sync.Map
 	frontendCacheEnabled bool
 	reputation           *policy.ReputationStore
+	adminLoginLimiter    *utils.SourceLimiter
 }
 
 func applyNewRelayAPIInitialPolicy(api *RelayAPI, initialSettings types.PolicySettings) error {
@@ -119,6 +120,7 @@ func NewRelayAPI(server *portal.Server, policies *policy.Store, ingress *policy.
 		frontendRoot:         frontendRoot,
 		frontendCacheEnabled: strings.TrimSpace(frontendDir) == "",
 		reputation:           reputationStore,
+		adminLoginLimiter:    utils.NewSourceLimiter(10, 10, 60, 20),
 	}
 	if err := applyNewRelayAPIInitialPolicy(api, initialSettings); err != nil {
 		_ = api.close()
@@ -210,14 +212,17 @@ func (api *RelayAPI) serveAdmin(w http.ResponseWriter, r *http.Request) {
 		if !utils.RequireMethod(w, r, http.MethodGet) {
 			return
 		}
+		authenticated, limited := api.authenticateAdminBearer(w, r)
+		if limited {
+			return
+		}
 		utils.WriteAPIData(w, http.StatusOK, types.AdminAuthStatusResponse{
-			Authenticated: api.authenticatedAdmin(r),
+			Authenticated: authenticated,
 		})
 		return
 	}
 
-	if !api.authenticatedAdmin(r) {
-		utils.WriteAPIError(w, http.StatusUnauthorized, types.APIErrorCodeUnauthorized, "unauthorized")
+	if !api.requireAdmin(w, r) {
 		return
 	}
 
@@ -391,8 +396,7 @@ func (api *RelayAPI) persistPolicyLocked(w http.ResponseWriter, next policy.Stat
 
 func (api *RelayAPI) servePolicy(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimSuffix(strings.TrimSpace(r.URL.Path), "/")
-	if !api.authenticatedAdmin(r) {
-		utils.WriteAPIError(w, http.StatusUnauthorized, types.APIErrorCodeUnauthorized, "unauthorized")
+	if !api.requireAdmin(w, r) {
 		return
 	}
 	settings, update, proceed := api.routePolicyRequest(w, r, path)
@@ -424,6 +428,12 @@ func (api *RelayAPI) applyPolicyRequestLocked(w http.ResponseWriter, path string
 }
 
 func (api *RelayAPI) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
+	if api.adminLoginLimiter != nil {
+		if retry := api.adminLoginLimiter.Allow(api.ingress.SourceAddr(r), 1); retry > 0 {
+			policy.WriteRetryAfter(w, retry, "admin login request budget exhausted")
+			return
+		}
+	}
 	req, ok := utils.DecodeJSONRequestAs[types.AdminAuthLoginRequest](w, r, controlBodyLimit, utils.InvalidRequestError(errors.New("invalid request body")))
 	if !ok {
 		return
@@ -437,8 +447,39 @@ func (api *RelayAPI) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (api *RelayAPI) authenticatedAdmin(r *http.Request) bool {
-	return api.tokenAllowed(adminAccessToken(r))
+func (api *RelayAPI) authenticateAdminBearer(w http.ResponseWriter, r *http.Request) (authenticated, limited bool) {
+	if strings.TrimSpace(r.Header.Get("Authorization")) == "" {
+		return false, false
+	}
+	source := api.ingress.SourceAddr(r)
+	if api.adminLoginLimiter != nil {
+		if retry := api.adminLoginLimiter.SourceRetry(source, 1); retry > 0 {
+			policy.WriteRetryAfter(w, retry, "admin login request budget exhausted")
+			return false, true
+		}
+	}
+	if api.tokenAllowed(adminAccessToken(r)) {
+		return true, false
+	}
+	if api.adminLoginLimiter != nil {
+		if retry := api.adminLoginLimiter.Penalize(source, 1); retry > 0 {
+			policy.WriteRetryAfter(w, retry, "admin login request budget exhausted")
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func (api *RelayAPI) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
+	authenticated, limited := api.authenticateAdminBearer(w, r)
+	if limited {
+		return false
+	}
+	if !authenticated {
+		utils.WriteAPIError(w, http.StatusUnauthorized, types.APIErrorCodeUnauthorized, "unauthorized")
+		return false
+	}
+	return true
 }
 
 func adminAccessToken(r *http.Request) string {
@@ -452,10 +493,12 @@ func adminAccessToken(r *http.Request) string {
 func (api *RelayAPI) tokenAllowed(raw string) bool {
 	token := strings.TrimSpace(raw)
 	expected := strings.TrimSpace(api.adminToken)
-	if token == "" || expected == "" || len(token) != len(expected) {
+	if token == "" || expected == "" {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1
+	tokenDigest := sha256.Sum256([]byte(token))
+	expectedDigest := sha256.Sum256([]byte(expected))
+	return subtle.ConstantTimeCompare(tokenDigest[:], expectedDigest[:]) == 1
 }
 
 type persistedPolicyPayload struct {

@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gateway"
+	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
 	"github.com/gosuda/portal-tunnel/v2/sdk/appauth"
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
@@ -129,14 +130,35 @@ func checkUntrustedHostWithAuth(t *testing.T, method, path string) {
 }
 
 func TestWalletSessionDoesNotSeeTunnelAllowlists(t *testing.T) {
+	siteDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(siteDir, "index.html"), []byte("ok"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	tunnelCfg := testTunnel("web")
+	tunnelCfg.TargetAddr = ""
+	tunnelCfg.Serve = siteDir
 	tunnelCfg.Provider = "credential"
 	tunnelCfg.Allow = []string{"alice", "bob"}
+	tunnelCfg.HTTPRoutes = nil
+	paidCfg := testTunnel("paid")
+	paidCfg.TargetAddr = ""
+	paidCfg.HTTPRoutes = []tunnel.HTTPRoute{{Prefix: "/", Upstream: "127.0.0.1:3000", Amount: "0.01"}}
+	paidCfg.X402Config = gateway.X402Config{
+		Network:          "nano:mainnet",
+		PayTo:            "nano_1111111111111111111111111111111111111111111111111117353trpda",
+		FacilitatorToken: "secret-token",
+		Options:          map[string]string{"nano_claims_file": filepath.Join(siteDir, "claims.json")},
+	}
 	mailCfg := testTunnel("mail")
 	mailCfg.Provider = appauth.ProviderEmail
 	mailCfg.EmailList = []string{"carol@example.com"}
 	mailCfg.EmailConfig = appauth.EmailConfig{SMTPAddr: "smtp.example.com:587", SMTPUsername: "me@example.com", SMTPPassword: "not-a-real-secret-0123", SMTPFrom: "login@example.com"}
-	m, _ := testManager(t, tunnelCfg, mailCfg)
+	oidcCfg := testTunnel("sso")
+	oidcCfg.Provider = appauth.ProviderOIDC
+	oidcCfg.EmailList = []string{"@corp.example"}
+	oidcCfg.OIDCConfig = appauth.OIDCConfig{OIDCIssuerURL: "https://idp.corp.example", OIDCClientID: "portal-sso", OIDCClientSecret: "oidc-secret"}
+	m, _ := testManager(t, tunnelCfg, paidCfg, mailCfg, oidcCfg)
+	m.tunnels["web"].lastError = "resolve static site " + siteDir
 
 	auth, err := newWalletAuthenticator(walletAuthConfig{AllowAnyAddress: true})
 	if err != nil {
@@ -146,12 +168,51 @@ func TestWalletSessionDoesNotSeeTunnelAllowlists(t *testing.T) {
 	session := testWalletSession(t, auth, domain)
 
 	handler := &controlHandler{manager: m, token: "control-token", auth: auth, authority: domain, localhostAuthority: "localhost:4018"}
-	token := fetchTunnelStatusMap(t, handler, domain, func(r *http.Request) { r.Header.Set("Authorization", "bearer control-token") })
-	signedIn := fetchTunnelStatusMap(t, handler, domain, func(r *http.Request) { r.AddCookie(&http.Cookie{Name: agentCookieName, Value: session}) })
+	tokenResp, token := fetchTunnelStatusResponse(t, handler, domain, func(r *http.Request) { r.Header.Set("Authorization", "bearer control-token") })
+	signedInResp, signedIn := fetchTunnelStatusResponse(t, handler, domain, func(r *http.Request) { r.AddCookie(&http.Cookie{Name: agentCookieName, Value: session}) })
+	if tokenResp.ConfigPath == "" {
+		t.Fatal("control token status missing ConfigPath")
+	}
+	if signedInResp.ConfigPath != "" {
+		t.Fatalf("wallet session sees ConfigPath %q, want empty", signedInResp.ConfigPath)
+	}
+	if token["web"].LastError == "" || signedIn["web"].LastError != "" || signedIn["web"].State != "error" {
+		t.Fatal("wallet status must retain the failure state without the local diagnostic")
+	}
 	checkTunnelAllowlistViews(t, token, signedIn)
 }
 
-func fetchTunnelStatusMap(t *testing.T, handler *controlHandler, domain string, authorize func(*http.Request)) map[string]AgentTunnelStatus {
+func TestWalletStatusPreservesProviderFailureWithoutDiagnostics(t *testing.T) {
+	saml := testTunnel("saml")
+	saml.Provider = appauth.ProviderSAML
+	saml.Allow = []string{"@example.com"}
+	saml.SAMLMetadataURL = unreachableIssuer + "/metadata"
+	saml.SAMLEntityID = "urn:portal:sso"
+	saml.SAMLSubjectAttribute = "email"
+	m, _ := testManager(t, oidcTunnel("oidc", unreachableIssuer, ""), saml)
+	startManager(t, m)
+	eventually(t, "failed provider checks", func() bool {
+		return tunnelStatus(t, m, "oidc").AuthProviderError != "" && tunnelStatus(t, m, "saml").AuthProviderError != ""
+	})
+	auth, err := newWalletAuthenticator(walletAuthConfig{AllowAnyAddress: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const domain = "127.0.0.1:4018"
+	session := testWalletSession(t, auth, domain)
+	handler := &controlHandler{manager: m, auth: auth, authority: domain, localhostAuthority: "localhost:4018"}
+	_, wallet := fetchTunnelStatusResponse(t, handler, domain, func(r *http.Request) {
+		r.AddCookie(&http.Cookie{Name: agentCookieName, Value: session})
+	})
+	for _, id := range []string{"oidc", "saml"} {
+		status := wallet[id]
+		if !status.AuthProviderChecked || status.AuthProviderError == "" || status.AuthProviderError == tunnelStatus(t, m, id).AuthProviderError || strings.Contains(status.AuthProviderError, "127.0.0.1") {
+			t.Fatalf("%s check lost failure status or exposed diagnostics: %q", id, status.AuthProviderError)
+		}
+	}
+}
+
+func fetchTunnelStatusResponse(t *testing.T, handler *controlHandler, domain string, authorize func(*http.Request)) (AgentStatusResponse, map[string]AgentTunnelStatus) {
 	t.Helper()
 	req := httptest.NewRequest(http.MethodGet, types.PathAgentStatus, nil)
 	req.Host = domain
@@ -171,7 +232,7 @@ func fetchTunnelStatusMap(t *testing.T, handler *controlHandler, domain string, 
 	for _, tunnel := range body.Data.Tunnels {
 		tunnels[tunnel.ID] = tunnel
 	}
-	return tunnels
+	return body.Data, tunnels
 }
 
 func testWalletSession(t *testing.T, auth *walletAuthenticator, domain string) string {
@@ -190,14 +251,23 @@ func checkTunnelAllowlistViews(t *testing.T, token, signedIn map[string]AgentTun
 	if got := token["web"].Allow; !slices.Equal(got, []string{"alice", "bob"}) {
 		t.Fatalf("control token sees allowlist %v, want [alice bob]", got)
 	}
+	if token["web"].Serve == "" || !token["paid"].X402FacilitatorTokenSet || token["paid"].Options["nano_claims_file"] == "" {
+		t.Fatalf("control token missing local serve/x402 fields: web=%+v paid=%+v", token["web"], token["paid"])
+	}
 	if got := token["mail"]; !slices.Equal(got.EmailList, []string{"carol@example.com"}) || got.SMTPUsername != "me@example.com" || got.SMTPPassword != "" || !got.AuthSMTPPasswordSet {
 		t.Fatalf("control token sees %+v, want the list and the account, not the password", got.AuthConfig)
 	}
-	if got := signedIn["web"].Allow; len(got) != 0 {
-		t.Fatalf("wallet session sees allowlist %v, want none", got)
+	if got := signedIn["web"]; len(got.Allow) != 0 || got.Serve != "" {
+		t.Fatalf("wallet session sees allowlist or local serve path: %+v", got)
+	}
+	if got := signedIn["paid"]; got.X402FacilitatorTokenSet || len(got.Options) != 0 || got.PayTo != "" {
+		t.Fatalf("wallet session sees x402 internals: %+v", got)
 	}
 	if got := signedIn["mail"]; len(got.EmailList) != 0 || got.EmailConfig != (appauth.EmailConfig{}) || got.AuthSMTPPasswordSet {
 		t.Fatalf("wallet session sees %+v, want no list and no mail account", got.AuthConfig)
+	}
+	if got := signedIn["sso"]; len(got.EmailList) != 0 || got.OIDCConfig != (appauth.OIDCConfig{}) || got.AuthOIDCClientSecretSet {
+		t.Fatalf("wallet session sees OIDC config: %+v (secretSet=%v)", got.AuthConfig, got.AuthOIDCClientSecretSet)
 	}
 }
 

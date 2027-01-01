@@ -5,10 +5,15 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"io"
 	"net"
 	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
@@ -17,6 +22,7 @@ import (
 
 	"github.com/gosuda/portal-tunnel/v2/portal/cache"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
+	"github.com/gosuda/portal-tunnel/v2/portal/localtls"
 	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
 	"github.com/gosuda/portal-tunnel/v2/portal/transport"
 	"github.com/gosuda/portal-tunnel/v2/types"
@@ -389,6 +395,92 @@ func newStalledClientFixture(t *testing.T) *stalledAdmissionFixture {
 	}
 }
 
+func TestCanceledLocalTLSPeekDoesNotWaitForCloseNotify(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const host = "tenant.example.com"
+		cert, roots := generateSelfSignedTenantCert(t, host, 1)
+		key, err := x509.MarshalPKCS8PrivateKey(cert.PrivateKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := t.TempDir()
+		cfg := localtls.ClientConfig{RelayURL: "https://relay.example", Hostname: host,
+			CertFile: filepath.Join(dir, "cert.pem"), KeyFile: filepath.Join(dir, "key.pem")}
+		if err := os.WriteFile(cfg.CertFile, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Certificate[0]}), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(cfg.KeyFile, pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: key}), 0600); err != nil {
+			t.Fatal(err)
+		}
+		local, err := localtls.NewClient(t.Context(), cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer local.Close()
+		l := newStalledClientFixture(t).listener
+		client, server := net.Pipe()
+		defer client.Close()
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		l.admitting <- struct{}{}
+		go l.admit(ctx, server, &namespaceTLS{local: local, hostname: host}, make([]byte, types.TLSBindingSize))
+		peer := tls.Client(client, &tls.Config{RootCAs: roots, ServerName: host, MinVersion: tls.VersionTLS13})
+		if err := peer.HandshakeContext(ctx); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if len(l.admitting) == 0 {
+			t.Fatal("TLS connection did not reach the pending probe")
+		}
+		cancel()
+		synctest.Wait()
+		if len(l.admitting) != 0 || len(l.accepted) != 0 {
+			t.Fatal("canceled TLS admission waited for a non-reading peer or delivered the stream")
+		}
+	})
+}
+
+func TestLeaseCancellationInterruptsStalledAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		binding []byte
+	}{
+		{"probe peek", nil},
+		{"local TLS ClientHello", make([]byte, types.TLSBindingSize)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fx := newStalledClientFixture(t)
+				client, server := net.Pipe()
+				defer client.Close()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				l := fx.listener
+				l.admitting <- struct{}{}
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					l.admit(ctx, &testExporterConn{Conn: server, exported: fx.exporter}, &namespaceTLS{}, tc.binding)
+				}()
+				synctest.Wait()
+				cancel()
+				synctest.Wait()
+				select {
+				case <-done:
+				default:
+					t.Fatal("canceled admission still waiting for the client")
+				}
+				if len(l.accepted) != 0 {
+					t.Fatal("canceled admission delivered a connection")
+				}
+				if _, err := client.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+					t.Fatalf("client read = %v, want EOF", err)
+				}
+			})
+		})
+	}
+}
+
 func (fx *stalledAdmissionFixture) admitStalledClient(t *testing.T, first []byte) net.Conn {
 	t.Helper()
 	clientRaw, serverRaw := net.Pipe()
@@ -447,8 +539,10 @@ func TestAcceptIsNotHeldUpByClientsThatStallDuringAdmission(t *testing.T) {
 func (fx *stalledAdmissionFixture) claimRawSession(t *testing.T) net.Conn {
 	t.Helper()
 	relay, tunnel := net.Pipe()
+	var admitWG sync.WaitGroup
+	t.Cleanup(admitWG.Wait)
 	go func() {
-		if err := fx.listener.claimReverseSession(t.Context(), &testExporterConn{Conn: tunnel, exported: fx.exporter}, nil); err != nil {
+		if err := fx.listener.claimReverseSession(t.Context(), &testExporterConn{Conn: tunnel, exported: fx.exporter}, nil, &admitWG); err != nil {
 			t.Errorf("claimReverseSession() error = %v", err)
 		}
 	}()

@@ -21,6 +21,11 @@ that upgrades from ordinary HTTP into the reverse transport.
    the returned endpoint using its opaque capability.
 6. `POST /sdk/unregister` removes the lease.
 
+JSON requests to `/sdk/register/challenge` and `/sdk/register` are limited to
+64 KiB each. `/sdk/renew`, `/sdk/reverse`, and `/sdk/unregister` retain the
+4 MiB limit because the relay-issued token includes the configured relay URL.
+Static cache uploads have separate limits.
+
 A relay that sets `TUNNEL_SOURCE_CIDRS` answers `/sdk/register/challenge`,
 `/sdk/register` and `/sdk/renew` from any other network with
 `403 source_not_allowed`, before it spends any pre-auth budget. The SDK treats it

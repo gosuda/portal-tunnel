@@ -63,6 +63,16 @@ export function isLocationAvailable(location: ServiceLocation, now: number = Dat
   }
 }
 
+export function resolveRepresentativeLink(server: BaseServer): string {
+  if (server.link) {
+    return server.link;
+  }
+  // Navigate only to a relay that is ready, unexpired, and serves HTTPS. A
+  // TCP/UDP lease hostname is not a web app, as in leaseToServer, so its URL
+  // is not a link.
+  return server.locations?.find((location) => !location.tcp_addr && !location.udp_addr && isLocationAvailable(location))?.url ?? "";
+}
+
 // The directory groups observations by name and owner. Prefer local card data
 // when available so its link, thumbnail, community actions, and status stay intact.
 export function mergeDiscoveredServices(

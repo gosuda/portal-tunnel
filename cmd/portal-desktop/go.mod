@@ -26,7 +26,6 @@ require (
 	github.com/golang/protobuf v1.5.4 // indirect
 	github.com/gosuda/keyless_tls v0.0.7 // indirect
 	github.com/gosuda/x402-facilitator v0.0.6-0.20261222201804-0a27b6f73359 // indirect
-	github.com/hashicorp/yamux v0.1.2 // indirect
 	github.com/iotaledger/bcs-go v0.0.0-20250716100925-71f848cac593 // indirect
 	github.com/iotaledger/hive.go/constraints v0.0.0-20240520064018-c635e5900894 // indirect
 	github.com/ironpark/ggfx v0.15.1 // indirect
@@ -34,6 +33,8 @@ require (
 	github.com/ironpark/keychain v0.1.1 // indirect
 	github.com/ironpark/svgx v0.4.0 // indirect
 	github.com/jonboulle/clockwork v0.5.0 // indirect
+	github.com/libp2p/go-buffer-pool v0.0.2 // indirect
+	github.com/libp2p/go-yamux/v5 v5.1.0 // indirect
 	github.com/mattermost/xml-roundtrip-validator v0.1.0 // indirect
 	github.com/mattn/go-colorable v0.1.15 // indirect
 	github.com/mattn/go-isatty v0.0.22 // indirect

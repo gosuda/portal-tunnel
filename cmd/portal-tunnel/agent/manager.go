@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
 	"github.com/gosuda/portal-tunnel/v2/sdk"
@@ -55,52 +57,26 @@ func newManager(cfg Config, controlAddr string) *manager {
 
 func (m *manager) Start(ctx context.Context) {
 	m.mu.Lock()
+	defer m.mu.Unlock()
 	m.rootCtx = ctx
-	tunnels := make([]*managedTunnel, 0, len(m.tunnels))
 	for _, tunnel := range m.tunnels {
-		tunnels = append(tunnels, tunnel)
-	}
-	m.mu.Unlock()
-
-	for _, tunnel := range tunnels {
 		tunnel.Start(ctx)
 	}
 }
 
 func (m *manager) Stop(ctx context.Context) error {
 	m.mu.RLock()
-	tunnels := make([]*managedTunnel, 0, len(m.tunnels))
-	for _, tunnel := range m.tunnels {
-		tunnels = append(tunnels, tunnel)
-	}
+	tunnels := slices.Collect(maps.Values(m.tunnels))
 	m.mu.RUnlock()
+	return stopTunnels(ctx, tunnels)
+}
 
-	var wg sync.WaitGroup
-	wg.Add(len(tunnels))
+func stopTunnels(ctx context.Context, tunnels []*managedTunnel) error {
+	var stops errgroup.Group
 	for _, tunnel := range tunnels {
-		go func(t *managedTunnel) {
-			defer wg.Done()
-			if err := t.Stop(ctx); err != nil {
-				t.mu.RLock()
-				tunnelID := t.cfg.ID
-				t.mu.RUnlock()
-				log.Warn().Err(err).Str("tunnel_id", tunnelID).Msg("stop tunnel")
-			}
-		}(tunnel)
+		stops.Go(func() error { return tunnel.Stop(ctx) })
 	}
-
-	done := make(chan struct{})
-	go func() {
-		wg.Wait()
-		close(done)
-	}()
-
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
+	return stops.Wait()
 }
 
 func (m *manager) ConnectRelay(id, relayURL string) error {
@@ -200,6 +176,9 @@ func (m *manager) AddTunnel(req AgentTunnelRequest) error {
 		return fmt.Errorf("tunnel %q already exists", tunnelCfg.ID)
 	}
 	cfg.Tunnels = append(cfg.Tunnels, tunnelCfg)
+	if err := cfg.normalize(path); err != nil {
+		return err
+	}
 	return m.writeConfigAndApply(path, mode, cfg)
 }
 
@@ -279,8 +258,21 @@ func (m *manager) updateTunnelConfig(id string, update func(*TunnelConfig) error
 	if err := update(&cfg.Tunnels[index]); err != nil {
 		return err
 	}
+	if err := cfg.normalize(path); err != nil {
+		return err
+	}
 	if reflect.DeepEqual(before, cfg.Tunnels[index]) {
-		return nil
+		// An idempotent PATCH is not a reload of other edits on disk. Only a
+		// pending stop of this tunnel requires us to finish the transition.
+		m.mu.RLock()
+		tunnel := m.tunnels[id]
+		m.mu.RUnlock()
+		if tunnel == nil {
+			return nil
+		}
+		if _, stopping := tunnel.configForUpdate(); !stopping {
+			return nil
+		}
 	}
 	return m.writeConfigAndApply(path, mode, cfg)
 }
@@ -311,93 +303,111 @@ func (m *manager) loadConfigDocument() (Config, string, os.FileMode, error) {
 	m.mu.RLock()
 	configPath := m.cfg.sourcePath
 	m.mu.RUnlock()
-	cfg, path, mode, err := loadConfigDocument(configPath)
-	if err != nil {
-		return Config{}, "", 0, err
-	}
-	return cfg, path, mode, nil
+	return loadConfigDocument(configPath)
 }
 
 func (m *manager) writeConfigAndApply(path string, mode os.FileMode, cfg Config) error {
-	cfg.sourcePath = path
-	if err := cfg.normalize(path); err != nil {
-		return err
-	}
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
-	if err := writeConfigDocument(path, mode, cfg); err != nil {
-		return err
-	}
-	return m.applyConfig(cfg)
-}
-
-func (m *manager) applyConfig(cfg Config) error {
-	m.mu.Lock()
-	m.cfg = cfg
-	rootCtx := m.rootCtx
 	next := make(map[string]TunnelConfig, len(cfg.Tunnels))
 	for _, tunnelCfg := range cfg.Tunnels {
 		next[tunnelCfg.ID] = tunnelCfg
 	}
-	toStop, toStart, toUpdate := m.planTunnelUpdatesLocked(next)
+
+	// Keep the old handles and settings visible until every retiring runtime
+	// has joined. A retry must join even if it restores the original settings.
+	var toStop, toUpdate []*managedTunnel
+	m.mu.RLock()
+	root := m.rootCtx
+	if err := root.Err(); err != nil {
+		m.mu.RUnlock()
+		return err
+	}
+	for id, tunnel := range m.tunnels {
+		desired, keep := next[id]
+		current, stopping := tunnel.configForUpdate()
+		if !keep || stopping {
+			toStop = append(toStop, tunnel)
+			continue
+		}
+		if reflect.DeepEqual(current, desired) {
+			delete(next, id)
+			continue
+		}
+		current.LeaseMetadata = desired.LeaseMetadata
+		current.MaxActiveRelays = desired.MaxActiveRelays
+		if reflect.DeepEqual(current, desired) {
+			toUpdate = append(toUpdate, tunnel)
+		} else {
+			toStop = append(toStop, tunnel)
+		}
+	}
+	m.mu.RUnlock()
+
+	// Publish beside the actual file without replacing a config symlink.
+	// Relative settings still resolve against the configured source path.
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return err
+	}
+	staged, err := stageConfigDocument(target, mode, cfg)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(staged)
+
+	if len(toStop) > 0 {
+		ctx, cancel := context.WithTimeout(root, 15*time.Second)
+		err := stopTunnels(ctx, toStop)
+		cancel()
+		if err != nil {
+			return err
+		}
+	}
+
+	// A failed join must not commit a change the caller can no longer retry.
+	if err := root.Err(); err != nil {
+		return err
+	}
+	if err := os.Rename(staged, target); err != nil {
+		for _, tunnel := range toStop {
+			tunnel.Start(root)
+		}
+		return err
+	}
+
+	// Persistence commits the request. Publish it even if shutdown raced
+	// the write; Start refuses a canceled parent.
+	m.mu.Lock()
+	m.cfg = cfg
+	for _, tunnel := range toStop {
+		delete(m.tunnels, tunnel.cfg.ID)
+	}
+	for _, tunnel := range toUpdate {
+		tunnel.mu.Lock()
+		id := tunnel.cfg.ID
+		tunnel.cfg = next[id]
+		delete(next, id)
+		tunnel.mu.Unlock()
+	}
+	for id, tunnelCfg := range next {
+		tunnel := &managedTunnel{cfg: tunnelCfg}
+		m.tunnels[id] = tunnel
+		tunnel.Start(m.rootCtx)
+	}
 	m.mu.Unlock()
 
-	for _, tunnel := range toStop {
-		_ = tunnel.Stop(context.Background())
-	}
-	for _, tunnel := range toStart {
-		tunnel.Start(rootCtx)
-	}
-	var err error
 	for _, tunnel := range toUpdate {
 		err = errors.Join(err, tunnel.updateSettings())
 	}
 	return err
 }
 
-func (m *manager) planTunnelUpdatesLocked(next map[string]TunnelConfig) (toStop, toStart, toUpdate []*managedTunnel) {
-	toStop = make([]*managedTunnel, 0)
-	toStart = make([]*managedTunnel, 0)
-	toUpdate = make([]*managedTunnel, 0)
-	for id, tunnel := range m.tunnels {
-		tunnelCfg, ok := next[id]
-		if !ok {
-			toStop = append(toStop, tunnel)
-			delete(m.tunnels, id)
-			continue
-		}
-		tunnel.mu.Lock()
-		previous := tunnel.cfg
-		if !reflect.DeepEqual(previous, tunnelCfg) {
-			tunnel.cfg = tunnelCfg
-			previous.LeaseMetadata = tunnelCfg.LeaseMetadata
-			previous.MaxActiveRelays = tunnelCfg.MaxActiveRelays
-			if reflect.DeepEqual(previous, tunnelCfg) {
-				toUpdate = append(toUpdate, tunnel)
-			} else {
-				toStop = append(toStop, tunnel)
-				toStart = append(toStart, tunnel)
-			}
-		}
-		tunnel.mu.Unlock()
-		delete(next, id)
-	}
-	for _, tunnelCfg := range next {
-		tunnel := &managedTunnel{cfg: tunnelCfg}
-		m.tunnels[tunnelCfg.ID] = tunnel
-		toStart = append(toStart, tunnel)
-	}
-	return toStop, toStart, toUpdate
-}
-
 func (m *manager) Snapshot() AgentStatusResponse {
 	m.mu.RLock()
 	configPath := m.cfg.sourcePath
-	tunnels := make([]*managedTunnel, 0, len(m.tunnels))
-	for _, tunnel := range m.tunnels {
-		tunnels = append(tunnels, tunnel)
-	}
+	tunnels := slices.Collect(maps.Values(m.tunnels))
 	m.mu.RUnlock()
 
 	statuses := make([]AgentTunnelStatus, 0, len(tunnels))
@@ -428,11 +438,24 @@ type managedTunnel struct {
 	address   string
 }
 
+func (t *managedTunnel) configForUpdate() (cfg TunnelConfig, stopping bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.cfg, t.done != nil && t.cancel == nil
+}
+
 func (t *managedTunnel) Start(parent context.Context) {
+	if parent.Err() != nil {
+		return
+	}
 	t.mu.Lock()
 	if t.done != nil {
-		t.mu.Unlock()
-		return
+		select {
+		case <-t.done:
+		default:
+			t.mu.Unlock()
+			return
+		}
 	}
 	ctx, cancel := context.WithCancel(parent)
 	t.cancel = cancel
@@ -448,15 +471,15 @@ func (t *managedTunnel) Start(parent context.Context) {
 
 func (t *managedTunnel) Stop(ctx context.Context) error {
 	t.mu.Lock()
-	cancel := t.cancel
 	done := t.done
-	t.cancel = nil
-	t.done = nil
-	if cancel != nil {
-		cancel()
+	id := t.cfg.ID
+	if t.cancel != nil {
+		t.cancel()
+		t.cancel = nil
 	}
 	t.mu.Unlock()
 
+	// A timeout ends this wait, not the runtime. Keep done for later joins.
 	if done == nil {
 		return nil
 	}
@@ -464,7 +487,7 @@ func (t *managedTunnel) Stop(ctx context.Context) error {
 	case <-done:
 		return nil
 	case <-ctx.Done():
-		return ctx.Err()
+		return fmt.Errorf("stop tunnel %q: %w", id, ctx.Err())
 	}
 }
 

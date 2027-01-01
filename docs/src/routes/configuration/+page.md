@@ -283,7 +283,7 @@ is the proxy when one sits in front. The trusted proxy must overwrite
 | Variable | Default | Type | Description |
 |----------|---------|------|-------------|
 | `TENANT_CERTIFICATES` | `false` | bool | Opt into tenant CSR issuance with the relay ACME account and DNS provider. Public issuance requires an existing relay ACME account key, an explicitly approved service identity, and shared durable budget state. Relays serving operator-managed certificate files without a relay ACME account key do not offer automatic tenant issuance. Auto-mode registration alone is not an issuance grant. Local development CAs are exempt from approval and public quota accounting. |
-| `TENANT_ISSUANCE_STATE_DIR` | (empty) | string | Required for public tenant issuance: operator-created shared durable directory with coherent operating-system file locks across all relay instances consuming the same CA quota. Startup rejects missing state or a journal that cannot be opened for reading and writing. Unavailable state suppresses issuance capability. Corrupt, locked, or full state fails closed during issuance; an active order does not disable the capability. Local development issuance requires no public quota state. |
+| `TENANT_ISSUANCE_STATE_DIR` | (empty) | string | Required for public tenant issuance: operator-created shared durable directory with coherent file locks and atomic file replacement across all relay instances consuming the same CA quota. Startup rejects a missing directory or an unusable journal or lock file. Corrupt, locked, or full state fails closed during issuance; an active order does not disable the capability. Local development issuance requires no public quota state. |
 | `ACME_CA_DIR_URL` | `""` | string | Optional ACME CA directory URL (https) for managed certificate issuance; empty defaults to Let's Encrypt production. Account registrations and managed certificates are stored per directory: Let's Encrypt production keeps `fullchain.pem` and `privatekey.pem`, while other CAs use `fullchain-<id>.pem` and `privatekey-<id>.pem`. Switching back reuses that CA's saved state. A private CA can be trusted with lego's `LEGO_CA_CERTIFICATES` PEM file path (mount the file in Docker). See [GTS setup](/deployment#google-trust-services-with-external-account-binding) for an EAB-required CA. |
 | `ACME_EAB_KID` | `""` | string | External Account Binding key ID for new ACME accounts. Provide together with `ACME_EAB_HMAC` when the CA requires EAB or you want to bind a new account. Existing CA-specific registrations are reused without EAB credentials. |
 | `ACME_EAB_HMAC` | `""` | secret | Base64url HMAC secret paired with `ACME_EAB_KID`. Unpadded and padded URL encoding are accepted by lego. Credentials are checked when registering a new account; missing, incomplete, malformed, or rejected credentials fail registration without CA fallback. Both EAB values are redacted from config reports. |
@@ -1027,9 +1027,10 @@ shedding before authentication protects CPU and request processing only; it is
 not CA quota protection. Durable issuance reservations happen only after live
 lease authentication, operator approval, ownership, and CSR validation.
 
-`TENANT_ISSUANCE_STATE_DIR/tenant-orders.jsonl` is an append-only, fsynced journal
-protected by an operating-system exclusive file lock, released when the process
-exits. Every reservation is durable before an ACME client can place an order.
+Relays append reservations to `TENANT_ISSUANCE_STATE_DIR/tenant-orders.jsonl`
+under an exclusive lock on `tenant-orders.jsonl.lock` in the same directory.
+The lock spans the order and its result, even when compaction replaces the
+journal. Every reservation is durable before an ACME client can place an order.
 Failures, cancellations, incomplete replies, and crash-ambiguous orders consume
 capacity for the full rolling seven-day window. Success appends validated public
 certificate validity dates; it never refunds a reservation. Corrupt or truncated
@@ -1045,12 +1046,22 @@ renewals still consume total CA and hostname capacity. This is local admission,
 not a claim of exemption from any CA's renewal or duplicate-certificate rules.
 
 All replicas, including replicas with different ACME accounts or base subdomains,
-must point at the same pre-existing, durably provisioned, lock-coherent directory. Independent local disks
-are not a supported shared-quota deployment. Do not delete, truncate, restore an
-older copy of, or rotate this journal to recover capacity. The 16 MiB journal
-ceiling requires operator maintenance that preserves reservations and successful
-issuance history; there is no automatic reset. Filesystem locking and durable
-writes must work across the deployment. Operators must reserve additional quota
-for relay certificates and other issuers outside this endpoint and keep tenant
-issuance disabled if their CA's limits or external consumption leave insufficient
-headroom. No filesystem-local mechanism coordinates independent installations.
+must point at the same pre-existing, durably provisioned, lock-coherent directory.
+Independent local disks are not supported. For different service accounts, provision
+both files for shared writes and configure group or ACL inheritance on the directory
+so replacement files remain accessible. At 1 MiB the next admitted reservation
+compacts expired history, retaining active charges and the latest unexpired
+certificate per CA and hostname. The relay syncs the replacement before renaming
+it and syncs the directory where supported. The volume must support atomic,
+durable replacement, including on Windows where directory sync is unavailable.
+The 16 MiB ceiling fails closed; never delete or rotate the lock file, truncate
+the journal, or restore an older copy to recover capacity.
+
+**Upgrading from relays that lock the journal itself:** Stop tenant issuance on
+all replicas and drain outstanding orders before switching versions. Keep the
+existing journal in place. Never run both locking schemes at the same time.
+
+Operators must reserve additional quota for relay certificates and other
+issuers outside this endpoint and keep tenant issuance disabled if their CA's
+limits or external consumption leave insufficient headroom. No filesystem-local
+mechanism coordinates independent installations.

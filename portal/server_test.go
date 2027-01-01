@@ -1,7 +1,10 @@
 package portal
 
 import (
+	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -24,6 +27,68 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
+
+func TestRegisterChallengeWireLimit(t *testing.T) {
+	// Exercise the full 8 KiB metadata budget with six-byte JSON escapes.
+	meta := types.LeaseMetadata{Description: strings.Repeat("<", 4096), Thumbnail: strings.Repeat("&", 2048)}
+	for range 16 {
+		meta.Tags = append(meta.Tags, strings.Repeat(">", 128))
+	}
+	payload, err := json.Marshal(types.RegisterChallengeRequest{
+		Identity: newTestLeaseIdentity(t, "wire-limit"), Metadata: meta,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	const limit = 64 << 10
+	if len(payload) > limit {
+		t.Fatalf("valid SDK challenge exceeds 64 KiB: %d bytes", len(payload))
+	}
+	payload = append(payload, bytes.Repeat([]byte(" "), limit+1-len(payload))...)
+	server := &Server{registry: newTestRegistry(t, false, false)}
+	for _, size := range []int{limit, limit + 1} {
+		req := httptest.NewRequest(http.MethodPost, "https://example.com"+types.PathSDKRegisterChallenge, bytes.NewReader(payload[:size]))
+		w := httptest.NewRecorder()
+		_, _, ok := server.HandleRegisterChallenge(w, req, netip.MustParseAddr("203.0.113.10"))
+		if size == limit && !ok || size > limit && (ok || w.Code != http.StatusRequestEntityTooLarge) {
+			t.Fatalf("%d bytes: accepted=%v status=%d body=%s", size, ok, w.Code, w.Body)
+		}
+	}
+}
+
+func TestLongIssuerLeaseLifecycle(t *testing.T) {
+	registry := newTestRegistry(t, false, false)
+	registry.tokenIssuer = "https://example.com/" + strings.Repeat("a", 50_000)
+	server := &Server{registry: registry}
+	source := netip.MustParseAddr("203.0.113.10")
+	owner := newTestLeaseIdentity(t, "long-issuer")
+	_, _, lease, err := registry.Register(types.RegisterChallengeRequest{Identity: owner}, source, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry.setIdentityAccess(owner.ServiceKey(), types.LeaseRoutable, 1)
+
+	// All three requests accept a JSON object containing only the issued token.
+	body, err := json.Marshal(types.UnregisterRequest{AccessToken: lease.AccessToken})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{types.PathSDKReverse, types.PathSDKRenew, types.PathSDKUnregister} {
+		req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(body))
+		w := httptest.NewRecorder()
+		switch path {
+		case types.PathSDKReverse:
+			server.HandleReverseEndpoint(w, req)
+		case types.PathSDKRenew:
+			server.HandleRenew(w, req, source)
+		case types.PathSDKUnregister:
+			server.HandleUnregister(w, req)
+		}
+		if w.Code != http.StatusOK {
+			t.Fatalf("%s with %d-byte request: HTTP %d", path, len(body), w.Code)
+		}
+	}
+}
 
 func TestServerRelayIdentityReturnsNamedWrapper(t *testing.T) {
 	var nilServer *Server
@@ -1048,12 +1113,13 @@ func newConnectTestRelay(t *testing.T) (*Server, *url.URL, string) {
 	t.Helper()
 
 	registry := newTestRegistry(t, false, false)
-	_, _, registered, err := registry.Register(types.RegisterChallengeRequest{
+	record, _, registered, err := registry.Register(types.RegisterChallengeRequest{
 		Identity: newTestLeaseIdentity(t, "browser"),
 	}, netip.MustParseAddr("203.0.113.10"), "", types.RelayDescriptor{}, nil, nil)
 	if err != nil {
 		t.Fatalf("Register() error = %v", err)
 	}
+	registry.setIdentityAccess(record.ServiceKey(), types.LeaseRoutable, 1)
 	server := &Server{registry: registry}
 	relay := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		server.HandleConnect(w, r, netip.MustParseAddr("203.0.113.10"))
@@ -1197,5 +1263,234 @@ func TestReplicaWaitMovesToSiblingThatRefills(t *testing.T) {
 	_ = origin.Close()
 	if err := <-result; err != nil {
 		t.Fatalf("bridge: %v", err)
+	}
+}
+
+func TestCacheFallbackRevocationInterruptsDownstreamWrite(t *testing.T) {
+	registry := newTestRegistry(t, false, false)
+	record, _, _, err := registry.Register(types.RegisterChallengeRequest{
+		Identity: newTestLeaseIdentity(t, "fallback"), Cache: true,
+	}, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry.setIdentityAccess(record.ServiceKey(), types.LeaseRoutable, 1)
+	bridge, err := registry.admitBridge(t.Context(), record, netip.Prefix{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var p proxy
+	writing, done := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer close(done)
+		p.serveHTTPBridge(w, req, record, bridge, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			close(writing)
+			data := make([]byte, 32<<10)
+			for {
+				if _, err := w.Write(data); err != nil {
+					return
+				}
+			}
+		}))
+	}))
+	defer server.Close()
+	client, err := net.Dial("tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	// Leave the response unread. Closing the origin alone cannot wake Write.
+	select {
+	case <-writing:
+	case <-time.After(2 * time.Second):
+		t.Fatal("response did not start")
+	}
+	bridge.cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled response retained its bridge after cancellation")
+	}
+	if len(record.bridges) != 0 || p.activeConnectionCount() != 0 {
+		t.Fatal("canceled fallback retained capacity")
+	}
+}
+
+func TestServeHTTPBridgeRetainsBridgeSlotUntilWorkerExits(t *testing.T) {
+	registry := newTestRegistry(t, false, false)
+	record, _, _, err := registry.Register(types.RegisterChallengeRequest{
+		Identity: newTestLeaseIdentity(t, "slot-hold"), Cache: true,
+	}, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry.setIdentityAccess(record.ServiceKey(), types.LeaseRoutable, 1)
+	bridge, err := registry.admitBridge(t.Context(), record, netip.Prefix{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p proxy
+	entered, releaseWorker, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+	go func() {
+		defer close(done)
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, "https://localhost/", nil)
+		p.serveHTTPBridge(rec, req, record, bridge, http.HandlerFunc(func(_ http.ResponseWriter, req *http.Request) {
+			close(entered)
+			<-req.Context().Done()
+			<-releaseWorker
+		}))
+	}()
+	<-entered
+	bridge.cancel()
+	time.Sleep(20 * time.Millisecond)
+	record.mu.Lock()
+	inFlight := len(record.bridges)
+	record.mu.Unlock()
+	close(releaseWorker)
+	<-done
+	if inFlight != 1 {
+		t.Fatalf("revoked fallback worker released bridge slot before exiting: len(record.bridges) = %d, want 1", inFlight)
+	}
+	record.mu.Lock()
+	remaining := len(record.bridges)
+	record.mu.Unlock()
+	if remaining != 0 || p.activeConnectionCount() != 0 {
+		t.Fatalf("finished fallback worker retained capacity: bridges=%d active=%d", remaining, p.activeConnectionCount())
+	}
+}
+
+func TestCacheFallbackCancellationEndsUploadAndDeliversError(t *testing.T) {
+	registry := newTestRegistry(t, false, false)
+	record, _, _, err := registry.Register(types.RegisterChallengeRequest{
+		Identity: newTestLeaseIdentity(t, "upload"), Cache: true,
+	}, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registry.setIdentityAccess(record.ServiceKey(), types.LeaseRoutable, 1)
+	bridge, err := registry.admitBridge(t.Context(), record, netip.Prefix{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p proxy
+	started := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		p.serveHTTPBridge(w, req, record, bridge, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			close(started)
+			if _, err := io.Copy(io.Discard, req.Body); err != nil {
+				w.WriteHeader(http.StatusBadGateway)
+			}
+		}))
+	}))
+	defer server.Close()
+	client, err := net.Dial("tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.WriteString(client, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nx"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+		bridge.cancel()
+	case <-time.After(2 * time.Second):
+		t.Fatal("upload did not start")
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("canceled upload returned %s", resp.Status)
+	}
+}
+
+func TestCacheFallbackDiscardsBindingAndHonorsBridgeRevocation(t *testing.T) {
+	dir := t.TempDir()
+	server, err := NewServer(ServerConfig{
+		PortalURL: "https://localhost",
+		StateDir:  dir,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := server.prepareAPITLS(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = server.acmeManager.Stop(context.Background()) })
+
+	leaseID := newTestLeaseIdentity(t, "cached-site")
+	record, _, _, err := server.registry.Register(types.RegisterChallengeRequest{
+		Identity: leaseID,
+		Cache:    true,
+	}, netip.MustParseAddr("203.0.113.10"), "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	server.SetServiceIdentityAccess(record.ServiceKey(), types.LeaseRoutable, 1)
+	bridge, err := server.registry.admitBridge(t.Context(), record, netip.MustParsePrefix("198.51.100.1/32"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer record.releaseBridge(bridge)
+
+	stream, origin := net.Pipe()
+	t.Cleanup(func() { _ = origin.Close() })
+	if err := record.reverse.Offer(stream); err != nil {
+		t.Fatal(err)
+	}
+
+	observedBinding := make(chan []byte, 1)
+	go func() {
+		frame := make([]byte, 1+types.TLSBindingSize)
+		if _, err := io.ReadFull(origin, frame); err == nil && frame[0] == types.ReverseMarkerTLSStart {
+			observedBinding <- append([]byte(nil), frame[1:]...)
+		}
+		_ = origin.Close()
+	}()
+
+	tr := server.serveCachedSiteFallbackTransport(record.Hostname, record, bridge)
+	defer tr.CloseIdleConnections()
+	if _, err := tr.DialTLSContext(t.Context(), "tcp", record.Hostname+":443"); err == nil {
+		t.Fatal("expected failed TLS handshake when origin closes stream")
+	}
+
+	binding := <-observedBinding
+	if err := server.registry.bindings.ValidateAndConsume(binding, record.id, nil); err == nil {
+		t.Fatal("cache fallback leaked TLS binding in BindingRegistry after DialTLSContext returned")
+	}
+
+	// Verify revocation cancels an active fallback bridge waiting for an origin stream.
+	waitBridge, err := server.registry.admitBridge(t.Context(), record, netip.MustParsePrefix("198.51.100.2/32"), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer record.releaseBridge(waitBridge)
+
+	waitTr := server.serveCachedSiteFallbackTransport(record.Hostname, record, waitBridge)
+	defer waitTr.CloseIdleConnections()
+	dialErr := make(chan error, 1)
+	go func() {
+		_, err := waitTr.DialTLSContext(waitBridge.ctx, "tcp", record.Hostname+":443")
+		dialErr <- err
+	}()
+	time.Sleep(25 * time.Millisecond)
+	server.SetServiceIdentityAccess(record.ServiceKey(), types.LeaseDenied, 2)
+	select {
+	case err := <-dialErr:
+		if err == nil {
+			t.Fatal("expected revoked fallback bridge dial to fail")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("revoking identity access did not abort active cache fallback bridge")
 	}
 }

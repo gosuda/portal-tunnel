@@ -51,18 +51,61 @@ func (l *SourceLimiter) Allow(source netip.Addr, cost int) time.Duration {
 	return l.allowLocked(source, cost, time.Now())
 }
 
+// SourceRetry reports how long source must wait for cost tokens without
+// spending budget or allocating state for sources with no prior deductions.
+func (l *SourceLimiter) SourceRetry(source netip.Addr, cost int) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.advanceNowLocked(time.Now())
+	bucket := l.buckets[SourcePrefix(source)]
+	if bucket == nil {
+		return 0
+	}
+	return bucket.retry(now, l.ratePerMinute, l.burst, cost)
+}
+
+// Penalize charges a failed authentication attempt against both the per-source
+// and global budgets, clamping tokens at zero so global saturation cannot mask
+// per-source lockout accumulation.
+func (l *SourceLimiter) Penalize(source netip.Addr, cost int) time.Duration {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	now := l.advanceNowLocked(time.Now())
+	l.pruneIdleLocked(now)
+	var globalRetry time.Duration
+	if l.globalRate > 0 {
+		globalRetry = l.global.retry(now, l.globalRate, l.globalBurst, cost)
+		l.global.tokens = max(0, l.global.tokens-float64(cost))
+	}
+	prefix := SourcePrefix(source)
+	bucket := l.buckets[prefix]
+	if bucket == nil {
+		if len(l.buckets) >= maxSourceBuckets {
+			return max(globalRetry, sourceLimiterPruneInterval)
+		}
+		bucket = &sourceBucket{tokens: l.burst, updatedAt: now}
+		l.buckets[prefix] = bucket
+	}
+	sourceRetry := bucket.retry(now, l.ratePerMinute, l.burst, cost)
+	bucket.tokens = max(0, bucket.tokens-float64(cost))
+	return max(sourceRetry, globalRetry)
+}
+
 func (l *SourceLimiter) allowAt(source netip.Addr, cost int, now time.Time) time.Duration {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.allowLocked(source, cost, now)
 }
 
-func (l *SourceLimiter) allowLocked(source netip.Addr, cost int, now time.Time) time.Duration {
+func (l *SourceLimiter) advanceNowLocked(now time.Time) time.Time {
 	if l.lastNow.After(now) {
-		now = l.lastNow
-	} else {
-		l.lastNow = now
+		return l.lastNow
 	}
+	l.lastNow = now
+	return now
+}
+
+func (l *SourceLimiter) pruneIdleLocked(now time.Time) {
 	if l.lastPrune.IsZero() || now.Sub(l.lastPrune) >= sourceLimiterPruneInterval {
 		l.lastPrune = now
 		for key, bucket := range l.buckets {
@@ -71,6 +114,11 @@ func (l *SourceLimiter) allowLocked(source netip.Addr, cost int, now time.Time) 
 			}
 		}
 	}
+}
+
+func (l *SourceLimiter) allowLocked(source netip.Addr, cost int, now time.Time) time.Duration {
+	now = l.advanceNowLocked(now)
+	l.pruneIdleLocked(now)
 	if l.globalRate > 0 {
 		if retry := l.global.retry(now, l.globalRate, l.globalBurst, cost); retry > 0 {
 			return retry
