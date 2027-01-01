@@ -19,10 +19,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
-	"os"
 	"path/filepath"
 	"reflect"
-	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -35,6 +33,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/portal/internal/directstatement"
 	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
 	"github.com/gosuda/portal-tunnel/v2/portal/transport"
+	"github.com/gosuda/portal-tunnel/v2/shared/testports"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
@@ -2060,7 +2059,7 @@ func testPortRange(t *testing.T, size int) (int, int) {
 	testPortsMu.Lock()
 	defer testPortsMu.Unlock()
 
-	start, end := nonEphemeralTestPortBounds()
+	start, end := testports.Portal()
 	for minPort := start; minPort+size-1 <= end; minPort++ {
 		maxPort := minPort + size - 1
 		if hasClaimedTestPortLocked(minPort, maxPort) {
@@ -2083,30 +2082,6 @@ func testPortRange(t *testing.T, size int) (int, int) {
 	}
 	t.Fatalf("could not find %d contiguous non-ephemeral ports in [%d, %d]", size, start, end)
 	return 0, 0
-}
-
-func nonEphemeralTestPortBounds() (int, int) {
-	data, _ := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
-	fields := strings.Fields(string(data))
-	if len(fields) == 2 {
-		lo, loErr := strconv.Atoi(fields[0])
-		hi, hiErr := strconv.Atoi(fields[1])
-		if loErr == nil && hiErr == nil {
-			return testPortBoundsOutside(lo, hi)
-		}
-	}
-	return 28000, 30999
-}
-
-func testPortBoundsOutside(lo, hi int) (int, int) {
-	if hi < 28000 || lo > 30999 {
-		return 28000, 30999
-	}
-	// Prefer the larger unprivileged band when the default range overlaps.
-	if lo-1024 > 65535-hi {
-		return max(1024, lo-3000), lo - 1
-	}
-	return hi + 1, min(hi+3000, 65535)
 }
 
 func hasClaimedTestPortLocked(minPort, maxPort int) bool {
@@ -3270,16 +3245,6 @@ func TestStoppedUDPPortRebindSurvivesConcurrentExpiredCleanup(t *testing.T) {
 	_, _, second, err := r.commitRegister(req, staged)
 	if err != nil || second.UDPAddr != first.UDPAddr {
 		t.Fatalf("commitRegister after stopped owner cleanup = %q, %v (want %q)", second.UDPAddr, err, first.UDPAddr)
-	}
-}
-
-func TestPortBoundsAvoidEphemeralRange(t *testing.T) {
-	for _, band := range [][2]int{{32768, 60999}, {20000, 65535}, {1024, 32000}} {
-		lo, hi := band[0], band[1]
-		start, end := testPortBoundsOutside(lo, hi)
-		if start < 1024 || end > 65535 || end-start < 1 || (start <= hi && end >= lo) {
-			t.Fatalf("unusable range [%d,%d] for ephemeral ports [%d,%d]", start, end, lo, hi)
-		}
 	}
 }
 

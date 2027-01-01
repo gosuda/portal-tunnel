@@ -593,6 +593,13 @@ func TestTerminateConnPreservesResponseAfterPeerCloseWrite(t *testing.T) {
 	binding := relay.bindings.Issue("lease", nil)
 	relayEnd, tenantEnd := net.Pipe()
 	t.Cleanup(func() { _ = relayEnd.Close() })
+	t.Cleanup(func() { _ = tenantEnd.Close() })
+	deadline, _ := ctx.Deadline()
+	for _, end := range []net.Conn{relayEnd, tenantEnd} {
+		if err := end.SetDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+	}
 
 	visitor := tls.Client(relay.bindings.FixHelloOnWrite(relayEnd, binding), &tls.Config{
 		ServerName: tenantHostname,
@@ -630,10 +637,19 @@ func TestTerminateConnPreservesResponseAfterPeerCloseWrite(t *testing.T) {
 		t.Fatalf("TerminateConn() error = %v", err)
 	}
 	t.Cleanup(func() { _ = terminated.Close() })
+	// The TLS handshake restores deadlines tracked by the terminated connection.
+	if err := terminated.SetDeadline(deadline); err != nil {
+		t.Fatal(err)
+	}
 
 	gotReq, readErr := io.ReadAll(terminated)
-	if err := <-visitorErrCh; err != nil {
-		t.Fatal(err)
+	select {
+	case err := <-visitorErrCh:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
 	}
 	if readErr != nil {
 		t.Fatalf("io.ReadAll(terminated) after peer CloseWrite = (%q, %v), want (%q, nil)", gotReq, readErr, requestPayload)
