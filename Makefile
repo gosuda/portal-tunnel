@@ -66,7 +66,7 @@ test-go-unit:
 	go test -v -coverprofile=coverage.out $(GO_UNIT_PACKAGES)
 
 test-wasm:
-	GOOS=js GOARCH=wasm go test -exec="$$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./cmd/portal-tunnel/wasm
+	GOOS=js GOARCH=wasm go test -exec="env -i PATH=$$(dirname "$$(command -v node)"):/usr/bin:/bin TMPDIR=$${TMPDIR:-/tmp} $$(go env GOROOT)/lib/wasm/go_js_wasm_exec" ./cmd/portal-tunnel/wasm
 
 test-e2e:
 	go test -count=1 -v -parallel=4 ./e2e/...
