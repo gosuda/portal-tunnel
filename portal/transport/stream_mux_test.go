@@ -9,6 +9,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	legacy "github.com/hashicorp/yamux"
 	"github.com/libp2p/go-yamux/v5"
 
 	"github.com/gosuda/portal-tunnel/v2/types"
@@ -210,6 +211,77 @@ func halfClosedRequest(t *testing.T, relay, connector *ReverseMux) (net.Conn, ne
 	return conn, peer
 }
 
+func TestReverseMuxClosePreservesBufferedLegacyResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local, remote := net.Pipe()
+		server, err := legacy.Server(remote, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer server.Close()
+		client, err := NewMuxClient(local, ReverseMuxConfig())
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer client.Close()
+		conn, err := client.OpenYamuxStream(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		peer, err := server.AcceptStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer peer.Close()
+		const reply = "response before peer FIN"
+		if _, err := io.WriteString(conn, reply); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// Let the legacy reader process all control frames before the
+		// application consumes any buffered response bytes.
+		synctest.Wait()
+		got, err := io.ReadAll(peer)
+		if err != nil || string(got) != reply {
+			t.Fatalf("legacy response = %q, %v; want %q and EOF", got, err, reply)
+		}
+	})
+}
+
+func TestReverseMuxPeerFINBoundsStalledUpload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		relay, connector := newReverseMuxPair(t)
+		closed, stalled := openReverseMuxStream(t.Context(), t, relay, connector)
+		defer stalled.Close()
+		written := make(chan error, 1)
+		go func() {
+			_, err := stalled.Write(make([]byte, 1<<20))
+			written <- err
+		}()
+		if _, err := io.ReadFull(closed, make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+		if err := closed.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stalled.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Fatalf("response ended with %v, want FIN", err)
+		}
+
+		time.Sleep(6 * time.Minute)
+		select {
+		case err := <-written:
+			if err == nil {
+				t.Fatal("abandoned upload completed")
+			}
+		default:
+			t.Fatal("writer remained blocked beyond the half-close idle timeout")
+		}
+	})
+}
+
 func TestReverseMuxAbortUnblocksPeerBeyondWindow(t *testing.T) {
 	relay, connector := newReverseMuxPair(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
@@ -224,7 +296,7 @@ func TestReverseMuxAbortUnblocksPeerBeyondWindow(t *testing.T) {
 	if _, err := io.ReadFull(conn, make([]byte, 1)); err != nil {
 		t.Fatal(err)
 	}
-	_ = conn.Close()
+	AbortReverseStream(conn)
 	select {
 	case err := <-written:
 		if err == nil {

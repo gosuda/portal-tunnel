@@ -66,8 +66,8 @@ type HalfCloseConn interface {
 	CloseWrite() error
 }
 
-// WrapYamuxStream bounds the wait for a peer's FIN without timing out a
-// continuously flowing response or resetting sibling streams.
+// WrapYamuxStream bounds idle time after either FIN without interrupting
+// traffic in the remaining direction or resetting sibling streams.
 func WrapYamuxStream(stream *yamux.Stream) HalfCloseConn {
 	if stream == nil {
 		return nil
@@ -93,23 +93,44 @@ func (c *reverseMuxConn) CloseWrite() error {
 	if err := c.Stream.CloseWrite(); err != nil {
 		return err
 	}
+	c.startIdle()
+	return nil
+}
+
+func (c *reverseMuxConn) startIdle() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if !c.closed && c.idle == nil {
 		c.until = time.Now().Add(reverseHalfCloseIdleTimeout)
 		c.idle = time.AfterFunc(reverseHalfCloseIdleTimeout, c.expire)
 	}
-	return nil
+}
+
+func (c *reverseMuxConn) progress() {
+	c.mu.Lock()
+	if c.idle != nil {
+		c.until = time.Now().Add(reverseHalfCloseIdleTimeout)
+	}
+	c.mu.Unlock()
 }
 
 func (c *reverseMuxConn) Read(p []byte) (int, error) {
 	n, err := c.Stream.Read(p)
 	if n > 0 {
-		c.mu.Lock()
-		if c.idle != nil {
-			c.until = time.Now().Add(reverseHalfCloseIdleTimeout)
-		}
-		c.mu.Unlock()
+		c.progress()
+	}
+	if errors.Is(err, io.EOF) {
+		// A peer that finished its response may no longer be draining
+		// our upload. A blocked writer will get no more window updates.
+		c.startIdle()
+	}
+	return n, err
+}
+
+func (c *reverseMuxConn) Write(p []byte) (int, error) {
+	n, err := c.Stream.Write(p)
+	if n > 0 {
+		c.progress()
 	}
 	return n, err
 }
@@ -130,7 +151,7 @@ func (c *reverseMuxConn) expire() {
 	_ = c.Reset()
 }
 
-func (c *reverseMuxConn) Close() error {
+func (c *reverseMuxConn) stopIdle() {
 	c.mu.Lock()
 	c.closed = true
 	if c.idle != nil {
@@ -138,10 +159,24 @@ func (c *reverseMuxConn) Close() error {
 		c.idle = nil
 	}
 	c.mu.Unlock()
-	// Reply to a peer FIN before resetting. Reset is a no-op after both
-	// FINs, but wakes a peer still blocked writing beyond its window.
-	_ = c.Stream.CloseWrite()
-	return c.Reset()
+}
+
+func (c *reverseMuxConn) Close() error {
+	c.stopIdle()
+	// Send FIN only. Older yamux readers discard buffered data on RST,
+	// even when the FIN arrived first.
+	return c.Stream.Close()
+}
+
+// AbortReverseStream interrupts both directions of an abandoned stream,
+// including a peer blocked writing beyond its remaining window.
+func AbortReverseStream(conn net.Conn) {
+	if mux, ok := conn.(*reverseMuxConn); ok {
+		mux.stopIdle()
+		_ = mux.Reset()
+		return
+	}
+	_ = conn.Close()
 }
 
 // MuxSession serializes SYN publication, not authentication or stream traffic.
@@ -217,7 +252,7 @@ func (m *ReverseMux) Open(ctx context.Context, capability string) (net.Conn, err
 		return nil, err
 	}
 	if err := authenticateReverseStream(ctx, conn, capability); err != nil {
-		_ = conn.Close()
+		AbortReverseStream(conn)
 		return nil, err
 	}
 	return conn, nil
@@ -269,7 +304,7 @@ func authenticateReverseStream(ctx context.Context, conn net.Conn, capability st
 	if err := conn.SetDeadline(deadline); err != nil {
 		return err
 	}
-	stopClose := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	stopClose := context.AfterFunc(ctx, func() { AbortReverseStream(conn) })
 	defer stopClose()
 	defer conn.SetDeadline(time.Time{})
 	return exchangeReverseCapability(conn, capability)
@@ -324,7 +359,7 @@ func readReverseStreamCapability(conn net.Conn) (string, error) {
 func RejectReverseStream(conn net.Conn, status byte) error {
 	_, err := conn.Write([]byte{status})
 	if mux, ok := conn.(*reverseMuxConn); ok {
-		_ = mux.Stream.Close()
+		_ = mux.Close()
 	}
 	return err
 }

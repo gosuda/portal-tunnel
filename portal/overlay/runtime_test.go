@@ -193,7 +193,7 @@ func TestGatewayRejectsUnverifiedSelfSignedIngress(t *testing.T) {
 	if err := gate.config.Relays.InsertCandidate(rogueDesc, time.Now().UTC()); err != nil {
 		t.Fatal(err)
 	}
-	forgedCap, err := signCapability(rogueAuthority, capabilityClaims{
+	capability, err := signCapability(rogueAuthority, capabilityClaims{
 		Version:            1,
 		LeaseIdentity:      types.Identity{Name: "victim", Address: rogueAuthority.Identity().Address},
 		LeaseID:            "lease_rogue",
@@ -206,10 +206,24 @@ func TestGatewayRejectsUnverifiedSelfSignedIngress(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	rec := httptest.NewRecorder()
-	client, upstream := gate.HandleConnect(rec, httptest.NewRequest(http.MethodGet, "/sdk/connect", nil), forgedCap, netip.MustParseAddr("192.0.2.99"))
-	if client != nil || upstream != nil || rec.Code != http.StatusForbidden {
-		t.Fatalf("unverified ingress accepted: code=%d client=%v upstream=%v body=%s", rec.Code, client, upstream, rec.Body.String())
+	for _, tc := range []struct {
+		capability string
+		status     int
+		code       string
+	}{
+		{capability, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable},
+		{capability + "!", http.StatusForbidden, types.APIErrorCodeUnauthorized},
+	} {
+		rec := httptest.NewRecorder()
+		_, release, admitted := gate.admitHandleConnectRequest(rec, netip.MustParseAddr("192.0.2.99"), tc.capability)
+		var body struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if admitted || release != nil || json.Unmarshal(rec.Body.Bytes(), &body) != nil || rec.Code != tc.status || body.Error.Code != tc.code {
+			t.Fatalf("admitted=%t response=%d %s, want rejection %d %s", admitted, rec.Code, rec.Body, tc.status, tc.code)
+		}
 	}
 }
 
@@ -838,6 +852,115 @@ func checkReplacementEndpoint(t *testing.T, runtime *Runtime, input IssueInput, 
 		t.Fatalf("replacement endpoint gateway = %#v, want signed second descriptor", replacement.Gateway)
 	}
 	return replacement
+}
+
+func TestInboundMuxCanceledOpensPreserveSiblingAndAuthLimit(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	authority := testAuthority(t, "ingress")
+	ingress := newRotationRuntime(t, authority, testDestination("ingress"))
+	ingress.ctx = t.Context()
+	ingress.inbound = make(chan struct{}, connectionLimit)
+	ingress.offers = make(chan ReverseOffer, 1)
+	peer := testDestination("gateway")
+	capability, err := signCapability(authority, capabilityClaims{
+		Version:            1,
+		LeaseIdentity:      types.Identity{Name: "lease", Address: authority.Identity().Address},
+		LeaseID:            "lease_1",
+		ExpiresAt:          time.Now().UTC().Add(time.Minute),
+		Ingress:            testDescriptor(t, authority, "https://ingress.example", ingress.Destination(), 0),
+		GatewayAddress:     testAuthority(t, "gateway").Identity().Address,
+		GatewayDestination: peer,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, remote := net.Pipe()
+	go ingress.serveInboundMuxSession(remote, peer)
+	client, err := yamux.Client(local, overlayYamuxConfig(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	open := func() *yamux.Stream {
+		t.Helper()
+		stream, err := client.OpenStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stream.SetDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+		return stream
+	}
+	sibling := open()
+	if err := binary.Write(sibling, binary.BigEndian, uint16(len(capability))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(sibling, capability); err != nil {
+		t.Fatal(err)
+	}
+	var offer ReverseOffer
+	select {
+	case offer = <-ingress.ReverseOffers():
+		defer offer.Close()
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	for range 8 {
+		if err := open().Reset(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A FIN without a capability, partial frames and invalid sizes still count.
+	for _, tc := range []struct {
+		frame []byte
+		fin   bool
+	}{
+		{nil, true},
+		{[]byte{0}, true},
+		{[]byte{0, 2, 'x'}, true},
+		{[]byte{0, 0}, false},
+		{[]byte{0xff, 0xff}, false},
+		{[]byte{1}, true},
+		{[]byte{0, 1}, true},
+	} {
+		stream := open()
+		if len(tc.frame) > 0 {
+			if _, err := stream.Write(tc.frame); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Invalid lengths are rejected immediately, without waiting for FIN.
+		if tc.fin {
+			if err := stream.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var buf [1]byte
+		if n, err := stream.Read(buf[:]); n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("frame %x: expected stream FIN, got n=%d err=%v", tc.frame, n, err)
+		}
+	}
+	// The last FIN confirms all preceding opens have been dispatched.
+	ingress.inboundMuxWG.Wait()
+	if err := offer.Accept(); err != nil {
+		t.Fatal(err)
+	}
+	var status [1]byte
+	if _, err := io.ReadFull(sibling, status[:]); err != nil || status[0] != types.OverlayStatusAccepted {
+		t.Fatalf("sibling after canceled opens: status=%d err=%v", status[0], err)
+	}
+	if err := open().CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-client.CloseChan():
+	case <-ctx.Done():
+		t.Fatal("session survived eight authentication failures")
+	}
 }
 
 func TestInboundMuxPerPeerCapAndClosedMuxDialRejection(t *testing.T) {

@@ -479,10 +479,26 @@ func TestTenantBudgetReconcilesOnlyMatchingSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{TenantIssuanceStateDir: t.TempDir(), CADirURL: "https://ca.example/directory"}
+	root := t.TempDir()
+	t.Chdir(root)
+	for _, dir := range []string{" state", "state"} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	neighbor := filepath.Join(root, "state", tenantJournalFile)
+	untouched := []byte("another issuer's journal\n")
+	if err := os.WriteFile(neighbor, untouched, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{BaseDomain: "example.com", TenantIssuanceStateDir: "./ state", CADirURL: "https://ca.example/directory"}
+	if err := cfg.ValidateTenantIssuanceState(); err != nil {
+		t.Fatal(err)
+	}
 	manager := &Manager{cfg: cfg}
 	// Force replacement so reconciliation has to append to the new journal.
-	if err := os.WriteFile(filepath.Join(cfg.TenantIssuanceStateDir, tenantJournalFile), bytes.Repeat([]byte{'\n'}, tenantJournalCompactThreshold), 0600); err != nil {
+	path := filepath.Join(root, " state", tenantJournalFile)
+	if err := os.WriteFile(path, bytes.Repeat([]byte{'\n'}, tenantJournalCompactThreshold), 0600); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()
@@ -495,10 +511,32 @@ func TestTenantBudgetReconcilesOnlyMatchingSuccess(t *testing.T) {
 	if err := reservation.reconcile(chain, wrong); err == nil {
 		t.Fatal("mismatched public key reconciled")
 	}
-	if err := reservation.reconcile(chain, csr); err != nil {
+	t.Chdir("state")
+	err = reservation.reconcile(chain, csr)
+	reservation.lock.Close()
+	if err != nil {
 		t.Fatal(err)
 	}
-	reservation.lock.Close()
+	if got, err := os.ReadFile(neighbor); err != nil || !bytes.Equal(got, untouched) {
+		t.Fatalf("compaction changed the neighboring journal: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var order, result tenantOrderEntry
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if err := dec.Decode(&order); err != nil {
+		t.Fatal(err)
+	}
+	if err := dec.Decode(&result); err != nil {
+		t.Fatal(err)
+	}
+	if order.Host != "tenant.example.com" || order.ID == "" || !order.NotAfter.IsZero() ||
+		result.ID != order.ID || result.NotAfter.IsZero() {
+		t.Fatalf("expected reservation and matching result in configured journal, got %+v and %+v", order, result)
+	}
+	t.Chdir(root)
 	restarted := &Manager{cfg: cfg}
 	next, err := restarted.reserveTenantOrder("tenant.example.com", now.Add(17*time.Hour))
 	if err != nil {

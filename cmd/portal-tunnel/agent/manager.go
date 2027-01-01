@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -175,6 +176,9 @@ func (m *manager) AddTunnel(req AgentTunnelRequest) error {
 		return fmt.Errorf("tunnel %q already exists", tunnelCfg.ID)
 	}
 	cfg.Tunnels = append(cfg.Tunnels, tunnelCfg)
+	if err := cfg.normalize(path); err != nil {
+		return err
+	}
 	return m.writeConfigAndApply(path, mode, cfg)
 }
 
@@ -250,8 +254,25 @@ func (m *manager) updateTunnelConfig(id string, update func(*TunnelConfig) error
 	if index < 0 {
 		return fmt.Errorf("tunnel %q not found", id)
 	}
+	before := cfg.Tunnels[index]
 	if err := update(&cfg.Tunnels[index]); err != nil {
 		return err
+	}
+	if err := cfg.normalize(path); err != nil {
+		return err
+	}
+	if reflect.DeepEqual(before, cfg.Tunnels[index]) {
+		// An idempotent PATCH is not a reload of other edits on disk. Only a
+		// pending stop of this tunnel requires us to finish the transition.
+		m.mu.RLock()
+		tunnel := m.tunnels[id]
+		m.mu.RUnlock()
+		if tunnel == nil {
+			return nil
+		}
+		if _, stopping := tunnel.configForUpdate(); !stopping {
+			return nil
+		}
 	}
 	return m.writeConfigAndApply(path, mode, cfg)
 }
@@ -286,10 +307,6 @@ func (m *manager) loadConfigDocument() (Config, string, os.FileMode, error) {
 }
 
 func (m *manager) writeConfigAndApply(path string, mode os.FileMode, cfg Config) error {
-	cfg.sourcePath = path
-	if err := cfg.normalize(path); err != nil {
-		return err
-	}
 	if err := cfg.Validate(); err != nil {
 		return err
 	}
@@ -309,10 +326,7 @@ func (m *manager) writeConfigAndApply(path string, mode os.FileMode, cfg Config)
 	}
 	for id, tunnel := range m.tunnels {
 		desired, keep := next[id]
-		tunnel.mu.RLock()
-		current := tunnel.cfg
-		stopping := tunnel.done != nil && tunnel.cancel == nil
-		tunnel.mu.RUnlock()
+		current, stopping := tunnel.configForUpdate()
 		if !keep || stopping {
 			toStop = append(toStop, tunnel)
 			continue
@@ -331,6 +345,18 @@ func (m *manager) writeConfigAndApply(path string, mode os.FileMode, cfg Config)
 	}
 	m.mu.RUnlock()
 
+	// Publish beside the actual file without replacing a config symlink.
+	// Relative settings still resolve against the configured source path.
+	target, err := filepath.EvalSymlinks(path)
+	if err != nil {
+		return err
+	}
+	staged, err := stageConfigDocument(target, mode, cfg)
+	if err != nil {
+		return err
+	}
+	defer os.Remove(staged)
+
 	if len(toStop) > 0 {
 		ctx, cancel := context.WithTimeout(root, 15*time.Second)
 		err := stopTunnels(ctx, toStop)
@@ -344,7 +370,7 @@ func (m *manager) writeConfigAndApply(path string, mode os.FileMode, cfg Config)
 	if err := root.Err(); err != nil {
 		return err
 	}
-	if err := writeConfigDocument(path, mode, cfg); err != nil {
+	if err := os.Rename(staged, target); err != nil {
 		for _, tunnel := range toStop {
 			tunnel.Start(root)
 		}
@@ -372,7 +398,6 @@ func (m *manager) writeConfigAndApply(path string, mode os.FileMode, cfg Config)
 	}
 	m.mu.Unlock()
 
-	var err error
 	for _, tunnel := range toUpdate {
 		err = errors.Join(err, tunnel.updateSettings())
 	}
@@ -411,6 +436,12 @@ type managedTunnel struct {
 	runtime   *tunnel.Runtime
 	lastError string
 	address   string
+}
+
+func (t *managedTunnel) configForUpdate() (cfg TunnelConfig, stopping bool) {
+	t.mu.RLock()
+	defer t.mu.RUnlock()
+	return t.cfg, t.done != nil && t.cancel == nil
 }
 
 func (t *managedTunnel) Start(parent context.Context) {

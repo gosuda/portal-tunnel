@@ -72,7 +72,7 @@ func (r *Runtime) admitHandleConnectRequest(w http.ResponseWriter, source netip.
 	}
 	verifiedIngress, ok := r.config.Relays.VerifyRelay(claims.Ingress, now)
 	if !ok {
-		utils.WriteAPIError(w, http.StatusForbidden, types.APIErrorCodeUnauthorized, "reverse capability is invalid")
+		utils.WriteAPIError(w, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay route is unavailable")
 		return discovery.VerifiedRelay{}, nil, false
 	}
 	sourcePrefix := utils.SourcePrefix(source)
@@ -734,8 +734,24 @@ func (r *Runtime) acceptReverse(conn net.Conn, peer string, onAuth func(valid bo
 			closeNow(conn)
 		}
 	}()
-	raw, ok := acceptReverseRead(conn)
-	if !ok {
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	var header [2]byte
+	if n, err := io.ReadFull(conn, header[:]); err != nil {
+		// A canceled open can reset the stream after SYN but before framing.
+		var reset *yamux.StreamError
+		if n == 0 && errors.As(err, &reset) && reset.Remote {
+			return
+		}
+		onAuth(false)
+		return
+	}
+	size := binary.BigEndian.Uint16(header[:])
+	if size == 0 || size > capabilityLimit {
+		onAuth(false)
+		return
+	}
+	raw := make([]byte, size)
+	if _, err := io.ReadFull(conn, raw); err != nil {
 		onAuth(false)
 		return
 	}
@@ -754,19 +770,6 @@ func (r *Runtime) acceptReverse(conn net.Conn, peer string, onAuth func(valid bo
 		handoff = true
 	case <-offerDone:
 	}
-}
-
-func acceptReverseRead(conn net.Conn) ([]byte, bool) {
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-	var size uint16
-	if err := binary.Read(conn, binary.BigEndian, &size); err != nil || size == 0 || int(size) > capabilityLimit {
-		return nil, false
-	}
-	raw := make([]byte, size)
-	if _, err := io.ReadFull(conn, raw); err != nil {
-		return nil, false
-	}
-	return raw, true
 }
 
 func (r *Runtime) acceptReverseVerify(conn net.Conn, peer string, raw []byte) (capabilityClaims, bool) {

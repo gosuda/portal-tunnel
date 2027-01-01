@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/gosuda/portal-tunnel/v2/portal/transport"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
@@ -37,7 +38,7 @@ func (p *proxy) bridge(ctx context.Context, left, right net.Conn, identityKey ty
 		_ = left.SetDeadline(time.Now())
 		_ = right.SetDeadline(time.Now())
 		_ = left.Close()
-		_ = right.Close()
+		transport.AbortReverseStream(right)
 	})
 	pump := func(dst, src net.Conn) {
 		writer := throttledConn{dst, ctx, p, identityKey, bpsManager}

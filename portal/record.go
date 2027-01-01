@@ -184,6 +184,7 @@ func (r *leaseRecord) sourceAtLimitLocked(source netip.Prefix) bool {
 
 func (r *leaseRecord) abortBridge(bridge *leaseBridge) {
 	r.mu.Lock()
+	aborted := bridge.ctx.Err() != nil
 	bridge.cancel()
 	inbound, reverse := bridge.inbound, bridge.reverse
 	r.mu.Unlock()
@@ -193,7 +194,11 @@ func (r *leaseRecord) abortBridge(bridge *leaseBridge) {
 	}
 	if reverse != nil {
 		_ = reverse.SetDeadline(time.Now())
-		_ = reverse.Close()
+		if aborted {
+			transport.AbortReverseStream(reverse)
+		} else {
+			_ = reverse.Close()
+		}
 	}
 }
 

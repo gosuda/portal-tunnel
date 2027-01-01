@@ -248,15 +248,23 @@ type tenantOrderReservation struct {
 	entry tenantOrderEntry
 }
 
-func (cfg Config) tenantIssuanceStateAvailable() bool {
+func (cfg Config) tenantJournalPath() (string, error) {
 	if cfg.TenantIssuanceStateDir == "" {
+		return "", errTenantStateRequired
+	}
+	// A cleaned relative path can start with whitespace that atomic writes trim.
+	return filepath.Abs(filepath.Join(cfg.TenantIssuanceStateDir, tenantJournalFile))
+}
+
+func (cfg Config) tenantIssuanceStateAvailable() bool {
+	path, err := cfg.tenantJournalPath()
+	if err != nil {
 		return false
 	}
-	dirInfo, err := os.Stat(cfg.TenantIssuanceStateDir)
+	dirInfo, err := os.Stat(filepath.Dir(path))
 	if err != nil || !dirInfo.IsDir() {
 		return false
 	}
-	path := filepath.Join(cfg.TenantIssuanceStateDir, tenantJournalFile)
 	for _, candidate := range []string{path, path + ".lock"} {
 		info, err := os.Stat(candidate)
 		if err == nil && !info.Mode().IsRegular() {
@@ -275,17 +283,19 @@ func (cfg Config) ValidateTenantIssuanceState() error {
 	if utils.IsLocalRelayHost(cfg.BaseDomain) {
 		return nil
 	}
-	if cfg.TenantIssuanceStateDir == "" {
-		return errTenantStateRequired
+	path, err := cfg.tenantJournalPath()
+	if err != nil {
+		return err
 	}
-	dirInfo, err := os.Stat(cfg.TenantIssuanceStateDir)
+	dir := filepath.Dir(path)
+	dirInfo, err := os.Stat(dir)
 	if err != nil {
 		return fmt.Errorf("stat tenant issuance state: %w", err)
 	}
 	if !dirInfo.IsDir() {
-		return fmt.Errorf("tenant issuance state %q is not a directory", cfg.TenantIssuanceStateDir)
+		return fmt.Errorf("tenant issuance state %q is not a directory", dir)
 	}
-	probe, err := os.CreateTemp(cfg.TenantIssuanceStateDir, ".probe-*")
+	probe, err := os.CreateTemp(dir, ".probe-*")
 	if err != nil {
 		return fmt.Errorf("write tenant issuance state: %w", err)
 	}
@@ -293,7 +303,6 @@ func (cfg Config) ValidateTenantIssuanceState() error {
 	if err := errors.Join(probe.Close(), os.Remove(probeName)); err != nil {
 		return fmt.Errorf("clean tenant issuance state probe: %w", err)
 	}
-	path := filepath.Join(cfg.TenantIssuanceStateDir, tenantJournalFile)
 	lockPath := path + ".lock"
 	lockFile, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
@@ -323,8 +332,9 @@ func (cfg Config) ValidateTenantIssuanceState() error {
 }
 
 func (m *Manager) reserveTenantOrder(host string, now time.Time) (*tenantOrderReservation, error) {
-	if m.cfg.TenantIssuanceStateDir == "" {
-		return nil, errTenantStateRequired
+	path, err := m.cfg.tenantJournalPath()
+	if err != nil {
+		return nil, err
 	}
 	domain, err := publicsuffix.EffectiveTLDPlusOne(host)
 	if err != nil {
@@ -332,7 +342,6 @@ func (m *Manager) reserveTenantOrder(host string, now time.Time) (*tenantOrderRe
 	}
 
 	// Compaction replaces the journal. Hold a stable lock through reconciliation.
-	path := filepath.Join(m.cfg.TenantIssuanceStateDir, tenantJournalFile)
 	lock, err := utils.TryLockFile(path + ".lock")
 	if err != nil {
 		if errors.Is(err, utils.ErrFileLocked) {
@@ -349,7 +358,7 @@ func (m *Manager) reserveTenantOrder(host string, now time.Time) (*tenantOrderRe
 	// has no directory Sync; the shared volume must provide durable renames.
 	if err == nil && runtime.GOOS != "windows" {
 		var dir *os.File
-		dir, err = os.Open(m.cfg.TenantIssuanceStateDir)
+		dir, err = os.Open(filepath.Dir(path))
 		if err == nil {
 			err = errors.Join(dir.Sync(), dir.Close())
 		}

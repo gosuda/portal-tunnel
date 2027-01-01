@@ -54,9 +54,7 @@ func testManager(t *testing.T, tunnels ...TunnelConfig) (*manager, string) {
 	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeConfigDocument(path, 0o600, cfg); err != nil {
-		t.Fatal(err)
-	}
+	saveConfigFixture(t, path, 0o600, cfg)
 	loaded, err := LoadExistingConfig(path)
 	if err != nil {
 		t.Fatal(err)
@@ -579,6 +577,113 @@ func checkUpdateRejectionUnchanged(t *testing.T, m *manager, path, secret string
 	}
 }
 
+func TestAgentUpdatePreservesConfigSymlink(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "actual.toml")
+	writeConfigFixture(t, target, "[[tunnels]]\nid = 'site'\nserve = './site'\n")
+	link := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	m := newManager(loadConfigFixture(t, link), DefaultControlAddr)
+	if err := m.UpdateTunnel("site", AgentTunnelUpdateRequest{MaxActiveRelays: new(3)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Readlink(link); err != nil {
+		t.Fatalf("update replaced the configured symlink: %v", err)
+	}
+	got := loadConfigFixture(t, target).Tunnels[0]
+	if got.MaxActiveRelays != 3 || got.Serve != filepath.Join(filepath.Dir(link), "site") {
+		t.Fatalf("target settings after update: %+v", got)
+	}
+}
+
+func TestZeroModeConfigCannotBeStaged(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	writeConfigFixture(t, path, "# locked")
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+	if _, err := stageConfigDocument(path, 0, Config{}); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("stage mode-000 config: %v, want permission error", err)
+	}
+}
+
+func TestReadOnlyConfigKeepsLiveTunnelOnRejectedRestart(t *testing.T) {
+	web := testTunnel("web")
+	web.Provider = "credential"
+	m, path := testManager(t, web)
+	startManager(t, m)
+	eventually(t, "web to run", func() bool { return tunnelStatus(t, m, "web").State == "running" })
+	relay, err := utils.NormalizeRelayURL("https://127.0.0.1:2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	connectTunnelRelay(t, m, "web", relay)
+	before := readConfigFixture(t, path)
+	if err := os.Chmod(path, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+
+	req := AgentTunnelUpdateRequest{Auth: map[string]json.RawMessage{"auth": json.RawMessage(`""`)}}
+	if err := m.UpdateTunnel("web", req); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("update read-only config: %v, want permission error", err)
+	}
+	if !bytes.Equal(readConfigFixture(t, path), before) {
+		t.Fatal("rejected restart changed the config")
+	}
+	if got := tunnelStatus(t, m, "web"); got.State != "running" || got.Provider != "credential" || !statusHasRelay(got, relay) {
+		t.Fatalf("rejected restart disrupted the live tunnel: %+v", got)
+	}
+}
+
+func TestNoOpPatchDoesNotApplyExternalEdits(t *testing.T) {
+	a, b := testTunnel("a"), testTunnel("b")
+	a.Description = "unchanged"
+	m, path := testManager(t, a, b)
+	startManager(t, m)
+	eventually(t, "b to run", func() bool { return tunnelStatus(t, m, "b").State == "running" })
+	relay, err := utils.NormalizeRelayURL("https://127.0.0.1:2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	connectTunnelRelay(t, m, "b", relay)
+
+	edited := loadConfigFixture(t, path)
+	edited.Tunnels[1].TargetAddr = "127.0.0.1:4000"
+	saveConfigFixture(t, path, 0o600, edited)
+	document := "# pending external edits\n" + string(readConfigFixture(t, path))
+	writeConfigFixture(t, path, document)
+	for _, patch := range []string{`{"metadata":{"description":"unchanged"}}`, `{"auth_allowed_wallets":[],"auth_email_list":[]}`} {
+		code, body := callControl(t, m, http.MethodPatch, types.PathAgentTunnelsPrefix+"a", patch)
+		if code != http.StatusAccepted {
+			t.Fatalf("PATCH %s: status = %d, body = %s", patch, code, body)
+		}
+	}
+	if got := tunnelStatus(t, m, "b"); got.State != "running" || got.TargetAddr != b.TargetAddr || !statusHasRelay(got, relay) {
+		t.Fatalf("no-op PATCH to a reloaded b: %+v", got)
+	}
+	if string(readConfigFixture(t, path)) != document {
+		t.Fatal("no-op PATCH rewrote the edited config")
+	}
+}
+
+func TestNoOpPatchRestartsStoppedTunnel(t *testing.T) {
+	web := testTunnel("web")
+	web.MaxActiveRelays = 2
+	m, _ := testManager(t, web)
+	startManager(t, m)
+	eventually(t, "web to run", func() bool { return tunnelStatus(t, m, "web").State == "running" })
+	if err := m.Stop(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.UpdateTunnel("web", AgentTunnelUpdateRequest{MaxActiveRelays: new(2)}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "web to resume after retry", func() bool { return tunnelStatus(t, m, "web").State == "running" })
+}
+
 func TestTunnelRestartTimeoutRetainsRuntimeUntilRetry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		cfg := testTunnel("web")
@@ -627,6 +732,9 @@ func TestTunnelConfigRetryAfterDelayedDeletion(t *testing.T) {
 		add := AgentTunnelRequest{ID: "new", RelayURLs: []string{unreachableRelay}, Discovery: new(false), Overlay: true}
 		if err := m.AddTunnel(add); !errors.Is(err, context.DeadlineExceeded) {
 			t.Fatalf("add with pending shutdown: %v", err)
+		}
+		if files, err := os.ReadDir(filepath.Dir(path)); err != nil || len(files) != 1 || files[0].Name() != filepath.Base(path) {
+			t.Fatalf("failed joins left files beside the config: %v, %v", files, err)
 		}
 		close(done)
 		if err := m.DeleteTunnel("old"); err != nil {

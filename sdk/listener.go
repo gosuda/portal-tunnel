@@ -634,7 +634,7 @@ func (l *listener) admit(ctx context.Context, conn net.Conn, tenantTLS tenantTLS
 	// speaks first.
 	if !l.tcpEnabled || len(binding) != 0 {
 		// Abort below TLS: a graceful Close can wait for close_notify.
-		stopPeek := context.AfterFunc(ctx, func() { _ = raw.Close() })
+		stopPeek := context.AfterFunc(ctx, func() { transport.AbortReverseStream(raw) })
 		var handled bool
 		var err error
 		nextConn, handled, err = l.mitmManager.maybeHandleConn(conn)
@@ -867,15 +867,7 @@ func (l *listener) runReverseSessionLoop(ctx context.Context, tenantTLS tenantTL
 		lease, _ := l.leaseSnapshot()
 		operation := "reverse endpoint connect"
 		conn, err := reverseTransport.Open(ctx)
-		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) {
-				return nil
-			}
-			if staleLeaseError(err) {
-				return errLeaseRefreshRequired
-			}
-			l.reportRefusal(err)
-		} else {
+		if err == nil {
 			l.reportStreamReady()
 			select {
 			case probeReady <- struct{}{}:
@@ -886,23 +878,31 @@ func (l *listener) runReverseSessionLoop(ctx context.Context, tenantTLS tenantTL
 				retries = 0
 				continue
 			}
-			if errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) {
-				return nil
-			}
 			operation = "reverse endpoint session"
+		}
+		// A disconnected WebSocket can report net.ErrClosed to every
+		// stream. Only the lease context retires a reverse worker.
+		if canceled := ctx.Err(); canceled != nil {
+			return canceled
+		}
+		if conn == nil {
+			if staleLeaseError(err) {
+				return errLeaseRefreshRequired
+			}
+			l.reportRefusal(err)
 		}
 		if l.isAlternateReverseEndpoint(lease.reverse.URL) {
 			if refreshErr := l.refreshReverseEndpointAfterFailure(ctx, lease.reverse.Capability); refreshErr != nil {
 				return refreshErr
 			}
 			if !l.waitRetry(ctx, operation, err, 1, sessionSlot) {
-				return nil
+				return ctx.Err()
 			}
 			continue
 		}
 		retries++
 		if !l.waitRetry(ctx, "reverse session connect", err, retries, sessionSlot) {
-			return err
+			return ctx.Err()
 		}
 	}
 }
@@ -916,7 +916,7 @@ func (l *listener) claimReverseSession(ctx context.Context, conn net.Conn, tenan
 
 	select {
 	case <-ctx.Done():
-		_ = conn.Close()
+		transport.AbortReverseStream(conn)
 		return ctx.Err()
 	case l.admitting <- struct{}{}:
 	}
