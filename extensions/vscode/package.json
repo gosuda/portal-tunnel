@@ -16,7 +16,7 @@
   },
   "packageManager": "pnpm@10.34.5",
   "engines": {
-    "vscode": "^1.146.0"
+    "vscode": "^1.150.0"
   },
   "extensionKind": [
     "workspace"
