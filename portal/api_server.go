@@ -62,6 +62,7 @@ func (e *apiError) Error() string { return e.msg }
 
 var (
 	errFeatureUnavailable       = &apiError{types.APIErrorCodeFeatureUnavailable, "feature unavailable", http.StatusServiceUnavailable}
+	errRegistrationStale        = &apiError{types.APIErrorCodeInternal, "registration expired or superseded; retry registration", http.StatusServiceUnavailable}
 	errOverlayUnavailable       = &apiError{types.APIErrorCodeFeatureUnavailable, "relay overlay is unavailable", http.StatusServiceUnavailable}
 	errHostnameConflict         = &apiError{types.APIErrorCodeHostnameConflict, "hostname conflict", http.StatusConflict}
 	errUnnamedHTTPNeedsLocalTLS = &apiError{types.APIErrorCodeInvalidRequest, "unnamed HTTP services require Local TLS", http.StatusBadRequest}
@@ -387,21 +388,25 @@ func (s *Server) HandleRegister(w http.ResponseWriter, r *http.Request, begin fu
 	// keep the existing identity decision so joining a service cannot interrupt
 	// its siblings. Mux publishes the current decision before returning either
 	// kind of token.
-	record, replaced, resp, err := s.registry.commitRegister(challenge.Request, registration, !challenge.Request.Replica)
-	if replaced != nil {
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(r.Context()), defaultClaimTimeout)
-		s.deleteLeaseDNS(cleanupCtx, replaced)
-		cleanupCancel()
-	}
+	record, retired, resp, err := s.registry.commitRegister(challenge.Request, registration)
 	if err != nil {
 		writeAPIErrorResponse(w, err)
 		return identityKey, types.RegisterResponse{}, false
 	}
-	if !s.syncHandleRegisterLeaseDNS(w, r, record, resp) {
+	dnsCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), defaultClaimTimeout)
+	defer cancel()
+	for _, previous := range retired {
+		s.deleteLeaseDNS(dnsCtx, previous)
+	}
+	if err := s.syncLeaseDNS(dnsCtx, record); err != nil {
+		if removed, _ := s.registry.Unregister(types.UnregisterRequest{AccessToken: resp.AccessToken}); removed != nil {
+			s.deleteLeaseDNS(dnsCtx, removed)
+		}
+		writeAPIErrorResponse(w, err)
 		return identityKey, types.RegisterResponse{}, false
 	}
 	if record.tcpPort > 0 {
-		go s.serveTCP(record)
+		s.startTCP(record)
 	}
 
 	return record.ServiceKey(), resp, true
@@ -428,29 +433,10 @@ func (s *Server) issueHandleRegisterDescriptors(challenge *identity.RegisterChal
 	return self, descriptors, nil
 }
 
-func (s *Server) syncHandleRegisterLeaseDNS(w http.ResponseWriter, r *http.Request, record *leaseRecord, resp types.RegisterResponse) bool {
-	dnsCtx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), defaultClaimTimeout)
-	err := s.syncLeaseDNS(dnsCtx, record)
-	cancel()
-	if err != nil {
-		removed, _ := s.registry.Unregister(types.UnregisterRequest{AccessToken: resp.AccessToken})
-		if removed == nil {
-			s.registry.closeRecord(record)
-			removed = record
-		}
-		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(r.Context()), defaultClaimTimeout)
-		s.deleteLeaseDNS(cleanupCtx, removed)
-		cleanupCancel()
-		writeAPIErrorResponse(w, err)
-		return false
-	}
-	return true
-}
-
 // HandleRegisterChallenge issues a registration challenge without publishing
 // the success response, allowing the relay to apply access state first.
 func (s *Server) HandleRegisterChallenge(w http.ResponseWriter, r *http.Request, sourceAddr netip.Addr) (types.ServiceIdentityKey, types.RegisterChallengeResponse, bool) {
-	req, ok := utils.DecodeJSONRequest[types.RegisterChallengeRequest](w, r, 64<<10)
+	req, ok := utils.DecodeJSONRequest[types.RegisterChallengeRequest](w, r, defaultControlBodyLimit)
 	if !ok {
 		return types.ServiceIdentityKey{}, types.RegisterChallengeResponse{}, false
 	}
@@ -520,7 +506,7 @@ func (s *Server) HandleRenew(w http.ResponseWriter, r *http.Request, sourceAddr 
 		return
 	}
 
-	req, ok := utils.DecodeJSONRequest[types.RenewRequest](w, r, defaultControlBodyLimit)
+	req, ok := utils.DecodeJSONRequest[types.RenewRequest](w, r, leaseTokenBodyLimit)
 	if !ok {
 		return
 	}
@@ -539,7 +525,7 @@ func (s *Server) HandleUnregister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	req, ok := utils.DecodeJSONRequest[types.UnregisterRequest](w, r, defaultControlBodyLimit)
+	req, ok := utils.DecodeJSONRequest[types.UnregisterRequest](w, r, leaseTokenBodyLimit)
 	if !ok {
 		return
 	}
@@ -559,7 +545,7 @@ func (s *Server) HandleReverseEndpoint(w http.ResponseWriter, r *http.Request) {
 	if !utils.RequireMethod(w, r, http.MethodPost) {
 		return
 	}
-	req, ok := utils.DecodeJSONRequest[types.ReverseEndpointRequest](w, r, defaultControlBodyLimit)
+	req, ok := utils.DecodeJSONRequest[types.ReverseEndpointRequest](w, r, leaseTokenBodyLimit)
 	if !ok {
 		return
 	}
@@ -600,28 +586,6 @@ func (s *Server) serveReverseMux(lease *leaseRecord, session *transport.ReverseM
 		}
 		s.registry.Touch(lease.ServiceKey(), lease.id, sourceAddr, time.Now())
 	}
-}
-
-func (s *Server) hijackReverseConn(w http.ResponseWriter) (net.Conn, bool) {
-	hijacker, ok := w.(http.Hijacker)
-	if !ok {
-		utils.WriteAPIError(w, http.StatusInternalServerError, types.APIErrorCodeHijackUnsupported, "hijacking is not supported")
-		return nil, false
-	}
-	conn, rw, err := hijacker.Hijack()
-	if err != nil {
-		utils.WriteAPIError(w, http.StatusInternalServerError, types.APIErrorCodeHijackFailed, err.Error())
-		return nil, false
-	}
-	if _, err := rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: raw\r\nConnection: Upgrade\r\n\r\n"); err != nil {
-		_ = conn.Close()
-		return nil, false
-	}
-	if err := rw.Flush(); err != nil {
-		_ = conn.Close()
-		return nil, false
-	}
-	return conn, true
 }
 
 func (s *Server) offerReverseLease(lease *leaseRecord, conn net.Conn, sourceAddr netip.Addr) {
@@ -672,9 +636,9 @@ func (s *Server) HandleConnect(w http.ResponseWriter, r *http.Request, sourceAdd
 
 	capability := strings.TrimSpace(r.Header.Get(types.HeaderReverseCapability))
 	if s.overlay != nil && s.overlay.Handles(capability) {
-		client, gateway, serviceKey := s.overlay.HandleConnect(w, r, capability, sourceAddr)
+		client, gateway := s.overlay.HandleConnect(w, r, capability, sourceAddr)
 		if client != nil {
-			s.proxy.bridge(s.ingressCtx, client, gateway, serviceKey, s.registry.bps)
+			s.proxy.bridge(s.ingressCtx, client, gateway, types.ServiceIdentityKey{}, nil)
 		}
 		return
 	}
@@ -685,7 +649,7 @@ func (s *Server) HandleConnect(w http.ResponseWriter, r *http.Request, sourceAdd
 		return
 	}
 
-	conn, ok := s.hijackReverseConn(w)
+	conn, _, ok := transport.HijackRawUpgrade(w)
 	if !ok {
 		return
 	}
@@ -746,34 +710,76 @@ func (s *Server) serveCachedSite(w http.ResponseWriter, req *http.Request, host 
 	}
 	ctx, cancel := context.WithTimeout(req.Context(), 30*time.Second)
 	defer cancel()
-	httpTransport := s.serveCachedSiteFallbackTransport(host, record)
-	defer httpTransport.CloseIdleConnections()
+	var source netip.Prefix
+	if s.config().InspectionsPerSource > 0 {
+		if addrPort, err := netip.ParseAddrPort(strings.TrimSpace(req.RemoteAddr)); err == nil {
+			source = utils.SourcePrefix(addrPort.Addr())
+		}
+	}
+	bridge, err := s.registry.admitBridge(ctx, record, source, nil)
+	if err != nil {
+		status := http.StatusServiceUnavailable
+		if errors.Is(err, errLeaseSourceLimit) {
+			status = http.StatusTooManyRequests
+		}
+		http.Error(w, "static origin unavailable", status)
+		return
+	}
 	proxy := httputil.NewSingleHostReverseProxy(&url.URL{Scheme: "https", Host: host})
-	proxy.Transport = httpTransport
-	proxy.ServeHTTP(w, req.WithContext(ctx))
+	proxy.Transport = s.serveCachedSiteFallbackTransport(host, record, bridge)
+	s.proxy.serveHTTPBridge(w, req, record, bridge, proxy)
 }
 
-func (s *Server) serveCachedSiteFallbackTransport(host string, record *leaseRecord) *http.Transport {
+func (p *proxy) serveHTTPBridge(w http.ResponseWriter, req *http.Request, record *leaseRecord, bridge *leaseBridge, origin http.Handler) {
+	p.activeConns.Add(1)
+	defer p.activeConns.Add(-1)
+	// A canceled request context alone cannot interrupt a blocked ResponseWriter.
+	// Keep the bridge slot counted until ServeHTTP and the callback both finish.
+	closed := make(chan struct{})
+	stop := context.AfterFunc(bridge.ctx, func() {
+		defer close(closed)
+		controller := http.NewResponseController(w)
+		_ = controller.SetReadDeadline(time.Now())
+		// Allow a pending 502 to flush, but bound a stalled response writer.
+		_ = controller.SetWriteDeadline(time.Now().Add(250 * time.Millisecond))
+		record.abortBridge(bridge)
+	})
+	defer func() {
+		if !stop() {
+			<-closed
+		}
+		record.releaseBridge(bridge)
+	}()
+	origin.ServeHTTP(w, req.WithContext(bridge.ctx))
+}
+
+func (s *Server) serveCachedSiteFallbackTransport(host string, record *leaseRecord, bridge *leaseBridge) *http.Transport {
 	return &http.Transport{
 		DisableKeepAlives: true,
-		DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+		DialTLSContext: func(_ context.Context, _, _ string) (net.Conn, error) {
 			binding := s.registry.bindings.Issue(record.id, nil)
+			defer s.registry.bindings.Discard(binding)
+
 			var upstream net.Conn
 			for {
 				var err error
-				upstream, err = record.reverse.Acquire(ctx)
+				upstream, err = record.reverse.Acquire(bridge.ctx)
 				if err != nil {
-					s.registry.bindings.Discard(binding)
 					return nil, err
 				}
-				deadline, _ := ctx.Deadline()
+				if err := s.registry.activateBridge(record, bridge, upstream, nil); err != nil {
+					_ = upstream.Close()
+					return nil, err
+				}
+				deadline, _ := bridge.ctx.Deadline()
 				if err := transport.WriteTLSStart(upstream, binding, deadline); err == nil {
 					break
 				}
 				_ = upstream.Close()
 			}
-			conn := tls.Client(s.registry.bindings.FixHelloOnWrite(upstream, binding), s.acmeManager.TenantTLSConfig(host))
-			if err := conn.HandshakeContext(ctx); err != nil {
+			throttled := &throttledConn{upstream, bridge.ctx, &s.proxy, record.ServiceKey(), s.registry.bps}
+			conn := tls.Client(s.registry.bindings.FixHelloOnWrite(throttled, binding), s.acmeManager.TenantTLSConfig(host))
+			if err := conn.HandshakeContext(bridge.ctx); err != nil {
 				_ = conn.Close()
 				return nil, fmt.Errorf("cache fallback TLS: %w", err)
 			}

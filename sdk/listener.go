@@ -1,34 +1,25 @@
 package sdk
 
 import (
-	"bufio"
 	"bytes"
 	"cmp"
 	"context"
 	"crypto/tls"
-	"crypto/x509"
 	"errors"
 	"fmt"
-	"io"
 	"net"
 	"net/http"
-	"net/netip"
 	"net/url"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
-	"syscall"
 	"time"
 
-	"github.com/gosuda/keyless_tls/relay/l4"
 	"github.com/quic-go/quic-go"
 	"github.com/rs/zerolog/log"
 
 	"github.com/gosuda/portal-tunnel/v2/portal/cache"
 	"github.com/gosuda/portal-tunnel/v2/portal/certmonitor"
-	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
-	"github.com/gosuda/portal-tunnel/v2/portal/keyless"
 	"github.com/gosuda/portal-tunnel/v2/portal/localtls"
 	"github.com/gosuda/portal-tunnel/v2/portal/transport"
 	"github.com/gosuda/portal-tunnel/v2/types"
@@ -36,33 +27,21 @@ import (
 )
 
 var (
-	errDatagramFrameTargetsStaleAddress           = errors.New("datagram frame targets stale address")
-	errBrowserSDKCannotVerifyResolvedAddresses    = errors.New("browser SDK cannot verify resolved addresses for relay-selected gateways; use a direct relay with overlay disabled")
-	errRelayReturnedOverlayReverseEndpointBut     = errors.New("relay returned an overlay reverse endpoint but overlay is disabled")
-	errOverlayNotAdvertised                       = fmt.Errorf("%w: relay does not advertise overlay support", errRelayIncompatible)
-	errOverlayRequiredButRelayServedDirect        = fmt.Errorf("%w: overlay is required but the relay returned a direct reverse endpoint", errRelayIncompatible)
-	errRelayReturnedGatewayMetadataDirectReverse  = errors.New("relay returned gateway metadata for a direct reverse endpoint")
-	errRelayReturnedOverlayReverseEndpointWithout = errors.New("relay returned an overlay reverse endpoint without a signed gateway descriptor")
-	errOverlayGatewayDescriptorDoesNotCover       = errors.New("overlay gateway descriptor does not cover the reverse endpoint expiry")
-	errOverlayGatewayDescriptorHasNoDestination   = errors.New("overlay gateway descriptor has no destination")
-	errInvalidOverlayReverseEndpointURL           = errors.New("invalid overlay reverse endpoint URL")
-	errOverlayReverseEndpointDoesNotMatch         = errors.New("overlay reverse endpoint does not match the signed gateway URL")
-	errReverseCapabilityIsNotAvailable            = errors.New("reverse capability is not available")
-	errRelayTLSConfigIsUnavailable                = errors.New("relay tls config is unavailable")
-	errReverseEndpointHostnameIsUnavailable       = errors.New("reverse endpoint hostname is unavailable")
-	errAccessTokenIsNotAvailable                  = errors.New("access token is not available")
-	errRelayAuthorityIsUnavailable                = errors.New("relay authority is unavailable")
+	errDatagramFrameTargetsStaleAddress = errors.New("datagram frame targets stale address")
+	errRelayTLSConfigIsUnavailable      = errors.New("relay tls config is unavailable")
+	errAccessTokenIsNotAvailable        = errors.New("access token is not available")
+	errRelayAuthorityIsUnavailable      = errors.New("relay authority is unavailable")
 )
 
 const (
-	defaultDialTimeout      = 15 * time.Second
-	defaultHandshakeTimeout = 30 * time.Second
-	defaultLeaseTTL         = 2 * time.Minute
-	defaultRenewBefore      = 30 * time.Second
-	defaultReadyTarget      = 8
-	defaultRetryWait        = 3 * time.Second
-	maxOverlayRetryWait     = time.Minute
-
+	defaultDialTimeout        = 15 * time.Second
+	defaultHandshakeTimeout   = 30 * time.Second
+	defaultUnregisterTimeout  = 5 * time.Second
+	defaultLeaseTTL           = 2 * time.Minute
+	defaultRenewBefore        = 30 * time.Second
+	defaultReadyTarget        = 8
+	defaultRetryWait          = 3 * time.Second
+	maxOverlayRetryWait       = time.Minute
 	defaultChainCheckInterval = time.Hour
 
 	// Matches the relay's bridge limit per lease, so handshakes in progress
@@ -180,6 +159,7 @@ type listener struct {
 	cancel             context.CancelFunc
 	doneCh             <-chan struct{}
 	closeOnce          sync.Once
+	closeErr           error
 	running            sync.WaitGroup
 
 	startedAt time.Time
@@ -197,6 +177,8 @@ type listener struct {
 	tcpEnabled        bool
 	cache             *cache.Source
 
+	acceptMu      sync.Mutex
+	acceptClosed  bool
 	accepted      chan net.Conn
 	admitting     chan struct{}
 	datagram      *transport.DatagramSession
@@ -446,7 +428,9 @@ func (l *listener) run(ctx context.Context) {
 func (l *listener) resetForLeaseRefresh(ctx context.Context, err error) {
 	lease := l.clearLease("lease refresh required")
 	if l.replica && lease != nil && lease.accessToken != "" {
-		_ = l.api.unregister(ctx, lease.accessToken)
+		unregisterCtx, cancel := context.WithTimeout(ctx, defaultUnregisterTimeout)
+		_ = l.api.unregister(unregisterCtx, lease.accessToken)
+		cancel()
 	}
 	if lease != nil && lease.tenantTLS != nil {
 		_ = lease.tenantTLS.Close()
@@ -462,36 +446,37 @@ func (l *listener) resetForLeaseRefresh(ctx context.Context, err error) {
 		Msg("lease refresh required; re-registering")
 }
 
+func (l *listener) unregisterDetached(accessToken string) error {
+	if l == nil || l.api == nil || accessToken == "" {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), defaultUnregisterTimeout)
+	defer cancel()
+	return l.api.unregister(ctx, accessToken)
+}
+
 func (l *listener) Close() error {
-	var closeErr error
 	l.closeOnce.Do(func() {
-		closeErr = l.runCloseCleanup()
+		l.closeErr = l.runCloseCleanup()
 	})
-	return closeErr
+	return l.closeErr
 }
 
 func (l *listener) runCloseCleanup() error {
 	if l.cancel != nil {
 		l.cancel()
 	}
+	l.acceptMu.Lock()
+	l.acceptClosed = true
+	l.acceptMu.Unlock()
 	lease := l.clearLease("")
-drainLoop:
-	for {
-		select {
-		case conn := <-l.accepted:
-			if conn != nil {
-				_ = conn.Close()
-			}
-		default:
-			break drainLoop
-		}
-	}
+	l.drainAccepted()
 	if l.datagram != nil {
 		l.datagram.Close("listener closed")
 	}
 	var unregisterErr error
 	if lease != nil && l.identity.Key() != "" && lease.accessToken != "" {
-		unregisterErr = l.api.unregister(context.Background(), lease.accessToken)
+		unregisterErr = l.unregisterDetached(lease.accessToken)
 	}
 	var tenantErr error
 	if lease != nil && lease.tenantTLS != nil {
@@ -502,6 +487,58 @@ drainLoop:
 		l.api.resetTransport()
 	}
 	return errors.Join(unregisterErr, tenantErr)
+}
+
+func (l *listener) drainAccepted() {
+	if l == nil || l.accepted == nil {
+		return
+	}
+	for {
+		select {
+		case conn := <-l.accepted:
+			if conn != nil {
+				_ = conn.Close()
+			}
+		default:
+			return
+		}
+	}
+}
+
+func (l *listener) enqueueAccepted(ctx context.Context, conn net.Conn) {
+	if conn == nil {
+		return
+	}
+	if ctx.Err() != nil {
+		_ = conn.Close()
+		return
+	}
+	l.acceptMu.Lock()
+	if l.acceptClosed || ctx.Err() != nil {
+		l.acceptMu.Unlock()
+		_ = conn.Close()
+		return
+	}
+	select {
+	case l.accepted <- conn:
+		l.acceptMu.Unlock()
+		return
+	default:
+		l.acceptMu.Unlock()
+	}
+	select {
+	case <-ctx.Done():
+		_ = conn.Close()
+	case <-l.doneCh:
+		_ = conn.Close()
+	case l.accepted <- conn:
+		l.acceptMu.Lock()
+		closed := l.acceptClosed
+		l.acceptMu.Unlock()
+		if closed {
+			l.drainAccepted()
+		}
+	}
 }
 
 type listenerSnapshot struct {
@@ -576,6 +613,7 @@ func (l *listener) Accept() (net.Conn, error) {
 // visitor that stalls its handshake must not occupy one of the few sessions.
 func (l *listener) admit(ctx context.Context, conn net.Conn, tenantTLS tenantTLSClient, binding []byte) {
 	defer func() { <-l.admitting }()
+	raw := conn
 
 	if len(binding) != 0 {
 		handshakeCtx, cancel := context.WithTimeout(ctx, defaultHandshakeTimeout)
@@ -591,27 +629,31 @@ func (l *listener) admit(ctx context.Context, conn net.Conn, tenantTLS tenantTLS
 		conn = tenantConn
 	}
 
-	nextConn, handled, err := l.mitmManager.maybeHandleConn(conn)
-	if err != nil {
-		log.Debug().
-			Err(err).
-			Str("relay_url", l.api.relayURL.String()).
-			Str("address", l.identity.Address).
-			Msg("admitting a self-probe or channel binding connection failed")
-	}
-	if handled {
-		return
+	nextConn := conn
+	// A raw TCP port carries no probe, and looking for one delays a server that
+	// speaks first.
+	if !l.tcpEnabled || len(binding) != 0 {
+		// Abort below TLS: a graceful Close can wait for close_notify.
+		stopPeek := context.AfterFunc(ctx, func() { transport.AbortReverseStream(raw) })
+		var handled bool
+		var err error
+		nextConn, handled, err = l.mitmManager.maybeHandleConn(conn)
+		if !stopPeek() {
+			return
+		}
+		if err != nil {
+			log.Debug().
+				Err(err).
+				Str("relay_url", l.api.relayURL.String()).
+				Str("address", l.identity.Address).
+				Msg("admitting a self-probe or channel binding connection failed")
+		}
+		if handled {
+			return
+		}
 	}
 
-	if ctx.Err() != nil {
-		_ = nextConn.Close()
-		return
-	}
-	select {
-	case <-ctx.Done():
-		_ = nextConn.Close()
-	case l.accepted <- nextConn:
-	}
+	l.enqueueAccepted(ctx, nextConn)
 }
 
 func (l *listener) acceptDatagram() (types.DatagramFrame, error) {
@@ -730,11 +772,13 @@ func (l *listener) runLease(ctx context.Context) error {
 	probeReady := make(chan struct{}, 1)
 	errCh := make(chan error, defaultReadyTarget+1)
 	var workers sync.WaitGroup
-	reverseTransport := newLeaseReverseTransport(l)
+	var admitWG sync.WaitGroup
+	reverseTransport := &leaseReverseTransport{listener: l}
 	defer func() {
 		cancel()
-		workers.Wait()
 		_ = reverseTransport.Close()
+		workers.Wait()
+		admitWG.Wait()
 	}()
 
 	workers.Go(func() { l.mitmManager.run(leaseCtx, probeReady) })
@@ -744,7 +788,7 @@ func (l *listener) runLease(ctx context.Context) error {
 	for sessionSlot := range defaultReadyTarget {
 		sessionSlot++
 		workers.Go(func() {
-			if err := l.runReverseSessionLoop(leaseCtx, lease.tenantTLS, sessionSlot, reverseTransport, probeReady); err != nil {
+			if err := l.runReverseSessionLoop(leaseCtx, lease.tenantTLS, sessionSlot, reverseTransport, probeReady, &admitWG); err != nil {
 				l.runLeaseReportError(leaseCtx, errCh, err)
 			}
 		})
@@ -817,53 +861,53 @@ func (l *listener) runCertificateStatus(ctx context.Context, client *localtls.Cl
 	}
 }
 
-func (l *listener) runReverseSessionLoop(ctx context.Context, tenantTLS tenantTLSClient, sessionSlot int, reverseTransport *leaseReverseTransport, probeReady chan<- struct{}) error {
+func (l *listener) runReverseSessionLoop(ctx context.Context, tenantTLS tenantTLSClient, sessionSlot int, reverseTransport *leaseReverseTransport, probeReady chan<- struct{}, admitWG *sync.WaitGroup) error {
 	var retries int
 	for {
 		lease, _ := l.leaseSnapshot()
 		operation := "reverse endpoint connect"
 		conn, err := reverseTransport.Open(ctx)
-		if err != nil {
-			if errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) {
-				return nil
-			}
-			if staleLeaseError(err) {
-				return errLeaseRefreshRequired
-			}
-			l.reportRefusal(err)
-		} else {
+		if err == nil {
 			l.reportStreamReady()
 			select {
 			case probeReady <- struct{}{}:
 			default:
 			}
-			err = l.claimReverseSession(ctx, conn, tenantTLS)
+			err = l.claimReverseSession(ctx, conn, tenantTLS, admitWG)
 			if err == nil {
 				retries = 0
 				continue
 			}
-			if errors.Is(err, context.Canceled) || errors.Is(err, net.ErrClosed) {
-				return nil
-			}
 			operation = "reverse endpoint session"
+		}
+		// A disconnected WebSocket can report net.ErrClosed to every
+		// stream. Only the lease context retires a reverse worker.
+		if canceled := ctx.Err(); canceled != nil {
+			return canceled
+		}
+		if conn == nil {
+			if staleLeaseError(err) {
+				return errLeaseRefreshRequired
+			}
+			l.reportRefusal(err)
 		}
 		if l.isAlternateReverseEndpoint(lease.reverse.URL) {
 			if refreshErr := l.refreshReverseEndpointAfterFailure(ctx, lease.reverse.Capability); refreshErr != nil {
 				return refreshErr
 			}
 			if !l.waitRetry(ctx, operation, err, 1, sessionSlot) {
-				return nil
+				return ctx.Err()
 			}
 			continue
 		}
 		retries++
 		if !l.waitRetry(ctx, "reverse session connect", err, retries, sessionSlot) {
-			return err
+			return ctx.Err()
 		}
 	}
 }
 
-func (l *listener) claimReverseSession(ctx context.Context, conn net.Conn, tenantTLS tenantTLSClient) error {
+func (l *listener) claimReverseSession(ctx context.Context, conn net.Conn, tenantTLS tenantTLSClient, admitWG *sync.WaitGroup) error {
 	defer l.reportStreamClosed()
 	binding, err := transport.ReadStart(ctx, conn, defaultHandshakeTimeout)
 	if err != nil {
@@ -872,88 +916,12 @@ func (l *listener) claimReverseSession(ctx context.Context, conn net.Conn, tenan
 
 	select {
 	case <-ctx.Done():
-		_ = conn.Close()
+		transport.AbortReverseStream(conn)
 		return ctx.Err()
 	case l.admitting <- struct{}{}:
 	}
-	go l.admit(ctx, conn, tenantTLS, binding)
+	admitWG.Go(func() { l.admit(ctx, conn, tenantTLS, binding) })
 	return nil
-}
-
-func (l *listener) isAlternateReverseEndpoint(rawURL string) bool {
-	if l.api == nil || l.api.relayURL == nil {
-		return false
-	}
-	endpoint, err := url.Parse(strings.TrimSpace(rawURL))
-	if err != nil {
-		return false
-	}
-	schemeMatches := strings.EqualFold(endpoint.Scheme, l.api.relayURL.Scheme)
-	hostMatches := strings.EqualFold(endpoint.Host, l.api.relayURL.Host)
-	return !schemeMatches || !hostMatches
-}
-
-func (l *listener) validateReverseEndpointTransport(endpoint types.ReverseEndpoint) error {
-	alternate := l.isAlternateReverseEndpoint(endpoint.URL)
-	if runtime.GOOS == "js" && alternate {
-		return errBrowserSDKCannotVerifyResolvedAddresses
-	}
-	if !l.overlay && endpoint.Overlay {
-		return errRelayReturnedOverlayReverseEndpointBut
-	}
-	if !endpoint.Overlay {
-		if alternate {
-			return fmt.Errorf("relay reverse endpoint %s does not match the relay URL", endpoint.URL)
-		}
-		if endpoint.Gateway != nil {
-			return errRelayReturnedGatewayMetadataDirectReverse
-		}
-		if l.overlayRequire {
-			return errOverlayRequiredButRelayServedDirect
-		}
-		if l.overlay {
-			l.warnOverlayDirect.Do(func() {
-				log.Warn().
-					Str("relay_url", l.api.relayURL.String()).
-					Msg("overlay requested but the relay serves a direct reverse endpoint; continuing without overlay forwarding")
-			})
-		}
-		return nil
-	}
-
-	return l.validateOverlayReverseEndpoint(endpoint)
-}
-
-func (l *listener) validateOverlayReverseEndpoint(endpoint types.ReverseEndpoint) error {
-	if endpoint.Gateway == nil {
-		return errRelayReturnedOverlayReverseEndpointWithout
-	}
-	gateway, err := discovery.VerifyRelayDescriptor(*endpoint.Gateway)
-	if err != nil {
-		return fmt.Errorf("verify overlay gateway descriptor: %w", err)
-	}
-	now := time.Now().UTC()
-	if !gateway.ExpiresAt.After(now) || endpoint.ExpiresAt.After(gateway.ExpiresAt) {
-		return errOverlayGatewayDescriptorDoesNotCover
-	}
-	if strings.TrimSpace(gateway.IVNPDestination) == "" {
-		return errOverlayGatewayDescriptorHasNoDestination
-	}
-	gatewayURL, err := url.Parse(gateway.APIHTTPSAddr)
-	if err != nil {
-		return fmt.Errorf("parse overlay gateway URL: %w", err)
-	}
-	reverseURL, err := url.Parse(endpoint.URL)
-	if err != nil {
-		return fmt.Errorf("%w: %w", errInvalidOverlayReverseEndpointURL, err)
-	}
-	if reverseURL.Host == "" {
-		return errInvalidOverlayReverseEndpointURL
-	}
-	if reverseURL.String() != utils.ResolveAPIURL(gatewayURL, types.PathSDKConnect).String() {
-		return errOverlayReverseEndpointDoesNotMatch
-	}
-	return validatePublicReverseHostname(reverseURL.Hostname())
 }
 
 func (l *listener) runDatagramLoop(ctx context.Context) error {
@@ -1189,35 +1157,15 @@ func (l *listener) applyRenewedLease(ctx context.Context, lease listenerSnapshot
 	return nil
 }
 
-func (l *listener) refreshTenantChain(ctx context.Context, tenantTLS tenantTLSClient) bool {
-	checkCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	changed, err := tenantTLS.RefreshChain(checkCtx)
-	switch {
-	case err != nil:
-		if ctx.Err() == nil {
-			log.Warn().
-				Err(err).
-				Str("relay_url", l.api.relayURL.String()).
-				Str("address", l.identity.Address).
-				Msg("tenant certificate check failed; keeping the pinned chain")
-		}
-		return false
-	case changed:
-		log.Info().
-			Str("relay_url", l.api.relayURL.String()).
-			Str("address", l.identity.Address).
-			Msg("tenant certificate renewed; presenting the new chain")
-	}
-	return true
-}
-
 func (l *listener) reportedIP(ctx context.Context) string {
 	// Suppress public IP self-reporting in overlay mode to prevent origin IP leaks.
 	if l.overlay || l.overlayRequire {
 		return ""
 	}
-	return utils.ResolvePublicIP(ctx)
+	// Reporting is optional; reserve most of the renewal budget for the relay.
+	lookup, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	return utils.ResolvePublicIP(lookup)
 }
 
 func (l *listener) registerAndConfigure(ctx context.Context) error {
@@ -1257,7 +1205,7 @@ func (l *listener) registerAndConfigure(ctx context.Context) error {
 			return
 		}
 		if pending.accessToken != "" {
-			_ = l.api.unregister(context.Background(), pending.accessToken)
+			_ = l.unregisterDetached(pending.accessToken)
 		}
 		if pending.tenantTLS != nil {
 			_ = pending.tenantTLS.Close()
@@ -1296,7 +1244,7 @@ func (l *listener) registerAndConfigure(ctx context.Context) error {
 		l.enableHTTP2()
 	}
 	if l.replica && oldLease.accessToken != "" {
-		_ = l.api.unregister(context.Background(), oldLease.accessToken)
+		_ = l.unregisterDetached(oldLease.accessToken)
 	}
 	if oldLease.tenantTLS != nil {
 		_ = oldLease.tenantTLS.Close()
@@ -1310,43 +1258,6 @@ func (l *listener) registerAndConfigure(ctx context.Context) error {
 		l.datagram.Clear("lease updated")
 	}
 	return nil
-}
-
-func (l *listener) dialRegistrationTLS(ctx context.Context, resp types.RegisterResponse, observer *certmonitor.CertificateObserver) (tenantTLSClient, error) {
-	var alias *keyless.Client
-	if resp.Hostname != "" {
-		var err error
-		alias, err = keyless.NewClient(ctx, keyless.ClientConfig{RelayURL: l.api.relayURL.String(), Hostname: resp.Hostname, AccessToken: resp.AccessToken})
-		if err != nil {
-			return nil, err
-		}
-	}
-	if resp.Namespace != types.LocalTLSNamespaceV1 {
-		if alias == nil && (l.udpEnabled || l.tcpEnabled) {
-			return keyless.NewClient(ctx, keyless.ClientConfig{RelayURL: l.api.relayURL.String(), Hostname: l.api.relayURL.Hostname(), AccessToken: resp.AccessToken})
-		}
-		if alias == nil {
-			return nil, fmt.Errorf("%w: no friendly alias granted; configure Local TLS for an identity-bound URL", errRelayIncompatible)
-		}
-		return alias, nil
-	}
-	l.api.mu.RLock()
-	issuanceDisabled := l.api.issuanceDisabled
-	l.api.mu.RUnlock()
-	local, err := localtls.NewClient(ctx, localtls.ClientConfig{
-		RelayURL: l.api.relayURL.String(), Hostname: resp.CanonicalHostname, AccessToken: resp.AccessToken,
-		CertificateDir: l.tlsStateDir, IssuanceDisabled: issuanceDisabled, CertFile: l.tlsCertFile, KeyFile: l.tlsKeyFile, InstalledCertificates: observer.Events(),
-	})
-	if err != nil {
-		if alias != nil {
-			_ = alias.Close()
-		}
-		return nil, err
-	}
-	if l.http2Enabled.Load() {
-		local.SetNextProtos([]string{"h2", "http/1.1"})
-	}
-	return &namespaceTLS{local: local, alias: alias, hostname: resp.CanonicalHostname, aliasHostname: resp.Hostname}, nil
 }
 
 func (l *listener) waitRetry(ctx context.Context, operation string, err error, retries, reverseSessionSlot int) bool {
@@ -1376,17 +1287,17 @@ func (l *listener) waitRetry(ctx context.Context, operation string, err error, r
 	}
 
 	if retries == 1 {
-		var transport string
+		var transportName string
 		switch {
 		case errors.Is(err, &types.APIRequestError{Code: types.APIErrorCodeTCPPortExhausted}):
-			transport = "tcp"
+			transportName = "tcp"
 		case errors.Is(err, &types.APIRequestError{Code: types.APIErrorCodeUDPPortExhausted}):
-			transport = "udp"
+			transportName = "udp"
 		}
-		if transport != "" {
+		if transportName != "" {
 			logger.Warn().
 				Err(err).
-				Str("transport", transport).
+				Str("transport", transportName).
 				Dur("retry_wait", retryWait).
 				Msg("raw transport port pool exhausted; waiting for a port")
 			return utils.SleepOrDone(ctx, retryWait)
@@ -1405,386 +1316,4 @@ func (l *listener) waitRetry(ctx context.Context, operation string, err error, r
 		Msg("operation failed; retrying")
 
 	return utils.SleepOrDone(ctx, retryWait)
-}
-
-type bufferedConn struct {
-	net.Conn
-	reader *bytes.Reader
-}
-
-func (c *bufferedConn) ConnectionState() tls.ConnectionState {
-	if conn, ok := c.Conn.(interface{ ConnectionState() tls.ConnectionState }); ok {
-		return conn.ConnectionState()
-	}
-	return tls.ConnectionState{}
-}
-
-func wrapBufferedConn(conn net.Conn, reader *bufio.Reader) net.Conn {
-	if reader == nil || reader.Buffered() == 0 {
-		return conn
-	}
-	buf := make([]byte, reader.Buffered())
-	if _, err := io.ReadFull(reader, buf); err != nil {
-		return conn
-	}
-	return &bufferedConn{Conn: conn, reader: bytes.NewReader(buf)}
-}
-
-func (c *bufferedConn) Read(p []byte) (int, error) {
-	if c.reader != nil && c.reader.Len() > 0 {
-		return c.reader.Read(p)
-	}
-	return c.Conn.Read(p)
-}
-
-func (c *bufferedConn) CloseWrite() error {
-	if half, ok := c.Conn.(interface{ CloseWrite() error }); ok {
-		return half.CloseWrite()
-	}
-	return nil
-}
-
-func (l *listener) reverseTarget() (*url.URL, string, error) {
-	lease, ok := l.leaseSnapshot()
-	if !ok || lease.reverse.Capability == "" {
-		return nil, "", errReverseCapabilityIsNotAvailable
-	}
-	if !lease.reverse.ExpiresAt.After(time.Now().UTC()) {
-		return nil, "", errLeaseRefreshRequired
-	}
-
-	if err := l.validateReverseEndpointTransport(lease.reverse); err != nil {
-		return nil, "", fmt.Errorf("reverse endpoint is not authorized: %w", err)
-	}
-	if l.api.tlsConfigClone() == nil {
-		return nil, "", errRelayTLSConfigIsUnavailable
-	}
-
-	reverseURL, err := url.Parse(lease.reverse.URL)
-	if err != nil {
-		return nil, "", fmt.Errorf("parse reverse endpoint: %w", err)
-	}
-	return reverseURL, lease.reverse.Capability, nil
-}
-
-func (l *listener) reverseTLSConfig(ctx context.Context, endpoint *url.URL) (*tls.Config, error) {
-	if endpoint == nil || endpoint.Hostname() == "" {
-		return nil, errReverseEndpointHostnameIsUnavailable
-	}
-
-	if l.isAlternateReverseEndpoint(endpoint.String()) {
-		if err := validatePublicReverseHostname(endpoint.Hostname()); err != nil {
-			return nil, err
-		}
-	}
-	if strings.EqualFold(endpoint.Host, l.api.relayURL.Host) {
-		return l.api.tlsConfigClone(), nil
-	}
-	key := strings.ToLower(endpoint.Scheme + "://" + endpoint.Host)
-	l.reverseTLSMu.Lock()
-	defer l.reverseTLSMu.Unlock()
-	if l.reverseTLS != nil && l.reverseTLSURL == key {
-		return l.reverseTLS.Clone(), nil
-	}
-	tlsConfig, _, transport, err := utils.NewHTTPTLSClient(ctx, endpoint, defaultDialTimeout)
-	if err != nil {
-		return nil, err
-	}
-	transport.CloseIdleConnections()
-	l.reverseTLSURL = key
-	l.reverseTLS = tlsConfig.Clone()
-	return tlsConfig, nil
-}
-
-func (l *listener) clearReverseTLSCache() {
-	l.reverseTLSMu.Lock()
-	defer l.reverseTLSMu.Unlock()
-	l.reverseTLS = nil
-	l.reverseTLSURL = ""
-}
-
-func (l *listener) refreshReverseEndpointAfterFailure(ctx context.Context, failedCapability string) error {
-	l.reverseMu.Lock()
-	defer l.reverseMu.Unlock()
-	lease, ok := l.leaseSnapshot()
-	if !ok || lease.accessToken == "" || failedCapability == "" {
-		return nil
-	}
-	if lease.reverse.Capability != failedCapability {
-		return nil
-	}
-	endpoint, err := url.Parse(lease.reverse.URL)
-	if err != nil || strings.EqualFold(endpoint.Host, l.api.relayURL.Host) {
-		return nil
-	}
-	requestCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-	defer cancel()
-	next, err := l.api.requestReverseEndpoint(requestCtx, lease.accessToken, lease.reverse.URL, lease.expiresAt)
-	if err != nil {
-		if staleLeaseError(err) {
-			return errLeaseRefreshRequired
-		}
-		if l.isTerminalError(err) {
-			return err
-		}
-		return nil
-	}
-	if err := l.validateReverseEndpointTransport(next); err != nil {
-		if l.isTerminalError(err) {
-			return err
-		}
-		log.Debug().
-			Err(err).
-			Str("relay_url", l.api.relayURL.String()).
-			Str("reverse_url", next.URL).
-			Msg("relay returned unusable reverse endpoint; keeping current endpoint")
-		return nil
-	}
-	if l.lease == nil {
-		return nil
-	}
-	_, _ = l.lease.UpdateIf(func(current listenerSnapshot) (listenerSnapshot, bool) {
-		if current.accessToken != lease.accessToken || current.reverse.Capability != failedCapability {
-			return current, false
-		}
-		current.reverse = next
-		return current, true
-	})
-	return nil
-}
-
-var errTLSNameOutsideLease = errors.New("TLS server name is outside this service lease")
-
-// tenantTLSClient is the lease lifecycle shared by the alias Keyless engine
-// and the independently owned canonical Local TLS endpoint.
-type tenantTLSClient interface {
-	TerminateConn(context.Context, net.Conn, []byte) (net.Conn, error)
-	RefreshChain(context.Context) (bool, error)
-	TenantTLSConfig() *tls.Config
-	TenantCertPool() *x509.CertPool
-	SetAccessToken(string)
-	Close() error
-}
-
-type namespaceTLS struct {
-	local         *localtls.Client
-	alias         *keyless.Client
-	hostname      string
-	aliasHostname string
-}
-
-func (c *namespaceTLS) TerminateConn(ctx context.Context, conn net.Conn, binding []byte) (net.Conn, error) {
-	hello, buffered, err := l4.InspectClientHello(conn, defaultHandshakeTimeout)
-	if err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	hostname := utils.NormalizeHostname(hello.ServerName)
-	if hostname == c.hostname {
-		return c.local.TerminateConn(ctx, buffered, binding)
-	}
-	if hostname == "" || hostname != c.aliasHostname || c.alias == nil {
-		_ = buffered.Close()
-		return nil, errTLSNameOutsideLease
-	}
-	return c.alias.TerminateConn(ctx, buffered, binding)
-}
-
-func (c *namespaceTLS) TenantTLSConfig() *tls.Config   { return c.local.TenantTLSConfig() }
-func (c *namespaceTLS) TenantCertPool() *x509.CertPool { return c.local.TenantCertPool() }
-func (c *namespaceTLS) SetAccessToken(token string) {
-	if c.alias != nil {
-		c.alias.SetAccessToken(token)
-	}
-	c.local.SetAccessToken(token)
-}
-func (c *namespaceTLS) RefreshChain(ctx context.Context) (bool, error) {
-	var a bool
-	var aerr error
-	if c.alias != nil {
-		a, aerr = c.alias.RefreshChain(ctx)
-	}
-	b, berr := c.local.RefreshChain(ctx)
-	return a || b, errors.Join(aerr, berr)
-}
-func (c *namespaceTLS) Close() error {
-	var err error
-	if c.alias != nil {
-		err = c.alias.Close()
-	}
-	return errors.Join(c.local.Close(), err)
-}
-
-// enableHTTP2 is called by the HTTP consumer, never by the raw stream API.
-func (e *Exposure) enableHTTP2() {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	e.http2Enabled = true
-	for _, listener := range e.relayListeners {
-		listener.enableHTTP2()
-	}
-}
-
-func (l *listener) enableHTTP2() {
-	l.http2Enabled.Store(true)
-	if lease, ok := l.leaseSnapshot(); ok {
-		if endpoint, ok := lease.tenantTLS.(*namespaceTLS); ok {
-			endpoint.local.SetNextProtos([]string{"h2", "http/1.1"})
-		}
-	}
-}
-
-type leaseReverseTransport struct {
-	listener *listener
-
-	mu  sync.Mutex
-	mux *transport.ReverseMux
-}
-
-func newLeaseReverseTransport(l *listener) *leaseReverseTransport {
-	return &leaseReverseTransport{listener: l}
-}
-
-func (t *leaseReverseTransport) Open(ctx context.Context) (net.Conn, error) {
-	if runtime.GOOS == "js" {
-		return t.openMux(ctx)
-	}
-	return t.openRaw(ctx)
-}
-
-func (t *leaseReverseTransport) Close() error {
-	if runtime.GOOS != "js" {
-		return nil
-	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	if t.mux == nil {
-		return nil
-	}
-	return t.mux.Close()
-}
-
-func (t *leaseReverseTransport) openRaw(ctx context.Context) (net.Conn, error) {
-	conn, reverseURL, capability, err := t.openRawReverseDial(ctx)
-	if err != nil {
-		return nil, err
-	}
-	return openRawReverseHandshake(ctx, conn, reverseURL, capability)
-}
-
-func (t *leaseReverseTransport) openMux(ctx context.Context) (net.Conn, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	reverseURL, capability, err := t.listener.reverseTarget()
-	if err != nil {
-		return nil, err
-	}
-	if t.mux == nil || reverseMuxEnded(t.mux) {
-		handshakeCtx, cancel := context.WithTimeout(ctx, defaultHandshakeTimeout)
-		mux, err := transport.DialReverseMux(handshakeCtx, reverseURL, capability)
-		cancel()
-		if err != nil {
-			return nil, err
-		}
-		t.mux = mux
-	}
-	stream, err := t.mux.Open(ctx, capability)
-	if err != nil {
-		return nil, fmt.Errorf("open reverse stream: %w", err)
-	}
-	return stream, nil
-}
-
-func reverseMuxEnded(mux *transport.ReverseMux) bool {
-	select {
-	case <-mux.Done():
-		return true
-	default:
-		return false
-	}
-}
-
-func validatePublicReverseHostname(host string) error {
-	if utils.IsLocalOnlyRelayHost(host) {
-		return fmt.Errorf("overlay gateway host %q is local-only", host)
-	}
-	if addr, err := netip.ParseAddr(host); err == nil && !utils.IsPublicIP(addr) {
-		return fmt.Errorf("overlay gateway address %q is non-public", host)
-	}
-	return nil
-}
-
-func reverseTCPDialer(alternate bool) *net.Dialer {
-	dialer := &net.Dialer{Timeout: defaultDialTimeout}
-	if !alternate {
-		return dialer
-	}
-	dialer.ControlContext = func(_ context.Context, _, address string, _ syscall.RawConn) error {
-		host, _, err := net.SplitHostPort(address)
-		if err != nil {
-			return fmt.Errorf("parse overlay gateway dial address: %w", err)
-		}
-		addr, err := netip.ParseAddr(host)
-		if err != nil || !utils.IsPublicIP(addr) {
-			return fmt.Errorf("overlay gateway resolved to non-public address %q", host)
-		}
-		return nil
-	}
-	return dialer
-}
-
-func (t *leaseReverseTransport) openRawReverseDial(ctx context.Context) (net.Conn, *url.URL, string, error) {
-	reverseURL, capability, err := t.listener.reverseTarget()
-	if err != nil {
-		return nil, nil, "", err
-	}
-	reverseTLS, err := t.listener.reverseTLSConfig(ctx, reverseURL)
-	if err != nil {
-		return nil, nil, "", err
-	}
-	dialer := &tls.Dialer{
-		NetDialer: reverseTCPDialer(t.listener.isAlternateReverseEndpoint(reverseURL.String())),
-		Config:    reverseTLS,
-	}
-	conn, err := dialer.DialContext(ctx, "tcp", utils.EnsurePort(reverseURL.Host))
-	if err != nil {
-		return nil, nil, "", err
-	}
-	return conn, reverseURL, capability, nil
-}
-
-func openRawReverseHandshake(ctx context.Context, conn net.Conn, reverseURL *url.URL, capability string) (net.Conn, error) {
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
-	defer stop()
-	req := &http.Request{
-		Method: http.MethodGet,
-		URL:    reverseURL,
-		Host:   reverseURL.Host,
-		Header: make(http.Header),
-	}
-	req.Header.Set(types.HeaderReverseCapability, capability)
-	req.Header.Set("Connection", "Upgrade")
-	req.Header.Set("Upgrade", "raw")
-
-	_ = conn.SetDeadline(time.Now().Add(defaultHandshakeTimeout))
-	if err := req.Write(conn); err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-
-	reader := bufio.NewReader(conn)
-	resp, err := http.ReadResponse(reader, req)
-	if err != nil {
-		_ = conn.Close()
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != http.StatusSwitchingProtocols {
-		apiErr := utils.DecodeAPIRequestError(resp)
-		_ = conn.Close()
-		return nil, apiErr
-	}
-
-	_ = conn.SetDeadline(time.Time{})
-	return wrapBufferedConn(conn, reader), nil
 }

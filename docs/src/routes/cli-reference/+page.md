@@ -215,7 +215,7 @@ accepted in the same command; advanced flags do not require a configuration file
 | `--x402-endpoint` | string | | Optional Sui RPC, Casper facilitator, or Nano RPC endpoint; repeatable |
 | `--x402-facilitator-token` | string | `CSPR_CLOUD_API_KEY` | Casper facilitator authorization token; prefer the environment variable so the secret is not exposed in the process arguments |
 | `--x402-option` | string | | Network-specific option in `KEY=VALUE` form passed to the x402-facilitator paywall, such as `nano_claims_file=/var/lib/portal/claims.jsonl` or `nano_require_binding=true`; repeatable; an unsupported option is an error |
-| `--strip-request-header` | string | | Client request header removed before routed HTTP forwards it upstream; repeatable; case-insensitive; applies to HTTP and WebSocket upgrades; `Host` and `X-Forwarded-Proto` are rejected; the tunnel always replaces or removes `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Prefix` itself; requires a positional HTTP target or `--http-route` |
+| `--strip-request-header` | string | | Client request header removed before proxied HTTP forwards it upstream; repeatable; case-insensitive; applies to HTTP and WebSocket upgrades; `Host` and `X-Forwarded-Proto` are rejected; the tunnel always replaces or removes `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Prefix` itself; requires a positional HTTP target or `--http-route`; incompatible with `--serve` |
 | `--cache` | bool | `false` | Opt in to relay storage and browser TLS termination for `--serve` |
 | `--cache-ttl` | duration | `0` | Requested offline cache lifetime; `0` uses relay policy; requires `--cache` |
 | `--log-format` | string | `text` | Log output format; `json` sends application log records as one structured JSON record per line on stdout for machine integration; top-level command errors stay on stderr (see [Machine-Readable Relay Lifecycle](#machine-readable-relay-lifecycle)) |
@@ -435,11 +435,12 @@ exporter verification; see the [security model](/security-model#local-tls-servic
   `8760h` and is clamped by the relay.
 - `--http-route` cannot be combined with `--tcp` or `--udp`.
 - `--strip-request-header` requires a positional HTTP target or `--http-route`; it applies to
-  every routed HTTP upstream, including WebSocket upgrades. `Host` and
+  every proxied HTTP upstream, including WebSocket upgrades. `Host` and
   `X-Forwarded-Proto` are rejected. The tunnel always sets `X-Forwarded-For` and
   `X-Forwarded-Host` for the upstream, and `X-Forwarded-Prefix` on a route with a
   prefix, so a visitor's copy of these never arrives, listed or not. Any other
-  header can be removed, including one such as `X-Forwarded-Custom`.
+  header can be removed, including one such as `X-Forwarded-Custom`. Static sites
+  do not proxy request headers, so `--serve` cannot be combined with this option.
 - `--tcp` and `--udp` require matching transport support on the relay.
 - Route payment amounts are part of `--http-route` and require a tunnel-owned
   `--x402-pay-to`.
@@ -894,7 +895,7 @@ Prints the installed version string and exits.
   are not used.
 - An invalid boolean or integer in an environment variable that the command reads,
   such as `UDP_ENABLED=yes` for `portal expose` or `DIRECT_LAN=yes` for
-  `portal connect`, stops it with `invalid environment configuration`, even when
+  `portal connect`, stops it with `invalid environment values`, even when
   the flag is also given.
 
 ## Next Steps

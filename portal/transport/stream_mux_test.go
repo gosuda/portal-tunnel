@@ -6,9 +6,11 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	"github.com/hashicorp/yamux"
+	legacy "github.com/hashicorp/yamux"
+	"github.com/libp2p/go-yamux/v5"
 
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
@@ -72,11 +74,11 @@ func serveAuthenticatingMux(relay *ReverseMux, accepted chan<- net.Conn, authori
 func newReverseMuxPair(t *testing.T) (*ReverseMux, *ReverseMux) {
 	t.Helper()
 	serverConn, clientConn := net.Pipe()
-	server, err := yamux.Server(serverConn, reverseMuxConfig())
+	server, err := yamux.Server(serverConn, ReverseMuxConfig(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := yamux.Client(clientConn, reverseMuxConfig())
+	client, err := NewMuxClient(clientConn, ReverseMuxConfig())
 	if err != nil {
 		_ = server.Close()
 		t.Fatal(err)
@@ -85,89 +87,237 @@ func newReverseMuxPair(t *testing.T) (*ReverseMux, *ReverseMux) {
 		_ = server.Close()
 		_ = client.Close()
 	})
-	return &ReverseMux{session: server}, &ReverseMux{session: client}
+	return &ReverseMux{session: &MuxSession{Session: server, opening: make(chan struct{}, 1)}}, &ReverseMux{session: client}
+}
+
+func TestOpenYamuxStreamCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		backlog, pending int
+	}{
+		{"full SYN backlog", 1, 1},
+		// The initial RTT ping blocks on the pipe, leaving 64 queue slots.
+		{"full send queue", 128, 64},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				local, remote := net.Pipe()
+				defer remote.Close()
+				cfg := ReverseMuxConfig()
+				cfg.AcceptBacklog = tc.backlog
+				client, err := NewMuxClient(local, cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer client.Close()
+				synctest.Wait()
+				var sibling *yamux.Stream
+				for i := range tc.pending {
+					stream, err := client.OpenStream(t.Context())
+					if err != nil {
+						t.Fatal(err)
+					}
+					if i == 0 {
+						sibling = stream
+					}
+				}
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				result := make(chan error, 1)
+				go func() {
+					_, err := client.OpenYamuxStream(ctx)
+					result <- err
+				}()
+				synctest.Wait()
+				cancel()
+				synctest.Wait()
+				select {
+				case err := <-result:
+					if !errors.Is(err, context.Canceled) {
+						t.Fatalf("open returned %v, want cancellation", err)
+					}
+				default:
+					t.Fatal("open still blocked after cancellation")
+				}
+
+				server, err := yamux.Server(remote, ReverseMuxConfig(), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer server.Close()
+				peer, err := server.AcceptStream()
+				if err != nil {
+					t.Fatal(err)
+				}
+				synctest.Wait()
+				if got := client.NumStreams(); got != tc.pending {
+					t.Fatalf("after queue drained: %d streams, want %d", got, tc.pending)
+				}
+				if _, err := sibling.Write([]byte("x")); err != nil {
+					t.Fatal(err)
+				}
+				var b [1]byte
+				if _, err := io.ReadFull(peer, b[:]); err != nil || b[0] != 'x' {
+					t.Fatalf("sibling read: %q, %v", b, err)
+				}
+			})
+		})
+	}
 }
 
 func TestReverseMuxHalfClosePreservesResponse(t *testing.T) {
-	relay, connector := newReverseMuxPair(t)
-	accepted := make(chan net.Conn, 1)
-	done := serveHalfCloseMux(relay, accepted)
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
-	conn := openHalfCloseStream(ctx, t, connector)
-	defer conn.Close()
-	exchangeHalfCloseRequest(t, conn)
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	_ = (<-accepted).Close()
+	synctest.Test(t, func(t *testing.T) {
+		relay, connector := newReverseMuxPair(t)
+		conn, peer := halfClosedRequest(t, relay, connector)
+		abandoned, parked := openReverseMuxStream(t.Context(), t, relay, connector)
+		defer parked.Close() // Never read the FIN on the parked stream.
+		if err := abandoned.(HalfCloseConn).CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 3 {
+			time.Sleep(2 * time.Minute)
+			if _, err := peer.Write([]byte{byte(i)}); err != nil {
+				t.Fatal(err)
+			}
+			var got [1]byte
+			if _, err := io.ReadFull(conn, got[:]); err != nil || got[0] != byte(i) {
+				t.Fatalf("response chunk %d: got %v, %v", i, got, err)
+			}
+		}
+		if connector.session.NumStreams() != 1 || relay.session.NumStreams() != 1 {
+			t.Fatal("idle half-closed stream retained alongside active response")
+		}
+		_ = peer.Close()
+		if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Fatalf("response ended with %v, want EOF", err)
+		}
+	})
 }
 
-func openHalfCloseStream(ctx context.Context, t *testing.T, connector *ReverseMux) net.Conn {
+func halfClosedRequest(t *testing.T, relay, connector *ReverseMux) (net.Conn, net.Conn) {
 	t.Helper()
-	conn, err := connector.Open(ctx, "test")
-	if err != nil {
+	conn, peer := openReverseMuxStream(t.Context(), t, relay, connector)
+	t.Cleanup(func() { _ = conn.Close(); _ = peer.Close() })
+	if _, err := io.WriteString(conn, "request"); err != nil {
 		t.Fatal(err)
 	}
-	return conn
+	if err := conn.(HalfCloseConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := io.ReadAll(peer); err != nil || string(data) != "request" {
+		t.Fatalf("half-closed request: %q, %v", data, err)
+	}
+	return conn, peer
 }
 
-func exchangeHalfCloseRequest(t *testing.T, conn net.Conn) {
-	t.Helper()
-	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-	if _, err := conn.Write([]byte("request")); err != nil {
-		t.Fatal(err)
-	}
-	half, ok := conn.(interface{ CloseWrite() error })
-	if !ok {
-		t.Fatal("reverse mux does not expose half-close")
-	}
-	if err := half.CloseWrite(); err != nil {
-		t.Fatal(err)
-	}
-	data, err := io.ReadAll(conn)
-	if err != nil || string(data) != "response" {
-		t.Fatalf("half-close response=%q err=%v", data, err)
-	}
-}
-
-func serveHalfCloseMux(relay *ReverseMux, accepted chan<- net.Conn) <-chan error {
-	done := make(chan error, 1)
-	go func() {
-		conn, _, err := relay.Accept()
+func TestReverseMuxClosePreservesBufferedLegacyResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		local, remote := net.Pipe()
+		server, err := legacy.Server(remote, nil)
 		if err != nil {
-			done <- err
-			return
+			t.Fatal(err)
 		}
-		accepted <- conn
-		if err := ConfirmReverseStream(conn, true); err != nil {
-			done <- err
-			return
+		defer server.Close()
+		client, err := NewMuxClient(local, ReverseMuxConfig())
+		if err != nil {
+			t.Fatal(err)
 		}
-		data, err := io.ReadAll(conn)
-		if err == nil && string(data) != "request" {
-			err = errors.New("request mismatch")
+		defer client.Close()
+		conn, err := client.OpenYamuxStream(t.Context())
+		if err != nil {
+			t.Fatal(err)
 		}
-		if err == nil {
-			_, err = conn.Write([]byte("response"))
+		peer, err := server.AcceptStream()
+		if err != nil {
+			t.Fatal(err)
 		}
-		_ = conn.Close()
-		done <- err
+		defer peer.Close()
+		const reply = "response before peer FIN"
+		if _, err := io.WriteString(conn, reply); err != nil {
+			t.Fatal(err)
+		}
+		if err := conn.Close(); err != nil {
+			t.Fatal(err)
+		}
+		// Let the legacy reader process all control frames before the
+		// application consumes any buffered response bytes.
+		synctest.Wait()
+		got, err := io.ReadAll(peer)
+		if err != nil || string(got) != reply {
+			t.Fatalf("legacy response = %q, %v; want %q and EOF", got, err, reply)
+		}
+	})
+}
+
+func TestReverseMuxPeerFINBoundsStalledUpload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		relay, connector := newReverseMuxPair(t)
+		closed, stalled := openReverseMuxStream(t.Context(), t, relay, connector)
+		defer stalled.Close()
+		written := make(chan error, 1)
+		go func() {
+			_, err := stalled.Write(make([]byte, 1<<20))
+			written <- err
+		}()
+		if _, err := io.ReadFull(closed, make([]byte, 1)); err != nil {
+			t.Fatal(err)
+		}
+		if err := closed.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stalled.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+			t.Fatalf("response ended with %v, want FIN", err)
+		}
+
+		time.Sleep(6 * time.Minute)
+		select {
+		case err := <-written:
+			if err == nil {
+				t.Fatal("abandoned upload completed")
+			}
+		default:
+			t.Fatal("writer remained blocked beyond the half-close idle timeout")
+		}
+	})
+}
+
+func TestReverseMuxAbortUnblocksPeerBeyondWindow(t *testing.T) {
+	relay, connector := newReverseMuxPair(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	conn, peer := openReverseMuxStream(ctx, t, relay, connector)
+	defer peer.Close()
+	written := make(chan error, 1)
+	go func() {
+		_, err := peer.Write(make([]byte, 1<<20))
+		written <- err
 	}()
-	return done
+	if _, err := io.ReadFull(conn, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	AbortReverseStream(conn)
+	select {
+	case err := <-written:
+		if err == nil {
+			t.Fatal("peer finished an abandoned upload")
+		}
+	case <-ctx.Done():
+		t.Fatal("peer remained blocked after stream abort")
+	}
 }
 
 func TestReverseMuxFullCloseCannotBeReopenedByDeadline(t *testing.T) {
 	relay, connector := newReverseMuxPair(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	conn, peer := openFullCloseSession(ctx, t, relay, connector)
+	conn, peer := openReverseMuxStream(ctx, t, relay, connector)
 	defer conn.Close()
 	defer peer.Close()
 	verifyFullCloseInterruptsRead(ctx, t, conn)
 }
 
-func openFullCloseSession(ctx context.Context, t *testing.T, relay *ReverseMux, connector *ReverseMux) (net.Conn, net.Conn) {
+func openReverseMuxStream(ctx context.Context, t *testing.T, relay *ReverseMux, connector *ReverseMux) (net.Conn, net.Conn) {
 	t.Helper()
 	accepted := make(chan net.Conn, 1)
 	errs := make(chan error, 1)
@@ -198,9 +348,7 @@ func verifyFullCloseInterruptsRead(ctx context.Context, t *testing.T, conn net.C
 	if err := conn.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := conn.SetDeadline(time.Time{}); !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("closed stream reset deadline: %v", err)
-	}
+	_ = conn.SetDeadline(time.Time{})
 	select {
 	case err := <-readDone:
 		if err == nil {

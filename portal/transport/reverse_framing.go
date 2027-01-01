@@ -1,13 +1,17 @@
 package transport
 
 import (
+	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"time"
 
 	"github.com/gosuda/portal-tunnel/v2/types"
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 const defaultSessionWriteLimit = 5 * time.Second
@@ -18,11 +22,11 @@ func ReadStart(ctx context.Context, conn net.Conn, timeout time.Duration) (bindi
 	if conn == nil {
 		return nil, net.ErrClosed
 	}
-	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
+	stop := context.AfterFunc(ctx, func() { AbortReverseStream(conn) })
 	defer func() {
 		stop()
 		if err != nil {
-			_ = conn.Close()
+			AbortReverseStream(conn)
 		}
 	}()
 	marker, markerErr := nextReverseMarker(ctx, conn, timeout)
@@ -127,4 +131,32 @@ func writeReverseStreamFrame(w io.Writer, parts ...[]byte) error {
 		}
 	}
 	return nil
+}
+
+// HijackRawUpgrade hijacks w and completes an HTTP/1.1 101 Switching Protocols
+// Upgrade: raw handshake. Once Hijack succeeds, ResponseWriter is never touched.
+func HijackRawUpgrade(w http.ResponseWriter) (net.Conn, *bufio.ReadWriter, bool) {
+	hijacker, ok := w.(http.Hijacker)
+	if !ok {
+		utils.WriteAPIError(w, http.StatusInternalServerError, types.APIErrorCodeHijackUnsupported, "hijacking is not supported")
+		return nil, nil, false
+	}
+	conn, rw, err := hijacker.Hijack()
+	if err != nil {
+		if !errors.Is(err, http.ErrHijacked) {
+			utils.WriteAPIError(w, http.StatusInternalServerError, types.APIErrorCodeHijackFailed, err.Error())
+		}
+		return nil, nil, false
+	}
+	_ = conn.SetWriteDeadline(time.Now().Add(defaultSessionWriteLimit))
+	if _, err := rw.WriteString("HTTP/1.1 101 Switching Protocols\r\nUpgrade: raw\r\nConnection: Upgrade\r\n\r\n"); err != nil {
+		_ = conn.Close()
+		return nil, nil, false
+	}
+	if err := rw.Flush(); err != nil {
+		_ = conn.Close()
+		return nil, nil, false
+	}
+	_ = conn.SetWriteDeadline(time.Time{})
+	return conn, rw, true
 }

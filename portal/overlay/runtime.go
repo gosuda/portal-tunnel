@@ -7,7 +7,6 @@ import (
 	"crypto/sha256"
 	"encoding/binary"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -19,40 +18,31 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hashicorp/yamux"
+	"github.com/libp2p/go-yamux/v5"
 	"github.com/rs/zerolog/log"
 
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
+	"github.com/gosuda/portal-tunnel/v2/portal/transport"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
-// HandleConnect verifies a gateway connect request, frames the upstream
-// handshake, and returns the hijacked client connection, the upstream gateway
-// connection, and the verified tenant service key for BPS accounting. It returns
-// nil, nil, zero key after writing an API error.
-func (r *Runtime) HandleConnect(w http.ResponseWriter, request *http.Request, capability string, source netip.Addr) (net.Conn, net.Conn, types.ServiceIdentityKey) {
-	claims, release, ok := r.admitHandleConnectRequest(w, source, capability)
+// HandleConnect verifies a gateway connect request against the relay's
+// discovery-verified peer set, frames the upstream handshake, and returns the
+// hijacked client connection and upstream gateway stream. It returns nil, nil
+// after writing an API error.
+func (r *Runtime) HandleConnect(w http.ResponseWriter, request *http.Request, capability string, source netip.Addr) (net.Conn, net.Conn) {
+	ingress, release, ok := r.admitHandleConnectRequest(w, source, capability)
 	if !ok {
-		return nil, nil, types.ServiceIdentityKey{}
+		return nil, nil
 	}
-	handoff := false
-	defer func() {
-		if !handoff {
-			release()
-		}
-	}()
-	downstream, buffered, upstream, ok := r.openHandleConnectBridge(w, request, capability, claims.Ingress.IVNPDestination)
+	downstream, buffered, upstream, ok := r.openHandleConnectBridge(w, request, capability, ingress.Descriptor().IVNPDestination)
 	if !ok {
-		return nil, nil, types.ServiceIdentityKey{}
+		release()
+		return nil, nil
 	}
-	defer func() {
-		if !handoff {
-			closeNow(upstream)
-		}
-	}()
 	_ = downstream.SetDeadline(time.Time{})
 	_ = upstream.SetDeadline(time.Time{})
 	client := &bufferedConn{Conn: downstream, reader: buffered.Reader, release: release}
@@ -61,36 +51,41 @@ func (r *Runtime) HandleConnect(w http.ResponseWriter, request *http.Request, ca
 	if r.ctx.Err() != nil {
 		_ = client.Close()
 	}
-	handoff = true
-	return client, upstream, claims.LeaseIdentity.ServiceKey()
+	return client, upstream
 }
 
-func (r *Runtime) admitHandleConnectRequest(w http.ResponseWriter, source netip.Addr, capability string) (capabilityClaims, func(), bool) {
+func (r *Runtime) admitHandleConnectRequest(w http.ResponseWriter, source netip.Addr, capability string) (discovery.VerifiedRelay, func(), bool) {
 	dest := r.Destination()
 	if dest == "" {
 		utils.WriteAPIError(w, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay is unavailable")
-		return capabilityClaims{}, nil, false
+		return discovery.VerifiedRelay{}, nil, false
 	}
 	if retry := r.sourceLimiter.Allow(source, 1); retry > 0 {
 		utils.WriteAPIError(w, http.StatusTooManyRequests, types.APIErrorCodeRateLimited, "relay overlay request rate exceeded")
-		return capabilityClaims{}, nil, false
+		return discovery.VerifiedRelay{}, nil, false
 	}
-	claims, err := verifyCapability(capability, time.Now().UTC())
+	now := time.Now().UTC()
+	claims, err := verifyCapability(capability, now)
 	if err != nil || !strings.EqualFold(claims.GatewayAddress, r.config.Authority.Identity().Address) || claims.GatewayDestination != dest {
 		utils.WriteAPIError(w, http.StatusForbidden, types.APIErrorCodeUnauthorized, "reverse capability is invalid")
-		return capabilityClaims{}, nil, false
+		return discovery.VerifiedRelay{}, nil, false
+	}
+	verifiedIngress, ok := r.config.Relays.VerifyRelay(claims.Ingress, now)
+	if !ok {
+		utils.WriteAPIError(w, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay route is unavailable")
+		return discovery.VerifiedRelay{}, nil, false
 	}
 	sourcePrefix := utils.SourcePrefix(source)
 	r.admissionMu.Lock()
 	if r.activeSources[sourcePrefix] >= sourceConnectionLimit {
 		r.admissionMu.Unlock()
 		utils.WriteAPIError(w, http.StatusTooManyRequests, types.APIErrorCodeRateLimited, "relay overlay source capacity exhausted")
-		return capabilityClaims{}, nil, false
+		return discovery.VerifiedRelay{}, nil, false
 	}
 	if r.outbound >= connectionLimit {
 		r.admissionMu.Unlock()
 		utils.WriteAPIError(w, http.StatusTooManyRequests, types.APIErrorCodeRateLimited, "relay overlay capacity exhausted")
-		return capabilityClaims{}, nil, false
+		return discovery.VerifiedRelay{}, nil, false
 	}
 	r.outbound++
 	r.activeSources[sourcePrefix]++
@@ -104,7 +99,7 @@ func (r *Runtime) admitHandleConnectRequest(w http.ResponseWriter, source netip.
 		}
 		r.admissionMu.Unlock()
 	}
-	return claims, release, true
+	return verifiedIngress, release, true
 }
 
 func (r *Runtime) exchangeHandleConnectUpstream(w http.ResponseWriter, request *http.Request, capability string, destination string) (net.Conn, bool) {
@@ -115,62 +110,44 @@ func (r *Runtime) exchangeHandleConnectUpstream(w http.ResponseWriter, request *
 	for attempt := range 2 {
 		ctx, cancel := context.WithTimeout(request.Context(), 10*time.Second)
 		session, err := r.getOrDialMuxSession(ctx, destination)
-		cancel()
 		if err != nil {
+			cancel()
 			utils.WriteAPIError(w, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay route is unavailable")
 			return nil, false
 		}
-		conn, openErr := session.OpenStream()
-		var resp [1]byte
-		if openErr != nil {
-			err = openErr
-		} else {
-			resp, err = transactHandleConnectHandshake(conn, capability)
+		upstream, err = session.OpenYamuxStream(ctx)
+		cancel()
+		if err == nil {
+			response, err = transactHandleConnectHandshake(upstream, capability)
+			if err == nil {
+				break
+			}
+			closeNow(upstream)
 		}
-		if err != nil {
-			if conn != nil {
-				closeNow(conn)
-			}
-			// Only drop and close the shared yamux session when opening a stream
-			// failed or the session itself is already closed; a single-stream
-			// handshake failure must never tear down other live co-tenant streams.
-			if openErr != nil || session.IsClosed() {
-				r.dropMuxSession(destination, session)
-			}
-			if attempt == 0 && request.Context().Err() == nil && (openErr != nil || session.IsClosed()) {
+		// A failed handshake on one stream must not interrupt its siblings.
+		if session.IsClosed() {
+			r.evictMuxSession(destination, session)
+			if attempt == 0 && request.Context().Err() == nil {
 				continue
 			}
-			utils.WriteAPIError(w, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay route is unavailable")
-			return nil, false
 		}
-		upstream = conn
-		response = resp
-		break
-	}
-	if upstream == nil {
 		utils.WriteAPIError(w, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay route is unavailable")
 		return nil, false
 	}
 	switch response[0] {
 	case types.OverlayStatusAccepted:
+		return upstream, true
 	case types.OverlayStatusCapacity:
 		utils.WriteAPIError(w, http.StatusTooManyRequests, types.APIErrorCodeRateLimited, "relay overlay capacity exhausted")
-		closeNow(upstream)
-		return nil, false
 	case types.OverlayStatusPending:
 		utils.WriteAPIError(w, http.StatusForbidden, types.APIErrorCodeLeaseRejected, "lease is not approved for routing")
-		closeNow(upstream)
-		return nil, false
 	case types.OverlayStatusDenied:
 		utils.WriteAPIError(w, http.StatusForbidden, types.APIErrorCodeLeaseDenied, "lease is denied by the relay")
-		closeNow(upstream)
-		return nil, false
 	default:
 		utils.WriteAPIError(w, http.StatusForbidden, types.APIErrorCodeUnauthorized, "reverse capability is invalid")
-		closeNow(upstream)
-		return nil, false
 	}
-	return upstream, true
+	closeNow(upstream)
+	return nil, false
 }
 
 func transactHandleConnectHandshake(upstream net.Conn, capability string) ([1]byte, error) {
@@ -188,20 +165,6 @@ func transactHandleConnectHandshake(upstream net.Conn, capability string) ([1]by
 	return response, nil
 }
 
-func upgradeHandleConnectHijack(buffered *bufio.ReadWriter, downstream net.Conn) bool {
-	if _, err := fmt.Fprint(buffered, "HTTP/1.1 101 Switching Protocols\r\nUpgrade: raw\r\nConnection: Upgrade\r\n\r\n"); err != nil {
-		log.Warn().Err(err).Str("component", "overlay").Msg("gateway bridge upgrade write failed")
-		_ = downstream.Close()
-		return false
-	}
-	if err := buffered.Flush(); err != nil {
-		log.Warn().Err(err).Str("component", "overlay").Msg("gateway bridge upgrade flush failed")
-		_ = downstream.Close()
-		return false
-	}
-	return true
-}
-
 type bufferedConn struct {
 	net.Conn
 	reader  *bufio.Reader
@@ -211,6 +174,16 @@ type bufferedConn struct {
 }
 
 func (c *bufferedConn) Read(p []byte) (int, error) { return c.reader.Read(p) }
+
+func (c *bufferedConn) CloseWrite() error {
+	type closeWriter interface {
+		CloseWrite() error
+	}
+	if cw, ok := c.Conn.(closeWriter); ok {
+		return cw.CloseWrite()
+	}
+	return nil
+}
 
 func (c *bufferedConn) Close() error {
 	err := c.Conn.Close()
@@ -225,29 +198,12 @@ func (c *bufferedConn) Close() error {
 	return err
 }
 
-func acceptHandleConnectHijack(w http.ResponseWriter) (net.Conn, *bufio.ReadWriter, bool) {
-	hijacker, ok := w.(http.Hijacker)
-	if !ok {
-		utils.WriteAPIError(w, http.StatusInternalServerError, types.APIErrorCodeHijackUnsupported, "hijacking is not supported")
-		return nil, nil, false
-	}
-	downstream, buffered, err := hijacker.Hijack()
-	if err != nil {
-		log.Warn().Err(err).Str("component", "overlay").Msg("gateway bridge hijack failed")
-		return nil, nil, false
-	}
-	if !upgradeHandleConnectHijack(buffered, downstream) {
-		return nil, nil, false
-	}
-	return downstream, buffered, true
-}
-
 func (r *Runtime) openHandleConnectBridge(w http.ResponseWriter, request *http.Request, capability string, destination string) (net.Conn, *bufio.ReadWriter, net.Conn, bool) {
 	upstream, ok := r.exchangeHandleConnectUpstream(w, request, capability, destination)
 	if !ok {
 		return nil, nil, nil, false
 	}
-	downstream, buffered, ok := acceptHandleConnectHijack(w)
+	downstream, buffered, ok := transport.HijackRawUpgrade(w)
 	if !ok {
 		closeNow(upstream)
 		return nil, nil, nil, false
@@ -329,7 +285,9 @@ func (r *Runtime) selectGateway(leaseID, failedURL string, candidates []types.Re
 			failed = nil
 		}
 	}
-	if origin := endpointOrigin(failedURL); origin != "" {
+	if origin := endpointOrigin(failedURL); origin != "" && slices.ContainsFunc(candidates, func(candidate types.RelayDescriptor) bool {
+		return endpointOrigin(candidate.APIHTTPSAddr) == origin
+	}) {
 		if failed == nil {
 			failed = make(map[string]time.Time)
 			r.failures[leaseID] = failed
@@ -374,7 +332,7 @@ func (r *Runtime) checkIssueEndpointIngress(self types.RelayDescriptor) (types.R
 	if err != nil {
 		return types.RelayDescriptor{}, "", err
 	}
-	ingressDestination, err := normalizeIVNPDestination(ingress.IVNPDestination)
+	ingressDestination, err := utils.ParseIVNPDestination(ingress.IVNPDestination)
 	if err != nil || ingressDestination != r.Destination() {
 		return types.RelayDescriptor{}, "", errOverlayIngressDescriptorIsInvalid
 	}
@@ -425,7 +383,7 @@ func (r *Runtime) gatewayCandidatesVerify(candidate types.RelayDescriptor, now t
 	if err != nil || !verified.ExpiresAt.After(now.Add(minimumGatewayTTL)) || strings.EqualFold(verified.Address, ingressAddress) {
 		return types.RelayDescriptor{}, "", false
 	}
-	destination, err := normalizeIVNPDestination(verified.IVNPDestination)
+	destination, err := utils.ParseIVNPDestination(verified.IVNPDestination)
 	if err != nil || destination != verified.IVNPDestination || destination == ingressDestination {
 		return types.RelayDescriptor{}, "", false
 	}
@@ -503,33 +461,37 @@ func (r *Runtime) Start(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	factory := r.config.CarrierFactory
-	if factory == nil {
-		factory = defaultCarrierFactory
-	}
-	carrier, err := factory(ctx, normalized)
+	node, err := ivnpnet.New(ctx, normalized)
 	if err != nil {
 		return err
 	}
 	r.lifecycleMu.Lock()
+	if r.draining || r.node != nil {
+		r.lifecycleMu.Unlock()
+		_ = node.Close()
+		return errOverlayRuntimeIsUnavailable
+	}
 	r.ctx, r.cancel = context.WithCancel(context.Background())
-	r.carrier = carrier
+	r.offerCtx, r.offerCancel = context.WithCancel(r.ctx)
+	r.node = node
+	r.dest = node.Destination()
+	r.networks = node.Networks()
 	r.lifecycleMu.Unlock()
 	return nil
 }
 
 // Run waits for overlay convergence and serves multiplexed reverse streams
 // until ctx or Close stops it. Canceling ctx stops the listener without closing
-// the underlying carrier so callers can Drain transit tunnels before Close.
+// the underlying IVNP node so callers can Drain transit tunnels before Close.
 func (r *Runtime) Run(ctx context.Context) error {
 	if r == nil {
 		return errOverlayRuntimeIsNotStarted
 	}
 	r.lifecycleMu.Lock()
-	carrier := r.carrier
+	node := r.node
 	runCtx := r.ctx
 	r.lifecycleMu.Unlock()
-	if carrier == nil || runCtx == nil {
+	if node == nil || runCtx == nil {
 		return errOverlayRuntimeIsNotStarted
 	}
 	loopCtx, loopCancel := context.WithCancel(runCtx)
@@ -538,13 +500,13 @@ func (r *Runtime) Run(ctx context.Context) error {
 	defer stopRun()
 	defer r.ready.Store(false)
 
-	if err := carrier.WaitReady(loopCtx); err != nil {
+	if err := node.WaitReady(loopCtx); err != nil {
 		if r.stoppedBy(loopCtx, err) {
 			return nil
 		}
 		return err
 	}
-	muxListener, err := carrier.ListenStream(loopCtx, types.OverlayMuxPort)
+	muxListener, err := node.ListenStream(loopCtx, types.OverlayMuxPort)
 	if err != nil {
 		if r.stoppedBy(loopCtx, err) {
 			return nil
@@ -579,8 +541,8 @@ func (r *Runtime) Run(ctx context.Context) error {
 	}
 
 	log.Info().
-		Str("destination", carrier.Destination()).
-		Strs("networks", carrier.Networks()).
+		Str("destination", node.Destination()).
+		Strs("networks", node.Networks()).
 		Str("participation", string(r.config.IVNP.Participation)).
 		Msg("relay overlay ready")
 
@@ -597,7 +559,7 @@ func (r *Runtime) stoppedBy(loopCtx context.Context, err error) bool {
 func (r *Runtime) publishReady(loopCtx context.Context) bool {
 	r.lifecycleMu.Lock()
 	defer r.lifecycleMu.Unlock()
-	if r.draining || r.ctx == nil || r.ctx.Err() != nil || (loopCtx != nil && loopCtx.Err() != nil) || r.carrier == nil {
+	if r.draining || r.ctx == nil || r.ctx.Err() != nil || (loopCtx != nil && loopCtx.Err() != nil) || r.node == nil {
 		return false
 	}
 	r.ready.Store(true)
@@ -662,20 +624,31 @@ func (r *Runtime) releaseInboundMuxSlot(peer string) {
 }
 
 func (r *Runtime) dispatchInboundStream(conn net.Conn, peer string, onAuth func(valid bool)) {
+	r.inboundMuxMu.Lock()
+	if r.inboundMuxClosed {
+		r.inboundMuxMu.Unlock()
+		closeNow(conn)
+		return
+	}
+	r.inboundMuxWG.Add(1)
+	r.inboundMuxMu.Unlock()
+
 	select {
 	case r.inbound <- struct{}{}:
 		go func() {
+			defer r.inboundMuxWG.Done()
 			defer func() { <-r.inbound }()
 			r.acceptReverse(conn, peer, onAuth)
 		}()
 	default:
+		r.inboundMuxWG.Done()
 		closeNow(conn)
 	}
 }
 
 func (r *Runtime) serveInboundMuxSession(conn net.Conn, peer string) {
 	defer closeNow(conn)
-	session, err := yamux.Server(conn, overlayYamuxConfig())
+	session, err := yamux.Server(conn, overlayYamuxConfig(), nil)
 	if err != nil {
 		return
 	}
@@ -710,7 +683,7 @@ func (r *Runtime) serveInboundMuxSession(conn net.Conn, peer string) {
 		if err != nil {
 			return
 		}
-		r.dispatchInboundStream(stream, peer, onAuth)
+		r.dispatchInboundStream(transport.WrapYamuxStream(stream), peer, onAuth)
 	}
 }
 
@@ -727,26 +700,32 @@ func (o ReverseOffer) Connection() net.Conn { return o.conn }
 
 // Accept writes the accepted status for the reverse-offer protocol.
 func (o ReverseOffer) Accept() error {
-	_, err := o.respond(types.OverlayStatusAccepted)
+	_, err := o.conn.Write([]byte{types.OverlayStatusAccepted})
 	return err
 }
 
 // RejectUnavailable writes the unavailable status for the reverse-offer protocol.
-func (o ReverseOffer) RejectUnavailable() { _, _ = o.respond(types.OverlayStatusUnavailable) }
+func (o ReverseOffer) RejectUnavailable() {
+	_ = transport.RejectReverseStream(o.conn, types.OverlayStatusUnavailable)
+}
 
 // RejectCapacity writes the capacity status for the reverse-offer protocol.
-func (o ReverseOffer) RejectCapacity() { _, _ = o.respond(types.OverlayStatusCapacity) }
+func (o ReverseOffer) RejectCapacity() {
+	_ = transport.RejectReverseStream(o.conn, types.OverlayStatusCapacity)
+}
 
 // RejectPending writes the status of a lease that waits for approval.
-func (o ReverseOffer) RejectPending() { _, _ = o.respond(types.OverlayStatusPending) }
+func (o ReverseOffer) RejectPending() {
+	_ = transport.RejectReverseStream(o.conn, types.OverlayStatusPending)
+}
 
 // RejectDenied writes the status of a lease the relay denied or banned.
-func (o ReverseOffer) RejectDenied() { _, _ = o.respond(types.OverlayStatusDenied) }
+func (o ReverseOffer) RejectDenied() {
+	_ = transport.RejectReverseStream(o.conn, types.OverlayStatusDenied)
+}
 
 // Close releases the connection transferred with the offer.
 func (o ReverseOffer) Close() { closeNow(o.conn) }
-
-func (o ReverseOffer) respond(status byte) (int, error) { return o.conn.Write([]byte{status}) }
 
 func (r *Runtime) acceptReverse(conn net.Conn, peer string, onAuth func(valid bool)) {
 	handoff := false
@@ -755,8 +734,24 @@ func (r *Runtime) acceptReverse(conn net.Conn, peer string, onAuth func(valid bo
 			closeNow(conn)
 		}
 	}()
-	raw, ok := acceptReverseRead(conn)
-	if !ok {
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	var header [2]byte
+	if n, err := io.ReadFull(conn, header[:]); err != nil {
+		// A canceled open can reset the stream after SYN but before framing.
+		var reset *yamux.StreamError
+		if n == 0 && errors.As(err, &reset) && reset.Remote {
+			return
+		}
+		onAuth(false)
+		return
+	}
+	size := binary.BigEndian.Uint16(header[:])
+	if size == 0 || size > capabilityLimit {
+		onAuth(false)
+		return
+	}
+	raw := make([]byte, size)
+	if _, err := io.ReadFull(conn, raw); err != nil {
 		onAuth(false)
 		return
 	}
@@ -766,47 +761,38 @@ func (r *Runtime) acceptReverse(conn net.Conn, peer string, onAuth func(valid bo
 		return
 	}
 	onAuth(true)
+	offerDone := r.ctx.Done()
+	if r.offerCtx != nil {
+		offerDone = r.offerCtx.Done()
+	}
 	select {
 	case r.offers <- ReverseOffer{ServiceIdentity: claims.LeaseIdentity.ServiceKey(), LeaseID: claims.LeaseID, conn: conn}:
 		handoff = true
-	case <-r.ctx.Done():
+	case <-offerDone:
 	}
-}
-
-func acceptReverseRead(conn net.Conn) ([]byte, bool) {
-	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
-	var size uint16
-	if err := binary.Read(conn, binary.BigEndian, &size); err != nil || size == 0 || int(size) > capabilityLimit {
-		return nil, false
-	}
-	raw := make([]byte, size)
-	if _, err := io.ReadFull(conn, raw); err != nil {
-		return nil, false
-	}
-	return raw, true
 }
 
 func (r *Runtime) acceptReverseVerify(conn net.Conn, peer string, raw []byte) (capabilityClaims, bool) {
 	if peer == "" {
-		_, _ = conn.Write([]byte{types.OverlayStatusUnavailable})
+		_ = transport.RejectReverseStream(conn, types.OverlayStatusUnavailable)
 		return capabilityClaims{}, false
 	}
 	claims, err := verifyCapability(string(raw), time.Now().UTC())
 	if err != nil || !strings.EqualFold(claims.Ingress.Address, r.config.Authority.Identity().Address) || claims.Ingress.IVNPDestination != r.Destination() || claims.GatewayDestination != peer {
-		_, _ = conn.Write([]byte{types.OverlayStatusUnavailable})
+		_ = transport.RejectReverseStream(conn, types.OverlayStatusUnavailable)
 		return capabilityClaims{}, false
 	}
 	return claims, true
 }
 
-func (r *Runtime) getOrDialMuxSession(ctx context.Context, destination string) (*yamux.Session, error) {
+func (r *Runtime) getOrDialMuxSession(ctx context.Context, destination string) (*transport.MuxSession, error) {
 	r.muxMu.Lock()
 	if r.muxClosed {
 		r.muxMu.Unlock()
 		return nil, net.ErrClosed
 	}
 	if r.muxSessions == nil {
-		r.muxSessions = make(map[string]*yamux.Session)
+		r.muxSessions = make(map[string]*transport.MuxSession)
 	}
 	if existing := r.muxSessions[destination]; existing != nil && !existing.IsClosed() {
 		r.muxMu.Unlock()
@@ -840,7 +826,7 @@ func (r *Runtime) completeMuxDialAttempt(parentCtx context.Context, destination 
 	session, err := r.dialMuxSession(dialCtx, destination)
 	dialCancel()
 
-	var toClose []*yamux.Session
+	var toClose []*transport.MuxSession
 	installed := false
 
 	r.muxMu.Lock()
@@ -889,14 +875,14 @@ func (r *Runtime) completeMuxDialAttempt(parentCtx context.Context, destination 
 		_ = s.Close()
 	}
 	if installed {
-		go func(dest string, s *yamux.Session) {
+		go func(dest string, s *transport.MuxSession) {
 			<-s.CloseChan()
 			r.evictMuxSession(dest, s)
 		}(destination, session)
 	}
 }
 
-func (r *Runtime) evictMuxSession(destination string, session *yamux.Session) {
+func (r *Runtime) evictMuxSession(destination string, session *transport.MuxSession) {
 	r.muxMu.Lock()
 	if r.muxSessions[destination] == session {
 		delete(r.muxSessions, destination)
@@ -904,21 +890,25 @@ func (r *Runtime) evictMuxSession(destination string, session *yamux.Session) {
 	r.muxMu.Unlock()
 }
 
-func (r *Runtime) dialMuxSession(ctx context.Context, destination string) (*yamux.Session, error) {
-	carrier := r.activeCarrier()
-	if carrier == nil {
+func (r *Runtime) dialMuxSession(ctx context.Context, destination string) (*transport.MuxSession, error) {
+	node := r.activeNode()
+	if node == nil {
 		return nil, errOverlayEndpointIsUnavailable
 	}
-	conn, err := carrier.DialStream(ctx, destination, types.OverlayMuxPort)
+	conn, err := node.DialStream(ctx, destination, types.OverlayMuxPort)
 	if err != nil {
 		return nil, err
 	}
+	return verifyAndOpenMuxSession(conn, destination)
+}
+
+func verifyAndOpenMuxSession(conn net.Conn, destination string) (*transport.MuxSession, error) {
 	peer, err := peerDestination(conn)
 	if err != nil || peer != destination {
 		closeNow(conn)
 		return nil, errOverlayPeerDoesNotMatchDestination
 	}
-	session, err := yamux.Client(conn, overlayYamuxConfig())
+	session, err := transport.NewMuxClient(conn, overlayYamuxConfig())
 	if err != nil {
 		closeNow(conn)
 		return nil, err
@@ -926,21 +916,10 @@ func (r *Runtime) dialMuxSession(ctx context.Context, destination string) (*yamu
 	return session, nil
 }
 
-func (r *Runtime) dropMuxSession(destination string, session *yamux.Session) {
-	r.muxMu.Lock()
-	if r.muxSessions[destination] == session {
-		delete(r.muxSessions, destination)
-	}
-	r.muxMu.Unlock()
-	if session != nil {
-		_ = session.Close()
-	}
-}
-
 func (r *Runtime) closeAllMuxSessions() {
 	r.muxMu.Lock()
 	r.muxClosed = true
-	sessions := make([]*yamux.Session, 0, len(r.muxSessions))
+	sessions := make([]*transport.MuxSession, 0, len(r.muxSessions))
 	for _, s := range r.muxSessions {
 		sessions = append(sessions, s)
 	}
@@ -951,11 +930,11 @@ func (r *Runtime) closeAllMuxSessions() {
 	}
 }
 
-func (r *Runtime) activeCarrier() Carrier {
+func (r *Runtime) activeNode() *ivnpnet.Node {
 	r.lifecycleMu.Lock()
-	carrier := r.carrier
+	node := r.node
 	r.lifecycleMu.Unlock()
-	return carrier
+	return node
 }
 
 func peerDestination(conn net.Conn) (string, error) {
@@ -967,11 +946,8 @@ func peerDestination(conn net.Conn) (string, error) {
 }
 
 func overlayYamuxConfig() *yamux.Config {
-	cfg := yamux.DefaultConfig()
-	cfg.LogOutput = io.Discard
-	cfg.EnableKeepAlive = true
+	cfg := transport.ReverseMuxConfig()
 	cfg.KeepAliveInterval = 20 * time.Second
-	cfg.ConnectionWriteTimeout = 10 * time.Second
 	return cfg
 }
 
@@ -1018,14 +994,14 @@ const (
 )
 
 type Config struct {
-	IVNP           ivnpnet.Config
-	Authority      identity.Authority
-	CarrierFactory CarrierFactory
+	IVNP      ivnpnet.Config
+	Authority identity.Authority
+	Relays    *discovery.RelaySet
 }
 
 type muxDialAttempt struct {
 	done    chan struct{}
-	session *yamux.Session
+	session *transport.MuxSession
 	err     error
 }
 
@@ -1036,7 +1012,11 @@ type Runtime struct {
 
 	ctx           context.Context
 	cancel        context.CancelFunc
-	carrier       Carrier
+	offerCtx      context.Context
+	offerCancel   context.CancelFunc
+	node          *ivnpnet.Node
+	dest          string
+	networks      []string
 	lifecycleMu   sync.Mutex
 	draining      bool
 	muxListener   net.Listener
@@ -1044,7 +1024,7 @@ type Runtime struct {
 	close         sync.Once
 	inbound       chan struct{}
 	offers        chan ReverseOffer
-	sourceLimiter *sourceLimiter
+	sourceLimiter *utils.SourceLimiter
 	admissionMu   sync.Mutex
 	outbound      int
 	activeSources map[netip.Prefix]int
@@ -1055,7 +1035,7 @@ type Runtime struct {
 
 	muxMu       sync.Mutex
 	muxClosed   bool
-	muxSessions map[string]*yamux.Session
+	muxSessions map[string]*transport.MuxSession
 	muxDialing  map[string]*muxDialAttempt
 
 	inboundMuxMu     sync.Mutex
@@ -1081,36 +1061,42 @@ func New(config Config) (*Runtime, error) {
 		config:        config,
 		inbound:       make(chan struct{}, connectionLimit),
 		offers:        make(chan ReverseOffer),
-		sourceLimiter: newSourceLimiter(sourceRequestsPerMinute, sourceRequestBurst),
+		sourceLimiter: utils.NewSourceLimiter(sourceRequestsPerMinute, sourceRequestBurst, 0, 0),
 		activeSources: make(map[netip.Prefix]int),
 		assignments:   make(map[string]string),
 		failures:      make(map[string]map[string]time.Time),
-		muxSessions:   make(map[string]*yamux.Session),
+		muxSessions:   make(map[string]*transport.MuxSession),
 		muxDialing:    make(map[string]*muxDialAttempt),
 	}, nil
 }
 
-// Drain gracefully drains active transit tunnels on the underlying carrier and
+// Drain gracefully drains active transit tunnels on the underlying IVNP node and
 // closes pooled outbound mux sessions before Close.
 func (r *Runtime) Drain(ctx context.Context) error {
 	if r == nil {
 		return nil
 	}
+	r.inboundMuxMu.Lock()
+	r.inboundMuxClosed = true
+	r.inboundMuxMu.Unlock()
 	r.lifecycleMu.Lock()
 	r.draining = true
 	r.ready.Store(false)
 	muxLn := r.muxListener
 	r.muxListener = nil
-	carrier := r.carrier
+	if r.offerCancel != nil {
+		r.offerCancel()
+	}
+	node := r.node
 	r.lifecycleMu.Unlock()
 	if muxLn != nil {
 		_ = muxLn.Close()
 	}
 	r.closeAllMuxSessions()
-	if carrier == nil {
+	if node == nil {
 		return nil
 	}
-	return carrier.Drain(ctx)
+	return node.Drain(ctx)
 }
 
 func (r *Runtime) Close() {
@@ -1118,15 +1104,23 @@ func (r *Runtime) Close() {
 		return
 	}
 	r.close.Do(func() {
+		r.inboundMuxMu.Lock()
+		r.inboundMuxClosed = true
+		r.inboundMuxMu.Unlock()
 		r.lifecycleMu.Lock()
 		r.draining = true
 		r.ready.Store(false)
+		r.dest = ""
+		r.networks = nil
 		muxLn := r.muxListener
 		r.muxListener = nil
+		if r.offerCancel != nil {
+			r.offerCancel()
+		}
 		if r.cancel != nil {
 			r.cancel()
 		}
-		carrier := r.carrier
+		node := r.node
 		r.lifecycleMu.Unlock()
 		if muxLn != nil {
 			_ = muxLn.Close()
@@ -1136,8 +1130,8 @@ func (r *Runtime) Close() {
 		clear(r.assignments)
 		clear(r.failures)
 		r.assignmentMu.Unlock()
-		if carrier != nil {
-			_ = carrier.Close()
+		if node != nil {
+			_ = node.Close()
 		}
 		r.inboundMuxMu.Lock()
 		r.inboundMuxClosed = true
@@ -1150,11 +1144,10 @@ func (r *Runtime) Destination() string {
 	if r == nil || !r.ready.Load() {
 		return ""
 	}
-	carrier := r.activeCarrier()
-	if carrier == nil {
-		return ""
-	}
-	return carrier.Destination()
+	r.lifecycleMu.Lock()
+	dest := r.dest
+	r.lifecycleMu.Unlock()
+	return dest
 }
 
 // Networks returns configured overlay network names in priority order.
@@ -1162,11 +1155,20 @@ func (r *Runtime) Networks() []string {
 	if r == nil {
 		return nil
 	}
-	carrier := r.activeCarrier()
-	if carrier == nil {
-		return nil
+	r.lifecycleMu.Lock()
+	nets := slices.Clone(r.networks)
+	r.lifecycleMu.Unlock()
+	return nets
+}
+
+// IVNPConfig returns an independent copy of the normalized IVNP configuration.
+func (r *Runtime) IVNPConfig() ivnpnet.Config {
+	if r == nil {
+		return ivnpnet.Config{}
 	}
-	return carrier.Networks()
+	cfg := r.config.IVNP
+	cfg.Mesh = cfg.Mesh.Clone()
+	return cfg
 }
 
 // Capabilities returns the advertised overlay capabilities for /sdk/domain, or
@@ -1191,11 +1193,11 @@ func (r *Runtime) Stats() ivnpnet.Stats {
 	if r == nil {
 		return ivnpnet.Stats{}
 	}
-	carrier := r.activeCarrier()
-	if carrier == nil {
+	node := r.activeNode()
+	if node == nil {
 		return ivnpnet.Stats{}
 	}
-	stats := carrier.Stats()
+	stats := node.Stats()
 	stats.Ready = r.ready.Load()
 	return stats
 }

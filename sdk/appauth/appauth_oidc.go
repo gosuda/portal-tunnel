@@ -62,9 +62,10 @@ type oidcStateClaims struct {
 
 type oidcIDTokenClaims struct {
 	jwt.Claims
-	Nonce         string            `json:"nonce,omitempty"`
-	Email         string            `json:"email,omitempty"`
-	EmailVerified oidcEmailVerified `json:"email_verified"`
+	AuthorizedParty string            `json:"azp,omitempty"`
+	Nonce           string            `json:"nonce,omitempty"`
+	Email           string            `json:"email,omitempty"`
+	EmailVerified   oidcEmailVerified `json:"email_verified"`
 }
 
 type oidcEmailVerified bool
@@ -285,7 +286,7 @@ func (a *applicationAuth) validateServeOIDCCallbackState(r *http.Request, stateC
 		return oidcStateClaims{}, "", nil, true
 	}
 	var stateClaims oidcStateClaims
-	if err := decodeSignedApplicationAuthJSON(a.oidc.stateKey, stateCookieValue, &stateClaims); err != nil ||
+	if err := utils.DecodeSignedJSON(a.oidc.stateKey, stateCookieValue, &stateClaims); err != nil ||
 		!sameApplicationHost(stateClaims.Host, host) ||
 		stateClaims.HostEpoch != a.hostEpoch(host) ||
 		now.Unix() >= stateClaims.ExpiresAt ||
@@ -431,6 +432,10 @@ func (o *oidcAuthenticator) verifyIDToken(rawToken, expectedNonce, issuer string
 		Time:        now.UTC(),
 	}, time.Minute); err != nil {
 		return oidcIDTokenClaims{}, err
+	}
+	if (len(claims.Audience) > 1 && claims.AuthorizedParty == "") ||
+		(claims.AuthorizedParty != "" && claims.AuthorizedParty != o.clientID) {
+		return oidcIDTokenClaims{}, errIDTokenAuthorizedPartyMismatch
 	}
 	if subtle.ConstantTimeCompare([]byte(claims.Nonce), []byte(expectedNonce)) != 1 {
 		return oidcIDTokenClaims{}, errIDTokenNonceMismatch

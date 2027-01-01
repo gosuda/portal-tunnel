@@ -10,8 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.org/x/sync/errgroup"
-
+	"github.com/gosuda/portal-tunnel/v2/portal/transport"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
@@ -31,43 +30,32 @@ func (p *proxy) bridge(ctx context.Context, left, right net.Conn, identityKey ty
 	defer left.Close()
 	defer right.Close()
 
-	ctx, cancel, waitBridgeCancel := p.bridgeCancelSetup(ctx, left, right)
-	defer cancel()
-	defer waitBridgeCancel()
-	var group errgroup.Group
-	group.Go(func() error {
-		err := p.copy(ctx, right, left, identityKey, bpsManager)
-		if err != nil {
-			cancel()
-		}
-		closeWrite(right)
-		return err
-	})
-	group.Go(func() error {
-		err := p.copy(ctx, left, right, identityKey, bpsManager)
-		if err != nil {
-			cancel()
-		}
-		closeWrite(left)
-		return err
-	})
-	_ = group.Wait()
-}
-
-func (p *proxy) bridgeCancelSetup(ctx context.Context, left, right net.Conn) (context.Context, context.CancelFunc, func()) {
 	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	closed := make(chan struct{})
 	stop := context.AfterFunc(ctx, func() {
 		defer close(closed)
 		_ = left.SetDeadline(time.Now())
 		_ = right.SetDeadline(time.Now())
 		_ = left.Close()
-		_ = right.Close()
+		transport.AbortReverseStream(right)
 	})
-	return ctx, cancel, func() {
-		if !stop() {
-			<-closed
+	pump := func(dst, src net.Conn) {
+		writer := throttledConn{dst, ctx, p, identityKey, bpsManager}
+		if _, err := io.Copy(&writer, src); err != nil && !errors.Is(err, io.EOF) {
+			cancel()
+			return
 		}
+		if cw, ok := dst.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		}
+	}
+	var wg sync.WaitGroup
+	wg.Go(func() { pump(right, left) })
+	pump(left, right)
+	wg.Wait()
+	if !stop() {
+		<-closed
 	}
 }
 
@@ -97,66 +85,50 @@ func (p *proxy) currentTCPBPS(now time.Time) float64 {
 	return 0
 }
 
-// copy streams src into dst, re-reading the identity's BPS limit on every
-// chunk so runtime limit changes apply to connections already open: a limit
-// set mid-stream starts pacing from the next chunk, and removing it releases
-// the connection at full speed. ThrottleIdentityBPS returns the full length
-// without sleeping when no limit is set, so one loop serves both modes.
-func (p *proxy) copy(ctx context.Context, dst, src net.Conn, identityKey types.ServiceIdentityKey, bpsManager *BPSManager) error {
-	buf := make([]byte, 32*1024)
-	for {
-		nr, readErr := src.Read(buf)
-		if nr > 0 {
-			if err := p.copyProxyDrain(ctx, dst, identityKey, bpsManager, buf[:nr]); err != nil {
-				return err
-			}
-		}
-		if readErr != nil {
-			if errors.Is(readErr, io.EOF) {
-				return nil
-			}
-			return readErr
-		}
-	}
+// Raw bridges meter each destination. The HTTP fallback meters both directions
+// on the origin connection, below TLS.
+type throttledConn struct {
+	net.Conn
+	ctx         context.Context
+	proxy       *proxy
+	identityKey types.ServiceIdentityKey
+	bps         *BPSManager
 }
 
-func (p *proxy) copyProxyDrain(ctx context.Context, dst net.Conn, identityKey types.ServiceIdentityKey, bpsManager *BPSManager, data []byte) error {
-	for len(data) > 0 {
-		var err error
-		data, err = p.copyProxyWriteChunk(ctx, dst, identityKey, bpsManager, data)
+func (c *throttledConn) Read(b []byte) (int, error) {
+	nr, err := c.Conn.Read(b)
+	if nr > 0 {
+		c.proxy.tcpBytes.Add(int64(nr))
+		for remaining := nr; remaining > 0; {
+			chunk, throttleErr := c.bps.ThrottleIdentityBPS(c.ctx, c.identityKey, remaining)
+			if throttleErr != nil {
+				return nr, throttleErr
+			}
+			remaining -= chunk
+		}
+	}
+	return nr, err
+}
+
+func (c *throttledConn) Write(b []byte) (int, error) {
+	written := 0
+	for written < len(b) {
+		// Policy changes apply to the next chunk, even on existing streams.
+		size, err := c.bps.ThrottleIdentityBPS(c.ctx, c.identityKey, len(b)-written)
 		if err != nil {
-			return err
+			return written, err
+		}
+		n, err := c.Conn.Write(b[written : written+size])
+		c.proxy.tcpBytes.Add(int64(n))
+		written += n
+		if err != nil {
+			return written, err
+		}
+		if n == 0 {
+			return written, io.ErrShortWrite
 		}
 	}
-	return nil
-}
-
-func (p *proxy) copyProxyWriteChunk(ctx context.Context, dst net.Conn, identityKey types.ServiceIdentityKey, bpsManager *BPSManager, data []byte) ([]byte, error) {
-	chunkSize, err := bpsManager.ThrottleIdentityBPS(ctx, identityKey, len(data))
-	if err != nil {
-		return data, err
-	}
-	n, err := dst.Write(data[:chunkSize])
-	if n > 0 {
-		p.tcpBytes.Add(int64(n))
-		data = data[n:]
-	}
-	if err != nil {
-		return data, err
-	}
-	if n == 0 {
-		return data, io.ErrShortWrite
-	}
-	return data, nil
-}
-
-func closeWrite(conn net.Conn) {
-	type closeWriter interface {
-		CloseWrite() error
-	}
-	if cw, ok := conn.(closeWriter); ok {
-		_ = cw.CloseWrite()
-	}
+	return written, nil
 }
 
 const (
@@ -192,25 +164,6 @@ func (m *BPSManager) IdentityBPS(key types.ServiceIdentityKey) int64 {
 		return bps
 	}
 	return m.defaultBPS
-}
-
-func (m *BPSManager) SetIdentityBPS(key types.ServiceIdentityKey, bps int64) {
-	if m == nil || !key.Valid() {
-		return
-	}
-
-	if m.identityBPS == nil {
-		return
-	}
-	m.identityBPS.UpdateCopy(func(limits *map[types.ServiceIdentityKey]int64) {
-		if *limits == nil {
-			*limits = make(map[types.ServiceIdentityKey]int64)
-		}
-		(*limits)[key] = max(bps, 0)
-	})
-	if bps <= 0 {
-		m.ResetIdentityLimiter(key)
-	}
 }
 
 // ResetIdentityLimiter forgets ephemeral token state while preserving the

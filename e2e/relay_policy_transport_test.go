@@ -42,25 +42,12 @@ func serveTCPEchoTarget(t *testing.T) net.Listener {
 	return target
 }
 
-func exposeProcessPipes(t *testing.T, cmd *exec.Cmd) (io.Reader, io.Reader) {
-	t.Helper()
-	stdout, err := cmd.StdoutPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	stderr, err := cmd.StderrPipe()
-	if err != nil {
-		t.Fatal(err)
-	}
-	return stdout, stderr
-}
-
 func launchTCPExpose(t *testing.T, portalBin, relayPort, targetAddr string) chan map[string]any {
 	t.Helper()
 	cmd := exec.Command(portalBin, "expose", "--log-format", "json", "--tcp",
 		"--relays", "https://localhost:"+relayPort, "--discovery=false",
 		"--identity-path", filepath.Join(t.TempDir(), "identity.json"), targetAddr)
-	stdout, stderr := exposeProcessPipes(t, cmd)
+	stdout, stderr := exposeCommandPipes(t, cmd)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +79,7 @@ func assertApprovalWaiting(t *testing.T, records <-chan map[string]any) {
 func approveAndAwaitRawEndpoints(t *testing.T, ctx context.Context, records chan map[string]any, client *http.Client, base *url.URL) (string, string) {
 	t.Helper()
 	key := waitPendingApproval(t, ctx, client, base).IdentityKey
-	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: key, IsApproved: ptr(true)})
+	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: key, IsApproved: new(true)})
 	const rawLine = "raw transport endpoints allocated"
 	var ready bool
 	var raw map[string]any
@@ -133,7 +120,7 @@ func burstRawConnections(t *testing.T, port string) {
 
 func revokeAndAwaitReconnect(t *testing.T, ctx context.Context, records chan map[string]any, client *http.Client, base *url.URL, key string) {
 	t.Helper()
-	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: key, IsApproved: ptr(false)})
+	setLeasePolicy(t, ctx, client, base, types.LeasePolicyUpdate{IdentityKey: key, IsApproved: new(false)})
 	waitLifecycleRecord(t, records, func(record map[string]any) bool {
 		if record["message"] == "raw transport endpoints allocated" {
 			t.Fatalf("the address printed again: %v", record)

@@ -21,13 +21,15 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hashicorp/yamux"
+	"github.com/libp2p/go-yamux/v5"
 	"gosuda.org/ivnp"
 
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
+	"github.com/gosuda/portal-tunnel/v2/portal/transport"
 	"github.com/gosuda/portal-tunnel/v2/types"
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 type peerConn struct {
@@ -63,44 +65,50 @@ func TestGatewayKeepsTheRefusalReason(t *testing.T) {
 	}
 }
 
-func newHandshakeResponseCarrier(response []byte) carrierStub {
-	return carrierStub{
-		destination: testDestination("gateway"),
-		dial: func(context.Context, string, string) (net.Conn, error) {
-			local, remote := net.Pipe()
-			go func() {
-				defer remote.Close()
-				session, err := yamux.Server(remote, overlayYamuxConfig())
-				if err != nil {
-					return
-				}
-				defer session.Close()
-				stream, err := session.AcceptStream()
-				if err != nil {
-					return
-				}
-				defer stream.Close()
-				var size uint16
-				if binary.Read(stream, binary.BigEndian, &size) != nil {
-					return
-				}
-				if _, err := io.CopyN(io.Discard, stream, int64(size)); err != nil {
-					return
-				}
-				if len(response) > 0 {
-					_, _ = stream.Write(response)
-				}
-			}()
-			return peerConn{Conn: local, remote: ivnp.Addr{Hash: sha256.Sum256([]byte("ingress")), Port: 4018}}, nil
-		},
+func seedHandshakeResponseSession(t *testing.T, gate *Runtime, response []byte) {
+	t.Helper()
+	local, remote := net.Pipe()
+	clientSession, err := transport.NewMuxClient(local, overlayYamuxConfig())
+	if err != nil {
+		_ = local.Close()
+		_ = remote.Close()
+		t.Fatal(err)
 	}
+	serverSession, err := yamux.Server(remote, overlayYamuxConfig(), nil)
+	if err != nil {
+		_ = clientSession.Close()
+		_ = remote.Close()
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = clientSession.Close()
+		_ = serverSession.Close()
+	})
+	go func() {
+		stream, err := serverSession.AcceptStream()
+		if err != nil {
+			return
+		}
+		defer stream.Close()
+		var size uint16
+		if binary.Read(stream, binary.BigEndian, &size) != nil {
+			return
+		}
+		if _, err := io.CopyN(io.Discard, stream, int64(size)); err != nil {
+			return
+		}
+		if len(response) > 0 {
+			_, _ = stream.Write(response)
+		}
+	}()
+	gate.muxSessions[testDestination("ingress")] = clientSession
 }
 
 func checkRefusalReasonCase(t *testing.T, status byte, code int, api string) {
 	t.Helper()
 	gate, capability := testGateway(t)
-	gate.sourceLimiter = newSourceLimiter(1000, 1000)
-	gate.carrier = newHandshakeResponseCarrier([]byte{status})
+	gate.sourceLimiter = utils.NewSourceLimiter(1000, 1000, 0, 0)
+	seedHandshakeResponseSession(t, gate, []byte{status})
 	response := httptest.NewRecorder()
 	gate.HandleConnect(response, httptest.NewRequest(http.MethodGet, "/sdk/connect", nil), capability, netip.MustParseAddr("192.0.2.1"))
 	var body struct {
@@ -119,8 +127,8 @@ func checkRefusalReasonCase(t *testing.T, status byte, code int, api string) {
 func TestGatewayTruncatedUpstreamResponseIsUnavailable(t *testing.T) {
 	t.Parallel()
 	gate, capability := testGateway(t)
-	gate.sourceLimiter = newSourceLimiter(1000, 1000)
-	gate.carrier = newHandshakeResponseCarrier(nil)
+	gate.sourceLimiter = utils.NewSourceLimiter(1000, 1000, 0, 0)
+	seedHandshakeResponseSession(t, gate, nil)
 	response := httptest.NewRecorder()
 	gate.HandleConnect(response, httptest.NewRequest(http.MethodGet, "/sdk/connect", nil), capability, netip.MustParseAddr("192.0.2.1"))
 	var body struct {
@@ -136,38 +144,18 @@ func TestGatewayTruncatedUpstreamResponseIsUnavailable(t *testing.T) {
 	}
 }
 
-type carrierStub struct {
-	destination string
-	networks    []string
-	dial        func(context.Context, string, string) (net.Conn, error)
-}
-
-func (c carrierStub) Destination() string { return c.destination }
-func (c carrierStub) Networks() []string {
-	if len(c.networks) == 0 {
-		return []string{ivnpnet.NetworkNameIVNP}
-	}
-	return c.networks
-}
-func (c carrierStub) Ready() bool                     { return true }
-func (c carrierStub) WaitReady(context.Context) error { return nil }
-func (c carrierStub) ListenStream(context.Context, string) (net.Listener, error) {
-	return nil, errors.New("listen stub")
-}
-func (c carrierStub) DialStream(ctx context.Context, destination, port string) (net.Conn, error) {
-	return c.dial(ctx, destination, port)
-}
-func (c carrierStub) Stats() ivnpnet.Stats {
-	return ivnpnet.Stats{Destination: c.destination, Ready: true}
-}
-func (c carrierStub) Drain(context.Context) error { return nil }
-func (c carrierStub) Close() error                { return nil }
-
 func testGateway(t *testing.T) (*Runtime, string) {
 	t.Helper()
 	ingressAuthority := testAuthority(t, "ingress")
 	gatewayAuthority := testAuthority(t, "gateway")
 	ingress := testDescriptor(t, ingressAuthority, "https://ingress.example", testDestination("ingress"), 0)
+	relays := discovery.NewRelaySet(nil)
+	if _, err := relays.ApplyRelayDiscoveryResponse(ingress.APIHTTPSAddr, types.DiscoveryResponse{
+		ProtocolVersion: types.DiscoveryVersion,
+		Relays:          []types.RelayDescriptor{ingress},
+	}, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
 	capability, err := signCapability(ingressAuthority, capabilityClaims{
 		Version:            1,
 		LeaseIdentity:      types.Identity{Name: "lease", Address: ingressAuthority.Identity().Address},
@@ -181,19 +169,68 @@ func testGateway(t *testing.T) (*Runtime, string) {
 		t.Fatal(err)
 	}
 	runtime := &Runtime{
-		config:        Config{Authority: gatewayAuthority},
+		config:        Config{Authority: gatewayAuthority, Relays: relays},
 		ctx:           context.Background(),
+		dest:          testDestination("gateway"),
+		networks:      []string{ivnpnet.NetworkNameIVNP},
 		activeSources: make(map[netip.Prefix]int),
+		muxSessions:   make(map[string]*transport.MuxSession),
+		muxDialing:    make(map[string]*muxDialAttempt),
 	}
 	runtime.ready.Store(true)
 	return runtime, capability
 }
 
+func TestGatewayRejectsUnverifiedSelfSignedIngress(t *testing.T) {
+	t.Parallel()
+	gate, _ := testGateway(t)
+	gate.sourceLimiter = utils.NewSourceLimiter(1000, 1000, 0, 0)
+
+	rogueAuthority := testAuthority(t, "rogue")
+	rogueDesc := testDescriptor(t, rogueAuthority, "https://rogue.example", testDestination("rogue"), 0)
+	// Even when announced as an unverified candidate, rogueDesc must be rejected
+	// until authoritative direct discovery verifies it.
+	if err := gate.config.Relays.InsertCandidate(rogueDesc, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	capability, err := signCapability(rogueAuthority, capabilityClaims{
+		Version:            1,
+		LeaseIdentity:      types.Identity{Name: "victim", Address: rogueAuthority.Identity().Address},
+		LeaseID:            "lease_rogue",
+		ExpiresAt:          time.Now().UTC().Add(time.Minute),
+		Ingress:            rogueDesc,
+		GatewayAddress:     gate.config.Authority.Identity().Address,
+		GatewayDestination: gate.Destination(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		capability string
+		status     int
+		code       string
+	}{
+		{capability, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable},
+		{capability + "!", http.StatusForbidden, types.APIErrorCodeUnauthorized},
+	} {
+		rec := httptest.NewRecorder()
+		_, release, admitted := gate.admitHandleConnectRequest(rec, netip.MustParseAddr("192.0.2.99"), tc.capability)
+		var body struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if admitted || release != nil || json.Unmarshal(rec.Body.Bytes(), &body) != nil || rec.Code != tc.status || body.Error.Code != tc.code {
+			t.Fatalf("admitted=%t response=%d %s, want rejection %d %s", admitted, rec.Code, rec.Body, tc.status, tc.code)
+		}
+	}
+}
+
 func TestGatewayLimitsSourceRequests(t *testing.T) {
 	t.Parallel()
 	gate, capability := testGateway(t)
-	gate.carrier = carrierStub{destination: testDestination("gateway")}
-	gate.sourceLimiter = newSourceLimiter(1, 2)
+	gate.sourceLimiter = utils.NewSourceLimiter(1, 2, 0, 0)
 	source := netip.MustParseAddr("192.0.2.1")
 	for range 2 {
 		_, release, ok := gate.admitHandleConnectRequest(httptest.NewRecorder(), source, capability)
@@ -208,28 +245,10 @@ func TestGatewayLimitsSourceRequests(t *testing.T) {
 	}
 }
 
-func TestSourceLimiterSharesIPv6PrefixBudget(t *testing.T) {
-	t.Parallel()
-	limiter := newSourceLimiter(1, 2)
-	if retry := limiter.Allow(netip.MustParseAddr("2001:db8:1:2::1"), 1); retry != 0 {
-		t.Fatalf("first IPv6 addr denied: %v", retry)
-	}
-	if retry := limiter.Allow(netip.MustParseAddr("2001:db8:1:2:ffff::2"), 1); retry != 0 {
-		t.Fatalf("second IPv6 addr in same /64 denied: %v", retry)
-	}
-	if retry := limiter.Allow(netip.MustParseAddr("2001:db8:1:2:aaaa::3"), 1); retry == 0 {
-		t.Fatal("third IPv6 addr in same /64 bypassed shared /64 budget")
-	}
-	if retry := limiter.Allow(netip.MustParseAddr("2001:db8:1:3::1"), 1); retry != 0 {
-		t.Fatalf("different IPv6 /64 denied: %v", retry)
-	}
-}
-
 func TestGatewayReservesCapacityForOtherSources(t *testing.T) {
 	t.Parallel()
 	gate, capability := testGateway(t)
-	gate.carrier = carrierStub{destination: testDestination("gateway")}
-	gate.sourceLimiter = newSourceLimiter(1000, 1000)
+	gate.sourceLimiter = utils.NewSourceLimiter(1000, 1000, 0, 0)
 	source := netip.MustParseAddr("192.0.2.1")
 	var releases []func()
 	for range sourceConnectionLimit {
@@ -282,19 +301,6 @@ func TestDialRequiresAuthenticatedIVNPPeer(t *testing.T) {
 	}
 }
 
-func newAuthenticatedPeerRuntime(t *testing.T, destination string, local net.Conn, remoteAddr net.Addr) *Runtime {
-	t.Helper()
-	return &Runtime{carrier: carrierStub{
-		destination: testDestination("gateway"),
-		dial: func(_ context.Context, target, port string) (net.Conn, error) {
-			if target != destination || port != types.OverlayMuxPort {
-				t.Fatalf("dial = %q %q, want %q %q", target, port, destination, types.OverlayMuxPort)
-			}
-			return peerConn{Conn: local, remote: remoteAddr}, nil
-		},
-	}}
-}
-
 func checkAuthenticatedDialAccepted(t *testing.T, destination string, remoteAddr net.Addr) {
 	t.Helper()
 	local, remote := net.Pipe()
@@ -303,8 +309,7 @@ func checkAuthenticatedDialAccepted(t *testing.T, destination string, remoteAddr
 	if err := remote.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	runtime := newAuthenticatedPeerRuntime(t, destination, local, remoteAddr)
-	session, err := runtime.dialMuxSession(t.Context(), destination)
+	session, err := verifyAndOpenMuxSession(peerConn{Conn: local, remote: remoteAddr}, destination)
 	if err != nil || session == nil {
 		t.Fatalf("authenticated dial = %v, %v", session, err)
 	}
@@ -319,8 +324,7 @@ func checkAuthenticatedDialRejected(t *testing.T, destination string, remoteAddr
 	if err := remote.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	runtime := newAuthenticatedPeerRuntime(t, destination, local, remoteAddr)
-	session, err := runtime.dialMuxSession(t.Context(), destination)
+	session, err := verifyAndOpenMuxSession(peerConn{Conn: local, remote: remoteAddr}, destination)
 	if err == nil || session != nil {
 		t.Fatalf("untrusted dial = %v, %v", session, err)
 	}
@@ -347,10 +351,36 @@ func TestStartRejectsInvalidMeshConfiguration(t *testing.T) {
 			if err := runtime.Start(t.Context()); err == nil {
 				t.Fatal("invalid mesh configuration was accepted")
 			}
-			if runtime.activeCarrier() != nil {
-				t.Fatal("invalid configuration started a carrier")
+			if runtime.activeNode() != nil {
+				t.Fatal("invalid configuration started a node")
 			}
 		})
+	}
+}
+
+func TestIVNPConfigIsolatesMeshChanges(t *testing.T) {
+	t.Parallel()
+	exclusive := true
+	runtime, err := New(Config{
+		Authority: testAuthority(t, "relay"),
+		IVNP: ivnpnet.Config{Mesh: &ivnpnet.MeshConfig{
+			NetID:      91,
+			Exclusive:  &exclusive,
+			Floodfills: []string{"seed.ri"},
+		}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer runtime.Close()
+
+	mesh := runtime.IVNPConfig().Mesh
+	mesh.NetID = 92
+	*mesh.Exclusive = false
+	mesh.Floodfills[0] = "other.ri"
+	got := runtime.IVNPConfig().Mesh
+	if got.NetID != 91 || !*got.Exclusive || got.Floodfills[0] != "seed.ri" {
+		t.Fatalf("returned configuration mutated runtime mesh: %+v", got)
 	}
 }
 
@@ -454,7 +484,6 @@ func TestRealTwoRelayOverlayMultiplexedStreams(t *testing.T) {
 
 	ingressAuth := testAuthority(t, "ingress")
 	gatewayAuth := testAuthority(t, "gateway")
-	var ingressNode, gatewayNode *ivnpnet.Node
 
 	ingressRuntime, err := New(Config{
 		Authority: ingressAuth,
@@ -468,19 +497,16 @@ func TestRealTwoRelayOverlayMultiplexedStreams(t *testing.T) {
 			DisableReseed:     true,
 			Mesh:              &ivnpnet.MeshConfig{NetID: 91},
 		},
-		CarrierFactory: func(ctx context.Context, cfg ivnpnet.Config) (Carrier, error) {
-			n, err := ivnpnet.New(ctx, cfg)
-			ingressNode = n
-			return n, err
-		},
 	})
 	if err != nil {
 		t.Fatalf("New(ingress): %v", err)
 	}
 	defer ingressRuntime.Close()
 
+	gatewayRelays := discovery.NewRelaySet(nil)
 	gatewayRuntime, err := New(Config{
 		Authority: gatewayAuth,
+		Relays:    gatewayRelays,
 		IVNP: ivnpnet.Config{
 			Role:              ivnpnet.RoleRelay,
 			StateDir:          t.TempDir(),
@@ -490,11 +516,6 @@ func TestRealTwoRelayOverlayMultiplexedStreams(t *testing.T) {
 			DisableAutoNAT:    true,
 			DisableReseed:     true,
 			Mesh:              &ivnpnet.MeshConfig{NetID: 91},
-		},
-		CarrierFactory: func(ctx context.Context, cfg ivnpnet.Config) (Carrier, error) {
-			n, err := ivnpnet.New(ctx, cfg)
-			gatewayNode = n
-			return n, err
 		},
 	})
 	if err != nil {
@@ -510,6 +531,8 @@ func TestRealTwoRelayOverlayMultiplexedStreams(t *testing.T) {
 	}
 
 	const meshName = "mesh_91"
+	ingressNode := ingressRuntime.activeNode()
+	gatewayNode := gatewayRuntime.activeNode()
 	riIn, err := ingressNode.ExportLocalRouterInfo(meshName)
 	if err != nil {
 		t.Fatalf("ExportLocalRouterInfo(ingress): %v", err)
@@ -547,6 +570,12 @@ func TestRealTwoRelayOverlayMultiplexedStreams(t *testing.T) {
 
 	ingressDesc := testDescriptor(t, ingressAuth, "https://ingress.example", ingressRuntime.Destination(), 0)
 	gatewayDesc := testDescriptor(t, gatewayAuth, "https://gateway.example", gatewayRuntime.Destination(), 0)
+	if _, err := gatewayRelays.ApplyRelayDiscoveryResponse(ingressDesc.APIHTTPSAddr, types.DiscoveryResponse{
+		ProtocolVersion: types.DiscoveryVersion,
+		Relays:          []types.RelayDescriptor{ingressDesc},
+	}, time.Now().UTC()); err != nil {
+		t.Fatalf("ApplyRelayDiscoveryResponse(ingress): %v", err)
+	}
 	tenantID := types.Identity{Name: "app", Address: ingressAuth.Identity().Address}
 	ep, ok, err := ingressRuntime.IssueEndpoint(IssueInput{
 		LeaseIdentity: tenantID,
@@ -594,18 +623,35 @@ func TestRealTwoRelayOverlayMultiplexedStreams(t *testing.T) {
 			doneBridge := make(chan struct{})
 			go func() {
 				defer close(doneBridge)
-				c, up, svcKey := gatewayRuntime.HandleConnect(rec, req, ep.Capability, netip.MustParseAddr("192.0.2.50"))
+				c, up := gatewayRuntime.HandleConnect(rec, req, ep.Capability, netip.MustParseAddr("192.0.2.50"))
 				if c == nil || up == nil {
 					errCh <- fmt.Errorf("stream %d: HandleConnect rejected status=%d body=%s", idx, rec.Code, rec.Body.String())
 					return
 				}
-				if svcKey != tenantID.ServiceKey() {
-					errCh <- fmt.Errorf("stream %d: serviceKey=%v, want %v", idx, svcKey, tenantID.ServiceKey())
-				}
 				defer c.Close()
 				defer up.Close()
-				go func() { _, _ = io.Copy(up, c); _ = up.Close() }()
-				_, _ = io.Copy(c, up)
+				// Exercise CloseWrite() half-close (matching portal.proxy.bridge) instead
+				// of full up.Close() to prove clean bidirectional EOF never deadlocks.
+				type closeWriter interface {
+					CloseWrite() error
+				}
+				var copyWG sync.WaitGroup
+				copyWG.Add(2)
+				go func() {
+					defer copyWG.Done()
+					_, _ = io.Copy(up, c)
+					if cw, ok := up.(closeWriter); ok {
+						_ = cw.CloseWrite()
+					}
+				}()
+				go func() {
+					defer copyWG.Done()
+					_, _ = io.Copy(c, up)
+					if cw, ok := c.(closeWriter); ok {
+						_ = cw.CloseWrite()
+					}
+				}()
+				copyWG.Wait()
 			}()
 
 			// Read HTTP/1.1 101 upgrade response on client side.
@@ -772,7 +818,8 @@ func newRotationRuntime(t *testing.T, authority identity.Authority, ingressDesti
 	t.Helper()
 	runtime := &Runtime{
 		config:      Config{Authority: authority},
-		carrier:     carrierStub{destination: ingressDestination},
+		dest:        ingressDestination,
+		networks:    []string{ivnpnet.NetworkNameIVNP},
 		assignments: make(map[string]string),
 		failures:    make(map[string]map[string]time.Time),
 	}
@@ -805,6 +852,115 @@ func checkReplacementEndpoint(t *testing.T, runtime *Runtime, input IssueInput, 
 		t.Fatalf("replacement endpoint gateway = %#v, want signed second descriptor", replacement.Gateway)
 	}
 	return replacement
+}
+
+func TestInboundMuxCanceledOpensPreserveSiblingAndAuthLimit(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	authority := testAuthority(t, "ingress")
+	ingress := newRotationRuntime(t, authority, testDestination("ingress"))
+	ingress.ctx = t.Context()
+	ingress.inbound = make(chan struct{}, connectionLimit)
+	ingress.offers = make(chan ReverseOffer, 1)
+	peer := testDestination("gateway")
+	capability, err := signCapability(authority, capabilityClaims{
+		Version:            1,
+		LeaseIdentity:      types.Identity{Name: "lease", Address: authority.Identity().Address},
+		LeaseID:            "lease_1",
+		ExpiresAt:          time.Now().UTC().Add(time.Minute),
+		Ingress:            testDescriptor(t, authority, "https://ingress.example", ingress.Destination(), 0),
+		GatewayAddress:     testAuthority(t, "gateway").Identity().Address,
+		GatewayDestination: peer,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, remote := net.Pipe()
+	go ingress.serveInboundMuxSession(remote, peer)
+	client, err := yamux.Client(local, overlayYamuxConfig(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	open := func() *yamux.Stream {
+		t.Helper()
+		stream, err := client.OpenStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stream.SetDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+		return stream
+	}
+	sibling := open()
+	if err := binary.Write(sibling, binary.BigEndian, uint16(len(capability))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(sibling, capability); err != nil {
+		t.Fatal(err)
+	}
+	var offer ReverseOffer
+	select {
+	case offer = <-ingress.ReverseOffers():
+		defer offer.Close()
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	for range 8 {
+		if err := open().Reset(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A FIN without a capability, partial frames and invalid sizes still count.
+	for _, tc := range []struct {
+		frame []byte
+		fin   bool
+	}{
+		{nil, true},
+		{[]byte{0}, true},
+		{[]byte{0, 2, 'x'}, true},
+		{[]byte{0, 0}, false},
+		{[]byte{0xff, 0xff}, false},
+		{[]byte{1}, true},
+		{[]byte{0, 1}, true},
+	} {
+		stream := open()
+		if len(tc.frame) > 0 {
+			if _, err := stream.Write(tc.frame); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Invalid lengths are rejected immediately, without waiting for FIN.
+		if tc.fin {
+			if err := stream.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var buf [1]byte
+		if n, err := stream.Read(buf[:]); n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("frame %x: expected stream FIN, got n=%d err=%v", tc.frame, n, err)
+		}
+	}
+	// The last FIN confirms all preceding opens have been dispatched.
+	ingress.inboundMuxWG.Wait()
+	if err := offer.Accept(); err != nil {
+		t.Fatal(err)
+	}
+	var status [1]byte
+	if _, err := io.ReadFull(sibling, status[:]); err != nil || status[0] != types.OverlayStatusAccepted {
+		t.Fatalf("sibling after canceled opens: status=%d err=%v", status[0], err)
+	}
+	if err := open().CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-client.CloseChan():
+	case <-ctx.Done():
+		t.Fatal("session survived eight authentication failures")
+	}
 }
 
 func TestInboundMuxPerPeerCapAndClosedMuxDialRejection(t *testing.T) {

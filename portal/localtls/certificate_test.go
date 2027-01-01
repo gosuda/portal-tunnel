@@ -122,7 +122,7 @@ func TestIssuancePolicyDoesNotInvalidateUsableCertificate(t *testing.T) {
 	}
 	client := &Client{pin: pin}
 	denied := &types.APIRequestError{StatusCode: http.StatusForbidden, Code: types.APIErrorCodeTenantIssuanceNotApproved}
-	client.setIssuanceError(&certificateRetryError{error: denied})
+	client.setIssuanceError(denied)
 	if !client.Ready() || !errors.Is(client.IssuanceError(), &types.APIRequestError{Code: denied.Code}) {
 		t.Fatalf("usable certificate or policy diagnosis lost: %v", client.IssuanceError())
 	}
@@ -312,8 +312,8 @@ func TestAutomaticRetryAfterIsBounded(t *testing.T) {
 			defer server.Close()
 			source := &automaticSource{hostname: tenantHostname, relayURL: server.URL, headers: func() http.Header { return http.Header{} }, certificateDir: t.TempDir()}
 			_, err := source.acquire(t.Context())
-			var retry *certificateRetryError
-			if !errors.As(err, &retry) || retry.delay != test.want {
+			var apiErr *types.APIRequestError
+			if !errors.As(err, &apiErr) || apiErr.RetryAfter != test.want {
 				t.Fatalf("Retry-After %q: %v, want %v", test.value, err, test.want)
 			}
 		})

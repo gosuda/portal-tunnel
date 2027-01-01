@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   mergeIncompatibleRelays,
+  normalizeRelayURL,
   relayReleaseLabel,
 } from "./relays";
 
@@ -25,15 +26,23 @@ describe("mergeIncompatibleRelays", () => {
     ]);
   });
 
-  it("skips entries already known and blank URLs", () => {
+  it("skips entries already known and blank or unsafe URLs", () => {
     const known = [{ relayURL: CURRENT, isCurrent: true }];
     expect(
       mergeIncompatibleRelays(
         known,
-        [{ url: CURRENT }, { url: "   " }],
+        [
+          { url: CURRENT },
+          { url: "   " },
+          { url: "javascript:alert(1)" },
+          { url: "data:text/html,<script>alert(1)</script>" },
+        ],
         CURRENT
       )
     ).toEqual(known);
+    expect(normalizeRelayURL("javascript:alert(1)")).toBe("");
+    expect(normalizeRelayURL("https://user:pass@relay.example")).toBe("");
+    expect(normalizeRelayURL(" https://relay.example ")).toBe("https://relay.example");
   });
 });
 

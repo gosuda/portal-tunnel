@@ -59,7 +59,10 @@ ports:
   - "50000-50009:50000-50009/udp"
 ```
 
-Your cloud firewall or security group must allow the same public ports.
+Your cloud firewall or security group must allow the same public ports. These
+10-port ranges can stay in `ports:`. For a large range, run the relay on the
+host network instead. See
+[TCP/UDP Tunneling](/tcp-udp-tunneling#run-the-relay-on-the-host-network).
 
 ## Minecraft Java Edition
 

@@ -1,15 +1,10 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
-import type { ReactNode } from "react";
 import { createMemoryRouter, RouterProvider } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { apiClient } from "@/lib/apiClient";
 import type { ServiceDiscoveryResponse } from "@/types/api";
 import { ThemeProvider } from "@/components/ThemeProvider";
 import { ServerList } from "./ServerList";
-
-vi.mock("@ssgoi/react", () => ({
-  SsgoiTransition: ({ children }: { children?: ReactNode }) => <>{children}</>,
-}));
 
 vi.mock("@/lib/apiClient", () => ({
   apiClient: {

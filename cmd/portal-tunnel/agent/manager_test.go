@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
@@ -52,14 +54,18 @@ func testManager(t *testing.T, tunnels ...TunnelConfig) (*manager, string) {
 	if err := os.WriteFile(path, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := writeConfigDocument(path, 0o600, cfg); err != nil {
-		t.Fatal(err)
-	}
+	saveConfigFixture(t, path, 0o600, cfg)
 	loaded, err := LoadExistingConfig(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return newManager(loaded, DefaultControlAddr), path
+	m := newManager(loaded, DefaultControlAddr)
+	t.Cleanup(func() {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer stopCancel()
+		_ = m.Stop(stopCtx)
+	})
+	return m, path
 }
 
 func startManager(t *testing.T, m *manager) {
@@ -571,6 +577,194 @@ func checkUpdateRejectionUnchanged(t *testing.T, m *manager, path, secret string
 	}
 }
 
+func TestAgentUpdatePreservesConfigSymlink(t *testing.T) {
+	target := filepath.Join(t.TempDir(), "actual.toml")
+	writeConfigFixture(t, target, "[[tunnels]]\nid = 'site'\nserve = './site'\n")
+	link := filepath.Join(t.TempDir(), "config.toml")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	m := newManager(loadConfigFixture(t, link), DefaultControlAddr)
+	if err := m.UpdateTunnel("site", AgentTunnelUpdateRequest{MaxActiveRelays: new(3)}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Readlink(link); err != nil {
+		t.Fatalf("update replaced the configured symlink: %v", err)
+	}
+	got := loadConfigFixture(t, target).Tunnels[0]
+	if got.MaxActiveRelays != 3 || got.Serve != filepath.Join(filepath.Dir(link), "site") {
+		t.Fatalf("target settings after update: %+v", got)
+	}
+}
+
+func TestZeroModeConfigCannotBeStaged(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "config.toml")
+	writeConfigFixture(t, path, "# locked")
+	if err := os.Chmod(path, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+	if _, err := stageConfigDocument(path, 0, Config{}); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("stage mode-000 config: %v, want permission error", err)
+	}
+}
+
+func TestReadOnlyConfigKeepsLiveTunnelOnRejectedRestart(t *testing.T) {
+	web := testTunnel("web")
+	web.Provider = "credential"
+	m, path := testManager(t, web)
+	startManager(t, m)
+	eventually(t, "web to run", func() bool { return tunnelStatus(t, m, "web").State == "running" })
+	relay, err := utils.NormalizeRelayURL("https://127.0.0.1:2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	connectTunnelRelay(t, m, "web", relay)
+	before := readConfigFixture(t, path)
+	if err := os.Chmod(path, 0o444); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+
+	req := AgentTunnelUpdateRequest{Auth: map[string]json.RawMessage{"auth": json.RawMessage(`""`)}}
+	if err := m.UpdateTunnel("web", req); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("update read-only config: %v, want permission error", err)
+	}
+	if !bytes.Equal(readConfigFixture(t, path), before) {
+		t.Fatal("rejected restart changed the config")
+	}
+	if got := tunnelStatus(t, m, "web"); got.State != "running" || got.Provider != "credential" || !statusHasRelay(got, relay) {
+		t.Fatalf("rejected restart disrupted the live tunnel: %+v", got)
+	}
+}
+
+func TestNoOpPatchDoesNotApplyExternalEdits(t *testing.T) {
+	a, b := testTunnel("a"), testTunnel("b")
+	a.Description = "unchanged"
+	m, path := testManager(t, a, b)
+	startManager(t, m)
+	eventually(t, "b to run", func() bool { return tunnelStatus(t, m, "b").State == "running" })
+	relay, err := utils.NormalizeRelayURL("https://127.0.0.1:2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	connectTunnelRelay(t, m, "b", relay)
+
+	edited := loadConfigFixture(t, path)
+	edited.Tunnels[1].TargetAddr = "127.0.0.1:4000"
+	saveConfigFixture(t, path, 0o600, edited)
+	document := "# pending external edits\n" + string(readConfigFixture(t, path))
+	writeConfigFixture(t, path, document)
+	for _, patch := range []string{`{"metadata":{"description":"unchanged"}}`, `{"auth_allowed_wallets":[],"auth_email_list":[]}`} {
+		code, body := callControl(t, m, http.MethodPatch, types.PathAgentTunnelsPrefix+"a", patch)
+		if code != http.StatusAccepted {
+			t.Fatalf("PATCH %s: status = %d, body = %s", patch, code, body)
+		}
+	}
+	if got := tunnelStatus(t, m, "b"); got.State != "running" || got.TargetAddr != b.TargetAddr || !statusHasRelay(got, relay) {
+		t.Fatalf("no-op PATCH to a reloaded b: %+v", got)
+	}
+	if string(readConfigFixture(t, path)) != document {
+		t.Fatal("no-op PATCH rewrote the edited config")
+	}
+}
+
+func TestNoOpPatchRestartsStoppedTunnel(t *testing.T) {
+	web := testTunnel("web")
+	web.MaxActiveRelays = 2
+	m, _ := testManager(t, web)
+	startManager(t, m)
+	eventually(t, "web to run", func() bool { return tunnelStatus(t, m, "web").State == "running" })
+	if err := m.Stop(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.UpdateTunnel("web", AgentTunnelUpdateRequest{MaxActiveRelays: new(2)}); err != nil {
+		t.Fatal(err)
+	}
+	eventually(t, "web to resume after retry", func() bool { return tunnelStatus(t, m, "web").State == "running" })
+}
+
+func TestTunnelRestartTimeoutRetainsRuntimeUntilRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := testTunnel("web")
+		cfg.Overlay = true
+		cfg.Provider = "credential"
+		m, _ := testManager(t, cfg)
+		old := m.tunnels["web"]
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan struct{})
+		old.cancel, old.done = cancel, done
+
+		req := AgentTunnelUpdateRequest{Auth: map[string]json.RawMessage{"auth": json.RawMessage(`""`)}}
+		if err := m.UpdateTunnel("web", req); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("restart = %v, want stop timeout", err)
+		}
+		if ctx.Err() == nil || m.tunnels["web"] != old || old.done != done {
+			t.Fatal("restart lost the still-stopping runtime")
+		}
+		if tunnelStatus(t, m, "web").Provider != "credential" {
+			t.Fatal("reported replacement settings before the old runtime stopped")
+		}
+		if err := m.Stop(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("second stop = %v, want to wait on the same runtime", err)
+		}
+
+		close(done)
+		if err := m.UpdateTunnel("web", req); err != nil {
+			t.Fatalf("retry change: %v", err)
+		}
+		status := tunnelStatus(t, m, "web")
+		if status.Provider != "" || status.State == "stopped" {
+			t.Fatalf("retry did not start the replacement: %+v", status)
+		}
+	})
+}
+
+func TestTunnelConfigRetryAfterDelayedDeletion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, path := testManager(t, testTunnel("old"))
+		done := make(chan struct{})
+		m.tunnels["old"].done = done
+		if err := m.DeleteTunnel("old"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("delete with pending shutdown: %v", err)
+		}
+		add := AgentTunnelRequest{ID: "new", RelayURLs: []string{unreachableRelay}, Discovery: new(false), Overlay: true}
+		if err := m.AddTunnel(add); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("add with pending shutdown: %v", err)
+		}
+		if files, err := os.ReadDir(filepath.Dir(path)); err != nil || len(files) != 1 || files[0].Name() != filepath.Base(path) {
+			t.Fatalf("failed joins left files beside the config: %v, %v", files, err)
+		}
+		close(done)
+		if err := m.DeleteTunnel("old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.AddTunnel(add); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.AddTunnel(add); err == nil {
+			t.Fatal("duplicate addition succeeded")
+		}
+		if cfg, err := LoadExistingConfig(path); err != nil || len(cfg.Tunnels) != 1 || cfg.Tunnels[0].ID != "new" {
+			t.Fatalf("retry did not commit the desired configuration: %v", err)
+		}
+	})
+}
+
+func TestCanceledManagerRejectsNewTunnels(t *testing.T) {
+	m, path := testManager(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	m.Start(ctx)
+	cancel()
+	if err := m.AddTunnel(AgentTunnelRequest{ID: "late"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("add during shutdown: %v", err)
+	}
+	if cfg, err := LoadExistingConfig(path); err != nil || len(cfg.Tunnels) != 0 || len(m.Snapshot().Tunnels) != 0 {
+		t.Fatalf("shutdown admitted a new tunnel: %v", err)
+	}
+}
+
 func TestUpdateTunnelAuthRestartsOnlyThatTunnel(t *testing.T) {
 	addedRelay, err := utils.NormalizeRelayURL("https://127.0.0.1:2")
 	if err != nil {
@@ -618,4 +812,69 @@ func connectTunnelRelay(t *testing.T, m *manager, tunnelID, relayURL string) {
 
 func statusHasRelay(status AgentTunnelStatus, relayURL string) bool {
 	return slices.ContainsFunc(status.Relays, func(relay AgentRelayStatus) bool { return relay.RelayURL == relayURL })
+}
+
+func TestClearFacilitatorTokenRestoresEnvironmentFallback(t *testing.T) {
+	const fallback = "env-cspr-token"
+	t.Setenv("CSPR_CLOUD_API_KEY", " "+fallback+" ")
+	cfg := testTunnel("paid")
+	cfg.FacilitatorToken = "override"
+	m, path := testManager(t, cfg)
+	if cfg.effectiveFacilitatorToken() != "override" {
+		t.Fatal("the environment took precedence over the tunnel token")
+	}
+	code, resp := callControl(t, m, http.MethodPatch, types.PathAgentTunnelsPrefix+"paid", `{"x402_facilitator_token":""}`)
+	if code != http.StatusAccepted || strings.Contains(resp, fallback) {
+		t.Fatalf("clear status = %d, body = %s", code, resp)
+	}
+	saved := savedTunnel(t, path, "paid")
+	if saved.FacilitatorToken != "" || saved.effectiveFacilitatorToken() != fallback {
+		t.Fatal("clearing the override must restore the fallback without saving it")
+	}
+	data := marshalTunnelStatus(t, m)
+	if bytes.Contains(data, []byte(fallback)) || tunnelStatusByID(t, data)["paid"]["x402_facilitator_token_set"] != true {
+		t.Fatalf("status should report only the presence of the environment token: %s", data)
+	}
+}
+
+func TestX402FacilitatorTokenWriteOnlyLifecycle(t *testing.T) {
+	t.Setenv("CSPR_CLOUD_API_KEY", "")
+	const initialToken = "cspr-secret-token-1"
+	const updatedToken = "cspr-secret-token-2"
+	m, path := testManager(t)
+
+	createBody := `{"id":"paid","http_routes":[{"prefix":"/","upstream":"127.0.0.1:3000"}],"x402_facilitator_token":"` + initialToken + `","discovery":false,"relays":["` + unreachableRelay + `"]}`
+	if code, resp := callControl(t, m, http.MethodPost, types.PathAgentTunnels, createBody); code != http.StatusAccepted || strings.Contains(resp, initialToken) {
+		t.Fatalf("create status = %d, body = %s", code, resp)
+	}
+	if saved := savedTunnel(t, path, "paid"); saved.FacilitatorToken != initialToken {
+		t.Fatalf("saved FacilitatorToken = %q, want %q", saved.FacilitatorToken, initialToken)
+	}
+	status := tunnelStatus(t, m, "paid")
+	if !status.X402FacilitatorTokenSet {
+		t.Fatal("expected X402FacilitatorTokenSet = true after create")
+	}
+	if data := marshalTunnelStatus(t, m); strings.Contains(string(data), initialToken) {
+		t.Fatalf("status leaked facilitator token: %s", data)
+	}
+
+	if code, resp := callControl(t, m, http.MethodPatch, types.PathAgentTunnelsPrefix+"paid", `{"x402_facilitator_token":"`+updatedToken+`"}`); code != http.StatusAccepted || strings.Contains(resp, updatedToken) {
+		t.Fatalf("update status = %d, body = %s", code, resp)
+	}
+	if saved := savedTunnel(t, path, "paid"); saved.FacilitatorToken != updatedToken {
+		t.Fatalf("updated FacilitatorToken = %q, want %q", saved.FacilitatorToken, updatedToken)
+	}
+	if data := marshalTunnelStatus(t, m); strings.Contains(string(data), updatedToken) {
+		t.Fatalf("status leaked updated facilitator token: %s", data)
+	}
+
+	if code, resp := callControl(t, m, http.MethodPatch, types.PathAgentTunnelsPrefix+"paid", `{"x402_facilitator_token":""}`); code != http.StatusAccepted {
+		t.Fatalf("clear status = %d, body = %s", code, resp)
+	}
+	if saved := savedTunnel(t, path, "paid"); saved.FacilitatorToken != "" {
+		t.Fatalf("cleared FacilitatorToken = %q, want empty", saved.FacilitatorToken)
+	}
+	if tunnelStatus(t, m, "paid").X402FacilitatorTokenSet {
+		t.Fatal("expected X402FacilitatorTokenSet = false after clear")
+	}
 }

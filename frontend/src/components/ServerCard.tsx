@@ -9,7 +9,7 @@ import {
   ThumbsDown,
   ThumbsUp,
 } from "lucide-react";
-import { isLocationAvailable, isLocationLive, type BaseServer } from "@/lib/server";
+import { isLocationLive, resolveRepresentativeLink, type BaseServer } from "@/lib/server";
 import type { ReputationVoteAction } from "@/types/api";
 import { useCopy } from "@/hooks/useCopy";
 import { isHiddenByVotes, isReputationWarning } from "@/utils/reputation";
@@ -207,16 +207,6 @@ function formatEndpointAddress(address: string, fallbackHost?: string): string {
     return `${fallbackHost}:${portPart}`;
   }
   return trimmed;
-}
-
-function resolveRepresentativeLink(server: BaseServer): string {
-  if (server.link) {
-    return server.link;
-  }
-  // Navigate only to a relay that is ready, unexpired, and serves HTTPS. A
-  // TCP/UDP lease hostname is not a web app, as in leaseToServer, so its URL
-  // is not a link.
-  return server.locations?.find((location) => !location.tcp_addr && !location.udp_addr && isLocationAvailable(location))?.url ?? "";
 }
 
 // The card's own endpoints come from its local lease. Without one, take the

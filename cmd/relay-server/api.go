@@ -43,8 +43,6 @@ var embeddedDistFS embed.FS
 const (
 	controlBodyLimit = 1 << 16
 
-	pathReputationVote    = types.PathAPIPrefix + "/reputation/vote"
-	reputationFilename    = "reputation.json"
 	reputationVoterCookie = "portal_voter"
 	commentAuthorCookie   = "portal_comment_author"
 )
@@ -61,6 +59,7 @@ type RelayAPI struct {
 	frontendCache        sync.Map
 	frontendCacheEnabled bool
 	reputation           *policy.ReputationStore
+	adminLoginLimiter    *utils.SourceLimiter
 }
 
 func applyNewRelayAPIInitialPolicy(api *RelayAPI, initialSettings types.PolicySettings) error {
@@ -84,7 +83,7 @@ func openNewRelayAPIStores(frontendDir, policyStatePath string) (fs.FS, *os.Root
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	reputationStore, err := policy.NewReputationStore(filepath.Join(filepath.Dir(policyStatePath), reputationFilename))
+	reputationStore, err := policy.NewReputationStore(filepath.Join(filepath.Dir(policyStatePath), types.RelayReputationFilename))
 	if err != nil {
 		if frontendRoot != nil {
 			_ = frontendRoot.Close()
@@ -121,6 +120,7 @@ func NewRelayAPI(server *portal.Server, policies *policy.Store, ingress *policy.
 		frontendRoot:         frontendRoot,
 		frontendCacheEnabled: strings.TrimSpace(frontendDir) == "",
 		reputation:           reputationStore,
+		adminLoginLimiter:    utils.NewSourceLimiter(10, 10, 60, 20),
 	}
 	if err := applyNewRelayAPIInitialPolicy(api, initialSettings); err != nil {
 		_ = api.close()
@@ -148,7 +148,7 @@ func registerRelayHandlerPolicyRoutes(mux *http.ServeMux, api *RelayAPI) {
 	mux.HandleFunc(types.PathState, api.servePublicState)
 	mux.HandleFunc(types.PathServices, api.server.HandleServices)
 	mux.HandleFunc(types.PathServiceComments, api.server.HandleServiceComments)
-	mux.HandleFunc(pathReputationVote, api.serveVote)
+	mux.HandleFunc(types.PathReputationVote, api.serveVote)
 	mux.HandleFunc(types.PathComments, api.serveComments)
 	mux.HandleFunc(types.PathCommentsVote, api.serveVote)
 	mux.HandleFunc(types.PathCommentsDelete, api.deleteComment)
@@ -194,7 +194,7 @@ func (api *RelayAPI) serveAdmin(w http.ResponseWriter, r *http.Request) {
 
 	switch path {
 	case types.PathAdmin:
-		http.NotFound(w, r)
+		utils.WriteAPIError(w, http.StatusNotFound, types.APIErrorCodeNotFound, "not found")
 		return
 	case types.PathAdminAuthLogin:
 		if !utils.RequireMethod(w, r, http.MethodPost) {
@@ -212,14 +212,17 @@ func (api *RelayAPI) serveAdmin(w http.ResponseWriter, r *http.Request) {
 		if !utils.RequireMethod(w, r, http.MethodGet) {
 			return
 		}
+		authenticated, limited := api.authenticateAdminBearer(w, r)
+		if limited {
+			return
+		}
 		utils.WriteAPIData(w, http.StatusOK, types.AdminAuthStatusResponse{
-			Authenticated: api.authenticatedAdmin(r),
+			Authenticated: authenticated,
 		})
 		return
 	}
 
-	if !api.authenticatedAdmin(r) {
-		utils.WriteAPIError(w, http.StatusUnauthorized, types.APIErrorCodeUnauthorized, "unauthorized")
+	if !api.requireAdmin(w, r) {
 		return
 	}
 
@@ -228,7 +231,7 @@ func (api *RelayAPI) serveAdmin(w http.ResponseWriter, r *http.Request) {
 		api.metrics.handler.ServeHTTP(w, r)
 		return
 	default:
-		http.NotFound(w, r)
+		utils.WriteAPIError(w, http.StatusNotFound, types.APIErrorCodeNotFound, "not found")
 	}
 }
 func decodePolicySettingsBody(w http.ResponseWriter, r *http.Request, invalidBody utils.APIErrorResponse) (types.PolicySettings, bool) {
@@ -299,7 +302,7 @@ func (api *RelayAPI) routePolicyRequest(w http.ResponseWriter, r *http.Request, 
 		}
 		return settings, req, true
 	default:
-		http.NotFound(w, r)
+		utils.WriteAPIError(w, http.StatusNotFound, types.APIErrorCodeNotFound, "not found")
 		return settings, update, false
 	}
 }
@@ -393,8 +396,7 @@ func (api *RelayAPI) persistPolicyLocked(w http.ResponseWriter, next policy.Stat
 
 func (api *RelayAPI) servePolicy(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimSuffix(strings.TrimSpace(r.URL.Path), "/")
-	if !api.authenticatedAdmin(r) {
-		utils.WriteAPIError(w, http.StatusUnauthorized, types.APIErrorCodeUnauthorized, "unauthorized")
+	if !api.requireAdmin(w, r) {
 		return
 	}
 	settings, update, proceed := api.routePolicyRequest(w, r, path)
@@ -426,6 +428,12 @@ func (api *RelayAPI) applyPolicyRequestLocked(w http.ResponseWriter, path string
 }
 
 func (api *RelayAPI) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
+	if api.adminLoginLimiter != nil {
+		if retry := api.adminLoginLimiter.Allow(api.ingress.SourceAddr(r), 1); retry > 0 {
+			policy.WriteRetryAfter(w, retry, "admin login request budget exhausted")
+			return
+		}
+	}
 	req, ok := utils.DecodeJSONRequestAs[types.AdminAuthLoginRequest](w, r, controlBodyLimit, utils.InvalidRequestError(errors.New("invalid request body")))
 	if !ok {
 		return
@@ -439,8 +447,39 @@ func (api *RelayAPI) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (api *RelayAPI) authenticatedAdmin(r *http.Request) bool {
-	return api.tokenAllowed(adminAccessToken(r))
+func (api *RelayAPI) authenticateAdminBearer(w http.ResponseWriter, r *http.Request) (authenticated, limited bool) {
+	if strings.TrimSpace(r.Header.Get("Authorization")) == "" {
+		return false, false
+	}
+	source := api.ingress.SourceAddr(r)
+	if api.adminLoginLimiter != nil {
+		if retry := api.adminLoginLimiter.SourceRetry(source, 1); retry > 0 {
+			policy.WriteRetryAfter(w, retry, "admin login request budget exhausted")
+			return false, true
+		}
+	}
+	if api.tokenAllowed(adminAccessToken(r)) {
+		return true, false
+	}
+	if api.adminLoginLimiter != nil {
+		if retry := api.adminLoginLimiter.Penalize(source, 1); retry > 0 {
+			policy.WriteRetryAfter(w, retry, "admin login request budget exhausted")
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func (api *RelayAPI) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
+	authenticated, limited := api.authenticateAdminBearer(w, r)
+	if limited {
+		return false
+	}
+	if !authenticated {
+		utils.WriteAPIError(w, http.StatusUnauthorized, types.APIErrorCodeUnauthorized, "unauthorized")
+		return false
+	}
+	return true
 }
 
 func adminAccessToken(r *http.Request) string {
@@ -454,10 +493,12 @@ func adminAccessToken(r *http.Request) string {
 func (api *RelayAPI) tokenAllowed(raw string) bool {
 	token := strings.TrimSpace(raw)
 	expected := strings.TrimSpace(api.adminToken)
-	if token == "" || expected == "" || len(token) != len(expected) {
+	if token == "" || expected == "" {
 		return false
 	}
-	return subtle.ConstantTimeCompare([]byte(token), []byte(expected)) == 1
+	tokenDigest := sha256.Sum256([]byte(token))
+	expectedDigest := sha256.Sum256([]byte(expected))
+	return subtle.ConstantTimeCompare(tokenDigest[:], expectedDigest[:]) == 1
 }
 
 type persistedPolicyPayload struct {
@@ -958,7 +999,7 @@ func serveInstallBinary(w http.ResponseWriter, r *http.Request) {
 
 	filename, ok := installer.AssetFilename(slug)
 	if !ok {
-		http.NotFound(w, r)
+		utils.WriteAPIError(w, http.StatusNotFound, types.APIErrorCodeNotFound, "not found")
 		return
 	}
 	requestedVersion := strings.TrimSpace(r.URL.Query().Get("version"))

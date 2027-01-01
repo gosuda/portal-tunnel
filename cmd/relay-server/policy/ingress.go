@@ -72,20 +72,7 @@ func (i *Ingress) SourceAddr(req *http.Request) netip.Addr {
 	if ip, ok := i.forwardedHeaderAddr(req); ok {
 		return ip
 	}
-	host, _, err := net.SplitHostPort(req.RemoteAddr)
-	if err != nil {
-		return parseSourceAddr(req.RemoteAddr)
-	}
-	return parseSourceAddr(host)
-}
-
-// ClientIP is the serialized compatibility form of SourceAddr.
-func (i *Ingress) ClientIP(req *http.Request) string {
-	addr := i.SourceAddr(req)
-	if !addr.IsValid() {
-		return ""
-	}
-	return addr.String()
+	return parseRemoteAddrIP(req.RemoteAddr)
 }
 
 func isTrustedProxyRemoteAddr(remoteAddr string, trustedProxyCIDRs []netip.Prefix) bool {

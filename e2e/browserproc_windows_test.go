@@ -11,6 +11,21 @@ var errBrowserJobObjectNotArmed = errors.New("browser job object was not armed")
 
 func browserSysProcAttr() *syscall.SysProcAttr { return nil }
 
+func portalCommandSysProcAttr() *syscall.SysProcAttr {
+	return &syscall.SysProcAttr{CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP}
+}
+
+func interruptPortalCommand(cmd *exec.Cmd) error {
+	if cmd == nil || cmd.Process == nil {
+		return nil
+	}
+	r1, _, err := procGenerateConsoleCtrlEvent.Call(uintptr(syscall.CTRL_BREAK_EVENT), uintptr(uint32(cmd.Process.Pid)))
+	if r1 == 0 {
+		return err
+	}
+	return nil
+}
+
 type browserTree struct {
 	job  uintptr
 	done bool
@@ -63,6 +78,7 @@ var (
 	procAssignProcessToJobObject = kernel32.NewProc("AssignProcessToJobObject")
 	procOpenProcess              = kernel32.NewProc("OpenProcess")
 	procCloseHandle              = kernel32.NewProc("CloseHandle")
+	procGenerateConsoleCtrlEvent = kernel32.NewProc("GenerateConsoleCtrlEvent")
 
 	jobObjectExtendedLimitInformation = 9
 	jobObjectKillOnJobClose           = 0x2000

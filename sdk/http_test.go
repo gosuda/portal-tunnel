@@ -10,7 +10,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
@@ -36,6 +40,14 @@ func TestRunHTTPStripsInboundPortalIdentityHeaders(t *testing.T) {
 	req.Header.Set("X-Keep", "kept")
 	req.Header.Set("X-Forwarded-Proto", "http")
 	req.Header["X_Forwarded_Proto"] = []string{"http"}
+	req.Header.Set("X-Forwarded-For", "198.51.100.99")
+	req.Header["X_Forwarded_For"] = []string{"198.51.100.99"}
+	req.Header.Set("X-Forwarded-Host", "evil.example")
+	req.Header["x_forwarded_host"] = []string{"evil.example"}
+	req.Header.Set("X-Forwarded-Prefix", "/admin")
+	req.Header.Set("X-Real-IP", "198.51.100.99")
+	req.Header["X_Real_Ip"] = []string{"198.51.100.99"}
+	req.Header.Set("Forwarded", "for=198.51.100.99;host=evil.example;proto=http")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -81,10 +93,63 @@ func checkStrippedPortalHeaders(t *testing.T, header http.Header) {
 		t.Errorf("handler X-Forwarded-Proto = %q; want only https", got)
 	}
 	for key := range header {
-		if key != "X-Forwarded-Proto" && strings.EqualFold(strings.ReplaceAll(key, "_", "-"), "X-Forwarded-Proto") {
+		normalized := strings.ToLower(strings.ReplaceAll(key, "_", "-"))
+		if key != "X-Forwarded-Proto" && normalized == "x-forwarded-proto" {
 			t.Errorf("handler received the client's %s", key)
 		}
+		switch normalized {
+		case "x-forwarded-for", "x-forwarded-host", "x-forwarded-prefix", "x-real-ip", "forwarded":
+			t.Errorf("handler received untrusted %s = %q", key, header[key])
+		}
 	}
+}
+
+// Visitors get 502 when a busy tunnel uses up its local ports by opening a
+// connection for every request, and when it sends a request on an idle
+// connection that the app is closing.
+func TestHTTPRouteReusesConnectionsAndDropsThemBeforeTheAppDoes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const visitors, shortestKeepAlive = 16, 2 * time.Second
+		var opened, closed atomic.Int64
+		app := httptest.NewTestServer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+			time.Sleep(time.Millisecond) // until every visitor is here
+		}))
+		app.Config.ConnState = func(_ net.Conn, state http.ConnState) {
+			switch state {
+			case http.StateNew:
+				opened.Add(1)
+			case http.StateClosed:
+				closed.Add(1)
+			}
+		}
+		routes, err := NewHTTPRoutes([]HTTPRouteConfig{{Prefix: "/", Upstream: "http://app.example"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxy := routes.routes[0].handler.(*httputil.ReverseProxy)
+		proxy.Transport.(*http.Transport).DialContext = app.Client().Transport.(*http.Transport).DialContext
+
+		for range 3 {
+			var round sync.WaitGroup
+			for range visitors {
+				round.Go(func() {
+					response := httptest.NewRecorder()
+					routes.ServeHTTP(response, httptest.NewRequest(http.MethodGet, "/", nil))
+					if response.Code != http.StatusOK {
+						t.Errorf("status = %d, want %d", response.Code, http.StatusOK)
+					}
+				})
+			}
+			round.Wait()
+		}
+		if got := opened.Load(); got != visitors {
+			t.Fatalf("%d visitors at a time opened %d connections to the app; want each reused", visitors, got)
+		}
+		synctest.Sleep(shortestKeepAlive - time.Millisecond)
+		if got := closed.Load(); got != visitors {
+			t.Fatalf("%d of %d idle connections were dropped before an app would close them", got, visitors)
+		}
+	})
 }
 
 func TestHTTPRoutesUseLongestPrefix(t *testing.T) {
@@ -259,7 +324,7 @@ func TestHTTPRoutePreservesPublicHostForEveryUpstream(t *testing.T) {
 func TestHTTPRouteRemovesOtherSpellingsOfTheForwardedHeaders(t *testing.T) {
 	t.Parallel()
 
-	spoofed := []string{"X_Forwarded_For", "x_forwarded_host", "X_Forwarded_Proto", "X_Forwarded_Prefix"}
+	spoofed := []string{"X_Forwarded_For", "x_forwarded_host", "X_Forwarded_Proto", "X_Forwarded_Prefix", "X-Real-IP", "X_Real_Ip", "Forwarded"}
 	for _, prefix := range []string{"/", "/app"} {
 		t.Run(prefix, func(t *testing.T) {
 			t.Parallel()

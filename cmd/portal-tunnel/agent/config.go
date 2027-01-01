@@ -93,8 +93,10 @@ func readConfigDocument(absPath string) (Config, os.FileMode, error) {
 			return Config{}, 0, fmt.Errorf("secure default agent config directory: %w", err)
 		}
 	}
-	if err := utils.EnsurePrivateFile(absPath); err != nil {
-		return Config{}, 0, fmt.Errorf("secure agent config: %w", err)
+	if runtime.GOOS == "windows" {
+		if err := utils.EnsurePrivateFile(absPath); err != nil {
+			return Config{}, 0, fmt.Errorf("secure agent config: %w", err)
+		}
 	}
 	info, err := os.Stat(absPath)
 	if err != nil {
@@ -126,22 +128,49 @@ func parseConfigDocument(data []byte, absPath string) (Config, error) {
 	return cfg, nil
 }
 
-func writeConfigDocument(path string, mode os.FileMode, cfg Config) error {
+// stageConfigDocument leaves a complete, closed file for the caller to rename
+// or remove. The live file must remain untouched until retiring tunnels join.
+func stageConfigDocument(path string, mode os.FileMode, cfg Config) (string, error) {
+	// Rename needs directory permissions, not write access to the config.
+	// Honor both the read-only bits (even as root) and filesystem ACLs.
+	if mode&0o222 == 0 {
+		return "", &os.PathError{Op: "write", Path: path, Err: os.ErrPermission}
+	}
+	current, err := os.OpenFile(path, os.O_WRONLY, 0)
+	if err != nil {
+		return "", err
+	}
+	if err := current.Close(); err != nil {
+		return "", err
+	}
+
 	data, err := toml.Marshal(cfg)
 	if err != nil {
-		return err
+		return "", err
 	}
-	mode = cmp.Or(mode, 0o644)
-	if err := utils.EnsurePrivateFile(path); err != nil {
-		return fmt.Errorf("secure agent config before update: %w", err)
-	}
-	if runtime.GOOS != "windows" && slices.ContainsFunc(cfg.Tunnels, TunnelConfig.holdsSecret) && mode&0o077 != 0 {
+	if slices.ContainsFunc(cfg.Tunnels, TunnelConfig.holdsSecret) {
 		mode &^= 0o077
-		if err := os.Chmod(path, mode); err != nil {
-			return fmt.Errorf("restrict agent config that holds a secret: %w", err)
-		}
 	}
-	return os.WriteFile(path, data, mode)
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".agent-config-*")
+	if err != nil {
+		return "", err
+	}
+	if runtime.GOOS == "windows" {
+		err = utils.EnsurePrivateFile(tmp.Name())
+	} else {
+		err = tmp.Chmod(mode)
+	}
+	if err == nil {
+		_, err = tmp.Write(data)
+	}
+	if err == nil {
+		err = tmp.Sync()
+	}
+	if err = errors.Join(err, tmp.Close()); err != nil {
+		_ = os.Remove(tmp.Name())
+		return "", err
+	}
+	return tmp.Name(), nil
 }
 
 func (cfg TunnelConfig) holdsSecret() bool {
@@ -176,6 +205,14 @@ func (cfg *Config) normalize(configPath string) error {
 		t.ID = cmp.Or(strings.TrimSpace(t.ID), strings.TrimSpace(t.Name), fmt.Sprintf("tunnel-%d", i+1))
 		if err := t.Normalize(); err != nil {
 			return fmt.Errorf("normalize tunnel %q: %w", t.ID, err)
+		}
+		// TOML omits empty lists. Clearing an already absent list must not
+		// turn an unchanged PATCH into a runtime restart.
+		if len(t.Allow) == 0 {
+			t.Allow = nil
+		}
+		if len(t.EmailList) == 0 {
+			t.EmailList = nil
 		}
 		t.Serve = resolveAgentPath(configDir, t.Serve)
 		t.SAMLMetadataFile = resolveAgentPath(configDir, t.SAMLMetadataFile)
@@ -213,6 +250,9 @@ func (cfg Config) Validate() error {
 	}
 	if strings.TrimSpace(cfg.Agent.ControlAddr) == "" {
 		return errAgentControlAddrIsRequired
+	}
+	if err := validateControlAddr(cfg.Agent.ControlAddr); err != nil {
+		return err
 	}
 	if err := validateAgentPathComponent("agent.service_name", cfg.Agent.ServiceName); err != nil {
 		return err

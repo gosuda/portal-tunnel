@@ -407,14 +407,6 @@ func PacketSourceDestination(addr net.Addr) (string, error) {
 	return ParseDestination(host)
 }
 
-// ListenAddrs returns the active transport endpoints bound for network.
-func (n *Node) ListenAddrs(network string) ([]ivnp.TransportAddr, error) {
-	if n == nil || n.router == nil {
-		return nil, net.ErrClosed
-	}
-	return n.router.ListenAddrs(network)
-}
-
 // ExportLocalRouterInfo returns the signed RouterInfo wire bytes for network.
 func (n *Node) ExportLocalRouterInfo(network string) ([]byte, error) {
 	if n == nil || n.router == nil {
@@ -429,22 +421,6 @@ func (n *Node) ImportRouterInfo(ctx context.Context, network string, wire []byte
 		return ivnp.Hash{}, net.ErrClosed
 	}
 	return n.router.ImportRouterInfo(ctx, network, wire)
-}
-
-// NotifyNetworkChange informs the embedded IVNP router of OS link/topology changes.
-func (n *Node) NotifyNetworkChange(ctx context.Context, event ivnp.NetworkChangeEvent) error {
-	if n == nil || n.router == nil {
-		return net.ErrClosed
-	}
-	return n.router.NotifyNetworkChange(ctx, event)
-}
-
-// UpdateAdvertisedAddrs updates the advertised transport endpoints for network.
-func (n *Node) UpdateAdvertisedAddrs(ctx context.Context, network string, addrs []ivnp.TransportAddr) error {
-	if n == nil || n.router == nil {
-		return net.ErrClosed
-	}
-	return n.router.UpdateAdvertisedAddrs(ctx, network, addrs)
 }
 
 // Stats returns a point-in-time observability snapshot across all configured networks.

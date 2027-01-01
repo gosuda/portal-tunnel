@@ -12,6 +12,7 @@ import (
 	"golang.org/x/crypto/sha3"
 
 	"github.com/gosuda/portal-tunnel/v2/types"
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 var (
@@ -78,7 +79,7 @@ func NormalizeEVMAddress(raw string) (string, error) {
 	if trimmed == "" {
 		return "", errAddressIsRequired
 	}
-	hexPart := trimHexPrefix(trimmed)
+	hexPart := utils.TrimHexPrefix(trimmed)
 	if hexPart == trimmed {
 		return "", errAddressMustStartWith0x
 	}
@@ -124,12 +125,10 @@ func checksumEVMAddress(lowerHex string, hash []byte) string {
 	return builder.String()
 }
 
-func AddressFromCompressedPublicKeyHex(rawPublicKey string) (string, error) {
-	publicKey, err := ParseSecp256k1PublicKeyHex(rawPublicKey)
-	if err != nil {
-		return "", err
+func AddressFromPublicKey(publicKey *secp256k1.PublicKey) (string, error) {
+	if publicKey == nil {
+		return "", errInvalidSecp256k1PublicKey
 	}
-
 	uncompressed := publicKey.SerializeUncompressed()
 	if len(uncompressed) != 65 || uncompressed[0] != 0x04 {
 		return "", errInvalidUncompressedSecp256k1PublicKey
@@ -140,6 +139,14 @@ func AddressFromCompressedPublicKeyHex(rawPublicKey string) (string, error) {
 	hash := hasher.Sum(nil)
 
 	return NormalizeEVMAddress("0x" + hex.EncodeToString(hash[len(hash)-20:]))
+}
+
+func AddressFromCompressedPublicKeyHex(rawPublicKey string) (string, error) {
+	publicKey, err := ParseSecp256k1PublicKeyHex(rawPublicKey)
+	if err != nil {
+		return "", err
+	}
+	return AddressFromPublicKey(publicKey)
 }
 
 func signEthereumPersonalMessage(message, privateKeyHex string) (string, error) {
@@ -191,7 +198,7 @@ func recoverEthereumPersonalMessage(message, signature string) (string, error) {
 	if err != nil {
 		return "", ErrSecp256k1SignatureInvalid
 	}
-	return AddressFromCompressedPublicKeyHex(hex.EncodeToString(publicKey.SerializeCompressed()))
+	return AddressFromPublicKey(publicKey)
 }
 
 func ResolveSecp256k1Identity(rawPrivateKey string) (types.Identity, error) {
@@ -210,7 +217,7 @@ func ResolveSecp256k1Identity(rawPrivateKey string) (types.Identity, error) {
 	}
 
 	publicKeyHex := hex.EncodeToString(privateKey.PubKey().SerializeCompressed())
-	address, err := AddressFromCompressedPublicKeyHex(publicKeyHex)
+	address, err := AddressFromPublicKey(privateKey.PubKey())
 	if err != nil {
 		return types.Identity{}, err
 	}
@@ -246,6 +253,16 @@ func RecoverSHA256Secp256k1Compact(payload, signature []byte) (*secp256k1.Public
 		return nil, ErrSecp256k1SignatureInvalid
 	}
 	return publicKey, nil
+}
+
+// RecoverSHA256Secp256k1Address recovers the EVM checksum address that signed
+// the SHA-256 digest of payload with a compact recoverable secp256k1 signature.
+func RecoverSHA256Secp256k1Address(payload, signature []byte) (string, error) {
+	publicKey, err := RecoverSHA256Secp256k1Compact(payload, signature)
+	if err != nil {
+		return "", err
+	}
+	return AddressFromPublicKey(publicKey)
 }
 
 // VerifySHA256Secp256k1Raw64 verifies an ES256K raw r || s signature over the
@@ -327,7 +344,7 @@ func ParseSecp256k1PublicKeyHex(raw string) (*secp256k1.PublicKey, error) {
 	if publicKeyHex == "" {
 		return nil, errPublicKeyIsRequired
 	}
-	publicKeyHex = trimHexPrefix(publicKeyHex)
+	publicKeyHex = utils.TrimHexPrefix(publicKeyHex)
 
 	decoded, err := hex.DecodeString(publicKeyHex)
 	if err != nil {
@@ -346,7 +363,7 @@ func parseSecp256k1PrivateKeyHex(raw string, requireNonZero bool) (*secp256k1.Pr
 	if privateKeyHex == "" {
 		return nil, "", errPrivateKeyIsRequired
 	}
-	privateKeyHex = trimHexPrefix(privateKeyHex)
+	privateKeyHex = utils.TrimHexPrefix(privateKeyHex)
 
 	decoded, err := hex.DecodeString(privateKeyHex)
 	if err != nil {
@@ -378,12 +395,4 @@ func parseSecp256k1PrivateKeyHex(raw string, requireNonZero bool) (*secp256k1.Pr
 		return nil, "", errInvalidSecp256k1PrivateKey
 	}
 	return key, privateKeyHex, nil
-}
-
-func trimHexPrefix(raw string) string {
-	hasHexPrefix := len(raw) >= 2 && raw[0] == '0'
-	if hasHexPrefix && (raw[1] == 'x' || raw[1] == 'X') {
-		return raw[2:]
-	}
-	return raw
 }

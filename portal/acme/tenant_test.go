@@ -19,13 +19,14 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/go-acme/lego/v4/platform/wait"
-
-	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 func tenantCSR(t *testing.T, template *x509.CertificateRequest) (string, *ecdsa.PrivateKey) {
@@ -201,11 +202,14 @@ func TestManualRelayDoesNotOfferTenantIssuance(t *testing.T) {
 }
 
 func TestTenantIssuanceCapabilityRequiresUsableState(t *testing.T) {
-	manager := &Manager{cfg: Config{BaseDomain: "example.com", KeyDir: t.TempDir()}}
+	manager := &Manager{cfg: Config{BaseDomain: "example.com", KeyDir: t.TempDir(), CADirURL: "https://ca.example/directory"}}
 	if _, err := loadOrCreateAccountKey(filepath.Join(manager.cfg.KeyDir, accountKeyFileName)); err != nil {
 		t.Fatal(err)
 	}
-	stateDir := t.TempDir()
+	stateDir, blockedLock := t.TempDir(), t.TempDir()
+	if err := os.Mkdir(filepath.Join(blockedLock, tenantJournalFile+".lock"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	filePath := filepath.Join(t.TempDir(), "file")
 	if err := os.WriteFile(filePath, nil, 0600); err != nil {
 		t.Fatal(err)
@@ -217,6 +221,7 @@ func TestTenantIssuanceCapabilityRequiresUsableState(t *testing.T) {
 		{"missing setting", "", false},
 		{"missing directory", filepath.Join(stateDir, "missing"), false},
 		{"not a directory", filePath, false},
+		{"unusable lock", blockedLock, false},
 		{"usable directory", stateDir, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -228,11 +233,11 @@ func TestTenantIssuanceCapabilityRequiresUsableState(t *testing.T) {
 	}
 
 	manager.cfg.TenantIssuanceStateDir = stateDir
-	file, err := utils.TryLockFile(filepath.Join(stateDir, "tenant-orders.jsonl"))
+	reservation, err := manager.reserveTenantOrder("tenant.example.com", time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer file.Close()
+	defer reservation.lock.Close()
 	if !manager.TenantIssuanceConfigured() {
 		t.Fatal("active order disabled issuance capability")
 	}
@@ -253,7 +258,7 @@ func TestTenantOrderBudgetSurvivesLeaseAndKeyChanges(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := reservation.file.Close(); err != nil {
+	if err := reservation.lock.Close(); err != nil {
 		t.Fatal(err)
 	}
 	for range 2 {
@@ -347,7 +352,7 @@ func TestTenantBudgetSurvivesRestartAndIdentityRotation(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		reservation.file.Close()
+		reservation.lock.Close()
 	}
 	manager := &Manager{cfg: cfg}
 	if _, err := manager.reserveTenantOrder("rotated.other.example.com", now); !errors.Is(err, ErrTenantOrderLimited) {
@@ -360,7 +365,7 @@ func TestTenantBudgetSurvivesRestartAndIdentityRotation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reservation.file.Close()
+	reservation.lock.Close()
 }
 
 func TestTenantBudgetSerializesManagersAndFailsClosed(t *testing.T) {
@@ -374,12 +379,12 @@ func TestTenantBudgetSerializesManagersAndFailsClosed(t *testing.T) {
 	if _, err := second.reserveTenantOrder("b.example.com", now); !errors.Is(err, ErrTenantIssuerBusy) {
 		t.Fatalf("concurrent manager admitted: %v", err)
 	}
-	reservation.file.Close()
+	reservation.lock.Close()
 	next, err := second.reserveTenantOrder("b.example.com", now)
 	if err != nil {
 		t.Fatal(err)
 	}
-	next.file.Close()
+	next.lock.Close()
 	f, err := os.OpenFile(filepath.Join(cfg.TenantIssuanceStateDir, "tenant-orders.jsonl"), os.O_APPEND|os.O_WRONLY, 0600)
 	if err != nil {
 		t.Fatal(err)
@@ -421,7 +426,7 @@ func TestTenantBudgetReservesSeparateBoundedRenewalCapacity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r.file.Close()
+		r.lock.Close()
 	}
 	if _, err := manager.reserveTenantOrder("renew11.example.com", now); !errors.Is(err, ErrTenantOrderLimited) {
 		t.Fatalf("premature renewal bypassed new order cap: %v", err)
@@ -434,7 +439,7 @@ func TestTenantBudgetReservesSeparateBoundedRenewalCapacity(t *testing.T) {
 		if !r.entry.Renewal {
 			t.Fatal("eligible renewal consumed new order capacity")
 		}
-		r.file.Close()
+		r.lock.Close()
 	}
 	if _, err := manager.reserveTenantOrder("renew10.example.com", now); !errors.Is(err, ErrTenantOrderLimited) {
 		t.Fatalf("renewal cap bypassed: %v", err)
@@ -450,7 +455,7 @@ func TestTenantBudgetLimitsCAAcrossRegisteredDomains(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		r.file.Close()
+		r.lock.Close()
 	}
 	if _, err := manager.reserveTenantOrder("tenant.another.com", now); !errors.Is(err, ErrTenantOrderLimited) {
 		t.Fatalf("CA cap bypassed: %v", err)
@@ -474,8 +479,28 @@ func TestTenantBudgetReconcilesOnlyMatchingSuccess(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	cfg := Config{TenantIssuanceStateDir: t.TempDir(), CADirURL: "https://ca.example/directory"}
+	root := t.TempDir()
+	t.Chdir(root)
+	for _, dir := range []string{" state", "state"} {
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	neighbor := filepath.Join(root, "state", tenantJournalFile)
+	untouched := []byte("another issuer's journal\n")
+	if err := os.WriteFile(neighbor, untouched, 0600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := Config{BaseDomain: "example.com", TenantIssuanceStateDir: "./ state", CADirURL: "https://ca.example/directory"}
+	if err := cfg.ValidateTenantIssuanceState(); err != nil {
+		t.Fatal(err)
+	}
 	manager := &Manager{cfg: cfg}
+	// Force replacement so reconciliation has to append to the new journal.
+	path := filepath.Join(root, " state", tenantJournalFile)
+	if err := os.WriteFile(path, bytes.Repeat([]byte{'\n'}, tenantJournalCompactThreshold), 0600); err != nil {
+		t.Fatal(err)
+	}
 	now := time.Now()
 	reservation, err := manager.reserveTenantOrder("tenant.example.com", now)
 	if err != nil {
@@ -486,10 +511,32 @@ func TestTenantBudgetReconcilesOnlyMatchingSuccess(t *testing.T) {
 	if err := reservation.reconcile(chain, wrong); err == nil {
 		t.Fatal("mismatched public key reconciled")
 	}
-	if err := reservation.reconcile(chain, csr); err != nil {
+	t.Chdir("state")
+	err = reservation.reconcile(chain, csr)
+	reservation.lock.Close()
+	if err != nil {
 		t.Fatal(err)
 	}
-	reservation.file.Close()
+	if got, err := os.ReadFile(neighbor); err != nil || !bytes.Equal(got, untouched) {
+		t.Fatalf("compaction changed the neighboring journal: %v", err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var order, result tenantOrderEntry
+	dec := json.NewDecoder(bytes.NewReader(data))
+	if err := dec.Decode(&order); err != nil {
+		t.Fatal(err)
+	}
+	if err := dec.Decode(&result); err != nil {
+		t.Fatal(err)
+	}
+	if order.Host != "tenant.example.com" || order.ID == "" || !order.NotAfter.IsZero() ||
+		result.ID != order.ID || result.NotAfter.IsZero() {
+		t.Fatalf("expected reservation and matching result in configured journal, got %+v and %+v", order, result)
+	}
+	t.Chdir(root)
 	restarted := &Manager{cfg: cfg}
 	next, err := restarted.reserveTenantOrder("tenant.example.com", now.Add(17*time.Hour))
 	if err != nil {
@@ -498,7 +545,7 @@ func TestTenantBudgetReconcilesOnlyMatchingSuccess(t *testing.T) {
 	if !next.entry.Renewal {
 		t.Fatal("durable success did not establish renewal eligibility")
 	}
-	next.file.Close()
+	next.lock.Close()
 	expired, err := restarted.reserveTenantOrder("tenant.example.com", now.Add(25*time.Hour))
 	if err != nil {
 		t.Fatal(err)
@@ -506,7 +553,7 @@ func TestTenantBudgetReconcilesOnlyMatchingSuccess(t *testing.T) {
 	if expired.entry.Renewal {
 		t.Fatal("expired certificate used reserved renewal capacity")
 	}
-	expired.file.Close()
+	expired.lock.Close()
 	if _, err := restarted.reserveTenantOrder("tenant.example.com", now.Add(27*time.Hour)); !errors.Is(err, ErrTenantOrderLimited) {
 		t.Fatalf("hostname cap bypassed: %v", err)
 	}
@@ -519,5 +566,187 @@ func TestTenantBudgetRejectsMalformedJournalSuffix(t *testing.T) {
 	}
 	if _, err := (&Manager{cfg: cfg}).reserveTenantOrder("tenant.example.com", time.Now()); err == nil {
 		t.Fatal("malformed journal admitted order")
+	}
+}
+
+func TestTenantBudgetToleratesBoundedClockSkewAndCompactsExpiredJournal(t *testing.T) {
+	cfg := Config{TenantIssuanceStateDir: t.TempDir(), CADirURL: "https://ca.example/directory"}
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	path := filepath.Join(cfg.TenantIssuanceStateDir, tenantJournalFile)
+	var seed bytes.Buffer
+	enc := json.NewEncoder(&seed)
+	write := func(entry tenantOrderEntry) {
+		if err := enc.Encode(entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	renew := tenantOrderEntry{ID: "issued", CA: cfg.CADirURL, Domain: "example.com", Host: "renew.example.com", At: now.Add(-60 * 24 * time.Hour)}
+	write(renew)
+	renew.NotBefore, renew.NotAfter = renew.At, now.Add(10*24*time.Hour)
+	write(renew)
+
+	// Leave just two CA attempts, neither available for new example.com orders.
+	for i := range 38 {
+		domain := "example.com"
+		if i >= 20 {
+			domain = "example.net"
+		}
+		host := fmt.Sprintf("tenant%d.%s", i, domain)
+		write(tenantOrderEntry{ID: host, CA: cfg.CADirURL, Domain: domain, Host: host, At: now.Add(2 * time.Minute)})
+	}
+	for i := 0; seed.Len() < tenantJournalCompactThreshold; i++ {
+		write(tenantOrderEntry{ID: fmt.Sprint(i), CA: cfg.CADirURL, Domain: "old.example", Host: "old.old.example", At: now.Add(-30 * 24 * time.Hour)})
+	}
+	if err := os.WriteFile(path, seed.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	first, err := (&Manager{cfg: cfg}).reserveTenantOrder(renew.Host, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	restarted := &Manager{cfg: cfg}
+	if _, err := restarted.reserveTenantOrder("other.example.org", now); !errors.Is(err, ErrTenantIssuerBusy) {
+		t.Fatalf("replacement lost the issuance lock: %v", err)
+	}
+	if err := first.lock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Size() >= tenantJournalCompactThreshold {
+		t.Fatalf("expired history was not compacted: %v, %v", info, err)
+	}
+	for _, host := range []string{renew.Host, "tenant20.example.net", "new.example.com"} {
+		if _, err := restarted.reserveTenantOrder(host, now); !errors.Is(err, ErrTenantOrderLimited) {
+			t.Fatalf("compaction lost cooldown or domain limit for %s: %v", host, err)
+		}
+	}
+	if _, err := restarted.reserveTenantOrder("other.example.org", now.Add(-10*time.Minute)); !errors.Is(err, errTenantJournalEntry) {
+		t.Fatalf("excessive clock skew admitted: %v", err)
+	}
+	next, err := restarted.reserveTenantOrder(renew.Host, now.Add(time.Hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	next.lock.Close()
+	if !next.entry.Renewal {
+		t.Fatal("reopened journal lost renewal eligibility for the same hostname")
+	}
+	if _, err := restarted.reserveTenantOrder("other.example.org", now.Add(time.Hour)); !errors.Is(err, ErrTenantOrderLimited) {
+		t.Fatalf("compaction lost CA charges: %v", err)
+	}
+}
+
+func TestTenantBudgetCompactionFailurePreservesJournal(t *testing.T) {
+	cfg := Config{BaseDomain: "example.com", TenantIssuanceStateDir: t.TempDir(), CADirURL: "https://ca.example/directory"}
+	if err := cfg.ValidateTenantIssuanceState(); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(cfg.TenantIssuanceStateDir, tenantJournalFile)
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	seed := bytes.NewBuffer(bytes.Repeat([]byte{'\n'}, tenantJournalCompactThreshold))
+	charge := tenantOrderEntry{ID: "active", CA: cfg.CADirURL, Domain: "example.com", Host: "active.example.com", At: now}
+	if err := json.NewEncoder(seed).Encode(charge); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, seed.Bytes(), 0600); err != nil {
+		t.Fatal(err)
+	}
+	// Keep the existing journal writable but block atomic replacement.
+	if runtime.GOOS == "windows" {
+		file, err := os.Open(path) // Denies delete sharing.
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer file.Close()
+	} else {
+		if os.Geteuid() == 0 {
+			t.Skip("root bypasses directory write permissions")
+		}
+		if err := os.Chmod(cfg.TenantIssuanceStateDir, 0500); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(cfg.TenantIssuanceStateDir, 0700)
+	}
+	manager := &Manager{cfg: cfg}
+	if r, err := manager.reserveTenantOrder("tenant.example.com", now); err == nil {
+		r.lock.Close()
+		t.Fatal("authorized an order when compaction could not commit")
+	}
+	if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, seed.Bytes()) {
+		t.Fatalf("failed compaction changed the previous journal: %v", err)
+	}
+	if _, err := manager.reserveTenantOrder(charge.Host, now); !errors.Is(err, ErrTenantOrderLimited) {
+		t.Fatalf("journal no longer enforces the previous reservation: %v", err)
+	}
+}
+
+func TestTenantIssuanceConfiguredDoesNotContendWithActiveOrders(t *testing.T) {
+	stateDir := t.TempDir()
+	manager := &Manager{cfg: Config{BaseDomain: "example.com", KeyDir: t.TempDir(), CADirURL: "https://ca.example/directory", TenantIssuanceStateDir: stateDir}}
+	if _, err := loadOrCreateAccountKey(filepath.Join(manager.cfg.KeyDir, accountKeyFileName)); err != nil {
+		t.Fatal(err)
+	}
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	var started atomic.Int32
+	for range 4 {
+		wg.Go(func() {
+			started.Add(1)
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					if !manager.TenantIssuanceConfigured() {
+						t.Error("concurrent capability probe saw disabled issuance")
+						return
+					}
+				}
+			}
+		})
+	}
+	for started.Load() < 4 {
+		time.Sleep(time.Millisecond)
+	}
+	defer func() {
+		close(stop)
+		wg.Wait()
+	}()
+
+	now := time.Date(2026, 2, 1, 0, 0, 0, 0, time.UTC)
+	for i := range 30 {
+		host := fmt.Sprintf("tenant%d.org%d.com", i, i)
+		reservation, err := manager.reserveTenantOrder(host, now.Add(time.Duration(i)*time.Second))
+		if err != nil {
+			t.Fatalf("reserveTenantOrder(%s) failed under concurrent capability probes: %v", host, err)
+		}
+		if err := reservation.lock.Close(); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestValidateTenantIssuanceStateRejectsUnusableStateWhileLocked(t *testing.T) {
+	stateDir := t.TempDir()
+	cfg := Config{BaseDomain: "example.com", CADirURL: "https://ca.example/directory", TenantIssuanceStateDir: stateDir}
+	active, err := (&Manager{cfg: cfg}).reserveTenantOrder("active.example.com", time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer active.lock.Close()
+
+	if err := cfg.ValidateTenantIssuanceState(); err != nil {
+		t.Fatalf("ValidateTenantIssuanceState() rejected active healthy state: %v", err)
+	}
+
+	journalPath := filepath.Join(stateDir, tenantJournalFile)
+	if err := os.Remove(journalPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(journalPath, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := cfg.ValidateTenantIssuanceState(); err == nil {
+		t.Fatal("ValidateTenantIssuanceState() accepted directory journal while .lock was held")
 	}
 }

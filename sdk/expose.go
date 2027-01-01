@@ -22,6 +22,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/portal/certmonitor"
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
 	"github.com/gosuda/portal-tunnel/v2/portal/localtls"
+	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
@@ -154,6 +155,7 @@ func (s RelayStatus) Active() bool {
 // Exposure owns the lifecycle of one or more relay listeners and accepts
 // traffic from all of them through one net.Listener.
 type Exposure struct {
+	ctx    context.Context
 	cancel context.CancelFunc
 	done   <-chan struct{}
 
@@ -177,10 +179,12 @@ type Exposure struct {
 	updates        chan RelayStatus
 	updatesMu      sync.Mutex
 	acceptLoops    sync.WaitGroup
+	bgWG           sync.WaitGroup
 
 	discovery *discovery.Controller
 
 	closeOnce    sync.Once
+	closeErr     error
 	connSeq      atomic.Uint64
 	http2Enabled bool
 }
@@ -374,7 +378,7 @@ func Expose(ctx context.Context, identity types.Identity, relays []string, opts 
 		if cfg.Replica {
 			return nil, errReplicaServiceNameRequired
 		}
-		identity.Name = utils.RandomServiceName()
+		identity.Name = namespace.RandomServiceName()
 		nameDraws = 1
 	}
 	initialRelays, controller, err := resolveExposeMembership(relayURLs, cfg, identity)
@@ -383,6 +387,7 @@ func Expose(ctx context.Context, identity types.Identity, relays []string, opts 
 	}
 	exposureCtx, cancel := context.WithCancel(ctx)
 	exposure := &Exposure{
+		ctx:            exposureCtx,
 		cancel:         cancel,
 		done:           exposureCtx.Done(),
 		startedAt:      time.Now().UTC(),
@@ -401,14 +406,14 @@ func Expose(ctx context.Context, identity types.Identity, relays []string, opts 
 		discovery:      controller,
 	}
 	if exposure.cache != nil {
-		go exposure.cache.Run(exposureCtx)
+		exposure.bgWG.Go(func() { exposure.cache.Run(exposureCtx) })
 	}
 	if err := exposure.setRelays(initialRelays, true); err != nil {
 		_ = exposure.Close()
 		return nil, err
 	}
 	if exposure.discovery != nil {
-		go exposure.runDiscoveryLoop(exposureCtx)
+		exposure.bgWG.Go(func() { exposure.runDiscoveryLoop(exposureCtx) })
 	}
 	go func() {
 		<-exposure.done
@@ -801,7 +806,6 @@ func (e *Exposure) wrapAccepted(conn net.Conn) (net.Conn, error) {
 // Close stops every relay listener. After it returns, the exposure writes
 // nothing more to the TLS state directory, even if a listener was closing itself.
 func (e *Exposure) Close() error {
-	var closeErr error
 	e.closeOnce.Do(func() {
 		if e.cancel != nil {
 			e.cancel()
@@ -816,16 +820,16 @@ func (e *Exposure) Close() error {
 		for relayURL, listener := range relayListeners {
 			relayURLs = append(relayURLs, relayURL)
 			if listener != nil {
-				closeErr = errors.Join(closeErr, listener.Close())
+				e.closeErr = errors.Join(e.closeErr, listener.Close())
 			}
 		}
 
 		event := log.Debug().
 			Int("relay_count", len(relayListeners)).
 			Strs("relays", relayURLs)
-		if closeErr != nil {
+		if e.closeErr != nil {
 			event = log.Warn().
-				Err(closeErr).
+				Err(e.closeErr).
 				Int("relay_count", len(relayListeners)).
 				Strs("relays", relayURLs)
 		}
@@ -833,10 +837,11 @@ func (e *Exposure) Close() error {
 		if e.cache != nil {
 			e.cache.Wait()
 		}
+		e.bgWG.Wait()
 		e.acceptLoops.Wait()
 		e.drainAccepted()
 	})
-	return closeErr
+	return e.closeErr
 }
 
 func (e *Exposure) drainAccepted() {
@@ -858,6 +863,9 @@ func (e *Exposure) drainAccepted() {
 func (e *Exposure) reconcileRelayListeners(failOnError bool) error {
 	e.reconcileMu.Lock()
 	defer e.reconcileMu.Unlock()
+	if e.closed() {
+		return net.ErrClosed
+	}
 
 	e.mu.RLock()
 	relayURLs := append([]string(nil), e.relayURLs...)
@@ -951,7 +959,11 @@ func (e *Exposure) publishRelayListenerLocked(relayURL string) (bool, error) {
 	e.mu.RLock()
 	identity := e.identity
 	e.mu.RUnlock()
-	listener, err := newListener(context.Background(), relayURL, listenerConfig{
+	parentCtx := e.ctx
+	if parentCtx == nil {
+		parentCtx = context.Background()
+	}
+	listener, err := newListener(parentCtx, relayURL, listenerConfig{
 		Replica:            e.options.Replica,
 		TLSCertFile:        e.options.TLSCertFile,
 		TLSKeyFile:         e.options.TLSKeyFile,
@@ -1051,7 +1063,9 @@ func (e *Exposure) runListenerAcceptLoop(listener *listener) {
 	defer func() {
 		workers.Wait()
 		e.mu.Lock()
-		if current, ok := e.relayListeners[relayURL]; ok && current == listener {
+		// Parent cancellation can wake us before Exposure.Close collects
+		// the listeners and their cleanup errors.
+		if !e.closed() && e.relayListeners[relayURL] == listener {
 			delete(e.relayListeners, relayURL)
 		}
 		e.mu.Unlock()
@@ -1109,7 +1123,7 @@ func (e *Exposure) retryDefaultName(relayURL string, owner *listener) bool {
 		e.reconcileMu.Unlock()
 		return false
 	}
-	e.identity.Name = utils.RandomServiceName()
+	e.identity.Name = namespace.RandomServiceName()
 	e.nameDraws++
 	listeners := e.relayListeners
 	e.relayListeners = make(map[string]*listener)

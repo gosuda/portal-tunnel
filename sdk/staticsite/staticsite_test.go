@@ -204,3 +204,35 @@ func TestStaticSiteHandlerAllowsInRootSymlinks(t *testing.T) {
 		}
 	}
 }
+
+func TestStaticSiteHandlerEnforcesRoutePrefixAndLeadingSlashIndex(t *testing.T) {
+	t.Parallel()
+
+	root := newStaticSite(t, map[string]string{
+		"index.html":     "<html>prefixed-spa</html>",
+		"assets/app.css": "body{color:blue}",
+	})
+	handler := staticsite.NewHandler("/app/", root, "/index.html")
+
+	for _, tc := range []struct {
+		target   string
+		wantCode int
+		wantBody string
+	}{
+		{target: "/app", wantCode: http.StatusOK, wantBody: "<html>prefixed-spa</html>"},
+		{target: "/app/assets/app.css", wantCode: http.StatusOK, wantBody: "body{color:blue}"},
+		{target: "/app/unknown/route", wantCode: http.StatusOK, wantBody: "<html>prefixed-spa</html>"},
+		{target: "/other", wantCode: http.StatusNotFound},
+		{target: "/application/assets/app.css", wantCode: http.StatusNotFound},
+	} {
+		req := httptest.NewRequest(http.MethodGet, "https://public.example"+tc.target, nil)
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != tc.wantCode {
+			t.Fatalf("%s status = %d, want %d", tc.target, rec.Code, tc.wantCode)
+		}
+		if tc.wantBody != "" && rec.Body.String() != tc.wantBody {
+			t.Fatalf("%s body = %q, want %q", tc.target, rec.Body.String(), tc.wantBody)
+		}
+	}
+}

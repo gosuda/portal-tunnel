@@ -76,6 +76,9 @@ granted friendly alias. The Local TLS canonical origin remains tunnel-owned.
   local response boundaries, owner regressions and unobserved attack classes.
 
 - `portal/overlay`: bridges reverse streams over an independent IVNP overlay network.
+  Its Go entry points are relay internals, not part of the SDK.
+  `Runtime.HandleConnect` returns the client and upstream connections;
+  transit streams do not carry a local tenant accounting key.
   Portal selects and authorizes the ingress and gateway and owns identity, leases,
   and delegated reverse capabilities. IVNP owns the gateway-to-ingress path,
   including routers, tunnels, and internal hop ordering. Direct reverse transport
@@ -402,10 +405,9 @@ is absent, preserving older relays' exclusive registration behavior.
 
 Copy loops preserve half-close in both directions: an origin can respond after
 request EOF, or finish its response while continuing to read the request.
-Native replies have no new duration limit. On the WebSocket carrier, yamux's
-send-side close starts its default five-minute stream-close timer: a response
-still streaming five minutes after request EOF can be reset. This is a carrier
-limitation, not an unlimited TCP half-close guarantee. Relay-side revocation may
+On WebSocket and overlay carriers, a half-closed stream expires after five
+minutes without traffic. A continuing response resets that idle timeout.
+Direct native streams have no such timeout. Relay-side revocation may
 reach the SDK as a clean EOF; the SDK preserves response-after-EOF semantics and
 can retain its local origin socket until the origin closes or the SDK needs the
 place for a new connection. Explicit SDK cancellation or exposure closure closes
