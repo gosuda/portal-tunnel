@@ -14,19 +14,19 @@
     "preview": "vite preview"
   },
   "devDependencies": {
-    "@sveltejs/adapter-static": "^4.0.1",
-    "@sveltejs/kit": "^3.4.0",
+    "@sveltejs/adapter-static": "^4.0.2",
+    "@sveltejs/kit": "^3.7.0",
     "@tailwindcss/typography": "^0.5.20",
     "@tailwindcss/vite": "^4.3.5",
     "@types/bun": "^1.5.0",
     "mdsvex": "^0.12.8",
     "pagefind": "^1.6.0",
     "rehype-slug": "6.0.0",
-    "svelte": "^5.58.0",
+    "svelte": "^5.63.0",
     "svelte-check": "^4.8.2",
     "tailwindcss": "^4.3.5",
     "typescript": "^6.0.3",
-    "vite": "^8.3.8"
+    "vite": "^8.4.6"
   },
   "type": "module",
   "dependencies": {
