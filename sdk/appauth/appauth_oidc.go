@@ -62,9 +62,10 @@ type oidcStateClaims struct {
 
 type oidcIDTokenClaims struct {
 	jwt.Claims
-	Nonce         string            `json:"nonce,omitempty"`
-	Email         string            `json:"email,omitempty"`
-	EmailVerified oidcEmailVerified `json:"email_verified"`
+	AuthorizedParty string            `json:"azp,omitempty"`
+	Nonce           string            `json:"nonce,omitempty"`
+	Email           string            `json:"email,omitempty"`
+	EmailVerified   oidcEmailVerified `json:"email_verified"`
 }
 
 type oidcEmailVerified bool
@@ -431,6 +432,10 @@ func (o *oidcAuthenticator) verifyIDToken(rawToken, expectedNonce, issuer string
 		Time:        now.UTC(),
 	}, time.Minute); err != nil {
 		return oidcIDTokenClaims{}, err
+	}
+	if (len(claims.Audience) > 1 && claims.AuthorizedParty == "") ||
+		(claims.AuthorizedParty != "" && claims.AuthorizedParty != o.clientID) {
+		return oidcIDTokenClaims{}, errIDTokenAuthorizedPartyMismatch
 	}
 	if subtle.ConstantTimeCompare([]byte(claims.Nonce), []byte(expectedNonce)) != 1 {
 		return oidcIDTokenClaims{}, errIDTokenNonceMismatch

@@ -1220,12 +1220,18 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 	scratch := make([]byte, ivnpnet.MaxDatagram3Size)
 	var sendNonce udpNonceBuf
 	var readErr error
+	failures := 0
 	for {
 		n, clientAddr, err := localConn.ReadFrom(buf)
 		if err != nil {
+			failures++
+			if utils.RetryUDPRead(err, failures, ctx.Done()) {
+				continue
+			}
 			readErr = err
 			break
 		}
+		failures = 0
 		if n == 0 || clientAddr == nil {
 			continue
 		}

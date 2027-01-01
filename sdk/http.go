@@ -120,7 +120,15 @@ func relayHTTPServer(relayListener net.Listener, handler http.Handler) *http.Ser
 				http.Error(w, "authority does not match TLS server name", http.StatusMisdirectedRequest)
 				return
 			}
-			utils.DelHeaderSpellings(r.Header, "X-Forwarded-Proto")
+			utils.DelHeaderSpellings(
+				r.Header,
+				"X-Forwarded-Proto",
+				"X-Forwarded-For",
+				"X-Forwarded-Host",
+				"X-Forwarded-Prefix",
+				"X-Real-IP",
+				"Forwarded",
+			)
 			r.Header.Set("X-Forwarded-Proto", "https")
 			utils.DelHeaderSpellings(r.Header, types.PortalIdentityHeaders...)
 			handler.ServeHTTP(w, r)
@@ -411,7 +419,15 @@ func (r *httpRoute) rewriteProxyRequest(pr *httputil.ProxyRequest) {
 
 	pr.Out.Host = pr.In.Host
 
-	utils.DelHeaderSpellings(pr.Out.Header, "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto", "X-Forwarded-Prefix")
+	utils.DelHeaderSpellings(
+		pr.Out.Header,
+		"X-Forwarded-For",
+		"X-Forwarded-Host",
+		"X-Forwarded-Proto",
+		"X-Forwarded-Prefix",
+		"X-Real-IP",
+		"Forwarded",
+	)
 	pr.SetXForwarded()
 
 	if pr.In.TLS == nil {

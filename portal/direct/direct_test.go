@@ -13,6 +13,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -359,6 +360,19 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 	localFwdConn, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen local UDP forwarder: %v", err)
+	}
+	// An expired deadline must return to the caller, not spin on the socket.
+	if err := localFwdConn.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	deadlineCtx, stop := context.WithTimeout(ctx, time.Second)
+	err = dialer.ServeUDPForward(deadlineCtx, localFwdConn, target)
+	stop()
+	if !errors.Is(err, os.ErrDeadlineExceeded) {
+		t.Fatalf("expired forwarder deadline: got %v", err)
+	}
+	if err := localFwdConn.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
 	}
 	fwdCtx, fwdCancel := context.WithCancel(ctx)
 	defer fwdCancel()

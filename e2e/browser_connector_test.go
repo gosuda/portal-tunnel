@@ -1,11 +1,13 @@
 package e2e_test
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -61,7 +63,7 @@ func readBrowserLog(path string) string {
 
 func requireBrowser(t *testing.T) string {
 	t.Helper()
-	for _, candidate := range []string{"google-chrome", "chromium", "chromium-browser"} {
+	for _, candidate := range []string{"google-chrome", "chromium", "chromium-browser", "chrome"} {
 		if path, err := exec.LookPath(candidate); err == nil {
 			return path
 		}
@@ -128,7 +130,23 @@ func serveBrowserSmoke(t *testing.T, wasmPath, wasmExecPath string, result chan 
 	return mux
 }
 
-func startSmokeRelay(t *testing.T, ctx context.Context, relayURL, stateDir string, port int, mux *http.ServeMux) *portal.Server {
+type browserUpgradeWriter struct {
+	http.ResponseWriter
+	upgrades chan<- net.Conn
+}
+
+func (w browserUpgradeWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
+	conn, rw, err := http.NewResponseController(w.ResponseWriter).Hijack()
+	if err == nil {
+		select {
+		case w.upgrades <- conn:
+		default:
+		}
+	}
+	return conn, rw, err
+}
+
+func startSmokeRelay(t *testing.T, ctx context.Context, relayURL, stateDir string, port int, mux *http.ServeMux) (*portal.Server, <-chan net.Conn) {
 	t.Helper()
 	relay, err := portal.NewServer(portal.ServerConfig{
 		PortalURL:     relayURL,
@@ -139,7 +157,14 @@ func startSmokeRelay(t *testing.T, ctx context.Context, relayURL, stateDir strin
 	if err != nil {
 		t.Fatalf("create relay: %v", err)
 	}
-	if err := relay.Start(ctx, relayHandler(relay, mux)); err != nil {
+	handler := relayHandler(relay, mux)
+	upgrades := make(chan net.Conn, 1)
+	if err := relay.Start(ctx, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Upgrade") == "websocket" {
+			w = browserUpgradeWriter{w, upgrades}
+		}
+		handler.ServeHTTP(w, r)
+	})); err != nil {
 		t.Fatalf("start relay: %v", err)
 	}
 	t.Cleanup(func() {
@@ -148,7 +173,7 @@ func startSmokeRelay(t *testing.T, ctx context.Context, relayURL, stateDir strin
 		_ = relay.Shutdown(shutdownCtx)
 		_ = relay.Wait()
 	})
-	return relay
+	return relay, upgrades
 }
 
 func headlessBrowserArgs(userDataDir string, extra ...string) []string {
@@ -254,7 +279,7 @@ func testPackagedBrowserWASM(t *testing.T, name string) {
 	relayURL := "https://127.0.0.1:" + strconv.Itoa(port)
 	result := make(chan browserSmokeResult, 1)
 	mux := serveBrowserSmoke(t, wasmPath, wasmExecPath, result)
-	relay := startSmokeRelay(t, ctx, relayURL, stateDir, port, mux)
+	relay, upgrades := startSmokeRelay(t, ctx, relayURL, stateDir, port, mux)
 
 	logFile, err := os.Create(filepath.Join(t.TempDir(), "browser.log"))
 	if err != nil {
@@ -274,8 +299,33 @@ func testPackagedBrowserWASM(t *testing.T, name string) {
 
 	sniAddr := "127.0.0.1:" + strconv.Itoa(port)
 	certificate := filepath.Join(stateDir, "fullchain.pem")
-	body, ok := tenantGet(sniAddr, certificate, ready.publicURL)
-	if !ok || body != "portal-browser-smoke-ok" {
-		t.Fatalf("browser tunnel response = %q, ok=%v, want packaged handler response", body, ok)
+	checkResponse := func() {
+		t.Helper()
+		body, ok := tenantGet(sniAddr, certificate, ready.publicURL)
+		if !ok || body != "portal-browser-smoke-ok" {
+			t.Fatalf("browser tunnel response = %q, ok=%v, want packaged handler response", body, ok)
+		}
+	}
+	checkResponse()
+	// Disconnect the carrier, not the relay or the lease. All parked
+	// reverse streams on this WebSocket fail together.
+	before := relay.PolicyLeases()
+	if len(before) != 1 {
+		t.Fatalf("leases before disconnect = %d, want 1", len(before))
+	}
+	select {
+	case socket := <-upgrades:
+		_ = socket.Close()
+	default:
+		t.Fatal("missing browser WebSocket")
+	}
+	select {
+	case <-upgrades:
+	case <-ctx.Done():
+		t.Fatal("browser did not reconnect its reverse WebSocket")
+	}
+	checkResponse()
+	if leases := relay.PolicyLeases(); len(leases) != 1 || leases[0].LeaseID != before[0].LeaseID {
+		t.Fatal("browser replaced its lease after a carrier disconnect")
 	}
 }

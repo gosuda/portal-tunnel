@@ -295,22 +295,15 @@ func (s *ReputationStore) persistVoteBallotLocked(commentID, key, hash, vote str
 	return summarizeVotes(votes, hash), nil
 }
 
-func (s *ReputationStore) prepareVoteBallotLocked(cookieID, identity, commentID string, source netip.Addr) (map[string]map[string]string, string, map[string]string, string, string, error) {
-	ledger, key, err := s.selectVoteLedgerLocked(identity, commentID)
-	if err != nil {
-		return nil, "", nil, "", "", err
-	}
-	hash, minted, err := s.resolveVoterLocked(cookieID, source)
-	if err != nil {
-		return nil, "", nil, "", "", err
-	}
-	return ledger, key, ledger[key], hash, minted, nil
-}
-
 func (s *ReputationStore) admitVoteNewVoterLocked(source netip.Addr, minted, commentID, key string) error {
 	if commentID != "" {
 		if countCommentVotesLocked(s.state.Comments.Votes) >= commentsMaxVotes {
 			return ErrCommentCapacity
+		}
+		if minted != "" {
+			if retry := s.commentVoteLimiter.Allow(source, 10); retry > 0 {
+				return ErrReputationCapacity
+			}
 		}
 		return nil
 	}
@@ -324,11 +317,19 @@ func (s *ReputationStore) Vote(identity, commentID, vote, cookieID string, sourc
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	_, key, previous, hash, minted, err := s.prepareVoteBallotLocked(cookieID, identity, commentID, source)
+	ledger, key, err := s.selectVoteLedgerLocked(identity, commentID)
 	if err != nil {
 		return VoteSummary{}, "", err
 	}
-	if previous[hash] == vote || (vote == VoteClear && previous[hash] == "") {
+	previous := ledger[key]
+	hash, minted, err := s.resolveVoterLocked(cookieID, source)
+	if err != nil {
+		return VoteSummary{}, "", err
+	}
+	if vote == VoteClear && previous[hash] == "" {
+		return summarizeVotes(previous, hash), "", nil
+	}
+	if previous[hash] == vote {
 		return summarizeVotes(previous, hash), minted, nil
 	}
 	if err := checkVoteCapacityLocked(previous, hash, vote, commentID); err != nil {

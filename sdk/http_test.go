@@ -40,6 +40,14 @@ func TestRunHTTPStripsInboundPortalIdentityHeaders(t *testing.T) {
 	req.Header.Set("X-Keep", "kept")
 	req.Header.Set("X-Forwarded-Proto", "http")
 	req.Header["X_Forwarded_Proto"] = []string{"http"}
+	req.Header.Set("X-Forwarded-For", "198.51.100.99")
+	req.Header["X_Forwarded_For"] = []string{"198.51.100.99"}
+	req.Header.Set("X-Forwarded-Host", "evil.example")
+	req.Header["x_forwarded_host"] = []string{"evil.example"}
+	req.Header.Set("X-Forwarded-Prefix", "/admin")
+	req.Header.Set("X-Real-IP", "198.51.100.99")
+	req.Header["X_Real_Ip"] = []string{"198.51.100.99"}
+	req.Header.Set("Forwarded", "for=198.51.100.99;host=evil.example;proto=http")
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
@@ -85,8 +93,13 @@ func checkStrippedPortalHeaders(t *testing.T, header http.Header) {
 		t.Errorf("handler X-Forwarded-Proto = %q; want only https", got)
 	}
 	for key := range header {
-		if key != "X-Forwarded-Proto" && strings.EqualFold(strings.ReplaceAll(key, "_", "-"), "X-Forwarded-Proto") {
+		normalized := strings.ToLower(strings.ReplaceAll(key, "_", "-"))
+		if key != "X-Forwarded-Proto" && normalized == "x-forwarded-proto" {
 			t.Errorf("handler received the client's %s", key)
+		}
+		switch normalized {
+		case "x-forwarded-for", "x-forwarded-host", "x-forwarded-prefix", "x-real-ip", "forwarded":
+			t.Errorf("handler received untrusted %s = %q", key, header[key])
 		}
 	}
 }
@@ -311,7 +324,7 @@ func TestHTTPRoutePreservesPublicHostForEveryUpstream(t *testing.T) {
 func TestHTTPRouteRemovesOtherSpellingsOfTheForwardedHeaders(t *testing.T) {
 	t.Parallel()
 
-	spoofed := []string{"X_Forwarded_For", "x_forwarded_host", "X_Forwarded_Proto", "X_Forwarded_Prefix"}
+	spoofed := []string{"X_Forwarded_For", "x_forwarded_host", "X_Forwarded_Proto", "X_Forwarded_Prefix", "X-Real-IP", "X_Real_Ip", "Forwarded"}
 	for _, prefix := range []string{"/", "/app"} {
 		t.Run(prefix, func(t *testing.T) {
 			t.Parallel()

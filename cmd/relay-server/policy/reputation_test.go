@@ -131,6 +131,38 @@ func TestReputationRotatingSourcesSpendNewVoterBudget(t *testing.T) {
 	})
 }
 
+func TestCommentVotesRotatingSourcesSpendNewVoterBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newTestReputationStore(t)
+		const identity = "id:demo.example.com"
+		comments, err := store.AddComment(identity, "A comment", "", "author")
+		if err != nil {
+			t.Fatal(err)
+		}
+		commentID := comments[0].ID
+
+		for i := 1; i <= 3; i++ {
+			source := netip.MustParseAddr("2001:db8:" + strconv.Itoa(i) + "::1")
+			if retry := store.AllowVote(source, true); retry != 0 {
+				t.Fatalf("comment vote %d rejected before mint admission: %v", i, retry)
+			}
+			summary, cookie, err := store.Vote(identity, commentID, VoteUp, "", source)
+			if err != nil || summary.Total != i || cookie == "" {
+				t.Fatalf("new comment voter %d = %+v, cookie=%q, err=%v", i, summary, cookie, err)
+			}
+		}
+
+		fourthSource := netip.MustParseAddr("2001:db8:4::1")
+		if retry := store.AllowVote(fourthSource, true); retry != 0 {
+			t.Fatalf("ordinary comment vote request unexpectedly exhausted: %v", retry)
+		}
+		_, cookie, err := store.Vote(identity, commentID, VoteUp, "", fourthSource)
+		if !errors.Is(err, ErrReputationCapacity) || cookie != "" {
+			t.Fatalf("rotating comment-vote source bypassed new-voter mint budget: cookie=%q, err=%v", cookie, err)
+		}
+	})
+}
+
 func TestReputationInvalidSourceCannotCreateVoter(t *testing.T) {
 	for _, cookie := range []string{"", "forged"} {
 		t.Run(cookie, func(t *testing.T) {
@@ -305,6 +337,9 @@ func TestVoteChangesAreDurableForAppsAndComments(t *testing.T) {
 				}
 			}
 
+			if empty, issued, err := store.Vote(identity, commentID, VoteClear, "", source); err != nil || issued != "" || empty.Total != 0 {
+				t.Fatalf("empty clear changed voter state: %+v, issued=%t, err=%v", empty, issued != "", err)
+			}
 			first, cookie, err := store.Vote(identity, commentID, VoteUp, "", source)
 			if err != nil || first.Up != 1 || first.Total != 1 || cookie == "" {
 				t.Fatalf("first vote: %+v, cookie=%q, err=%v", first, cookie, err)

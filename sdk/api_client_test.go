@@ -48,9 +48,10 @@ type renewLeaseHourlyFixture struct {
 
 func newRenewLeaseHourlyFixture(t *testing.T, tenantHostname string) *renewLeaseHourlyFixture {
 	t.Helper()
-	first, firstPool := generateSelfSignedTenantCert(t, tenantHostname, 1)
-	renewed, renewedPool := generateSelfSignedTenantCert(t, tenantHostname, 2)
-	later, _ := generateSelfSignedTenantCert(t, tenantHostname, 3)
+	loopback := net.ParseIP("127.0.0.1")
+	first, firstPool := generateSelfSignedTenantCert(t, tenantHostname, 1, loopback)
+	renewed, renewedPool := generateSelfSignedTenantCert(t, tenantHostname, 2, loopback)
+	later, _ := generateSelfSignedTenantCert(t, tenantHostname, 3, loopback)
 	serving := &atomic.Pointer[tls.Certificate]{}
 	serving.Store(&first)
 	expiresAt := time.Now().UTC().Add(time.Minute)
@@ -113,7 +114,7 @@ func checkHourlyLeaseDefersRecheck(t *testing.T, fixture *renewLeaseHourlyFixtur
 	}
 }
 
-func generateSelfSignedTenantCert(t *testing.T, tenantHostname string, serial int64) (tls.Certificate, *x509.CertPool) {
+func generateSelfSignedTenantCert(t *testing.T, tenantHostname string, serial int64, ips ...net.IP) (tls.Certificate, *x509.CertPool) {
 	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
@@ -122,7 +123,7 @@ func generateSelfSignedTenantCert(t *testing.T, tenantHostname string, serial in
 	template := &x509.Certificate{
 		SerialNumber: big.NewInt(serial),
 		DNSNames:     []string{tenantHostname},
-		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
+		IPAddresses:  ips,
 		NotBefore:    time.Now().Add(-time.Hour),
 		NotAfter:     time.Now().Add(time.Hour),
 		KeyUsage:     x509.KeyUsageDigitalSignature,

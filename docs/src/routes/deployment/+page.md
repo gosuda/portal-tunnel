@@ -266,6 +266,13 @@ subdomains must continue to reach their tunnel targets through the same public
 
 Check these points before you upgrade a relay from v2.8.0:
 
+- `/sdk/register` and `/discovery/announce` now accept at most 64 KiB of JSON
+  instead of 4 MiB, matching `/sdk/register/challenge`. Check custom clients for
+  oversized requests (HTTP 413). Token-bearing lease requests retain 4 MiB.
+- For public tenant certificate issuance, stop issuance and drain outstanding
+  orders on all replicas before upgrading. Keep `tenant-orders.jsonl` in place.
+  Older relays lock the journal itself; newer relays lock `tenant-orders.jsonl.lock`.
+  Never run both locking schemes at once.
 - With `DISCOVERY=true`, the relay also joins the public IVNP overlay and carries
   transit traffic for other routers, by default up to 512 tunnels and 1 MiB/s.
   The v2.8.0 `.env.example` sets `DISCOVERY=true`. Set `OVERLAY_MODE=off` to keep

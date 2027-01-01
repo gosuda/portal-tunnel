@@ -1,7 +1,9 @@
 package transport
 
 import (
+	"context"
 	"math"
+	"net"
 	"net/netip"
 	"sync"
 	"testing"
@@ -9,6 +11,82 @@ import (
 
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
+
+func TestRelayDatagramHandoffKeepsLiveSocketAndRoutesNewFlows(t *testing.T) {
+	probe, err := net.ListenUDP("udp", &net.UDPAddr{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := probe.LocalAddr().(*net.UDPAddr).Port
+	_ = probe.Close()
+	first := NewRelayDatagram(types.NewServiceIdentityKey("lease", "handoff"), port)
+	t.Cleanup(first.Close)
+	if err := first.Start(); err != nil {
+		t.Fatal(err)
+	}
+	client, err := net.DialUDP("udp", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	checkUDPBackhaul(t, first, client, "first")
+	resume := first.PauseWrites()
+	next, err := first.Handoff()
+	resume()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(next.Close)
+	first.Close()
+	if next.socket.UDPConn != first.socket.UDPConn || next.ActiveFlowCount() != 0 {
+		t.Fatal("handoff must keep the socket but not the old flow table")
+	}
+	checkUDPBackhaul(t, next, client, "second")
+
+	// A permanent read failure stops the workers and releases the socket.
+	if err := next.socket.SetReadDeadline(time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-next.session.Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("reader did not stop after deadline")
+	}
+	rebound, err := net.ListenUDP("udp", &net.UDPAddr{Port: port})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = rebound.Close()
+}
+
+func checkUDPBackhaul(t *testing.T, lease *RelayDatagram, client *net.UDPConn, payload string) {
+	t.Helper()
+	server, peer := newAuthTestConnections(t)
+	if err := lease.BindBackhaul(server); err != nil {
+		t.Fatal(err)
+	}
+	lease.SetEnabled(true)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	if err := client.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Write([]byte(payload)); err != nil {
+		t.Fatal(err)
+	}
+	data, err := peer.ReceiveDatagram(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.SendDatagram(data); err != nil {
+		t.Fatal(err)
+	}
+	var buf [32]byte
+	n, err := client.Read(buf[:])
+	if err != nil || string(buf[:n]) != payload {
+		t.Fatalf("UDP reply = %q, %v; want %q", buf[:n], err, payload)
+	}
+}
 
 func TestRelayDatagramActiveFlowCountConcurrentWithLifecycle(t *testing.T) {
 	d := NewRelayDatagram(types.NewServiceIdentityKey("lease", "stats"), 0)

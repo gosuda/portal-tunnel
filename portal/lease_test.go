@@ -130,17 +130,19 @@ func TestAccessRevisionRejectsInFlightAllow(t *testing.T) {
 
 func TestAccessRevisionSurvivesIdleCleanupAndRegistration(t *testing.T) {
 	registry := newTestRegistry(t, false, false)
-	key := types.NewServiceIdentityKey("revision", "identity")
+	owner := newTestLeaseIdentity(t, "revision")
+	key := owner.ServiceKey()
 	registry.setIdentityAccess(key, types.LeasePending, 2)
 	registry.cleanupExpired(time.Now().Add(defaultRegisterChallengeTTL + time.Second))
 	if registry.setIdentityAccess(key, types.LeaseRoutable, 1) {
 		t.Fatal("idle cleanup forgot the revision fence")
 	}
 	registry.setIdentityAccess(key, types.LeaseRoutable, 3)
-	registry.suspendIdentity(key)
-	if registry.isRoutable(key) {
-		t.Fatal("registration was not fail-closed")
+	_, _, lease, err := registry.Register(types.RegisterChallengeRequest{Identity: owner}, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
+	checkHiddenPushedViews(t, registry, lease.AccessToken)
 	if registry.setIdentityAccess(key, types.LeaseRoutable, 2) {
 		t.Fatal("registration accepted an older revision")
 	}
@@ -350,9 +352,11 @@ func seedUnapprovedSlotLeases(t *testing.T, registry *leaseRegistry, source neti
 	second := newTestLeaseIdentity(t, "second")
 	registry.setIdentityAccess(second.ServiceKey(), types.LeaseDenied, 2)
 	registerUnapprovedSlotLease(t, registry, second, source)
+	registry.setIdentityAccess(second.ServiceKey(), types.LeaseDenied, 2)
 	approved := newTestLeaseIdentity(t, "approved")
 	registry.setIdentityAccess(approved.ServiceKey(), types.LeaseRoutable, 3)
 	registerUnapprovedSlotLease(t, registry, approved, source)
+	registry.setIdentityAccess(approved.ServiceKey(), types.LeaseRoutable, 3)
 	return first, second, firstLease
 }
 
@@ -946,12 +950,13 @@ func TestLeaseRegistryLifecycle(t *testing.T) {
 
 func registerLeaseRegistryLifecycleDemo(t *testing.T, registry *leaseRegistry) types.RegisterResponse {
 	t.Helper()
-	_, _, resp, err := registry.Register(types.RegisterChallengeRequest{
+	record, _, resp, err := registry.Register(types.RegisterChallengeRequest{
 		Identity: newTestLeaseIdentity(t, "demo"),
 	}, netip.MustParseAddr("203.0.113.10"), "", types.RelayDescriptor{}, nil, nil)
 	if err != nil {
 		t.Fatalf("Register() error = %v", err)
 	}
+	registry.setIdentityAccess(record.ServiceKey(), types.LeaseRoutable, 1)
 	if resp.ReverseEndpoint.URL != "https://example.com/sdk/connect" || resp.ReverseEndpoint.Capability == "" {
 		t.Fatalf("Register() reverse endpoint = %#v, want direct capability", resp.ReverseEndpoint)
 	}
@@ -1180,6 +1185,7 @@ func registerUnnamedLease(t *testing.T, registry *leaseRegistry) (types.Identity
 	if err != nil {
 		t.Fatalf("Register() error = %v", err)
 	}
+	registry.setIdentityAccess(leasedIdentity.ServiceKey(), types.LeaseRoutable, 1)
 	return leasedIdentity, resp
 }
 
@@ -1231,6 +1237,7 @@ func replaceUnnamedLease(t *testing.T, registry *leaseRegistry, unnamedIdentity 
 	if err != nil {
 		t.Fatalf("second unnamed Register() error = %v", err)
 	}
+	registry.setIdentityAccess(unnamedIdentity.ServiceKey(), types.LeaseRoutable, 1)
 	if firstUnnamedResp.CanonicalHostname != secondUnnamedResp.CanonicalHostname {
 		t.Fatalf("canonical hostname changed across replacement: first=%q second=%q", firstUnnamedResp.CanonicalHostname, secondUnnamedResp.CanonicalHostname)
 	}
@@ -1250,6 +1257,7 @@ func checkNamedCoexistence(t *testing.T, registry *leaseRegistry, unnamedIdentit
 	if err != nil {
 		t.Fatalf("named Register() error = %v", err)
 	}
+	registry.setIdentityAccess(namedIdentity.ServiceKey(), types.LeaseRoutable, 1)
 	if namedResp.CanonicalHostname != "" || namedResp.Hostname != "myapp.example.com" {
 		t.Fatalf("named alias-only registration = %+v", namedResp)
 	}
@@ -1272,6 +1280,7 @@ func TestLeaseTokensAreBoundToLeaseInstance(t *testing.T) {
 	registry := newTestRegistry(t, false, false)
 	leaseIdentity := newTestLeaseIdentity(t, "replace")
 	firstResponse, secondResponse, second := registerInstancePair(t, registry, leaseIdentity)
+	registry.setIdentityAccess(leaseIdentity.ServiceKey(), types.LeaseRoutable, 1)
 	rejectStaleInstanceTokens(t, registry, firstResponse, second)
 	admitCurrentInstanceTokens(t, registry, secondResponse)
 }
@@ -1424,7 +1433,7 @@ func reconnectFirstFallbackLease(t *testing.T, registry *leaseRegistry, firstIde
 func TestLeaseBridgeCapacityAndRevocation(t *testing.T) {
 	record := &leaseRecord{Identity: types.Identity{Name: "lease", Address: "0x1"}, ExpiresAt: time.Now().Add(time.Hour), reverse: transport.NewReversePool(time.Minute, 1)}
 	defer record.Close()
-	registry := &leaseRegistry{records: []*leaseRecord{record}, blocked: make(map[types.ServiceIdentityKey]blockedIdentity)}
+	registry := bridgeRegistry(record)
 	bridges := admitCapacityBridges(t, registry, record)
 	defer releaseCapacityBridges(record, bridges)
 	excess, peer := net.Pipe()
@@ -1438,7 +1447,7 @@ func TestLeaseBridgeCapacityAndRevocation(t *testing.T) {
 func TestLeaseBridgeRejectsExpiredAdmissionAfterWait(t *testing.T) {
 	record := &leaseRecord{ExpiresAt: time.Now().Add(time.Hour), reverse: transport.NewReversePool(time.Minute, 1)}
 	defer record.Close()
-	registry := &leaseRegistry{records: []*leaseRecord{record}}
+	registry := bridgeRegistry(record)
 	inbound, peer := net.Pipe()
 	defer peer.Close()
 	bridge, err := registry.admitBridge(t.Context(), record, netip.Prefix{}, inbound)
@@ -1463,6 +1472,7 @@ func TestLeaseConcurrentRenewAndBridgeAdmission(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	registry.setIdentityAccess(record.ServiceKey(), types.LeaseRoutable, 1)
 	var workers sync.WaitGroup
 	workers.Go(func() {
 		renewLeaseConcurrently(t, registry, registered.AccessToken)
@@ -1635,17 +1645,21 @@ func TestPublicLeasesOmitsHiddenLease(t *testing.T) {
 	t.Parallel()
 
 	registry := newTestRegistry(t, false, false)
-	if _, _, _, err := registry.Register(types.RegisterChallengeRequest{
+	hidden, _, _, err := registry.Register(types.RegisterChallengeRequest{
 		Identity: newTestLeaseIdentity(t, "hidden-lease"),
 		Metadata: types.LeaseMetadata{Hide: true},
-	}, netip.MustParseAddr("203.0.113.10"), "", types.RelayDescriptor{}, nil, nil); err != nil {
+	}, netip.MustParseAddr("203.0.113.10"), "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
 		t.Fatalf("Register() error = %v", err)
 	}
-	if _, _, _, err := registry.Register(types.RegisterChallengeRequest{
+	registry.setIdentityAccess(hidden.ServiceKey(), types.LeaseRoutable, 1)
+	shown, _, _, err := registry.Register(types.RegisterChallengeRequest{
 		Identity: newTestLeaseIdentity(t, "shown-lease"),
-	}, netip.MustParseAddr("203.0.113.11"), "", types.RelayDescriptor{}, nil, nil); err != nil {
+	}, netip.MustParseAddr("203.0.113.11"), "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
 		t.Fatalf("Register() error = %v", err)
 	}
+	registry.setIdentityAccess(shown.ServiceKey(), types.LeaseRoutable, 1)
 	leases := registry.PublicLeases(time.Now())
 	if len(leases) != 1 {
 		t.Fatalf("PublicLeases() length = %d, want 1 with the hidden lease omitted", len(leases))
@@ -1879,6 +1893,7 @@ func checkInitialFirstSeen(t *testing.T, registry *leaseRegistry, id types.Ident
 	if err != nil {
 		t.Fatalf("Register() error = %v", err)
 	}
+	registry.setIdentityAccess(id.ServiceKey(), types.LeaseRoutable, 1)
 	if !record1.FirstSeenAt.Equal(clientStartedAt) {
 		t.Fatalf("FirstSeenAt = %v, want %v", record1.FirstSeenAt, clientStartedAt)
 	}
@@ -2002,12 +2017,12 @@ func signLeaseRequest(t *testing.T, token string) *http.Request {
 	return req
 }
 
-func (r *leaseRegistry) Register(req types.RegisterChallengeRequest, sourceAddr netip.Addr, reportedIP string, self types.RelayDescriptor, descriptors []types.RelayDescriptor, served *acme.TLSMaterial) (*leaseRecord, *leaseRecord, types.RegisterResponse, error) {
+func (r *leaseRegistry) Register(req types.RegisterChallengeRequest, sourceAddr netip.Addr, reportedIP string, self types.RelayDescriptor, descriptors []types.RelayDescriptor, served *acme.TLSMaterial) (*leaseRecord, []*leaseRecord, types.RegisterResponse, error) {
 	registration, err := r.prepareRegister(req, sourceAddr, reportedIP, self, descriptors, served)
 	if err != nil {
 		return nil, nil, types.RegisterResponse{}, err
 	}
-	return r.commitRegister(req, registration, false)
+	return r.commitRegister(req, registration)
 }
 
 func newTestRegistry(t *testing.T, udpEnabled, tcpPortEnabled bool) *leaseRegistry {
@@ -2090,6 +2105,7 @@ func TestTenantCertificateOwnershipTracksLiveLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	registry.setIdentityAccess(owner.ServiceKey(), types.LeaseRoutable, 1)
 	names, err := registry.tenantCertificateNames(record)
 	if err != nil {
 		t.Fatal(err)
@@ -2107,6 +2123,7 @@ func TestTenantCertificateOwnershipTracksLiveLease(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	registry.setIdentityAccess(owner.ServiceKey(), types.LeaseRoutable, 1)
 	if _, err := registry.tenantCertificateNames(record); err == nil {
 		t.Fatal("replaced lease can issue")
 	}
@@ -2142,10 +2159,11 @@ func TestTenantCertificateEndpointRequiresOptInAndAuthentication(t *testing.T) {
 	if got := request("", "{}").Code; got != http.StatusForbidden {
 		t.Fatalf("unauthenticated status=%d", got)
 	}
-	_, _, registration, err := registry.Register(types.RegisterChallengeRequest{Namespace: types.LocalTLSNamespaceV1, Identity: newTestLeaseIdentity(t, "tenant")}, netip.MustParseAddr("203.0.113.1"), "", types.RelayDescriptor{}, nil, nil)
+	record, _, registration, err := registry.Register(types.RegisterChallengeRequest{Namespace: types.LocalTLSNamespaceV1, Identity: newTestLeaseIdentity(t, "tenant")}, netip.MustParseAddr("203.0.113.1"), "", types.RelayDescriptor{}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	registry.setIdentityAccess(record.ServiceKey(), types.LeaseRoutable, 1)
 	if got := request(registration.AccessToken, "{}").Code; got != http.StatusBadRequest {
 		t.Fatalf("invalid CSR status=%d", got)
 	}
@@ -2159,10 +2177,11 @@ func TestTenantCertificateRejectsReassignableAlias(t *testing.T) {
 	}
 	server := &Server{registry: registry, acmeManager: manager, cfg: utils.NewSnapshot(ServerConfig{TenantCertificates: true})}
 	server.identity.Name = "localhost"
-	_, _, registration, err := registry.Register(types.RegisterChallengeRequest{Namespace: types.LocalTLSNamespaceV1, Identity: newTestLeaseIdentity(t, "alias")}, netip.MustParseAddr("203.0.113.1"), "", types.RelayDescriptor{}, nil, nil)
+	record, _, registration, err := registry.Register(types.RegisterChallengeRequest{Namespace: types.LocalTLSNamespaceV1, Identity: newTestLeaseIdentity(t, "alias")}, netip.MustParseAddr("203.0.113.1"), "", types.RelayDescriptor{}, nil, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
+	registry.setIdentityAccess(record.ServiceKey(), types.LeaseRoutable, 1)
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -2198,6 +2217,7 @@ func TestPublicTenantCertificateRequiresExplicitApproval(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		registry.setIdentityAccess(owner.ServiceKey(), types.LeaseRoutable, 1)
 		request := func(approved []types.ServiceIdentityKey) *httptest.ResponseRecorder {
 			req := httptest.NewRequest(http.MethodPost, types.PathV1TenantCertificate, strings.NewReader("{}"))
 			req.Header.Set(types.HeaderAccessToken, registration.AccessToken)
@@ -2231,6 +2251,7 @@ func TestNamespaceSeparatesCanonicalAndAliasCache(t *testing.T) {
 		return record, resp
 	}
 	aliasOnly, old := register(owner, "")
+	registry.setIdentityAccess(owner.ServiceKey(), types.LeaseRoutable, 1)
 	if old.CanonicalHostname != "" || old.Hostname != "blog.example.com" {
 		t.Fatalf("alias-only metadata: %+v", old)
 	}
@@ -2238,6 +2259,7 @@ func TestNamespaceSeparatesCanonicalAndAliasCache(t *testing.T) {
 		t.Fatal("alias-only lease authorized local TLS issuance")
 	}
 	first, current := register(owner, types.LocalTLSNamespaceV1)
+	registry.setIdentityAccess(owner.ServiceKey(), types.LeaseRoutable, 1)
 	if current.Hostname != old.Hostname || current.CanonicalHostname == "" {
 		t.Fatal("canonical registration lost its alias")
 	}
@@ -2288,6 +2310,7 @@ func TestNamespaceNegotiationRejectsUnknownAndReservedNames(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	registry.setIdentityAccess(owner.ServiceKey(), types.LeaseRoutable, 1)
 	if record.Name != "" || response.Hostname != "" {
 		t.Fatal("unnamed service acquired a named identity or friendly alias")
 	}
@@ -2523,15 +2546,25 @@ func TestAliasEpochFollowsOwnershipRatherThanLeases(t *testing.T) {
 	if next.AliasEpoch == "" || next.AliasEpoch == first.AliasEpoch {
 		t.Fatal("releasing and reclaiming an alias reused its epoch")
 	}
-	// Expiry also ends ownership, even before background cleanup removes records.
-	for _, record := range registry.records {
-		if record.ServiceKey() == owner.ServiceKey() {
-			record.ExpiresAt = time.Now().Add(-time.Minute)
-		}
+}
+
+func TestExpiredReplicaGapResetsContinuityBeforeCleanup(t *testing.T) {
+	registry := newTestRegistry(t, false, false)
+	owner := newTestLeaseIdentity(t, "replica-gap")
+	old, _, _, err := registry.Register(types.RegisterChallengeRequest{
+		Identity: owner, Replica: true, StartedAt: time.Now().Add(-time.Hour),
+	}, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
 	}
-	_, afterExpiry := registerHTTPReplica(t, registry, owner)
-	if afterExpiry.AliasEpoch == "" || afterExpiry.AliasEpoch == next.AliasEpoch {
-		t.Fatal("expired ownership survived re-registration")
+	old.ExpiresAt = time.Now().Add(-time.Minute)
+	first, _ := registerHTTPReplica(t, registry, owner)
+	second, _ := registerHTTPReplica(t, registry, owner)
+	if first.AliasEpoch == "" || first.AliasEpoch == old.AliasEpoch || second.AliasEpoch != first.AliasEpoch {
+		t.Fatal("replicas did not share a fresh alias epoch after the ownership gap")
+	}
+	if !first.FirstSeenAt.After(old.ExpiresAt) || !second.FirstSeenAt.Equal(first.FirstSeenAt) {
+		t.Fatalf("expired replica changed new ownership: first=%v second=%v", first.FirstSeenAt, second.FirstSeenAt)
 	}
 }
 
@@ -2544,6 +2577,7 @@ func TestExclusiveRegistrationReplacesAllReplicas(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	checkHiddenPushedViews(t, registry, exclusive.AccessToken)
 	for _, previous := range []types.RegisterResponse{first, second} {
 		if _, err := registry.renewWithEndpoint(types.RenewRequest{AccessToken: previous.AccessToken}, netip.Addr{}, nil, nil); !errors.Is(err, errUnauthorized) {
 			t.Fatalf("replaced token remains valid: %v", err)
@@ -2631,6 +2665,10 @@ func TestReplicaSelectionUsesReadyRoutableLeases(t *testing.T) {
 	registry.setIdentityAccess(key, types.LeaseDenied, 1)
 	if registry.selectReplica(key, "", nil, false) != nil || len(registry.PublicLeases(time.Now())) != 0 {
 		t.Fatal("identity denial did not cover all replicas")
+	}
+	_, added := registerHTTPReplica(t, registry, identity)
+	if _, err := registry.admitLeaseByToken(added.AccessToken, false); !errors.Is(err, errLeaseDenied) {
+		t.Fatalf("adding a replica changed the identity denial: %v", err)
 	}
 }
 
@@ -2868,5 +2906,314 @@ func TestRegisterAndRenewValidateDirectStatementMetadata(t *testing.T) {
 	public = registry.PublicLeases(time.Now())
 	if len(public) != 1 || public[0].Metadata.DirectStatement != refreshedToken {
 		t.Fatalf("PublicLeases() after renew = %+v, want DirectStatement %q", public, refreshedToken)
+	}
+}
+
+func TestExclusiveReRegistrationPreservesPortsAtSinglePortCapacity(t *testing.T) {
+	registry := newTestRegistry(t, false, false)
+	port, _ := testPortRange(t, 1)
+	registry.tcpPorts = newPortPool(port, port, defaultPortReservationGrace)
+	registry.udpPorts = newPortPool(port, port, defaultPortReservationGrace)
+	registry.setTransportPolicy(true, 1, true, 1)
+
+	owner := newTestLeaseIdentity(t, "single-port")
+	startedAt := time.Now().UTC().Add(-5 * time.Minute).Truncate(time.Second)
+	req := types.RegisterChallengeRequest{
+		Identity:   owner,
+		UDPEnabled: true,
+		TCPEnabled: true,
+		StartedAt:  startedAt,
+	}
+
+	firstRecord, _, first, err := registry.Register(req, netip.MustParseAddr("203.0.113.10"), "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatalf("initial Register() error = %v", err)
+	}
+	if first.TCPAddr == "" || first.UDPAddr == "" || first.AliasEpoch == "" {
+		t.Fatalf("initial endpoints = %+v", first)
+	}
+
+	registry.setIdentityAccess(firstRecord.ServiceKey(), types.LeaseRoutable, 1)
+	// A completed handshake still in the accept queue survives only if the
+	// listener itself survives, not merely the advertised port number.
+	queued := dialLeaseTCP(t, firstRecord)
+	// Re-registering while the previous session is still live must hand off the
+	// sole TCP/UDP port in place without 503 port exhaustion, port ping-ponging,
+	// or dropping FirstSeenAt / AliasEpoch continuity.
+	req.StartedAt = time.Time{}
+	secondRecord, replaced, second, err := registry.Register(req, netip.MustParseAddr("203.0.113.10"), "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatalf("live exclusive re-registration at 1-port capacity failed: %v", err)
+	}
+	if len(replaced) != 1 || replaced[0] != firstRecord {
+		t.Fatalf("replaced = %v, want %v", replaced, firstRecord)
+	}
+	if second.TCPAddr != first.TCPAddr || second.UDPAddr != first.UDPAddr {
+		t.Fatalf("ports flapped across live re-registration: first=%s/%s second=%s/%s", first.TCPAddr, first.UDPAddr, second.TCPAddr, second.UDPAddr)
+	}
+	if second.AliasEpoch != first.AliasEpoch {
+		t.Fatalf("AliasEpoch changed across live port handoff: first=%q second=%q", first.AliasEpoch, second.AliasEpoch)
+	}
+	if !secondRecord.FirstSeenAt.Equal(startedAt) {
+		t.Fatalf("FirstSeenAt = %v, want %v", secondRecord.FirstSeenAt, startedAt)
+	}
+	if len(registry.tcpPorts.reserved) != 0 || len(registry.udpPorts.reserved) != 0 {
+		t.Fatalf("live port handoff left extra sticky port reservations: tcp=%+v udp=%+v", registry.tcpPorts.reserved, registry.udpPorts.reserved)
+	}
+	server := &Server{registry: registry, ingressCtx: t.Context(), cfg: utils.NewSnapshot(ServerConfig{})}
+	checkHiddenPushedViews(t, registry, second.AccessToken)
+	registry.setIdentityAccess(secondRecord.ServiceKey(), types.LeaseRoutable, 1)
+	server.startTCP(secondRecord)
+	checkLeaseTCPBridge(t, secondRecord, queued)()
+}
+
+func TestStoppedUDPIngressRequiresFreshRegistration(t *testing.T) {
+	r := newTestRegistry(t, true, true)
+	port, _ := testPortRange(t, 1)
+	r.udpPorts = newPortPool(port, port, defaultPortReservationGrace)
+	req := types.RegisterChallengeRequest{Identity: newTestLeaseIdentity(t, "rebind"), UDPEnabled: true}
+	record, _, first, err := r.Register(req, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record.datagram.Close()
+	if _, err := r.renewWithEndpoint(types.RenewRequest{AccessToken: first.AccessToken, TTL: 600}, netip.Addr{}, nil, nil); !errors.Is(err, errLeaseNotFound) {
+		t.Fatalf("renewal of stopped UDP ingress: %v", err)
+	}
+	if _, ok := r.Lookup(first.Hostname); ok {
+		t.Fatal("stopped UDP ingress remained public")
+	}
+	_, _, second, err := r.Register(req, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil || second.UDPAddr != first.UDPAddr {
+		t.Fatalf("failed to rebind %q: %q, %v", first.UDPAddr, second.UDPAddr, err)
+	}
+	if conn, err := net.ListenUDP("udp", &net.UDPAddr{Port: port}); err == nil {
+		_ = conn.Close()
+		t.Fatal("replacement advertised an unbound port")
+	}
+}
+
+func dialLeaseTCP(t *testing.T, record *leaseRecord) net.Conn {
+	t.Helper()
+	client, err := net.DialTimeout("tcp", fmt.Sprintf("127.0.0.1:%d", record.tcpPort), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = client.Close() })
+	return client
+}
+
+func checkLeaseTCPBridge(t *testing.T, record *leaseRecord, client net.Conn) func() {
+	t.Helper()
+	stream, peer := net.Pipe()
+	t.Cleanup(func() { _ = peer.Close() })
+	if err := record.reverse.Offer(stream); err != nil {
+		t.Fatal(err)
+	}
+	if binding, err := transport.ReadStart(t.Context(), peer, time.Second); err != nil || binding != nil {
+		t.Fatalf("raw start = %v, %v", binding, err)
+	}
+	return func() {
+		t.Helper()
+		deadline := time.Now().Add(2 * time.Second)
+		_ = client.SetDeadline(deadline)
+		_ = peer.SetDeadline(deadline)
+		if _, err := client.Write([]byte("live")); err != nil {
+			t.Fatal(err)
+		}
+		var buf [4]byte
+		if _, err := io.ReadFull(peer, buf[:]); err != nil || string(buf[:]) != "live" {
+			t.Fatalf("TCP bridge = %q, %v", buf, err)
+		}
+	}
+}
+
+func TestFailedPortUpgradePreservesLiveLeaseAndBridge(t *testing.T) {
+	r := newTestRegistry(t, true, true)
+	r.setTransportPolicy(true, 1, true, 1)
+	req := types.RegisterChallengeRequest{Identity: newTestLeaseIdentity(t, "upgrade"), TCPEnabled: true}
+	live, _, first, err := r.Register(req, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{registry: r, ingressCtx: t.Context(), cfg: utils.NewSnapshot(ServerConfig{})}
+	r.setIdentityAccess(live.ServiceKey(), types.LeaseRoutable, 1)
+	server.startTCP(live)
+	checkBridge := checkLeaseTCPBridge(t, live, dialLeaseTCP(t, live))
+	checkBridge()
+
+	req.UDPEnabled = true
+	occupied := listenOccupiedUDPPort(t, r.udpPorts.available[0])
+	defer occupied.Close()
+	rejectOccupiedPortWithoutReserve(t, r, req, errUDPPortExhausted)
+	_ = occupied.Close()
+	checkBridge()
+
+	// Interleave a competing registration between binding and publication.
+	staged, err := r.prepareRegister(req, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkBridge()
+	other := types.RegisterChallengeRequest{Identity: newTestLeaseIdentity(t, "other"), UDPEnabled: true}
+	_, _, competitor, err := r.Register(other, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, replaced, _, err := r.commitRegister(req, staged); !errors.Is(err, errUDPCapacityExceeded) || replaced != nil {
+		t.Fatalf("late capacity rejection replaced %p: %v", replaced, err)
+	}
+	if current, err := r.admitLeaseByToken(first.AccessToken, false); err != nil || current != live {
+		t.Fatalf("lost original authorization: %p, %v", current, err)
+	}
+	if current, _ := r.Lookup(first.Hostname); current != live {
+		t.Fatal("failed replacement lost the alias")
+	}
+	checkBridge()
+	checkLeaseTCPBridge(t, live, dialLeaseTCP(t, live))()
+	if _, err := r.Unregister(types.UnregisterRequest{AccessToken: competitor.AccessToken}); err != nil {
+		t.Fatal(err)
+	}
+	upgraded, _, response, err := r.Register(req, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil || response.TCPAddr != first.TCPAddr || response.UDPAddr == "" || response.AliasEpoch != first.AliasEpoch {
+		t.Fatalf("upgrade after rollback lost ownership: %+v, %v", response, err)
+	}
+	r.setIdentityAccess(upgraded.ServiceKey(), types.LeaseRoutable, 1)
+	// No new accept worker: the one blocked on the original socket follows
+	// the successful handoff.
+	checkLeaseTCPBridge(t, upgraded, dialLeaseTCP(t, upgraded))()
+}
+
+func TestShutdownRejectsPreparedRegistration(t *testing.T) {
+	r := newTestRegistry(t, true, true)
+	req := types.RegisterChallengeRequest{Identity: newTestLeaseIdentity(t, "shutdown"), TCPEnabled: true, UDPEnabled: true}
+	staged, err := r.prepareRegister(req, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.CloseAll()
+	if _, _, _, err := r.commitRegister(req, staged); !errors.Is(err, errFeatureUnavailable) {
+		t.Fatalf("commit after shutdown: %v", err)
+	}
+	tcp, err := net.ListenTCP("tcp", &net.TCPAddr{Port: staged.record.tcpPort})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcp.Close()
+	udp, err := net.ListenUDP("udp", &net.UDPAddr{Port: staged.record.datagram.UDPPort()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer udp.Close()
+}
+
+func checkRegistrationRetry(t *testing.T, err error) {
+	t.Helper()
+	ae, ok := errors.AsType[*apiError](err)
+	if !ok || ae.status != http.StatusServiceUnavailable || ae.code != types.APIErrorCodeInternal {
+		t.Fatalf("expected retryable registration failure (503 internal), got %#v", err)
+	}
+}
+
+func TestStaleUDPRegistration(t *testing.T) {
+	for _, cause := range []string{"stopped", "cleaned", "expired candidate"} {
+		t.Run(cause, func(t *testing.T) {
+			r := newTestRegistry(t, true, false)
+			req := types.RegisterChallengeRequest{Identity: newTestLeaseIdentity(t, "udp"), UDPEnabled: true}
+			owner, _, first, err := r.Register(req, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r.setIdentityAccess(owner.ServiceKey(), types.LeaseRoutable, 1)
+			staged, err := r.prepareRegister(req, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch cause {
+			case "stopped":
+				owner.datagram.Close()
+			case "cleaned":
+				owner.datagram.Close()
+				r.cleanupExpired(time.Now())
+			case "expired candidate":
+				staged.record.ExpiresAt = time.Now()
+			}
+			_, retired, _, err := r.commitRegister(req, staged)
+			checkRegistrationRetry(t, err)
+			if len(retired) != 0 {
+				t.Fatal("stale commit retired a lease")
+			}
+			if cause == "expired candidate" {
+				if current, err := r.admitLeaseByToken(first.AccessToken, true); err != nil || current != owner {
+					t.Fatalf("expired candidate disrupted live owner: %p, %v", current, err)
+				}
+			}
+			if _, _, _, err := r.Register(req, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil); err != nil {
+				t.Fatalf("retry: %v", err)
+			}
+		})
+	}
+}
+
+func TestLatePortHandoffCannotReplaceConcurrentWinner(t *testing.T) {
+	r := newTestRegistry(t, true, true)
+	req := types.RegisterChallengeRequest{Identity: newTestLeaseIdentity(t, "winner"), TCPEnabled: true}
+	original, _, first, err := r.Register(req, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := &Server{registry: r, ingressCtx: t.Context(), cfg: utils.NewSnapshot(ServerConfig{})}
+	server.startTCP(original)
+	upgrade := req
+	upgrade.UDPEnabled = true
+	staged, err := r.prepareRegister(upgrade, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	winner, _, response, err := r.Register(req, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.setIdentityAccess(winner.ServiceKey(), types.LeaseRoutable, 1)
+	checkBridge := checkLeaseTCPBridge(t, winner, dialLeaseTCP(t, winner))
+	_, replaced, _, err := r.commitRegister(upgrade, staged)
+	checkRegistrationRetry(t, err)
+	if replaced != nil {
+		t.Fatalf("stale handoff replaced %p", replaced)
+	}
+	if current, err := r.admitLeaseByToken(response.AccessToken, false); err != nil || current != winner || response.AliasEpoch != first.AliasEpoch {
+		t.Fatalf("lost winner: %p, %v", current, err)
+	}
+	checkBridge()
+	checkLeaseTCPBridge(t, winner, dialLeaseTCP(t, winner))()
+}
+
+func TestStoppedUDPPortRebindSurvivesConcurrentExpiredCleanup(t *testing.T) {
+	r := newTestRegistry(t, true, false)
+	port, _ := testPortRange(t, 1)
+	r.udpPorts = newPortPool(port, port, defaultPortReservationGrace)
+	req := types.RegisterChallengeRequest{Identity: newTestLeaseIdentity(t, "udp-cleanup-race"), UDPEnabled: true}
+	owner, _, first, err := r.Register(req, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner.datagram.Close()
+
+	staged, err := r.prepareRegister(req, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { staged.record.Close() })
+
+	// Sweeping the already-stopped owner after the candidate bound the OS UDP
+	// socket must neither return the port to the pool prematurely nor abort commit.
+	r.cleanupExpired(time.Now())
+	if len(r.udpPorts.available) != 0 || len(r.udpPorts.reserved) != 0 {
+		t.Fatalf("cleanup released a port already claimed by staged registration: available=%v reserved=%v", r.udpPorts.available, r.udpPorts.reserved)
+	}
+
+	_, _, second, err := r.commitRegister(req, staged)
+	if err != nil || second.UDPAddr != first.UDPAddr {
+		t.Fatalf("commitRegister after stopped owner cleanup = %q, %v (want %q)", second.UDPAddr, err, first.UDPAddr)
 	}
 }

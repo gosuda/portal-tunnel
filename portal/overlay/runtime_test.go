@@ -21,12 +21,13 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hashicorp/yamux"
+	"github.com/libp2p/go-yamux/v5"
 	"gosuda.org/ivnp"
 
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
+	"github.com/gosuda/portal-tunnel/v2/portal/transport"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
@@ -67,13 +68,13 @@ func TestGatewayKeepsTheRefusalReason(t *testing.T) {
 func seedHandshakeResponseSession(t *testing.T, gate *Runtime, response []byte) {
 	t.Helper()
 	local, remote := net.Pipe()
-	clientSession, err := yamux.Client(local, overlayYamuxConfig())
+	clientSession, err := transport.NewMuxClient(local, overlayYamuxConfig())
 	if err != nil {
 		_ = local.Close()
 		_ = remote.Close()
 		t.Fatal(err)
 	}
-	serverSession, err := yamux.Server(remote, overlayYamuxConfig())
+	serverSession, err := yamux.Server(remote, overlayYamuxConfig(), nil)
 	if err != nil {
 		_ = clientSession.Close()
 		_ = remote.Close()
@@ -148,6 +149,13 @@ func testGateway(t *testing.T) (*Runtime, string) {
 	ingressAuthority := testAuthority(t, "ingress")
 	gatewayAuthority := testAuthority(t, "gateway")
 	ingress := testDescriptor(t, ingressAuthority, "https://ingress.example", testDestination("ingress"), 0)
+	relays := discovery.NewRelaySet(nil)
+	if _, err := relays.ApplyRelayDiscoveryResponse(ingress.APIHTTPSAddr, types.DiscoveryResponse{
+		ProtocolVersion: types.DiscoveryVersion,
+		Relays:          []types.RelayDescriptor{ingress},
+	}, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
 	capability, err := signCapability(ingressAuthority, capabilityClaims{
 		Version:            1,
 		LeaseIdentity:      types.Identity{Name: "lease", Address: ingressAuthority.Identity().Address},
@@ -161,16 +169,62 @@ func testGateway(t *testing.T) (*Runtime, string) {
 		t.Fatal(err)
 	}
 	runtime := &Runtime{
-		config:        Config{Authority: gatewayAuthority},
+		config:        Config{Authority: gatewayAuthority, Relays: relays},
 		ctx:           context.Background(),
 		dest:          testDestination("gateway"),
 		networks:      []string{ivnpnet.NetworkNameIVNP},
 		activeSources: make(map[netip.Prefix]int),
-		muxSessions:   make(map[string]*yamux.Session),
+		muxSessions:   make(map[string]*transport.MuxSession),
 		muxDialing:    make(map[string]*muxDialAttempt),
 	}
 	runtime.ready.Store(true)
 	return runtime, capability
+}
+
+func TestGatewayRejectsUnverifiedSelfSignedIngress(t *testing.T) {
+	t.Parallel()
+	gate, _ := testGateway(t)
+	gate.sourceLimiter = utils.NewSourceLimiter(1000, 1000, 0, 0)
+
+	rogueAuthority := testAuthority(t, "rogue")
+	rogueDesc := testDescriptor(t, rogueAuthority, "https://rogue.example", testDestination("rogue"), 0)
+	// Even when announced as an unverified candidate, rogueDesc must be rejected
+	// until authoritative direct discovery verifies it.
+	if err := gate.config.Relays.InsertCandidate(rogueDesc, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	capability, err := signCapability(rogueAuthority, capabilityClaims{
+		Version:            1,
+		LeaseIdentity:      types.Identity{Name: "victim", Address: rogueAuthority.Identity().Address},
+		LeaseID:            "lease_rogue",
+		ExpiresAt:          time.Now().UTC().Add(time.Minute),
+		Ingress:            rogueDesc,
+		GatewayAddress:     gate.config.Authority.Identity().Address,
+		GatewayDestination: gate.Destination(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	for _, tc := range []struct {
+		capability string
+		status     int
+		code       string
+	}{
+		{capability, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable},
+		{capability + "!", http.StatusForbidden, types.APIErrorCodeUnauthorized},
+	} {
+		rec := httptest.NewRecorder()
+		_, release, admitted := gate.admitHandleConnectRequest(rec, netip.MustParseAddr("192.0.2.99"), tc.capability)
+		var body struct {
+			Error struct {
+				Code string `json:"code"`
+			} `json:"error"`
+		}
+		if admitted || release != nil || json.Unmarshal(rec.Body.Bytes(), &body) != nil || rec.Code != tc.status || body.Error.Code != tc.code {
+			t.Fatalf("admitted=%t response=%d %s, want rejection %d %s", admitted, rec.Code, rec.Body, tc.status, tc.code)
+		}
+	}
 }
 
 func TestGatewayLimitsSourceRequests(t *testing.T) {
@@ -449,8 +503,10 @@ func TestRealTwoRelayOverlayMultiplexedStreams(t *testing.T) {
 	}
 	defer ingressRuntime.Close()
 
+	gatewayRelays := discovery.NewRelaySet(nil)
 	gatewayRuntime, err := New(Config{
 		Authority: gatewayAuth,
+		Relays:    gatewayRelays,
 		IVNP: ivnpnet.Config{
 			Role:              ivnpnet.RoleRelay,
 			StateDir:          t.TempDir(),
@@ -514,6 +570,12 @@ func TestRealTwoRelayOverlayMultiplexedStreams(t *testing.T) {
 
 	ingressDesc := testDescriptor(t, ingressAuth, "https://ingress.example", ingressRuntime.Destination(), 0)
 	gatewayDesc := testDescriptor(t, gatewayAuth, "https://gateway.example", gatewayRuntime.Destination(), 0)
+	if _, err := gatewayRelays.ApplyRelayDiscoveryResponse(ingressDesc.APIHTTPSAddr, types.DiscoveryResponse{
+		ProtocolVersion: types.DiscoveryVersion,
+		Relays:          []types.RelayDescriptor{ingressDesc},
+	}, time.Now().UTC()); err != nil {
+		t.Fatalf("ApplyRelayDiscoveryResponse(ingress): %v", err)
+	}
 	tenantID := types.Identity{Name: "app", Address: ingressAuth.Identity().Address}
 	ep, ok, err := ingressRuntime.IssueEndpoint(IssueInput{
 		LeaseIdentity: tenantID,
@@ -561,18 +623,35 @@ func TestRealTwoRelayOverlayMultiplexedStreams(t *testing.T) {
 			doneBridge := make(chan struct{})
 			go func() {
 				defer close(doneBridge)
-				c, up, svcKey := gatewayRuntime.HandleConnect(rec, req, ep.Capability, netip.MustParseAddr("192.0.2.50"))
+				c, up := gatewayRuntime.HandleConnect(rec, req, ep.Capability, netip.MustParseAddr("192.0.2.50"))
 				if c == nil || up == nil {
 					errCh <- fmt.Errorf("stream %d: HandleConnect rejected status=%d body=%s", idx, rec.Code, rec.Body.String())
 					return
 				}
-				if svcKey != tenantID.ServiceKey() {
-					errCh <- fmt.Errorf("stream %d: serviceKey=%v, want %v", idx, svcKey, tenantID.ServiceKey())
-				}
 				defer c.Close()
 				defer up.Close()
-				go func() { _, _ = io.Copy(up, c); _ = up.Close() }()
-				_, _ = io.Copy(c, up)
+				// Exercise CloseWrite() half-close (matching portal.proxy.bridge) instead
+				// of full up.Close() to prove clean bidirectional EOF never deadlocks.
+				type closeWriter interface {
+					CloseWrite() error
+				}
+				var copyWG sync.WaitGroup
+				copyWG.Add(2)
+				go func() {
+					defer copyWG.Done()
+					_, _ = io.Copy(up, c)
+					if cw, ok := up.(closeWriter); ok {
+						_ = cw.CloseWrite()
+					}
+				}()
+				go func() {
+					defer copyWG.Done()
+					_, _ = io.Copy(c, up)
+					if cw, ok := c.(closeWriter); ok {
+						_ = cw.CloseWrite()
+					}
+				}()
+				copyWG.Wait()
 			}()
 
 			// Read HTTP/1.1 101 upgrade response on client side.
@@ -773,6 +852,115 @@ func checkReplacementEndpoint(t *testing.T, runtime *Runtime, input IssueInput, 
 		t.Fatalf("replacement endpoint gateway = %#v, want signed second descriptor", replacement.Gateway)
 	}
 	return replacement
+}
+
+func TestInboundMuxCanceledOpensPreserveSiblingAndAuthLimit(t *testing.T) {
+	t.Parallel()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	authority := testAuthority(t, "ingress")
+	ingress := newRotationRuntime(t, authority, testDestination("ingress"))
+	ingress.ctx = t.Context()
+	ingress.inbound = make(chan struct{}, connectionLimit)
+	ingress.offers = make(chan ReverseOffer, 1)
+	peer := testDestination("gateway")
+	capability, err := signCapability(authority, capabilityClaims{
+		Version:            1,
+		LeaseIdentity:      types.Identity{Name: "lease", Address: authority.Identity().Address},
+		LeaseID:            "lease_1",
+		ExpiresAt:          time.Now().UTC().Add(time.Minute),
+		Ingress:            testDescriptor(t, authority, "https://ingress.example", ingress.Destination(), 0),
+		GatewayAddress:     testAuthority(t, "gateway").Identity().Address,
+		GatewayDestination: peer,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	local, remote := net.Pipe()
+	go ingress.serveInboundMuxSession(remote, peer)
+	client, err := yamux.Client(local, overlayYamuxConfig(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	open := func() *yamux.Stream {
+		t.Helper()
+		stream, err := client.OpenStream(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := stream.SetDeadline(deadline); err != nil {
+			t.Fatal(err)
+		}
+		return stream
+	}
+	sibling := open()
+	if err := binary.Write(sibling, binary.BigEndian, uint16(len(capability))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.WriteString(sibling, capability); err != nil {
+		t.Fatal(err)
+	}
+	var offer ReverseOffer
+	select {
+	case offer = <-ingress.ReverseOffers():
+		defer offer.Close()
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	for range 8 {
+		if err := open().Reset(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A FIN without a capability, partial frames and invalid sizes still count.
+	for _, tc := range []struct {
+		frame []byte
+		fin   bool
+	}{
+		{nil, true},
+		{[]byte{0}, true},
+		{[]byte{0, 2, 'x'}, true},
+		{[]byte{0, 0}, false},
+		{[]byte{0xff, 0xff}, false},
+		{[]byte{1}, true},
+		{[]byte{0, 1}, true},
+	} {
+		stream := open()
+		if len(tc.frame) > 0 {
+			if _, err := stream.Write(tc.frame); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Invalid lengths are rejected immediately, without waiting for FIN.
+		if tc.fin {
+			if err := stream.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		var buf [1]byte
+		if n, err := stream.Read(buf[:]); n != 0 || !errors.Is(err, io.EOF) {
+			t.Fatalf("frame %x: expected stream FIN, got n=%d err=%v", tc.frame, n, err)
+		}
+	}
+	// The last FIN confirms all preceding opens have been dispatched.
+	ingress.inboundMuxWG.Wait()
+	if err := offer.Accept(); err != nil {
+		t.Fatal(err)
+	}
+	var status [1]byte
+	if _, err := io.ReadFull(sibling, status[:]); err != nil || status[0] != types.OverlayStatusAccepted {
+		t.Fatalf("sibling after canceled opens: status=%d err=%v", status[0], err)
+	}
+	if err := open().CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-client.CloseChan():
+	case <-ctx.Done():
+		t.Fatal("session survived eight authentication failures")
+	}
 }
 
 func TestInboundMuxPerPeerCapAndClosedMuxDialRejection(t *testing.T) {
