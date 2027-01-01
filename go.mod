@@ -19,7 +19,7 @@ require (
 	github.com/decred/dcrd/dcrec/secp256k1/v4 v4.4.1
 	github.com/go-acme/lego/v4 v4.35.2
 	github.com/go-jose/go-jose/v4 v4.1.9
-	github.com/gosuda/keyless_tls v0.0.7
+	github.com/gosuda/keyless_tls v0.0.8-0.20270101142459-e0213baf8393
 	github.com/gosuda/x402-facilitator v0.0.6-0.20261222201804-0a27b6f73359
 	github.com/hashicorp/yamux v0.1.2
 	github.com/hetznercloud/hcloud-go/v2 v2.54.0

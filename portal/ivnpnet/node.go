@@ -582,6 +582,10 @@ func buildRouterAndDestination(cfg Config, ident *ivnp.Identity) (ivnp.RouterCon
 			lanOpts = append(lanOpts, ivnp.WithSharedPort())
 		}
 		lanNet := ivnp.NewDirectNetwork(NetworkNameLAN, NetworkIDLAN, lanOpts...)
+		lanNet.VTLS.DisableRecordPadding = true
+		lanNet.VQUIC.DisableRecordPadding = true
+		lanNet.VQUIC.HighThroughput = true
+		applyKeepalives(&lanNet)
 		nets = append(nets, lanNet)
 		dialLegs = append(dialLegs, ivnp.DialLeg{Network: NetworkNameLAN, After: 0})
 		if !cfg.RelayedOnly {
@@ -922,6 +926,9 @@ func applyKeepalives(netCfg *ivnp.NetworkConfig) {
 	}
 	if netCfg.VQUIC.Enabled {
 		netCfg.VQUIC.Keepalive = desktopUDPKeepalive
+		if netCfg.NetworkID != ivnp.NetworkIDPublicI2P {
+			netCfg.VQUIC.HighThroughput = true
+		}
 	}
 }
 

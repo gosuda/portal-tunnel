@@ -1,7 +1,6 @@
 package sdk
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -616,8 +615,8 @@ func (m *udpFlowManager) readLoop(ctx context.Context, key udpFlowKey, entry *ud
 		}
 		entry.lastSeen = time.Now()
 		replyFrame := entry.frame
-		replyFrame.Payload = bytes.Clone(buf[:n])
 		m.mu.Unlock()
+		replyFrame.Payload = buf[:n]
 		if err := m.exposure.SendDatagram(replyFrame); err != nil {
 			select {
 			case <-key.leaseDone:

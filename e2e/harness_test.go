@@ -15,7 +15,6 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -24,6 +23,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/portal"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/sdk"
+	"github.com/gosuda/portal-tunnel/v2/shared/testports"
 )
 
 const marker = "portal-e2e-ok"
@@ -323,11 +323,7 @@ func harnessPort(t testing.TB, host string) int {
 	t.Helper()
 	harnessPortsMu.Lock()
 	defer harnessPortsMu.Unlock()
-	lo, hi := ephemeralPortRange()
-	start, end := 31000, 32100
-	if start <= hi && end >= lo {
-		start, end = hi+1, min(hi+1100, 65535)
-	}
+	start, end := testports.E2E()
 	for port := start; port <= end; port++ {
 		if _, used := harnessPorts[port]; used {
 			continue
@@ -344,21 +340,4 @@ func harnessPort(t testing.TB, host string) int {
 	}
 	t.Fatal("no free listener port outside the ephemeral range")
 	return 0
-}
-
-func ephemeralPortRange() (lo, hi int) {
-	data, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
-	if err != nil {
-		return 49152, 65535
-	}
-	fields := strings.Fields(string(data))
-	if len(fields) != 2 {
-		return 49152, 65535
-	}
-	parsedLo, loErr := strconv.Atoi(fields[0])
-	parsedHi, hiErr := strconv.Atoi(fields[1])
-	if loErr != nil || hiErr != nil {
-		return 49152, 65535
-	}
-	return parsedLo, parsedHi
 }

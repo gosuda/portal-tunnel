@@ -188,6 +188,7 @@ func TestApplicationAuthKeepsApplicationCookiesUnchanged(t *testing.T) {
 		"session only":     {[]string{session + ";"}, nil},
 		"odd spacing":      {[]string{"a=1;" + session + " ;\t" + applicationAuthCookieName + " =x;b=2"}, []string{"a=1;b=2"}},
 		"several headers":  {[]string{app, session, "b=2"}, []string{app, "b=2"}},
+		"Unicode space":    {[]string{"\u2000__Host-sid=x; " + session + "; __Host-sid=y"}, []string{"\u2000__Host-sid=x; __Host-sid=y"}},
 		"all Portal names": {[]string{session + "; " + applicationAuthOIDCStateCookie + "=x; a=1; " + applicationAuthSAMLStateCookie + `="y"`}, []string{"a=1"}},
 		"similar names":    {[]string{session + "; " + applicationAuthCookieName + "2=x; q=" + applicationAuthCookieName}, []string{applicationAuthCookieName + "2=x; q=" + applicationAuthCookieName}},
 	} {

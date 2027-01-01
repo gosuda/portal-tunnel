@@ -42,6 +42,8 @@ var embeddedDistFS embed.FS
 
 const (
 	controlBodyLimit = 1 << 16
+	// 32 random characters, such as 128 bits in hex, are out of reach of guesses over a network.
+	minUnguessableTokenLength = 32
 
 	reputationVoterCookie = "portal_voter"
 	commentAuthorCookie   = "portal_comment_author"
@@ -428,17 +430,16 @@ func (api *RelayAPI) applyPolicyRequestLocked(w http.ResponseWriter, path string
 }
 
 func (api *RelayAPI) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
-	if api.adminLoginLimiter != nil {
-		if retry := api.adminLoginLimiter.Allow(api.ingress.SourceAddr(r), 1); retry > 0 {
-			policy.WriteRetryAfter(w, retry, "admin login request budget exhausted")
-			return
-		}
-	}
-	req, ok := utils.DecodeJSONRequestAs[types.AdminAuthLoginRequest](w, r, controlBodyLimit, utils.InvalidRequestError(errors.New("invalid request body")))
+	// The body is read before the limiter decides, so it must stay small.
+	req, ok := utils.DecodeJSONRequestAs[types.AdminAuthLoginRequest](w, r, 4<<10, utils.InvalidRequestError(errors.New("invalid request body")))
 	if !ok {
 		return
 	}
-	if !api.tokenAllowed(req.Token) {
+	authenticated, limited := api.authenticateAdmin(w, r, req.Token)
+	if limited {
+		return
+	}
+	if !authenticated {
 		utils.WriteAPIError(w, http.StatusUnauthorized, types.APIErrorCodeUnauthorized, "invalid admin token")
 		return
 	}
@@ -447,27 +448,32 @@ func (api *RelayAPI) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (api *RelayAPI) authenticateAdminBearer(w http.ResponseWriter, r *http.Request) (authenticated, limited bool) {
-	if strings.TrimSpace(r.Header.Get("Authorization")) == "" {
-		return false, false
-	}
-	source := api.ingress.SourceAddr(r)
-	if api.adminLoginLimiter != nil {
-		if retry := api.adminLoginLimiter.SourceRetry(source, 1); retry > 0 {
-			policy.WriteRetryAfter(w, retry, "admin login request budget exhausted")
-			return false, true
-		}
-	}
-	if api.tokenAllowed(adminAccessToken(r)) {
+// authenticateAdmin charges a wrong token to its source. During the cooldown, a
+// token short enough to guess is refused even if it is right. A longer one still
+// passes, because visitors behind the proxy of the admin could block it otherwise.
+func (api *RelayAPI) authenticateAdmin(w http.ResponseWriter, r *http.Request, token string) (authenticated, limited bool) {
+	allowed := api.tokenAllowed(token)
+	if allowed && len(api.adminToken) >= minUnguessableTokenLength {
 		return true, false
 	}
-	if api.adminLoginLimiter != nil {
-		if retry := api.adminLoginLimiter.Penalize(source, 1); retry > 0 {
-			policy.WriteRetryAfter(w, retry, "admin login request budget exhausted")
-			return false, true
-		}
+	source := api.ingress.SourceAddr(r)
+	retry := api.adminLoginLimiter.SourceRetry(source, 1)
+	if retry == 0 && !allowed {
+		retry = api.adminLoginLimiter.Penalize(source, 1)
 	}
-	return false, false
+	if retry > 0 {
+		policy.WriteRetryAfter(w, retry, "admin login request budget exhausted")
+		return false, true
+	}
+	return allowed, false
+}
+
+func (api *RelayAPI) authenticateAdminBearer(w http.ResponseWriter, r *http.Request) (authenticated, limited bool) {
+	token := adminAccessToken(r)
+	if token == "" {
+		return false, false
+	}
+	return api.authenticateAdmin(w, r, token)
 }
 
 func (api *RelayAPI) requireAdmin(w http.ResponseWriter, r *http.Request) bool {

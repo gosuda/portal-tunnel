@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -74,6 +75,11 @@ func serveAuthenticatingMux(relay *ReverseMux, accepted chan<- net.Conn, authori
 func newReverseMuxPair(t *testing.T) (*ReverseMux, *ReverseMux) {
 	t.Helper()
 	serverConn, clientConn := net.Pipe()
+	return newReverseMuxPairOver(t, serverConn, clientConn)
+}
+
+func newReverseMuxPairOver(t *testing.T, serverConn, clientConn net.Conn) (*ReverseMux, *ReverseMux) {
+	t.Helper()
 	server, err := yamux.Server(serverConn, ReverseMuxConfig(), nil)
 	if err != nil {
 		t.Fatal(err)
@@ -193,6 +199,141 @@ func TestReverseMuxHalfClosePreservesResponse(t *testing.T) {
 			t.Fatalf("response ended with %v, want EOF", err)
 		}
 	})
+}
+
+func TestReverseMuxDeliversFinishedResponseAfterSessionClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		relay, connector := newReverseMuxPair(t)
+		conn, peer := halfClosedRequest(t, relay, connector)
+		response := bytes.Repeat([]byte("x"), 200<<10)
+		if _, err := peer.Write(response); err != nil {
+			t.Fatal(err)
+		}
+		_ = peer.Close()
+		synctest.Wait()
+		_ = connector.Close()
+		synctest.Wait()
+		// The reader starts only now, so its window updates have no session.
+		if got, err := io.ReadAll(conn); err != nil || !bytes.Equal(got, response) {
+			t.Fatalf("read %d of %d bytes, %v", len(got), len(response), err)
+		}
+	})
+}
+
+func TestReverseMuxClearedDeadlineKeepsFinishedUpload(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		relay, connector := newReverseMuxPair(t)
+		conn, peer := openReverseMuxStream(t.Context(), t, relay, connector)
+		if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		upload := bytes.Repeat([]byte("x"), 200<<10)
+		if _, err := peer.Write(upload); err != nil {
+			t.Fatal(err)
+		}
+		_ = peer.Close()
+		synctest.Wait()
+		if err := conn.SetReadDeadline(time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+		time.Sleep(2 * time.Second)
+		if got, err := io.ReadAll(conn); err != nil || !bytes.Equal(got, upload) {
+			t.Fatalf("read %d of %d bytes, %v", len(got), len(upload), err)
+		}
+	})
+}
+
+func TestReverseMuxReadReportsPassedDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		relay, connector := newReverseMuxPair(t)
+		conn, peer := openReverseMuxStream(t.Context(), t, relay, connector)
+		if _, err := peer.Write(make([]byte, 200<<10)); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if err := conn.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := io.ReadFull(conn, make([]byte, 200<<10)); !errors.Is(err, yamux.ErrTimeout) {
+			t.Fatalf("read %d bytes after the deadline, %v, want a timeout", n, err)
+		}
+	})
+}
+
+// gatedConn holds every Write back while its gate is full, as a slow uplink does.
+type gatedConn struct {
+	net.Conn
+	gate chan struct{}
+}
+
+func (g gatedConn) Write(p []byte) (int, error) {
+	g.gate <- struct{}{}
+	defer func() { <-g.gate }()
+	return g.Conn.Write(p)
+}
+
+func TestReverseMuxDeadlineMovedDuringRead(t *testing.T) {
+	const size = 200 << 10
+	for _, tc := range []struct {
+		name     string
+		finished bool
+		move     func(net.Conn)
+		timeout  bool
+	}{
+		{"extended in time for a finished upload", true, func(conn net.Conn) {
+			_ = conn.SetReadDeadline(time.Now().Add(time.Hour))
+			time.Sleep(2 * time.Second)
+		}, false},
+		{"passed and cleared", false, func(conn net.Conn) {
+			_ = conn.SetReadDeadline(time.Now().Add(-time.Second))
+			_ = conn.SetReadDeadline(time.Time{})
+		}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				serverConn, clientConn := net.Pipe()
+				gated := gatedConn{Conn: clientConn, gate: make(chan struct{}, 1)}
+				relay, connector := newReverseMuxPairOver(t, serverConn, gated)
+				conn, peer := openReverseMuxStream(t.Context(), t, relay, connector)
+				sibling, _ := openReverseMuxStream(t.Context(), t, relay, connector)
+				synctest.Wait()
+
+				// A full send queue makes the Read wait with its window update.
+				gated.gate <- struct{}{}
+				go func() {
+					for range 200 {
+						_, _ = sibling.Write([]byte("x"))
+					}
+				}()
+				synctest.Wait()
+				if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := peer.Write(make([]byte, size)); err != nil {
+					t.Fatal(err)
+				}
+				if tc.finished {
+					_ = peer.Close()
+				}
+				synctest.Wait()
+
+				var n int
+				done := make(chan error, 1)
+				go func() {
+					var err error
+					n, err = io.ReadFull(conn, make([]byte, size))
+					done <- err
+				}()
+				synctest.Wait()
+				tc.move(conn)
+				synctest.Wait()
+				<-gated.gate
+				if err := <-done; errors.Is(err, yamux.ErrTimeout) != tc.timeout {
+					t.Fatalf("read %d of %d bytes, %v", n, size, err)
+				}
+			})
+		})
+	}
 }
 
 func halfClosedRequest(t *testing.T, relay, connector *ReverseMux) (net.Conn, net.Conn) {
