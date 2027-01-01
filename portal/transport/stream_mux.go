@@ -90,6 +90,8 @@ type reverseMuxConn struct {
 	// readDeadline is the current one. go-yamux keeps an older one armed when
 	// it is moved or cleared after the peer's FIN.
 	readDeadline time.Time
+	// readExpired reports that a deadline passed before it was moved.
+	readExpired bool
 }
 
 func (c *reverseMuxConn) SetDeadline(t time.Time) error {
@@ -99,14 +101,10 @@ func (c *reverseMuxConn) SetDeadline(t time.Time) error {
 func (c *reverseMuxConn) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	err := c.Stream.SetReadDeadline(t)
+	c.readExpired = c.readExpired || passed(c.readDeadline)
 	c.readDeadline = t
-	return c.Stream.SetReadDeadline(t)
-}
-
-func (c *reverseMuxConn) currentReadDeadline() time.Time {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	return c.readDeadline
+	return err
 }
 
 func (c *reverseMuxConn) CloseWrite() error {
@@ -135,7 +133,9 @@ func (c *reverseMuxConn) progress() {
 }
 
 func (c *reverseMuxConn) Read(p []byte) (int, error) {
-	before := c.currentReadDeadline()
+	c.mu.Lock()
+	c.readExpired = false
+	c.mu.Unlock()
 	n, err := c.Stream.Read(p)
 	if n > 0 {
 		c.progress()
@@ -144,7 +144,7 @@ func (c *reverseMuxConn) Read(p []byte) (int, error) {
 		// buffered, so the next Read reports how the stream ended. A passed
 		// deadline must stay visible, also when it moved during this Read:
 		// the peer never got the update.
-		if !errors.Is(err, yamux.ErrTimeout) || !passed(before) && !passed(c.currentReadDeadline()) {
+		if !errors.Is(err, yamux.ErrTimeout) || !c.readTimedOut() {
 			return n, nil
 		}
 	}
@@ -154,6 +154,12 @@ func (c *reverseMuxConn) Read(p []byte) (int, error) {
 		c.startIdle()
 	}
 	return n, err
+}
+
+func (c *reverseMuxConn) readTimedOut() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.readExpired || passed(c.readDeadline)
 }
 
 func passed(deadline time.Time) bool {
