@@ -620,6 +620,13 @@ type closeWriter interface {
 	CloseWrite() error
 }
 
+var directBufferPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64*1024)
+		return &b
+	},
+}
+
 func proxyBidirectional(ctx context.Context, a, b net.Conn) {
 	stopClose := context.AfterFunc(ctx, func() {
 		_ = a.Close()
@@ -630,7 +637,9 @@ func proxyBidirectional(ctx context.Context, a, b net.Conn) {
 	var wg sync.WaitGroup
 	copyHalf := func(dst, src net.Conn) {
 		defer wg.Done()
-		if _, err := io.Copy(dst, src); err != nil {
+		bufPtr := directBufferPool.Get().(*[]byte)
+		defer directBufferPool.Put(bufPtr)
+		if _, err := io.CopyBuffer(dst, src, *bufPtr); err != nil {
 			_ = dst.Close()
 			_ = src.Close()
 			return
