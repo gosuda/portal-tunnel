@@ -118,6 +118,13 @@ func (c *reverseMuxConn) Read(p []byte) (int, error) {
 	n, err := c.Stream.Read(p)
 	if n > 0 {
 		c.progress()
+		// go-yamux returns data together with a failed window update, for example
+		// after the session closed. The rest of a finished response is still
+		// buffered, so the next Read reports how the stream ended. A passed
+		// deadline must stay visible: the peer never got the update.
+		if !errors.Is(err, yamux.ErrTimeout) {
+			return n, nil
+		}
 	}
 	if errors.Is(err, io.EOF) {
 		// A peer that finished its response may no longer be draining

@@ -1,6 +1,7 @@
 package transport
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -191,6 +192,42 @@ func TestReverseMuxHalfClosePreservesResponse(t *testing.T) {
 		_ = peer.Close()
 		if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
 			t.Fatalf("response ended with %v, want EOF", err)
+		}
+	})
+}
+
+func TestReverseMuxDeliversFinishedResponseAfterSessionClose(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		relay, connector := newReverseMuxPair(t)
+		conn, peer := halfClosedRequest(t, relay, connector)
+		response := bytes.Repeat([]byte("x"), 200<<10)
+		if _, err := peer.Write(response); err != nil {
+			t.Fatal(err)
+		}
+		_ = peer.Close()
+		synctest.Wait()
+		_ = connector.Close()
+		synctest.Wait()
+		// The reader starts only now, so its window updates have no session.
+		if got, err := io.ReadAll(conn); err != nil || !bytes.Equal(got, response) {
+			t.Fatalf("read %d of %d bytes, %v", len(got), len(response), err)
+		}
+	})
+}
+
+func TestReverseMuxReadReportsPassedDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		relay, connector := newReverseMuxPair(t)
+		conn, peer := openReverseMuxStream(t.Context(), t, relay, connector)
+		if _, err := peer.Write(make([]byte, 200<<10)); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if err := conn.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if n, err := io.ReadFull(conn, make([]byte, 200<<10)); !errors.Is(err, yamux.ErrTimeout) {
+			t.Fatalf("read %d bytes after the deadline, %v, want a timeout", n, err)
 		}
 	})
 }
