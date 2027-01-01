@@ -40,9 +40,12 @@ rejected-design history.
 - Use ADRs sparingly for stable, long-lived architecture or compatibility decisions.
 - Keep ordinary refactors, migrations, rejected approaches, and temporary implementation decisions in issues and pull requests unless they are needed to understand current operational compatibility.
 - Remove stale or superseded documentation that no longer helps explain the current system or its supported compatibility constraints.
+- Keep dependency updates, behavior-preserving refactors, and feature or bug changes in separate pull requests unless one cannot pass checks without the other.
 
 ## Verification
 
 - CI commands: `make vet`, `make lint`, `make test`.
+- Before pushing a branch or updating a pull request, run `make verify-merge` on a clean working tree so `go mod tidy`, `make vet`, `make lint`, and `make test-go-unit` pass on `HEAD` merged with `origin/main`.
+- Prove bug fixes, security bounds, and protocol or dependency changes by exercising the failing or boundary condition at runtime (for example mixed-version handshakes, backpressure, or lifecycle races); compilation alone is not proof.
 - A change that adds or alters a feature keeps its entry in `cmd/internal/scoreboard/features.toml` true and runs `make scoreboard-check`, which also measures the features linked to it. See [the scoreboard](docs/maintainer/scoreboard.md).
 - `make tidy` is local maintenance, not a CI requirement.
