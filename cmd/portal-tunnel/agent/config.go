@@ -133,8 +133,9 @@ func parseConfigDocument(data []byte, absPath string) (Config, error) {
 
 // stagedConfig is a complete document that is ready to become the live config.
 type stagedConfig struct {
-	path string
-	// temp is the document beside path, or empty where the folder refuses it.
+	// source is the configured path, and path the actual file behind a symlink.
+	source, path string
+	// temp is the document beside path, or empty to write path in place.
 	temp string
 	// old is the live content that data replaces.
 	old, data []byte
@@ -143,18 +144,28 @@ type stagedConfig struct {
 
 // stageConfigDocument prepares a document for the caller to commit or discard.
 // The live file must remain untouched until retiring tunnels join.
-func stageConfigDocument(path string, mode os.FileMode, cfg Config) (*stagedConfig, error) {
+func stageConfigDocument(source string, mode os.FileMode, cfg Config) (*stagedConfig, error) {
 	// Rename needs directory permissions, not write access to the config.
 	// Honor both the read-only bits (even as root) and filesystem ACLs.
 	if mode&0o222 == 0 {
-		return nil, &os.PathError{Op: "write", Path: path, Err: os.ErrPermission}
+		return nil, &os.PathError{Op: "write", Path: source, Err: os.ErrPermission}
+	}
+	// Publish beside the actual file without replacing a config symlink.
+	path, err := filepath.EvalSymlinks(source)
+	if err != nil {
+		return nil, err
 	}
 	current, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		return nil, err
 	}
+	defer current.Close()
+	info, err := current.Stat()
+	if err != nil {
+		return nil, err
+	}
 	old, err := io.ReadAll(current)
-	if err = errors.Join(err, current.Close()); err != nil {
+	if err != nil {
 		return nil, err
 	}
 
@@ -165,11 +176,18 @@ func stageConfigDocument(path string, mode os.FileMode, cfg Config) (*stagedConf
 	if slices.ContainsFunc(cfg.Tunnels, TunnelConfig.holdsSecret) {
 		mode &^= 0o077
 	}
-	staged := &stagedConfig{path: path, old: old, data: data, mode: mode}
+	staged := &stagedConfig{source: source, path: path, old: old, data: data, mode: mode}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".agent-config-*")
-	if folderRefusesReplacement(err) {
+	inPlace := folderRefusesReplacement(err)
+	if err == nil && utils.CopyOwner(tmp, info) != nil {
+		// A replacement would take the config away from its owner.
+		_ = tmp.Close()
+		_ = os.Remove(tmp.Name())
+		inPlace = true
+	}
+	if inPlace {
 		// A refusal here still leaves every tunnel running.
-		return staged, staged.restrict()
+		return staged, staged.restrict(current)
 	}
 	if err != nil {
 		return nil, err
@@ -200,8 +218,9 @@ func (s *stagedConfig) discard() {
 }
 
 func (s *stagedConfig) commit() error {
-	// Someone may have edited the file while the tunnels stopped.
-	live, err := os.ReadFile(s.path)
+	// Someone may have edited the file, or switched the symlink to it, while
+	// the tunnels stopped.
+	live, err := os.ReadFile(s.source)
 	if err != nil {
 		return err
 	}
@@ -217,14 +236,14 @@ func (s *stagedConfig) commit() error {
 }
 
 // restrict removes the access of others before a secret enters the live file.
-func (s *stagedConfig) restrict() error {
+func (s *stagedConfig) restrict(file *os.File) error {
 	// Loading the config already made it private on Windows.
 	if runtime.GOOS == "windows" {
 		return nil
 	}
-	info, err := os.Stat(s.path)
-	if err == nil && info.Mode().Perm() != s.mode {
-		err = os.Chmod(s.path, s.mode)
+	info, err := file.Stat()
+	if err == nil && info.Mode().Perm()&^s.mode != 0 {
+		err = file.Chmod(info.Mode().Perm() & s.mode)
 	}
 	if err != nil {
 		return fmt.Errorf("restrict agent config that holds a secret: %w", err)
@@ -232,17 +251,17 @@ func (s *stagedConfig) restrict() error {
 	return nil
 }
 
-// overwrite serves a config whose folder refuses a replacement. It is not atomic,
-// so a failed write, such as on a full disk, puts the old content back.
+// overwrite serves a config that cannot be replaced. It is not atomic, so a
+// failed write, such as on a full disk, puts the old content back.
 func (s *stagedConfig) overwrite() error {
-	if err := s.restrict(); err != nil {
-		return err
-	}
 	file, err := os.OpenFile(s.path, os.O_WRONLY, 0)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
+	if err := s.restrict(file); err != nil {
+		return err
+	}
 	write := func(data []byte) error {
 		if _, err := file.WriteAt(data, 0); err != nil {
 			return err

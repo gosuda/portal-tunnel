@@ -24,6 +24,9 @@ func EnsurePrivateFile(path string) error {
 	return secureWindowsPath(path, false)
 }
 
+// CopyOwner keeps the owner of a new file, which EnsurePrivateFile decides on Windows.
+func CopyOwner(*os.File, os.FileInfo) error { return nil }
+
 // CreatePrivateFile creates a secret file readable only by its owner. It never replaces an existing file.
 func CreatePrivateFile(path string, data []byte) error {
 	handle, err := openCreatePrivateFileHandle(path)
