@@ -389,6 +389,47 @@ func newStalledClientFixture(t *testing.T) *stalledAdmissionFixture {
 	}
 }
 
+func TestLeaseCancellationInterruptsStalledAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		binding []byte
+	}{
+		{"probe peek", nil},
+		{"local TLS ClientHello", make([]byte, types.TLSBindingSize)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				fx := newStalledClientFixture(t)
+				client, server := net.Pipe()
+				defer client.Close()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				l := fx.listener
+				l.admitting <- struct{}{}
+				done := make(chan struct{})
+				go func() {
+					defer close(done)
+					l.admit(ctx, &testExporterConn{Conn: server, exported: fx.exporter}, &namespaceTLS{}, tc.binding)
+				}()
+				synctest.Wait()
+				cancel()
+				synctest.Wait()
+				select {
+				case <-done:
+				default:
+					t.Fatal("canceled admission still waiting for the client")
+				}
+				if len(l.accepted) != 0 {
+					t.Fatal("canceled admission delivered a connection")
+				}
+				if _, err := client.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+					t.Fatalf("client read = %v, want EOF", err)
+				}
+			})
+		})
+	}
+}
+
 func (fx *stalledAdmissionFixture) admitStalledClient(t *testing.T, first []byte) net.Conn {
 	t.Helper()
 	clientRaw, serverRaw := net.Pipe()

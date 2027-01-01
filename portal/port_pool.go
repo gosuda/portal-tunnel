@@ -49,14 +49,6 @@ func newPortPool(minPort, maxPort int, grace time.Duration) portPool {
 	}
 }
 
-func (a *portPool) canAllocate(key types.ServiceIdentityKey, now time.Time) bool {
-	a.cleanupExpired(now)
-	if _, ok := a.reserved[key]; ok {
-		return true
-	}
-	return len(a.available) > 0
-}
-
 func (a *portPool) allocate(record *leaseRecord) (int, error) {
 	a.cleanupExpired(time.Now())
 
@@ -75,25 +67,6 @@ func (a *portPool) allocate(record *leaseRecord) (int, error) {
 	a.available = a.available[1:]
 	a.inUse[port] = portAllocation{record: record}
 	return port, nil
-}
-
-// transfer moves an in-use port directly from an outgoing exclusive session to
-// its replacement session of the same service identity without allocating a
-// second port or dropping sticky reconnect grace on rollback.
-func (a *portPool) transfer(port int, from, to *leaseRecord, now time.Time) bool {
-	owner, ok := a.inUse[port]
-	if !ok || owner.record != from || owner.discard {
-		return false
-	}
-	owner.record = to
-	if owner.reservation.port == 0 || !now.Before(owner.reservation.expiresAt) {
-		owner.reservation = portReservation{
-			port:      port,
-			expiresAt: now.Add(a.grace),
-		}
-	}
-	a.inUse[port] = owner
-	return true
 }
 
 func (a *portPool) rollback(port int, record *leaseRecord) {

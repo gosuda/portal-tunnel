@@ -188,7 +188,7 @@ func (m *Manager) ObtainTenantCertificate(ctx context.Context, csr *x509.Certifi
 	if err != nil {
 		return nil, err
 	}
-	defer reservation.file.Close()
+	defer reservation.lock.Close()
 	client, err := m.newClientWithLoadedUser(ctx, user, registrationFile)
 	if err != nil {
 		return nil, err
@@ -211,6 +211,7 @@ func (m *Manager) ObtainTenantCertificate(ctx context.Context, csr *x509.Certifi
 
 const (
 	tenantBudgetWindow            = 7 * 24 * time.Hour
+	tenantJournalFile             = "tenant-orders.jsonl"
 	tenantJournalClockSkew        = 5 * time.Minute
 	tenantJournalCompactThreshold = 1 << 20
 	tenantJournalMaxBytes         = 16 << 20
@@ -228,7 +229,7 @@ var (
 
 // Reservations are never refunded, including failed, canceled and ambiguous
 // orders. Results only establish eligibility for the separate renewal budget.
-// All relays sharing a CA quota must use this same lock-coherent durable file.
+// All relays sharing a CA quota must use the same durable state directory.
 type tenantOrderEntry struct {
 	ID        string    `json:"id"`
 	CA        string    `json:"ca"`
@@ -241,13 +242,13 @@ type tenantOrderEntry struct {
 }
 
 type tenantOrderReservation struct {
-	file  *os.File
+	lock  *os.File
+	path  string
 	entry tenantOrderEntry
 }
 
-// ValidateTenantIssuanceState checks that public issuance can open its durable
-// journal. It may create the journal, but never reserves an order or takes the
-// issuance lock: another replica issuing a certificate is not a config error.
+// ValidateTenantIssuanceState must not hold the journal open while another
+// replica replaces it. An active issuer is not a configuration error.
 func (cfg Config) ValidateTenantIssuanceState() error {
 	if utils.IsLocalRelayHost(cfg.BaseDomain) {
 		return nil
@@ -255,7 +256,16 @@ func (cfg Config) ValidateTenantIssuanceState() error {
 	if cfg.TenantIssuanceStateDir == "" {
 		return errTenantStateRequired
 	}
-	file, err := os.OpenFile(filepath.Join(cfg.TenantIssuanceStateDir, "tenant-orders.jsonl"), os.O_CREATE|os.O_RDWR, 0600)
+	path := filepath.Join(cfg.TenantIssuanceStateDir, tenantJournalFile)
+	lock, err := utils.TryLockFile(path + ".lock")
+	if errors.Is(err, utils.ErrFileLocked) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("lock tenant issuance state: %w", err)
+	}
+	defer lock.Close()
+	file, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
 		return fmt.Errorf("open tenant issuance state: %w", err)
 	}
@@ -271,41 +281,44 @@ func (m *Manager) reserveTenantOrder(host string, now time.Time) (*tenantOrderRe
 		return nil, err
 	}
 
-	file, err := utils.TryLockFile(filepath.Join(m.cfg.TenantIssuanceStateDir, "tenant-orders.jsonl"))
+	// Compaction replaces the journal. Hold a stable lock through reconciliation.
+	path := filepath.Join(m.cfg.TenantIssuanceStateDir, tenantJournalFile)
+	lock, err := utils.TryLockFile(path + ".lock")
 	if err != nil {
 		if errors.Is(err, utils.ErrFileLocked) {
 			return nil, ErrTenantIssuerBusy
 		}
 		return nil, err
 	}
-	reservation := &tenantOrderReservation{file: file, entry: tenantOrderEntry{CA: m.cfg.CADirURL, Domain: domain, Host: host, At: now}}
-	if err := reservation.admit(); err != nil {
-		_ = file.Close()
-		return nil, err
+	reservation := &tenantOrderReservation{
+		lock: lock, path: path,
+		entry: tenantOrderEntry{CA: m.cfg.CADirURL, Domain: domain, Host: host, At: now},
 	}
-
-	// Establish the journal directory entry before authorizing a CA order.
-	// Windows cannot Sync directories; the operator must provision the state
-	// directory durably, and file.Sync flushes the journal data and metadata.
-	if runtime.GOOS != "windows" {
-		dir, err := os.Open(m.cfg.TenantIssuanceStateDir)
-		if err != nil {
-			_ = file.Close()
-			return nil, err
+	err = reservation.admit()
+	// Persist creation or replacement before authorizing an order. Windows
+	// has no directory Sync; the shared volume must provide durable renames.
+	if err == nil && runtime.GOOS != "windows" {
+		var dir *os.File
+		dir, err = os.Open(m.cfg.TenantIssuanceStateDir)
+		if err == nil {
+			err = errors.Join(dir.Sync(), dir.Close())
 		}
-		err = dir.Sync()
-		_ = dir.Close()
-		if err != nil {
-			_ = file.Close()
-			return nil, err
-		}
+	}
+	if err != nil {
+		_ = lock.Close()
+		return nil, err
 	}
 	return reservation, nil
 }
 
 func (r *tenantOrderReservation) admit() error {
-	data, err := io.ReadAll(io.LimitReader(r.file, tenantJournalMaxBytes+1))
+	file, err := os.OpenFile(r.path, os.O_CREATE|os.O_RDWR, 0600)
 	if err != nil {
+		return err
+	}
+	data, err := io.ReadAll(io.LimitReader(file, tenantJournalMaxBytes+1))
+	// Windows cannot replace a journal that we still have open.
+	if err := errors.Join(err, file.Close()); err != nil {
 		return err
 	}
 	if len(data) > tenantJournalMaxBytes {
@@ -315,11 +328,10 @@ func (r *tenantOrderReservation) admit() error {
 		return errTenantJournalIncomplete
 	}
 	decoder := json.NewDecoder(bytes.NewReader(data))
-	var orderedIDs []string
-	reservations := make(map[string]tenantOrderEntry)
-	resultEntries := make(map[string]tenantOrderEntry)
-	latestByHost := make(map[string]tenantOrderEntry)
-	var latest tenantOrderEntry
+	compact := len(data) >= tenantJournalCompactThreshold
+	var ordered []*tenantOrderEntry
+	reservations := make(map[string]*tenantOrderEntry)
+	latestByHost := make(map[[2]string]*tenantOrderEntry)
 	var newOrders, renewals, caOrders, hostOrders int
 	for {
 		var entry tenantOrderEntry
@@ -335,31 +347,30 @@ func (r *tenantOrderReservation) admit() error {
 			return errTenantJournalEntry
 		}
 		if !entry.NotAfter.IsZero() {
-			original, ok := reservations[entry.ID]
-			_, duplicateResult := resultEntries[entry.ID]
+			original := reservations[entry.ID]
+			if original == nil || !original.NotAfter.IsZero() {
+				return errTenantJournalResult
+			}
 			sameOrder := original.CA == entry.CA && original.Domain == entry.Domain && original.Host == entry.Host
 			sameReservation := original.At.Equal(entry.At) && original.Renewal == entry.Renewal
 			validCertificate := entry.NotAfter.After(entry.NotBefore) && !entry.NotBefore.IsZero() && entry.NotAfter.After(entry.At)
-			if !ok || duplicateResult || !sameOrder || !sameReservation || !validCertificate {
+			if !sameOrder || !sameReservation || !validCertificate {
 				return errTenantJournalResult
 			}
-			resultEntries[entry.ID] = entry
-			hostKey := entry.CA + "\x00" + entry.Host
-			if prev, exists := latestByHost[hostKey]; !exists || entry.At.After(prev.At) {
-				latestByHost[hostKey] = entry
-			}
-			matchesHost := entry.CA == r.entry.CA && entry.Host == r.entry.Host
-			moreRecent := latest.At.IsZero() || entry.At.After(latest.At)
-			if matchesHost && moreRecent {
-				latest = entry
+			original.NotBefore, original.NotAfter = entry.NotBefore, entry.NotAfter
+			key := [2]string{entry.CA, entry.Host}
+			if prev := latestByHost[key]; prev == nil || entry.At.After(prev.At) {
+				latestByHost[key] = original
 			}
 			continue
 		}
 		if _, exists := reservations[entry.ID]; exists {
 			return errTenantJournalDuplicate
 		}
-		reservations[entry.ID] = entry
-		orderedIDs = append(orderedIDs, entry.ID)
+		reservations[entry.ID] = &entry
+		if compact {
+			ordered = append(ordered, &entry)
+		}
 		if entry.CA != r.entry.CA || r.entry.At.Sub(entry.At) >= tenantBudgetWindow {
 			continue
 		}
@@ -374,17 +385,17 @@ func (r *tenantOrderReservation) admit() error {
 		}
 		if entry.Host == r.entry.Host {
 			hostOrders++
-		}
-		if entry.Host == r.entry.Host && r.entry.At.Sub(entry.At) < time.Hour {
-			return ErrTenantOrderLimited
+			if r.entry.At.Sub(entry.At) < time.Hour {
+				return ErrTenantOrderLimited
+			}
 		}
 	}
 
-	r.entry.Renewal = r.entry.At.Before(latest.NotAfter) && !r.entry.At.Before(latest.NotBefore.Add(latest.NotAfter.Sub(latest.NotBefore)*2/3))
-	categoryFull := newOrders >= 20
-	if r.entry.Renewal {
-		categoryFull = renewals >= 10
+	if latest := latestByHost[[2]string{r.entry.CA, r.entry.Host}]; latest != nil {
+		renewFrom := latest.NotBefore.Add(latest.NotAfter.Sub(latest.NotBefore) * 2 / 3)
+		r.entry.Renewal = !r.entry.At.Before(renewFrom) && r.entry.At.Before(latest.NotAfter)
 	}
+	categoryFull := !r.entry.Renewal && newOrders >= 20 || r.entry.Renewal && renewals >= 10
 	if hostOrders >= 3 || caOrders >= 40 || categoryFull {
 		return ErrTenantOrderLimited
 	}
@@ -393,82 +404,55 @@ func (r *tenantOrderReservation) admit() error {
 		return err
 	}
 	r.entry.ID = hex.EncodeToString(id[:])
-	if len(data) >= tenantJournalCompactThreshold {
-		return r.compactAndAppend(orderedIDs, reservations, resultEntries, latestByHost)
+	if !compact {
+		return r.append(r.entry)
 	}
-	return r.append(r.entry)
-}
 
-func (r *tenantOrderReservation) compactAndAppend(
-	orderedIDs []string,
-	reservations map[string]tenantOrderEntry,
-	resultEntries map[string]tenantOrderEntry,
-	latestByHost map[string]tenantOrderEntry,
-) error {
-	keep := make(map[string]bool)
-	for _, id := range orderedIDs {
-		if r.entry.At.Sub(reservations[id].At) < tenantBudgetWindow+tenantJournalClockSkew {
-			keep[id] = true
+	// Keep charges a slower replica can still count, plus the latest live
+	// certificate per CA and hostname. Reuse the decoded journal's storage.
+	earliest := r.entry.At.Add(-tenantJournalClockSkew)
+	buf := bytes.NewBuffer(data[:0])
+	enc := json.NewEncoder(buf)
+	for _, order := range ordered {
+		if earliest.Sub(order.At) >= tenantBudgetWindow {
+			key := [2]string{order.CA, order.Host}
+			if !order.NotAfter.After(earliest) || latestByHost[key] != order {
+				continue
+			}
 		}
-	}
-	for _, res := range latestByHost {
-		if res.NotAfter.After(r.entry.At.Add(-tenantJournalClockSkew)) {
-			keep[res.ID] = true
-		}
-	}
-	var buf bytes.Buffer
-	appendLine := func(entry tenantOrderEntry) error {
-		encoded, err := json.Marshal(entry)
-		if err != nil {
-			return err
-		}
-		buf.Write(encoded)
-		buf.WriteByte('\n')
-		return nil
-	}
-	for _, id := range orderedIDs {
-		if !keep[id] {
-			continue
-		}
-		if err := appendLine(reservations[id]); err != nil {
-			return err
-		}
-		if res, ok := resultEntries[id]; ok {
-			if err := appendLine(res); err != nil {
+		if !order.NotAfter.IsZero() {
+			reservation := *order
+			reservation.NotBefore, reservation.NotAfter = time.Time{}, time.Time{}
+			if err := enc.Encode(reservation); err != nil {
 				return err
 			}
 		}
+		if err := enc.Encode(order); err != nil {
+			return err
+		}
 	}
-	if err := appendLine(r.entry); err != nil {
+	if err := enc.Encode(r.entry); err != nil {
 		return err
 	}
 	if buf.Len() > tenantJournalMaxBytes {
 		return errTenantJournalCapacity
 	}
-	if _, err := r.file.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
-	if _, err := r.file.Write(buf.Bytes()); err != nil {
-		return err
-	}
-	if err := r.file.Truncate(int64(buf.Len())); err != nil {
-		return err
-	}
-	return r.file.Sync()
-}
-
-func (r *tenantOrderReservation) append(entry tenantOrderEntry) error {
-	data, err := json.Marshal(entry)
+	info, err := os.Stat(r.path)
 	if err != nil {
 		return err
 	}
-	if _, err := r.file.Seek(0, io.SeekEnd); err != nil {
+	return utils.WriteFileAtomic(r.path, buf.Bytes(), info.Mode().Perm())
+}
+
+func (r *tenantOrderReservation) append(entry tenantOrderEntry) error {
+	file, err := os.OpenFile(r.path, os.O_WRONLY|os.O_APPEND, 0600)
+	if err != nil {
 		return err
 	}
-	if _, err := r.file.Write(append(data, '\n')); err != nil {
-		return err
+	if err = json.NewEncoder(file).Encode(entry); err == nil {
+		err = file.Sync()
 	}
-	return r.file.Sync()
+	return errors.Join(err, file.Close())
 }
 
 func (r *tenantOrderReservation) reconcile(chain []byte, csr *x509.CertificateRequest) error {

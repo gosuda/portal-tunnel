@@ -38,7 +38,12 @@ type namespaceTLS struct {
 }
 
 func (c *namespaceTLS) TerminateConn(ctx context.Context, conn net.Conn, binding []byte) (net.Conn, error) {
+	// Unlike the TLS handshake, SNI inspection has no context of its own.
+	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	hello, buffered, err := l4.InspectClientHello(conn, defaultHandshakeTimeout)
+	if !stop() {
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		_ = conn.Close()
 		return nil, err

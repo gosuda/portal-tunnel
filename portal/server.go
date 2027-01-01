@@ -1408,9 +1408,18 @@ func (s *Server) admitReverseOffer(offer overlay.ReverseOffer) {
 	s.completeAdmitReverseOffer(lease, offer)
 }
 
-func (s *Server) serveTCP(record *leaseRecord) {
+func (s *Server) startTCP(record *leaseRecord) {
+	s.registry.mu.Lock()
+	defer s.registry.mu.Unlock()
+	if record.tcpListener != nil && !record.tcpServing {
+		record.tcpServing = true
+		go s.serveTCP(record.tcpListener, record.ServiceKey())
+	}
+}
+
+func (s *Server) serveTCP(listener *net.TCPListener, key types.ServiceIdentityKey) {
 	for {
-		inbound, err := record.tcpListener.Accept()
+		inbound, err := listener.Accept()
 		if err != nil {
 			if errors.Is(err, net.ErrClosed) {
 				return
@@ -1422,7 +1431,16 @@ func (s *Server) serveTCP(record *leaseRecord) {
 			_ = inbound.Close()
 			continue
 		}
-		bridge, err := s.registry.admitBridge(s.ingressCtx, record, s.visitorSource(inbound), inbound)
+		// Resolve ownership after Accept, in the same critical section as
+		// admission. The listener may have changed hands while we waited.
+		source := s.visitorSource(inbound)
+		s.registry.mu.RLock()
+		record := s.registry.portOwnerLocked(key)
+		if record != nil && record.tcpListener != listener {
+			record = nil
+		}
+		bridge, err := s.registry.admitBridgeLocked(s.ingressCtx, record, source, inbound)
+		s.registry.mu.RUnlock()
 		if err != nil {
 			_ = inbound.Close()
 			s.releaseIngress(inbound, false)

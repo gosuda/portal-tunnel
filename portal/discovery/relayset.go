@@ -922,9 +922,9 @@ func (v VerifiedRelay) Descriptor() types.RelayDescriptor {
 	return v.descriptor
 }
 
-// VerifyRelay checks that desc is freshly signed by an active, discovery-verified
-// member of s at now and carries an overlay destination. Self-signed descriptors
-// from unknown or candidate-only peers return false.
+// VerifyRelay returns the current discovery route matching a still-valid signed
+// descriptor. A later observation can refresh load and expiry without revoking
+// issued capabilities, but a capability cannot change the verified destination.
 func (s *RelaySet) VerifyRelay(desc types.RelayDescriptor, now time.Time) (VerifiedRelay, bool) {
 	if s == nil {
 		return VerifiedRelay{}, false
@@ -944,14 +944,9 @@ func (s *RelaySet) VerifyRelay(desc types.RelayDescriptor, now time.Time) (Verif
 	if !ok || state.Banned || state.Dead || state.Trust != relayVerified || !state.hasObservedDescriptor() {
 		return VerifiedRelay{}, false
 	}
-	if !state.Descriptor.ExpiresAt.After(now) || !strings.EqualFold(state.Descriptor.Address, verified.Address) {
+	current := state.Descriptor
+	if !current.ExpiresAt.After(now) || !strings.EqualFold(current.Address, verified.Address) || current.IVNPDestination != verified.IVNPDestination {
 		return VerifiedRelay{}, false
 	}
-	if verified.IssuedAt.Before(state.Descriptor.IssuedAt) {
-		return VerifiedRelay{}, false
-	}
-	if verified.IssuedAt.Equal(state.Descriptor.IssuedAt) && state.Descriptor.IVNPDestination != verified.IVNPDestination {
-		return VerifiedRelay{}, false
-	}
-	return VerifiedRelay{descriptor: verified}, true
+	return VerifiedRelay{descriptor: current}, true
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
@@ -574,6 +576,84 @@ func checkUpdateRejectionUnchanged(t *testing.T, m *manager, path, secret string
 	}
 	if statusAfter := tunnelStatus(t, m, tc.id); !reflect.DeepEqual(statusBefore, statusAfter) {
 		t.Fatalf("rejected update changed the tunnel: %+v -> %+v", statusBefore, statusAfter)
+	}
+}
+
+func TestTunnelRestartTimeoutRetainsRuntimeUntilRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cfg := testTunnel("web")
+		cfg.Overlay = true
+		cfg.Provider = "credential"
+		m, _ := testManager(t, cfg)
+		old := m.tunnels["web"]
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		done := make(chan struct{})
+		old.cancel, old.done = cancel, done
+
+		req := AgentTunnelUpdateRequest{Auth: map[string]json.RawMessage{"auth": json.RawMessage(`""`)}}
+		if err := m.UpdateTunnel("web", req); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("restart = %v, want stop timeout", err)
+		}
+		if ctx.Err() == nil || m.tunnels["web"] != old || old.done != done {
+			t.Fatal("restart lost the still-stopping runtime")
+		}
+		if tunnelStatus(t, m, "web").Provider != "credential" {
+			t.Fatal("reported replacement settings before the old runtime stopped")
+		}
+		if err := m.Stop(ctx); !errors.Is(err, context.Canceled) {
+			t.Fatalf("second stop = %v, want to wait on the same runtime", err)
+		}
+
+		close(done)
+		if err := m.UpdateTunnel("web", req); err != nil {
+			t.Fatalf("retry change: %v", err)
+		}
+		status := tunnelStatus(t, m, "web")
+		if status.Provider != "" || status.State == "stopped" {
+			t.Fatalf("retry did not start the replacement: %+v", status)
+		}
+	})
+}
+
+func TestTunnelConfigRetryAfterDelayedDeletion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		m, path := testManager(t, testTunnel("old"))
+		done := make(chan struct{})
+		m.tunnels["old"].done = done
+		if err := m.DeleteTunnel("old"); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("delete with pending shutdown: %v", err)
+		}
+		add := AgentTunnelRequest{ID: "new", RelayURLs: []string{unreachableRelay}, Discovery: new(false), Overlay: true}
+		if err := m.AddTunnel(add); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("add with pending shutdown: %v", err)
+		}
+		close(done)
+		if err := m.DeleteTunnel("old"); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.AddTunnel(add); err != nil {
+			t.Fatal(err)
+		}
+		if err := m.AddTunnel(add); err == nil {
+			t.Fatal("duplicate addition succeeded")
+		}
+		if cfg, err := LoadExistingConfig(path); err != nil || len(cfg.Tunnels) != 1 || cfg.Tunnels[0].ID != "new" {
+			t.Fatalf("retry did not commit the desired configuration: %v", err)
+		}
+	})
+}
+
+func TestCanceledManagerRejectsNewTunnels(t *testing.T) {
+	m, path := testManager(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	m.Start(ctx)
+	cancel()
+	if err := m.AddTunnel(AgentTunnelRequest{ID: "late"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("add during shutdown: %v", err)
+	}
+	if cfg, err := LoadExistingConfig(path); err != nil || len(cfg.Tunnels) != 0 || len(m.Snapshot().Tunnels) != 0 {
+		t.Fatalf("shutdown admitted a new tunnel: %v", err)
 	}
 }
 

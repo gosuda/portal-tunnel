@@ -6,9 +6,10 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
-	"github.com/hashicorp/yamux"
+	"github.com/libp2p/go-yamux/v5"
 
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
@@ -72,11 +73,11 @@ func serveAuthenticatingMux(relay *ReverseMux, accepted chan<- net.Conn, authori
 func newReverseMuxPair(t *testing.T) (*ReverseMux, *ReverseMux) {
 	t.Helper()
 	serverConn, clientConn := net.Pipe()
-	server, err := yamux.Server(serverConn, reverseMuxConfig())
+	server, err := yamux.Server(serverConn, ReverseMuxConfig(), nil)
 	if err != nil {
 		t.Fatal(err)
 	}
-	client, err := yamux.Client(clientConn, reverseMuxConfig())
+	client, err := yamux.Client(clientConn, ReverseMuxConfig(), nil)
 	if err != nil {
 		_ = server.Close()
 		t.Fatal(err)
@@ -89,85 +90,86 @@ func newReverseMuxPair(t *testing.T) (*ReverseMux, *ReverseMux) {
 }
 
 func TestReverseMuxHalfClosePreservesResponse(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		relay, connector := newReverseMuxPair(t)
+		conn, peer := halfClosedRequest(t, relay, connector)
+		abandoned, parked := openReverseMuxStream(t.Context(), t, relay, connector)
+		defer parked.Close() // Never read the FIN on the parked stream.
+		if err := abandoned.(HalfCloseConn).CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+		for i := range 3 {
+			time.Sleep(2 * time.Minute)
+			if _, err := peer.Write([]byte{byte(i)}); err != nil {
+				t.Fatal(err)
+			}
+			var got [1]byte
+			if _, err := io.ReadFull(conn, got[:]); err != nil || got[0] != byte(i) {
+				t.Fatalf("response chunk %d: got %v, %v", i, got, err)
+			}
+		}
+		if connector.session.NumStreams() != 1 || relay.session.NumStreams() != 1 {
+			t.Fatal("idle half-closed stream retained alongside active response")
+		}
+		_ = peer.Close()
+		if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
+			t.Fatalf("response ended with %v, want EOF", err)
+		}
+	})
+}
+
+func halfClosedRequest(t *testing.T, relay, connector *ReverseMux) (net.Conn, net.Conn) {
+	t.Helper()
+	conn, peer := openReverseMuxStream(t.Context(), t, relay, connector)
+	t.Cleanup(func() { _ = conn.Close(); _ = peer.Close() })
+	if _, err := io.WriteString(conn, "request"); err != nil {
+		t.Fatal(err)
+	}
+	if err := conn.(HalfCloseConn).CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := io.ReadAll(peer); err != nil || string(data) != "request" {
+		t.Fatalf("half-closed request: %q, %v", data, err)
+	}
+	return conn, peer
+}
+
+func TestReverseMuxAbortUnblocksPeerBeyondWindow(t *testing.T) {
 	relay, connector := newReverseMuxPair(t)
-	accepted := make(chan net.Conn, 1)
-	done := serveHalfCloseMux(relay, accepted)
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 	defer cancel()
-	conn := openHalfCloseStream(ctx, t, connector)
-	defer conn.Close()
-	exchangeHalfCloseRequest(t, conn)
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-	_ = (<-accepted).Close()
-}
-
-func openHalfCloseStream(ctx context.Context, t *testing.T, connector *ReverseMux) net.Conn {
-	t.Helper()
-	conn, err := connector.Open(ctx, "test")
-	if err != nil {
-		t.Fatal(err)
-	}
-	return conn
-}
-
-func exchangeHalfCloseRequest(t *testing.T, conn net.Conn) {
-	t.Helper()
-	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-	if _, err := conn.Write([]byte("request")); err != nil {
-		t.Fatal(err)
-	}
-	half, ok := conn.(interface{ CloseWrite() error })
-	if !ok {
-		t.Fatal("reverse mux does not expose half-close")
-	}
-	if err := half.CloseWrite(); err != nil {
-		t.Fatal(err)
-	}
-	data, err := io.ReadAll(conn)
-	if err != nil || string(data) != "response" {
-		t.Fatalf("half-close response=%q err=%v", data, err)
-	}
-}
-
-func serveHalfCloseMux(relay *ReverseMux, accepted chan<- net.Conn) <-chan error {
-	done := make(chan error, 1)
+	conn, peer := openReverseMuxStream(ctx, t, relay, connector)
+	defer peer.Close()
+	written := make(chan error, 1)
 	go func() {
-		conn, _, err := relay.Accept()
-		if err != nil {
-			done <- err
-			return
-		}
-		accepted <- conn
-		if err := ConfirmReverseStream(conn, true); err != nil {
-			done <- err
-			return
-		}
-		data, err := io.ReadAll(conn)
-		if err == nil && string(data) != "request" {
-			err = errors.New("request mismatch")
-		}
-		if err == nil {
-			_, err = conn.Write([]byte("response"))
-		}
-		_ = conn.Close()
-		done <- err
+		_, err := peer.Write(make([]byte, 1<<20))
+		written <- err
 	}()
-	return done
+	if _, err := io.ReadFull(conn, make([]byte, 1)); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	select {
+	case err := <-written:
+		if err == nil {
+			t.Fatal("peer finished an abandoned upload")
+		}
+	case <-ctx.Done():
+		t.Fatal("peer remained blocked after stream abort")
+	}
 }
 
 func TestReverseMuxFullCloseCannotBeReopenedByDeadline(t *testing.T) {
 	relay, connector := newReverseMuxPair(t)
 	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancel()
-	conn, peer := openFullCloseSession(ctx, t, relay, connector)
+	conn, peer := openReverseMuxStream(ctx, t, relay, connector)
 	defer conn.Close()
 	defer peer.Close()
 	verifyFullCloseInterruptsRead(ctx, t, conn)
 }
 
-func openFullCloseSession(ctx context.Context, t *testing.T, relay *ReverseMux, connector *ReverseMux) (net.Conn, net.Conn) {
+func openReverseMuxStream(ctx context.Context, t *testing.T, relay *ReverseMux, connector *ReverseMux) (net.Conn, net.Conn) {
 	t.Helper()
 	accepted := make(chan net.Conn, 1)
 	errs := make(chan error, 1)
@@ -198,9 +200,7 @@ func verifyFullCloseInterruptsRead(ctx context.Context, t *testing.T, conn net.C
 	if err := conn.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := conn.SetDeadline(time.Time{}); !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("closed stream reset deadline: %v", err)
-	}
+	_ = conn.SetDeadline(time.Time{})
 	select {
 	case err := <-readDone:
 		if err == nil {

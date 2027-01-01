@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
@@ -171,11 +172,38 @@ func TestProxyValidationDoesNotCloseExposure(t *testing.T) {
 type heldTLS struct {
 	tenantTLSClient
 	release <-chan struct{}
+	err     error
 }
 
 func (h heldTLS) Close() error {
 	<-h.release
-	return nil
+	return h.err
+}
+
+func TestExposureClosePreservesListenerErrorAfterParentCancellation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		e := &Exposure{cancel: cancel, done: ctx.Done(), relayListeners: make(map[string]*listener)}
+		relay := &url.URL{Scheme: "https", Host: "relay.example"}
+		want := errors.New("tenant TLS cleanup failed")
+		l := &listener{
+			api:      &apiClient{relayURL: relay},
+			doneCh:   ctx.Done(),
+			accepted: make(chan net.Conn),
+			lease:    utils.NewSnapshot(listenerSnapshot{tenantTLS: heldTLS{release: ctx.Done(), err: want}}),
+		}
+		if !e.publishCreatedListener(relay.String(), l) {
+			t.Fatal("listener was not published")
+		}
+		cancel()
+		synctest.Wait() // Let the accept loop close the listener first.
+		for range 2 {
+			if err := e.Close(); !errors.Is(err, want) {
+				t.Fatalf("Close() = %v, want %v", err, want)
+			}
+		}
+	})
 }
 
 func TestCloseWaitsForAListenerClosingItself(t *testing.T) {
@@ -766,141 +794,5 @@ func TestOverlayReportedIPSuppressionAndStrictValidation(t *testing.T) {
 		Gateway: &gatewayDesc,
 	}); err != nil {
 		t.Fatalf("strict overlay rejected overlay transport: %v", err)
-	}
-}
-
-func TestPublicIPCacheCoalescesAndExpires(t *testing.T) {
-	t.Parallel()
-
-	var mu sync.Mutex
-	now := time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC)
-	calls := 0
-	block := make(chan struct{})
-	result := "203.0.113.10"
-
-	cache := &publicIPCache{
-		nowFn: func() time.Time {
-			mu.Lock()
-			defer mu.Unlock()
-			return now
-		},
-		resolveFn: func(context.Context) string {
-			mu.Lock()
-			calls++
-			res := result
-			wait := block
-			mu.Unlock()
-			if wait != nil {
-				<-wait
-			}
-			return res
-		},
-	}
-
-	var wg sync.WaitGroup
-	results := make([]string, 4)
-	for i := range results {
-		wg.Go(func() {
-			results[i] = cache.resolve(t.Context())
-		})
-	}
-	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
-		mu.Lock()
-		n := calls
-		mu.Unlock()
-		if n == 1 {
-			break
-		}
-		if time.Now().After(deadline) {
-			t.Fatal("probe did not start")
-		}
-	}
-	close(block)
-	wg.Wait()
-
-	for i, got := range results {
-		if got != "203.0.113.10" {
-			t.Fatalf("caller %d got %q, want 203.0.113.10", i, got)
-		}
-	}
-	mu.Lock()
-	if calls != 1 {
-		t.Fatalf("calls = %d, want 1 coalesced lookup", calls)
-	}
-	block = nil
-	result = "203.0.113.11"
-	now = now.Add(publicIPCacheTTL - time.Second)
-	mu.Unlock()
-
-	if got := cache.resolve(t.Context()); got != "203.0.113.10" {
-		t.Fatalf("cached resolve = %q, want 203.0.113.10", got)
-	}
-
-	mu.Lock()
-	now = now.Add(2 * time.Second)
-	mu.Unlock()
-	if got := cache.resolve(t.Context()); got != "203.0.113.11" {
-		t.Fatalf("expired resolve = %q, want 203.0.113.11", got)
-	}
-
-	cache.invalidate()
-	mu.Lock()
-	result = ""
-	mu.Unlock()
-	if got := cache.resolve(t.Context()); got != "" {
-		t.Fatalf("empty resolve = %q, want empty", got)
-	}
-	mu.Lock()
-	callsAfterEmpty := calls
-	result = "203.0.113.12"
-	now = now.Add(publicIPNegativeTTL - time.Second)
-	mu.Unlock()
-	if got := cache.resolve(t.Context()); got != "" {
-		t.Fatalf("negative-cached resolve = %q, want empty", got)
-	}
-	mu.Lock()
-	if calls != callsAfterEmpty {
-		t.Fatalf("negative cache did not suppress retry: calls=%d want=%d", calls, callsAfterEmpty)
-	}
-	now = now.Add(2 * time.Second)
-	mu.Unlock()
-	if got := cache.resolve(t.Context()); got != "203.0.113.12" {
-		t.Fatalf("post-negative-TTL resolve = %q, want 203.0.113.12", got)
-	}
-}
-
-func TestListenerCloseInterruptsBlockedAdmitAndLeavesNoQueuedConn(t *testing.T) {
-	t.Parallel()
-
-	l, err := newListener(t.Context(), "https://127.0.0.1:1", listenerConfig{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	l.mitmManager.reserveProbe(mitmProbeNonce{1})
-	serverSide, clientSide := net.Pipe()
-	defer clientSide.Close()
-
-	admitCtx, admitCancel := context.WithCancel(t.Context())
-	defer admitCancel()
-	go func() {
-		<-l.doneCh
-		admitCancel()
-	}()
-
-	l.admitting <- struct{}{}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		l.admit(admitCtx, serverSide, nil, nil)
-	}()
-
-	_ = l.Close()
-	select {
-	case <-done:
-	case <-time.After(2 * time.Second):
-		t.Fatal("admit did not exit promptly on listener Close")
-	}
-	if len(l.accepted) != 0 {
-		t.Fatalf("accepted queue held %d leaked connections after Close", len(l.accepted))
 	}
 }

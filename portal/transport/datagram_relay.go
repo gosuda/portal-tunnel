@@ -1,7 +1,6 @@
 package transport
 
 import (
-	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -14,6 +13,7 @@ import (
 	"golang.org/x/time/rate"
 
 	"github.com/gosuda/portal-tunnel/v2/types"
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 const (
@@ -27,7 +27,15 @@ type flowState struct {
 	lastSeen time.Time
 }
 
-// RelayDatagram owns UDP ingress and QUIC backhaul binding for one lease.
+// One socket has one reader, even across lease replacements. QUIC sessions,
+// flow IDs and policy gates belong to the individual lease, not the socket.
+type relayUDPSocket struct {
+	*net.UDPConn
+	owner atomic.Pointer[RelayDatagram]
+	done  chan struct{}
+}
+
+// RelayDatagram owns the UDP flows and QUIC backhaul binding for one lease.
 type RelayDatagram struct {
 	identityKey types.ServiceIdentityKey
 	port        int
@@ -39,7 +47,8 @@ type RelayDatagram struct {
 	newFlows    *rate.Limiter
 	dropLogs    *rate.Limiter
 
-	conn *net.UDPConn
+	socket  *relayUDPSocket
+	writeMu sync.Mutex
 
 	started bool
 	mu      sync.Mutex
@@ -76,12 +85,11 @@ func (d *RelayDatagram) Start() error {
 		if err != nil {
 			return fmt.Errorf("listen udp :%d: %w", d.port, err)
 		}
-		d.conn = conn
-		go d.readLoop()
+		d.socket = &relayUDPSocket{UDPConn: conn, done: make(chan struct{})}
+		d.socket.owner.Store(d)
+		go d.socket.readLoop()
 	}
-	d.started = true
-	go d.runDispatchLoop()
-	go d.runCleanupLoop()
+	d.startWorkers()
 
 	log.Info().
 		Str("component", "udp-relay").
@@ -92,19 +100,58 @@ func (d *RelayDatagram) Start() error {
 	return nil
 }
 
+func (d *RelayDatagram) startWorkers() {
+	d.started = true
+	go d.runDispatchLoop()
+	go d.runCleanupLoop()
+}
+
+// PauseWrites drains in-flight replies before a registry transaction. Resume
+// after committing or rejecting the transfer, never wait for I/O under the registry lock.
+func (d *RelayDatagram) PauseWrites() func() {
+	d.writeMu.Lock()
+	return d.writeMu.Unlock
+}
+
+// Stopped distinguishes a terminal ingress failure from a backhaul reconnect.
+func (d *RelayDatagram) Stopped() bool {
+	select {
+	case <-d.session.Done():
+		return true
+	default:
+		return false
+	}
+}
+
+// Handoff transfers ingress to a fresh, initially disabled lease. The caller
+// pauses writes before the transfer and closes the previous backhaul afterward.
+func (d *RelayDatagram) Handoff() (*RelayDatagram, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	next := NewRelayDatagram(d.identityKey, d.port)
+	next.socket = d.socket
+	if d.socket == nil || !d.socket.owner.CompareAndSwap(d, next) {
+		return nil, net.ErrClosed
+	}
+	d.enabled.Store(false)
+	next.startWorkers()
+	return next, nil
+}
+
 func (d *RelayDatagram) Close() {
 	if d == nil {
 		return
 	}
-
-	d.mu.Lock()
+	d.enabled.Store(false)
 	d.session.Close("lease stopped")
-	conn := d.conn
+	d.mu.Lock()
+	socket := d.socket
 	clear(d.flowTable)
 	clear(d.addrIndex)
 	d.mu.Unlock()
-	if conn != nil {
-		_ = conn.Close()
+	if socket != nil && socket.owner.CompareAndSwap(d, nil) {
+		close(socket.done)
+		_ = socket.Close()
 	}
 }
 
@@ -210,20 +257,24 @@ func (d *RelayDatagram) dispatch(frame types.DatagramFrame) {
 	}
 	d.mu.Lock()
 	flow, ok := d.flowTable[frame.FlowID]
-	if !ok || flow == nil || d.conn == nil {
+	if !ok || flow == nil || d.socket == nil {
 		d.mu.Unlock()
 		return
 	}
 
 	flow.lastSeen = time.Now()
 	addr := flow.addr
-	conn := d.conn
+	conn := d.socket
 	d.mu.Unlock()
 
-	if !d.enabled.Load() {
+	d.writeMu.Lock()
+	if !d.enabled.Load() || conn.owner.Load() != d {
+		d.writeMu.Unlock()
 		return
 	}
-	if _, err := conn.WriteToUDPAddrPort(frame.Payload, addr); err != nil {
+	_, err := conn.WriteToUDPAddrPort(frame.Payload, addr)
+	d.writeMu.Unlock()
+	if err != nil {
 		if d.dropLogs.Allow() {
 			log.Warn().Err(err).Str("component", "udp-relay").
 				Str("identity_key", d.identityKey.String()).
@@ -275,29 +326,28 @@ func (d *RelayDatagram) forgetFlow(flowID uint32) {
 	delete(d.flowTable, flowID)
 }
 
-func (d *RelayDatagram) readLoop() {
+func (s *relayUDPSocket) readLoop() {
 	buf := make([]byte, 65535)
+	failures := 0
 	for {
-		n, clientAddr, err := d.conn.ReadFromUDPAddrPort(buf)
+		n, clientAddr, err := s.ReadFromUDPAddrPort(buf)
 		if err != nil {
-			select {
-			case <-d.session.Done():
-				return
-			default:
+			failures++
+			if utils.RetryUDPRead(err, failures, s.done) {
+				continue
 			}
-			if errors.Is(err, net.ErrClosed) {
-				return
+			if owner := s.owner.Swap(nil); owner != nil {
+				_ = s.Close()
+				owner.Close()
+				log.Warn().Err(err).Str("component", "udp-relay").
+					Str("identity_key", owner.identityKey.String()).Msg("udp ingress stopped")
 			}
-			if d.dropLogs.Allow() {
-				log.Warn().
-					Str("component", "udp-relay").
-					Str("identity_key", d.identityKey.String()).
-					Err(err).
-					Msg("transient udp read error; continuing")
-			}
-			continue
+			return
 		}
-		d.forwardDatagram(clientAddr, buf[:n])
+		failures = 0
+		if owner := s.owner.Load(); owner != nil {
+			owner.forwardDatagram(clientAddr, buf[:n])
+		}
 	}
 }
 

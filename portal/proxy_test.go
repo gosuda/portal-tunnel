@@ -205,15 +205,17 @@ func TestCopyProxyZeroWriteReturnsShortWrite(t *testing.T) {
 	defer cancel()
 	done := make(chan error, 1)
 	go func() {
-		done <- p.copyProxyDrain(ctx, dst, key, bps, []byte("proxy-short-write"))
+		conn := throttledConn{dst, ctx, &p, key, bps}
+		_, err := conn.Write([]byte("proxy-short-write"))
+		done <- err
 	}()
 	select {
 	case err := <-done:
 		if !errors.Is(err, io.ErrShortWrite) {
-			t.Fatalf("copyProxyDrain() error = %v, want %v", err, io.ErrShortWrite)
+			t.Fatalf("Write() error = %v, want %v", err, io.ErrShortWrite)
 		}
 	case <-ctx.Done():
-		t.Fatal("copyProxyDrain() did not return on zero-byte write")
+		t.Fatal("Write() did not return on zero-byte write")
 	}
 }
 

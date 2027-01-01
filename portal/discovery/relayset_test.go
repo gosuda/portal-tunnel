@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
 
@@ -87,6 +88,44 @@ func TestDescriptorsDropsExpiredSignedRelayDescriptor(t *testing.T) {
 
 	if descriptors := set.Descriptors(types.RelayDescriptor{}); len(descriptors) != 0 {
 		t.Fatalf("Descriptors(expired) = %v, want empty", descriptors)
+	}
+}
+
+func TestVerifyRelayTracksCurrentOverlayRoute(t *testing.T) {
+	set := NewRelaySet(nil)
+	signer := identity.NewLocalAuthority(mustSigningIdentity(t))
+	now := time.Now().UTC().Truncate(time.Second)
+	sign := func(issued time.Time, destination string) types.RelayDescriptor {
+		t.Helper()
+		desc, err := SignRelayDescriptor(types.RelayDescriptor{
+			APIHTTPSAddr:    "https://ingress.example",
+			IVNPDestination: destination,
+			IssuedAt:        issued,
+			ExpiresAt:       issued.Add(DiscoveryDescriptorTTL),
+		}, signer)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return desc
+	}
+
+	issued := sign(now.Add(-time.Minute), strings.Repeat("a", 52)+".b32.i2p")
+	current := sign(now.Add(-time.Second), issued.IVNPDestination)
+	moved := sign(now, strings.Repeat("b", 51)+"a.b32.i2p")
+	mustApplyAuthoritative(t, set, issued)
+	mustApplyAuthoritative(t, set, current)
+	if route, ok := set.VerifyRelay(issued, now); !ok || route.Descriptor().Signature != current.Signature {
+		t.Fatal("refresh invalidated the existing capability or rolled back the route")
+	}
+	if _, ok := set.VerifyRelay(issued, issued.ExpiresAt); ok {
+		t.Fatal("refresh extended the signed descriptor's lifetime")
+	}
+	if _, ok := set.VerifyRelay(moved, now); ok {
+		t.Fatal("unobserved destination accepted from a newer descriptor")
+	}
+	mustApplyAuthoritative(t, set, moved)
+	if _, ok := set.VerifyRelay(issued, now); ok {
+		t.Fatal("old destination still accepted after a route change")
 	}
 }
 

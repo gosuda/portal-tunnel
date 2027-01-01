@@ -1,6 +1,7 @@
 package portal
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -1197,6 +1198,107 @@ func TestReplicaWaitMovesToSiblingThatRefills(t *testing.T) {
 	_ = origin.Close()
 	if err := <-result; err != nil {
 		t.Fatalf("bridge: %v", err)
+	}
+}
+
+func TestCacheFallbackRevocationInterruptsDownstreamWrite(t *testing.T) {
+	registry := newTestRegistry(t, false, false)
+	record, _, _, err := registry.Register(types.RegisterChallengeRequest{
+		Identity: newTestLeaseIdentity(t, "fallback"), Cache: true,
+	}, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridge, err := registry.admitBridge(t.Context(), record, netip.Prefix{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var p proxy
+	writing, done := make(chan struct{}), make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		defer close(done)
+		p.serveHTTPBridge(w, req, record, bridge, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			close(writing)
+			data := make([]byte, 32<<10)
+			for {
+				if _, err := w.Write(data); err != nil {
+					return
+				}
+			}
+		}))
+	}))
+	defer server.Close()
+	client, err := net.Dial("tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	if _, err := io.WriteString(client, "GET / HTTP/1.1\r\nHost: localhost\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	// Leave the response unread. Closing the origin alone cannot wake Write.
+	select {
+	case <-writing:
+	case <-time.After(2 * time.Second):
+		t.Fatal("response did not start")
+	}
+	bridge.cancel()
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("stalled response retained its bridge after cancellation")
+	}
+	if len(record.bridges) != 0 || p.activeConnectionCount() != 0 {
+		t.Fatal("canceled fallback retained capacity")
+	}
+}
+
+func TestCacheFallbackCancellationEndsUploadAndDeliversError(t *testing.T) {
+	registry := newTestRegistry(t, false, false)
+	record, _, _, err := registry.Register(types.RegisterChallengeRequest{
+		Identity: newTestLeaseIdentity(t, "upload"), Cache: true,
+	}, netip.Addr{}, "", types.RelayDescriptor{}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bridge, err := registry.admitBridge(t.Context(), record, netip.Prefix{}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var p proxy
+	started := make(chan struct{})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		p.serveHTTPBridge(w, req, record, bridge, http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+			close(started)
+			if _, err := io.Copy(io.Discard, req.Body); err != nil {
+				w.WriteHeader(http.StatusBadGateway)
+			}
+		}))
+	}))
+	defer server.Close()
+	client, err := net.Dial("tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+	_ = client.SetDeadline(time.Now().Add(2 * time.Second))
+	if _, err := io.WriteString(client, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\nx"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-started:
+		bridge.cancel()
+	case <-time.After(2 * time.Second):
+		t.Fatal("upload did not start")
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(client), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusBadGateway {
+		t.Fatalf("canceled upload returned %s", resp.Status)
 	}
 }
 

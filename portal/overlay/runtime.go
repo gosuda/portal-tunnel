@@ -18,7 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/hashicorp/yamux"
+	"github.com/libp2p/go-yamux/v5"
 	"github.com/rs/zerolog/log"
 
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
@@ -38,21 +38,11 @@ func (r *Runtime) HandleConnect(w http.ResponseWriter, request *http.Request, ca
 	if !ok {
 		return nil, nil
 	}
-	handoff := false
-	defer func() {
-		if !handoff {
-			release()
-		}
-	}()
 	downstream, buffered, upstream, ok := r.openHandleConnectBridge(w, request, capability, ingress.Descriptor().IVNPDestination)
 	if !ok {
+		release()
 		return nil, nil
 	}
-	defer func() {
-		if !handoff {
-			closeNow(upstream)
-		}
-	}()
 	_ = downstream.SetDeadline(time.Time{})
 	_ = upstream.SetDeadline(time.Time{})
 	client := &bufferedConn{Conn: downstream, reader: buffered.Reader, release: release}
@@ -61,7 +51,6 @@ func (r *Runtime) HandleConnect(w http.ResponseWriter, request *http.Request, ca
 	if r.ctx.Err() != nil {
 		_ = client.Close()
 	}
-	handoff = true
 	return client, upstream
 }
 
@@ -78,10 +67,6 @@ func (r *Runtime) admitHandleConnectRequest(w http.ResponseWriter, source netip.
 	now := time.Now().UTC()
 	claims, err := verifyCapability(capability, now)
 	if err != nil || !strings.EqualFold(claims.GatewayAddress, r.config.Authority.Identity().Address) || claims.GatewayDestination != dest {
-		utils.WriteAPIError(w, http.StatusForbidden, types.APIErrorCodeUnauthorized, "reverse capability is invalid")
-		return discovery.VerifiedRelay{}, nil, false
-	}
-	if r.config.Relays == nil {
 		utils.WriteAPIError(w, http.StatusForbidden, types.APIErrorCodeUnauthorized, "reverse capability is invalid")
 		return discovery.VerifiedRelay{}, nil, false
 	}
@@ -125,64 +110,44 @@ func (r *Runtime) exchangeHandleConnectUpstream(w http.ResponseWriter, request *
 	for attempt := range 2 {
 		ctx, cancel := context.WithTimeout(request.Context(), 10*time.Second)
 		session, err := r.getOrDialMuxSession(ctx, destination)
-		cancel()
 		if err != nil {
+			cancel()
 			utils.WriteAPIError(w, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay route is unavailable")
 			return nil, false
 		}
-		rawStream, openErr := session.OpenStream()
-		var conn net.Conn
-		var resp [1]byte
-		if openErr != nil {
-			err = openErr
-		} else {
-			conn = transport.WrapYamuxStream(rawStream)
-			resp, err = transactHandleConnectHandshake(conn, capability)
+		upstream, err = transport.OpenYamuxStream(ctx, session)
+		cancel()
+		if err == nil {
+			response, err = transactHandleConnectHandshake(upstream, capability)
+			if err == nil {
+				break
+			}
+			closeNow(upstream)
 		}
-		if err != nil {
-			if conn != nil {
-				closeNow(conn)
-			}
-			// Only drop and close the shared yamux session when opening a stream
-			// failed or the session itself is already closed; a single-stream
-			// handshake failure must never tear down other live co-tenant streams.
-			if openErr != nil || session.IsClosed() {
-				r.dropMuxSession(destination, session)
-			}
-			if attempt == 0 && request.Context().Err() == nil && (openErr != nil || session.IsClosed()) {
+		// A failed handshake on one stream must not interrupt its siblings.
+		if session.IsClosed() {
+			r.dropMuxSession(destination, session)
+			if attempt == 0 && request.Context().Err() == nil {
 				continue
 			}
-			utils.WriteAPIError(w, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay route is unavailable")
-			return nil, false
 		}
-		upstream = conn
-		response = resp
-		break
-	}
-	if upstream == nil {
 		utils.WriteAPIError(w, http.StatusServiceUnavailable, types.APIErrorCodeFeatureUnavailable, "relay overlay route is unavailable")
 		return nil, false
 	}
 	switch response[0] {
 	case types.OverlayStatusAccepted:
+		return upstream, true
 	case types.OverlayStatusCapacity:
 		utils.WriteAPIError(w, http.StatusTooManyRequests, types.APIErrorCodeRateLimited, "relay overlay capacity exhausted")
-		closeNow(upstream)
-		return nil, false
 	case types.OverlayStatusPending:
 		utils.WriteAPIError(w, http.StatusForbidden, types.APIErrorCodeLeaseRejected, "lease is not approved for routing")
-		closeNow(upstream)
-		return nil, false
 	case types.OverlayStatusDenied:
 		utils.WriteAPIError(w, http.StatusForbidden, types.APIErrorCodeLeaseDenied, "lease is denied by the relay")
-		closeNow(upstream)
-		return nil, false
 	default:
 		utils.WriteAPIError(w, http.StatusForbidden, types.APIErrorCodeUnauthorized, "reverse capability is invalid")
-		closeNow(upstream)
-		return nil, false
 	}
-	return upstream, true
+	closeNow(upstream)
+	return nil, false
 }
 
 func transactHandleConnectHandshake(upstream net.Conn, capability string) ([1]byte, error) {
@@ -683,7 +648,7 @@ func (r *Runtime) dispatchInboundStream(conn net.Conn, peer string, onAuth func(
 
 func (r *Runtime) serveInboundMuxSession(conn net.Conn, peer string) {
 	defer closeNow(conn)
-	session, err := yamux.Server(conn, overlayYamuxConfig())
+	session, err := yamux.Server(conn, overlayYamuxConfig(), nil)
 	if err != nil {
 		return
 	}
@@ -735,26 +700,32 @@ func (o ReverseOffer) Connection() net.Conn { return o.conn }
 
 // Accept writes the accepted status for the reverse-offer protocol.
 func (o ReverseOffer) Accept() error {
-	_, err := o.respond(types.OverlayStatusAccepted)
+	_, err := o.conn.Write([]byte{types.OverlayStatusAccepted})
 	return err
 }
 
 // RejectUnavailable writes the unavailable status for the reverse-offer protocol.
-func (o ReverseOffer) RejectUnavailable() { _, _ = o.respond(types.OverlayStatusUnavailable) }
+func (o ReverseOffer) RejectUnavailable() {
+	_ = transport.RejectReverseStream(o.conn, types.OverlayStatusUnavailable)
+}
 
 // RejectCapacity writes the capacity status for the reverse-offer protocol.
-func (o ReverseOffer) RejectCapacity() { _, _ = o.respond(types.OverlayStatusCapacity) }
+func (o ReverseOffer) RejectCapacity() {
+	_ = transport.RejectReverseStream(o.conn, types.OverlayStatusCapacity)
+}
 
 // RejectPending writes the status of a lease that waits for approval.
-func (o ReverseOffer) RejectPending() { _, _ = o.respond(types.OverlayStatusPending) }
+func (o ReverseOffer) RejectPending() {
+	_ = transport.RejectReverseStream(o.conn, types.OverlayStatusPending)
+}
 
 // RejectDenied writes the status of a lease the relay denied or banned.
-func (o ReverseOffer) RejectDenied() { _, _ = o.respond(types.OverlayStatusDenied) }
+func (o ReverseOffer) RejectDenied() {
+	_ = transport.RejectReverseStream(o.conn, types.OverlayStatusDenied)
+}
 
 // Close releases the connection transferred with the offer.
 func (o ReverseOffer) Close() { closeNow(o.conn) }
-
-func (o ReverseOffer) respond(status byte) (int, error) { return o.conn.Write([]byte{status}) }
 
 func (r *Runtime) acceptReverse(conn net.Conn, peer string, onAuth func(valid bool)) {
 	handoff := false
@@ -800,12 +771,12 @@ func acceptReverseRead(conn net.Conn) ([]byte, bool) {
 
 func (r *Runtime) acceptReverseVerify(conn net.Conn, peer string, raw []byte) (capabilityClaims, bool) {
 	if peer == "" {
-		_, _ = conn.Write([]byte{types.OverlayStatusUnavailable})
+		_ = transport.RejectReverseStream(conn, types.OverlayStatusUnavailable)
 		return capabilityClaims{}, false
 	}
 	claims, err := verifyCapability(string(raw), time.Now().UTC())
 	if err != nil || !strings.EqualFold(claims.Ingress.Address, r.config.Authority.Identity().Address) || claims.Ingress.IVNPDestination != r.Destination() || claims.GatewayDestination != peer {
-		_, _ = conn.Write([]byte{types.OverlayStatusUnavailable})
+		_ = transport.RejectReverseStream(conn, types.OverlayStatusUnavailable)
 		return capabilityClaims{}, false
 	}
 	return claims, true
@@ -934,7 +905,7 @@ func verifyAndOpenMuxSession(conn net.Conn, destination string) (*yamux.Session,
 		closeNow(conn)
 		return nil, errOverlayPeerDoesNotMatchDestination
 	}
-	session, err := yamux.Client(conn, overlayYamuxConfig())
+	session, err := yamux.Client(conn, overlayYamuxConfig(), nil)
 	if err != nil {
 		closeNow(conn)
 		return nil, err
@@ -983,11 +954,8 @@ func peerDestination(conn net.Conn) (string, error) {
 }
 
 func overlayYamuxConfig() *yamux.Config {
-	cfg := yamux.DefaultConfig()
-	cfg.LogOutput = io.Discard
-	cfg.EnableKeepAlive = true
+	cfg := transport.ReverseMuxConfig()
 	cfg.KeepAliveInterval = 20 * time.Second
-	cfg.ConnectionWriteTimeout = 10 * time.Second
 	return cfg
 }
 

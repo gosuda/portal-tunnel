@@ -16,6 +16,29 @@ import (
 	"time"
 )
 
+func TestUDPReadBackoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		start := time.Now()
+		err := errors.New("packet read failed")
+		for n := 1; ; n++ {
+			if !RetryUDPRead(err, n, t.Context().Done()) {
+				break
+			}
+			if time.Since(start) > time.Second {
+				t.Fatal("persistent errors kept the reader alive")
+			}
+		}
+		if time.Since(start) == 0 {
+			t.Fatal("no delay before retrying a packet error")
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if RetryUDPRead(err, 1, ctx.Done()) {
+			t.Fatal("retried a canceled read")
+		}
+	})
+}
+
 func TestSourcePrefix(t *testing.T) {
 	for _, test := range []struct{ source, prefix string }{
 		{"192.0.2.1", "192.0.2.1/32"},

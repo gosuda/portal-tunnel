@@ -21,7 +21,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/hashicorp/yamux"
+	"github.com/libp2p/go-yamux/v5"
 	"gosuda.org/ivnp"
 
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
@@ -67,13 +67,13 @@ func TestGatewayKeepsTheRefusalReason(t *testing.T) {
 func seedHandshakeResponseSession(t *testing.T, gate *Runtime, response []byte) {
 	t.Helper()
 	local, remote := net.Pipe()
-	clientSession, err := yamux.Client(local, overlayYamuxConfig())
+	clientSession, err := yamux.Client(local, overlayYamuxConfig(), nil)
 	if err != nil {
 		_ = local.Close()
 		_ = remote.Close()
 		t.Fatal(err)
 	}
-	serverSession, err := yamux.Server(remote, overlayYamuxConfig())
+	serverSession, err := yamux.Server(remote, overlayYamuxConfig(), nil)
 	if err != nil {
 		_ = clientSession.Close()
 		_ = remote.Close()

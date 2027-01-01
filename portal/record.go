@@ -42,7 +42,8 @@ type leaseRecord struct {
 
 	datagram    *transport.RelayDatagram
 	tcpPort     int
-	tcpListener net.Listener
+	tcpListener *net.TCPListener
+	tcpServing  bool
 	reverse     *transport.ReversePool
 
 	mu         sync.Mutex
@@ -76,21 +77,18 @@ func (r *leaseRecord) hostnames() []string {
 }
 
 func (r *leaseRecord) isExpired(now time.Time) bool {
-	return r != nil && !now.IsZero() && !now.Before(r.ExpiresAt)
+	return r != nil && ((!now.IsZero() && !now.Before(r.ExpiresAt)) || (r.datagram != nil && r.datagram.Stopped()))
 }
 
-func (r *leaseRecord) Start() error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.closed {
-		return net.ErrClosed
-	}
+// Only newly reserved ports are bound here, before publication. Existing
+// sockets stay with their live lease until the registry commits the handoff.
+func (r *leaseRecord) bindPorts() error {
 	if r.datagram != nil {
 		if err := r.datagram.Start(); err != nil {
 			return err
 		}
 	}
-	if r.tcpPort > 0 && r.tcpListener == nil {
+	if r.tcpPort > 0 {
 		listener, err := net.ListenTCP("tcp", &net.TCPAddr{Port: r.tcpPort})
 		if err != nil {
 			return err
@@ -246,7 +244,7 @@ func (s *Server) syncLeaseDNS(ctx context.Context, record *leaseRecord) error {
 	defer registry.mu.RUnlock()
 
 	if registry.recordByLease(record.ServiceKey(), record.id, time.Now()) != record {
-		return nil
+		return errLeaseNotFound
 	}
 	return record.syncENSGaslessDNS(ctx, s.acmeManager)
 }

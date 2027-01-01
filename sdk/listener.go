@@ -44,89 +44,10 @@ const (
 	maxOverlayRetryWait       = time.Minute
 	defaultChainCheckInterval = time.Hour
 
-	publicIPCacheTTL       = 15 * time.Minute
-	publicIPNegativeTTL    = 30 * time.Second
-	publicIPResolveTimeout = 3 * time.Second
-
 	// Matches the relay's bridge limit per lease, so handshakes in progress
 	// never hold back a reverse session.
 	maxAdmitting = 128
 )
-
-type publicIPCache struct {
-	mu        sync.Mutex
-	value     string
-	expiresAt time.Time
-	inflight  chan struct{}
-	resolveFn func(context.Context) string
-	nowFn     func() time.Time
-}
-
-var sharedPublicIPCache = &publicIPCache{
-	resolveFn: utils.ResolvePublicIP,
-	nowFn:     time.Now,
-}
-
-func (c *publicIPCache) resolve(ctx context.Context) string {
-	if ctx.Err() != nil {
-		return ""
-	}
-	for {
-		now := c.nowFn()
-		c.mu.Lock()
-		if now.Before(c.expiresAt) {
-			val := c.value
-			c.mu.Unlock()
-			return val
-		}
-		if wait := c.inflight; wait != nil {
-			c.mu.Unlock()
-			select {
-			case <-ctx.Done():
-				return ""
-			case <-wait:
-				continue
-			}
-		}
-		done := make(chan struct{})
-		c.inflight = done
-		c.mu.Unlock()
-
-		go func() {
-			resolveCtx, cancel := context.WithTimeout(context.Background(), publicIPResolveTimeout)
-			ip := c.resolveFn(resolveCtx)
-			cancel()
-
-			ttl := publicIPCacheTTL
-			if ip == "" {
-				ttl = publicIPNegativeTTL
-			}
-			c.mu.Lock()
-			c.value = ip
-			c.expiresAt = c.nowFn().Add(ttl)
-			c.inflight = nil
-			close(done)
-			c.mu.Unlock()
-		}()
-
-		select {
-		case <-ctx.Done():
-			return ""
-		case <-done:
-			c.mu.Lock()
-			val := c.value
-			c.mu.Unlock()
-			return val
-		}
-	}
-}
-
-func (c *publicIPCache) invalidate() {
-	c.mu.Lock()
-	c.value = ""
-	c.expiresAt = time.Time{}
-	c.mu.Unlock()
-}
 
 type listenerConfig struct {
 	Replica            bool
@@ -238,6 +159,7 @@ type listener struct {
 	cancel             context.CancelFunc
 	doneCh             <-chan struct{}
 	closeOnce          sync.Once
+	closeErr           error
 	running            sync.WaitGroup
 
 	startedAt time.Time
@@ -265,7 +187,6 @@ type listener struct {
 	reportMu      sync.Mutex
 	readySessions atomic.Int32
 	http2Enabled  atomic.Bool
-	ipCache       *publicIPCache
 
 	api           *apiClient
 	reverseTLSMu  sync.Mutex
@@ -307,7 +228,6 @@ func newListener(ctx context.Context, relayURL string, cfg listenerConfig) (*lis
 		tlsStateDir:        cfg.TLSStateDir,
 		tlsRequireLocal:    cfg.TLSRequireLocal,
 		certificateMonitor: cfg.CertificateMonitor,
-		ipCache:            sharedPublicIPCache,
 		api:                &apiClient{relayURL: relayurl},
 		lease:              utils.NewSnapshot(listenerSnapshot{}),
 		startedAt:          cfg.StartedAt,
@@ -536,11 +456,10 @@ func (l *listener) unregisterDetached(accessToken string) error {
 }
 
 func (l *listener) Close() error {
-	var closeErr error
 	l.closeOnce.Do(func() {
-		closeErr = l.runCloseCleanup()
+		l.closeErr = l.runCloseCleanup()
 	})
-	return closeErr
+	return l.closeErr
 }
 
 func (l *listener) runCloseCleanup() error {
@@ -1124,9 +1043,6 @@ func (l *listener) runRenewLoop(ctx context.Context, renew <-chan struct{}) erro
 		elapsed := time.Since(before)
 
 		if elapsed > interval+wakeThreshold {
-			if cache := l.publicIPResolver(); cache != nil {
-				cache.invalidate()
-			}
 			log.Info().
 				Dur("expected", interval).
 				Dur("actual", elapsed).
@@ -1246,19 +1162,15 @@ func (l *listener) applyRenewedLease(ctx context.Context, lease listenerSnapshot
 	return nil
 }
 
-func (l *listener) publicIPResolver() *publicIPCache {
-	if l != nil && l.ipCache != nil {
-		return l.ipCache
-	}
-	return sharedPublicIPCache
-}
-
 func (l *listener) reportedIP(ctx context.Context) string {
 	// Suppress public IP self-reporting in overlay mode to prevent origin IP leaks.
 	if l.overlay || l.overlayRequire {
 		return ""
 	}
-	return l.publicIPResolver().resolve(ctx)
+	// Reporting is optional; reserve most of the renewal budget for the relay.
+	lookup, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	return utils.ResolvePublicIP(lookup)
 }
 
 func (l *listener) registerAndConfigure(ctx context.Context) error {
