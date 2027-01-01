@@ -263,7 +263,11 @@ func assetURLs(version string) (binURL, checksumURL string, ok bool) {
 		if !strings.HasPrefix(version, "v") {
 			version = "v" + version
 		}
-		baseURL = types.OfficialReleaseBaseURL + "/download/" + version
+		if !semver.IsValid(version) || strings.ContainsAny(version, "/\\?# \t\r\n") {
+			return "", "", false
+		}
+		escapedVersion := strings.ReplaceAll(url.PathEscape(version), "+", "%2B")
+		baseURL = types.OfficialReleaseBaseURL + "/download/" + escapedVersion
 	}
 
 	binURL = baseURL + "/" + filename
@@ -277,6 +281,47 @@ func replaceBinary(srcPath, dstPath string) error {
 	return replaceBinaryUnix(srcPath, dstPath)
 }
 
+func stageReplacementBinary(srcPath, dstPath string, perm os.FileMode) (string, error) {
+	src, err := os.Open(srcPath)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = src.Close() }()
+
+	tmp, err := os.CreateTemp(filepath.Dir(dstPath), "."+filepath.Base(dstPath)+".update-*")
+	if err != nil {
+		return "", fmt.Errorf("failed to create replacement file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		if tmpPath != "" {
+			_ = os.Remove(tmpPath)
+		}
+	}
+	defer cleanup()
+
+	if _, err := io.Copy(tmp, src); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("failed to copy binary: %w", err)
+	}
+	if perm != 0 {
+		if err := tmp.Chmod(perm); err != nil {
+			_ = tmp.Close()
+			return "", fmt.Errorf("failed to set replacement permissions: %w", err)
+		}
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return "", fmt.Errorf("failed to sync replacement binary: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("failed to close replacement binary: %w", err)
+	}
+	staged := tmpPath
+	tmpPath = ""
+	return staged, nil
+}
+
 func replaceBinaryUnix(srcPath, dstPath string) error {
 	if err := os.Chmod(srcPath, 0o755); err != nil {
 		return fmt.Errorf("failed to set permissions: %w", err)
@@ -285,58 +330,40 @@ func replaceBinaryUnix(srcPath, dstPath string) error {
 		return nil
 	}
 
-	src, err := os.Open(srcPath)
+	stagedPath, err := stageReplacementBinary(srcPath, dstPath, 0o755)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = src.Close() }()
-
-	tmp, err := os.CreateTemp(filepath.Dir(dstPath), "."+filepath.Base(dstPath)+".update-*")
-	if err != nil {
-		return fmt.Errorf("failed to create replacement file: %w", err)
-	}
-	tmpPath := tmp.Name()
-	defer func() {
-		if tmpPath != "" {
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	if _, err := io.Copy(tmp, src); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("failed to copy binary: %w", err)
-	}
-	if err := tmp.Chmod(0o755); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("failed to set replacement permissions: %w", err)
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return fmt.Errorf("failed to sync replacement binary: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		return fmt.Errorf("failed to close replacement binary: %w", err)
-	}
-	if err := os.Rename(tmpPath, dstPath); err != nil {
+	if err := os.Rename(stagedPath, dstPath); err != nil {
+		_ = os.Remove(stagedPath)
 		return fmt.Errorf("failed to replace destination: %w", err)
 	}
-	tmpPath = ""
 	return nil
 }
 
 func replaceBinaryWindows(srcPath, dstPath string) error {
-	oldPath := dstPath + ".old"
+	stagedPath, err := stageReplacementBinary(srcPath, dstPath, 0)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if stagedPath != "" {
+			_ = os.Remove(stagedPath)
+		}
+	}()
 
+	oldPath := dstPath + ".old"
 	_ = os.Remove(oldPath)
 
 	if err := os.Rename(dstPath, oldPath); err != nil {
 		return fmt.Errorf("failed to rename old binary: %w", err)
 	}
 
-	if err := os.Rename(srcPath, dstPath); err != nil {
+	if err := os.Rename(stagedPath, dstPath); err != nil {
 		_ = os.Rename(oldPath, dstPath)
 		return fmt.Errorf("failed to place new binary: %w", err)
 	}
+	stagedPath = ""
 
 	_ = os.Remove(oldPath)
 	return nil
