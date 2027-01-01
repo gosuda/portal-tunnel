@@ -84,6 +84,66 @@ func TestSocketCarrierLossAtFullReadWindow(t *testing.T) {
 	}
 }
 
+type drainingCarrier struct {
+	net.Conn
+	lost chan struct{}
+}
+
+func (c drainingCarrier) TransportDone() <-chan struct{} { return c.lost }
+
+func (c drainingCarrier) Close() error {
+	// Drop the carrier as soon as both FINs release the Go connection.
+	close(c.lost)
+	return c.Conn.Close()
+}
+
+func TestSocketBufferedEOFOutlivesCarrier(t *testing.T) {
+	for _, order := range []string{"drain", "listener_close_before_drain"} {
+		t.Run(order, func(t *testing.T) {
+			listener, queue := pipeListener(t)
+			local, peer := net.Pipe()
+			defer peer.Close()
+			lost := make(chan struct{})
+			queue(drainingCarrier{local, lost})
+			conn := awaitSocket(t, listener.Call("accept"), nil)
+			finishBufferedSocket(t, peer, conn, lost)
+			if order == "listener_close_before_drain" {
+				awaitSocket(t, listener.Call("close"), nil)
+				awaitSocket(t, conn.Get("closed"), nil)
+			}
+			reader := conn.Get("readable").Call("getReader")
+			chunk := awaitSocket(t, reader.Call("read"), nil)
+			var payload [10]byte
+			if chunk.Get("done").Bool() || js.CopyBytesToGo(payload[:], chunk.Get("value")) != len(payload) || string(payload[:]) != "last bytes" {
+				t.Fatal("lost buffered data after both halves finished")
+			}
+			if !awaitSocket(t, reader.Call("read"), nil).Get("done").Bool() {
+				t.Fatal("expected clean EOF")
+			}
+			awaitSocket(t, conn.Get("closed"), nil)
+		})
+	}
+}
+
+func finishBufferedSocket(t *testing.T, peer net.Conn, conn js.Value, lost <-chan struct{}) {
+	t.Helper()
+	if err := peer.SetWriteDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peer.Write([]byte("last bytes")); err != nil {
+		t.Fatal(err)
+	}
+	if err := peer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	awaitSocket(t, conn.Get("writable").Call("close"), nil)
+	select {
+	case <-lost:
+	case <-time.After(3 * time.Second):
+		t.Fatal("finished socket retained its transport until the first read")
+	}
+}
+
 func TestListenerCloseReleasesQueuedSocket(t *testing.T) {
 	listener, queue := pipeListener(t)
 	local, peer := net.Pipe()
@@ -161,6 +221,60 @@ func TestSocketReadWindowPartialCredit(t *testing.T) {
 	}
 }
 
+func TestSocketWriteAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		count int
+		size  int
+	}{
+		{"requests", 64, 1},
+		{"bytes", 1, 256 * 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local, peer := net.Pipe()
+			defer peer.Close()
+			if err := peer.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				t.Fatal(err)
+			}
+			conn := acceptPipeSocket(t, local)
+			// Bypass WritableStream's serialization to exercise concurrent bridge callers.
+			bridge := conn.Get("_bridge")
+			listenerID, id := conn.Get("_listener").Get("id"), conn.Get("id")
+			chunk := js.Global().Get("Uint8Array").New(tc.size)
+			var writes []any
+			for i := range tc.count {
+				chunk.SetIndex(0, i+1)
+				writes = append(writes, bridge.Call("writeConn", listenerID, id, chunk))
+			}
+			// A partial read leaves the last request in flight. Its entire
+			// reservation counts against the limit until Write returns.
+			if tc.size > 1 {
+				if _, err := peer.Read(make([]byte, 1)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			one := js.Global().Get("Uint8Array").New(1)
+			awaitSocket(t, bridge.Call("writeConn", listenerID, id, one), errWriteBufferFull)
+			writes = append(writes, bridge.Call("closeWriteConn", listenerID, id))
+			awaitSocket(t, bridge.Call("writeConn", listenerID, id, one), errSocketWriteClosed)
+			if tc.size == 1 {
+				data := make([]byte, tc.count)
+				if _, err := io.ReadFull(peer, data); err != nil {
+					t.Fatal(err)
+				}
+				for i, b := range data {
+					if int(b) != i+1 {
+						t.Fatalf("byte %d = %d, want %d", i, b, i+1)
+					}
+				}
+			} else if _, err := io.CopyN(io.Discard, peer, int64(tc.size-1)); err != nil {
+				t.Fatal(err)
+			}
+			awaitSocket(t, js.Global().Get("Promise").Call("all", writes), nil)
+		})
+	}
+}
+
 func TestSocketAbortBlockedWrite(t *testing.T) {
 	local, peer := net.Pipe()
 	defer peer.Close()
@@ -206,11 +320,12 @@ func pipeListener(t *testing.T) (js.Value, func(net.Conn)) {
 			listener.callbacks = args[2]
 			return nil
 		}),
-		"closeListener": js.FuncOf(c.closeListener),
-		"acceptAck":     js.FuncOf(c.acceptAck),
-		"readCredit":    js.FuncOf(c.readCredit),
-		"writeConn":     js.FuncOf(c.writeConn),
-		"closeConn":     js.FuncOf(c.closeConn),
+		"closeListener":  js.FuncOf(c.closeListener),
+		"acceptAck":      js.FuncOf(c.acceptAck),
+		"readCredit":     js.FuncOf(c.readCredit),
+		"writeConn":      js.FuncOf(c.writeConn),
+		"closeWriteConn": js.FuncOf(c.closeWriteConn),
+		"closeConn":      js.FuncOf(c.closeConn),
 	}
 	t.Cleanup(func() {
 		c.shutdownListener(listener, "")
@@ -229,18 +344,9 @@ func pipeListener(t *testing.T) (js.Value, func(net.Conn)) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("accept backlog remained full")
 		}
-		ctx, cancel := context.WithCancel(listener.ctx)
-		sc := &socketConn{
-			id: c.nextConnID.Add(1), listener: listener, conn: transport, ctx: ctx, cancel: cancel,
-			creditSignal: make(chan struct{}, 1), writeSignal: make(chan struct{}, 1),
-		}
-		if !c.registerSocketConn(sc) {
-			cancel()
+		if !c.acceptSocket(listener, transport) {
 			t.Fatal("pipe listener closed before accept")
 		}
-		listener.callbacks.Call("onAccept", float64(sc.id), sc.useTLS)
-		go c.runConnReadLoop(sc)
-		go c.runConnWriteLoop(sc)
 	}
 }
 

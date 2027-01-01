@@ -71,10 +71,9 @@ type socketListener struct {
 }
 
 type writeRequest struct {
-	data       []byte
-	closeWrite bool
-	resolve    js.Value
-	reject     js.Value
+	data    []byte // nil is the ordered write-side FIN.
+	resolve js.Value
+	reject  js.Value
 }
 
 type socketConn struct {
@@ -90,12 +89,10 @@ type socketConn struct {
 	creditSignal chan struct{}
 
 	writeMu           sync.Mutex
-	writeQueue        []writeRequest
+	writes            chan *writeRequest
 	pendingWriteBytes int
 	pendingWriteCount int
 	writeClosed       bool
-	connClosed        bool
-	writeSignal       chan struct{}
 }
 
 func main() {
@@ -293,24 +290,24 @@ func (c *browserConnector) openListener(_ js.Value, args []js.Value) any {
 	c.listeners[listenerID] = listener
 	c.mu.Unlock()
 
-	return promise(func() (any, error) {
-		normalizedRelays, err := utils.NormalizeRelayURLs(relays...)
+	return promise(func() (_ any, err error) {
+		defer func() {
+			if err != nil {
+				c.shutdownListener(listener, err.Error())
+			}
+		}()
+		relays, err := utils.NormalizeRelayURLs(relays...)
 		if err != nil {
-			c.removeListener(listener)
 			return nil, err
 		}
-		relays = normalizedRelays
 		if len(relays) == 0 {
-			c.removeListener(listener)
 			return nil, errRelayURLIsRequired
 		}
 		if len(relays) != 1 {
-			c.removeListener(listener)
 			return nil, errExactlyOneRelayRequired
 		}
 		id, err := identity.Generate(name)
 		if err != nil {
-			c.removeListener(listener)
 			return nil, fmt.Errorf("generate browser identity: %w", err)
 		}
 		var exposeOpts []sdk.Option
@@ -319,7 +316,6 @@ func (c *browserConnector) openListener(_ js.Value, args []js.Value) any {
 		}
 		exposure, err := sdk.Expose(ctx, id, relays, exposeOpts...)
 		if err != nil {
-			c.removeListener(listener)
 			return nil, err
 		}
 		c.mu.Lock()
@@ -328,7 +324,6 @@ func (c *browserConnector) openListener(_ js.Value, args []js.Value) any {
 			_ = exposure.Close()
 			return nil, context.Canceled
 		}
-
 		listener.exposure = exposure
 		c.mu.Unlock()
 
@@ -339,28 +334,16 @@ func (c *browserConnector) openListener(_ js.Value, args []js.Value) any {
 			ready, err = exposure.WaitTCPReady(ctx)
 		}
 		if err != nil {
-			c.shutdownListener(listener, err.Error())
 			return nil, err
 		}
-		if len(ready) == 0 {
-			openErr := errRelayDidNotReturnTCPAddress
-			if useTLS {
-				openErr = errRelayDidNotReturnPublicURL
-			}
-			c.shutdownListener(listener, openErr.Error())
-			return nil, openErr
-		}
-		first := ready[0]
-		if useTLS && first.PublicURL == "" {
-			c.shutdownListener(listener, errRelayDidNotReturnPublicURL.Error())
+		if useTLS && (len(ready) == 0 || ready[0].PublicURL == "") {
 			return nil, errRelayDidNotReturnPublicURL
 		}
-		if !useTLS && first.TCPAddr == "" {
-			c.shutdownListener(listener, errRelayDidNotReturnTCPAddress.Error())
+		if !useTLS && (len(ready) == 0 || ready[0].TCPAddr == "") {
 			return nil, errRelayDidNotReturnTCPAddress
 		}
 
-		emitListenerEndpoint(listener, first)
+		emitListenerEndpoint(listener, ready[0])
 		go c.runEndpointUpdates(listener, exposure)
 		go c.runAcceptLoop(listener, exposure)
 		return nil, nil
@@ -397,43 +380,35 @@ func (c *browserConnector) runEndpointUpdates(listener *socketListener, exposure
 	}
 }
 
-func (c *browserConnector) closeListener(_ js.Value, args []js.Value) any {
-	if len(args) < 1 {
-		return promise(func() (any, error) { return nil, nil })
+func (c *browserConnector) listener(args []js.Value) *socketListener {
+	if len(args) == 0 {
+		return nil
 	}
-	listenerID, ok := jsUint64(args[0])
+	id, ok := jsUint64(args[0])
 	if !ok {
-		return promise(func() (any, error) { return nil, nil })
+		return nil
 	}
 	c.mu.Lock()
-	listener := c.listeners[listenerID]
-	c.mu.Unlock()
+	defer c.mu.Unlock()
+	return c.listeners[id]
+}
+
+func (c *browserConnector) closeListener(_ js.Value, args []js.Value) any {
+	listener := c.listener(args)
 	return promise(func() (any, error) {
-		if listener == nil {
-			return nil, nil
+		if listener != nil {
+			c.shutdownListener(listener, "")
 		}
-		c.shutdownListener(listener, "")
 		return nil, nil
 	})
 }
 
 func (c *browserConnector) acceptAck(_ js.Value, args []js.Value) any {
-	if len(args) < 1 {
-		return nil
-	}
-	listenerID, ok := jsUint64(args[0])
-	if !ok {
-		return nil
-	}
-	c.mu.Lock()
-	listener := c.listeners[listenerID]
-	c.mu.Unlock()
-	if listener == nil {
-		return nil
-	}
-	select {
-	case <-listener.acceptSlots:
-	default:
+	if listener := c.listener(args); listener != nil {
+		select {
+		case <-listener.acceptSlots:
+		default:
+		}
 	}
 	return nil
 }
@@ -442,12 +417,9 @@ func (c *browserConnector) socket(args []js.Value) *socketConn {
 	if len(args) < 2 {
 		return nil
 	}
-	listenerID, ok := jsUint64(args[0])
-	if !ok {
-		return nil
-	}
-	connID, ok := jsUint64(args[1])
-	if !ok {
+	listenerID, validListener := jsUint64(args[0])
+	connID, validConn := jsUint64(args[1])
+	if !validListener || !validConn {
 		return nil
 	}
 	c.mu.Lock()
@@ -487,27 +459,14 @@ func (c *browserConnector) writeConn(_ js.Value, args []js.Value) any {
 	if length > 0 {
 		js.CopyBytesToGo(data, chunk)
 	}
-	p, resolve, reject := newDeferredPromise()
-	sc.enqueueReservedWrite(writeRequest{
-		data:    data,
-		resolve: resolve,
-		reject:  reject,
-	})
-	return p
+	return sc.enqueueWrite(data)
 }
 
 func (c *browserConnector) closeWriteConn(_ js.Value, args []js.Value) any {
-	sc := c.socket(args)
-	if sc == nil {
-		return rejectedPromise(errSocketClosed)
+	if sc := c.socket(args); sc != nil {
+		return sc.enqueueWrite(nil)
 	}
-	p, resolve, reject := newDeferredPromise()
-	sc.enqueueCloseWrite(writeRequest{
-		closeWrite: true,
-		resolve:    resolve,
-		reject:     reject,
-	})
-	return p
+	return rejectedPromise(errSocketClosed)
 }
 
 func (c *browserConnector) closeConn(_ js.Value, args []js.Value) any {
@@ -515,13 +474,6 @@ func (c *browserConnector) closeConn(_ js.Value, args []js.Value) any {
 		sc.close()
 	}
 	return nil
-}
-
-func (c *browserConnector) removeListener(listener *socketListener) {
-	c.mu.Lock()
-	delete(c.listeners, listener.id)
-	c.mu.Unlock()
-	listener.cancel()
 }
 
 func (c *browserConnector) shutdownListener(listener *socketListener, reason string) {
@@ -563,39 +515,40 @@ func (c *browserConnector) runAcceptLoop(listener *socketListener, exposure *sdk
 			return
 		}
 
-		connID := c.nextConnID.Add(1)
-		connCtx, connCancel := context.WithCancel(listener.ctx)
-		stateful, ok := conn.(interface{ ConnectionState() tls.ConnectionState })
-		sc := &socketConn{
-			id:           connID,
-			listener:     listener,
-			conn:         conn,
-			useTLS:       ok && stateful.ConnectionState().HandshakeComplete,
-			ctx:          connCtx,
-			cancel:       connCancel,
-			creditSignal: make(chan struct{}, 1),
-			writeSignal:  make(chan struct{}, 1),
-		}
-
-		if !c.registerSocketConn(sc) {
-			connCancel()
-			_ = conn.Close()
+		if !c.acceptSocket(listener, conn) {
 			return
 		}
-
-		listener.callbacks.Call("onAccept", float64(connID), sc.useTLS)
-		go c.runConnReadLoop(sc)
-		go c.runConnWriteLoop(sc)
 	}
 }
 
-func (c *browserConnector) registerSocketConn(sc *socketConn) bool {
+func (c *browserConnector) acceptSocket(listener *socketListener, conn net.Conn) bool {
+	stateful, ok := conn.(interface{ ConnectionState() tls.ConnectionState })
+	ctx, cancel := context.WithCancel(listener.ctx)
+	sc := &socketConn{
+		id:           c.nextConnID.Add(1),
+		listener:     listener,
+		conn:         conn,
+		useTLS:       ok && stateful.ConnectionState().HandshakeComplete,
+		ctx:          ctx,
+		cancel:       cancel,
+		creditSignal: make(chan struct{}, 1),
+		// Admission counts in-flight writes too. One extra slot guarantees
+		// that the final CloseWrite never blocks a JS callback.
+		writes: make(chan *writeRequest, maxConnWriteRequests+1),
+	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.listeners[sc.listener.id] != sc.listener {
+	if c.listeners[listener.id] != listener {
+		c.mu.Unlock()
+		cancel()
+		_ = conn.Close()
 		return false
 	}
-	sc.listener.conns[sc.id] = sc
+	listener.conns[sc.id] = sc
+	c.mu.Unlock()
+
+	listener.callbacks.Call("onAccept", float64(sc.id), sc.useTLS, maxConnReadWindow)
+	go c.runConnReadLoop(sc)
+	go sc.runWrites()
 	return true
 }
 
@@ -619,9 +572,9 @@ func (c *browserConnector) closeSocketConn(sc *socketConn) {
 // Only the owner that removed the socket or detached its listener closes it.
 func (sc *socketConn) close() {
 	sc.writeMu.Lock()
-	sc.connClosed = true
-	sc.writeMu.Unlock()
 	sc.cancel()
+	close(sc.writes)
+	sc.writeMu.Unlock()
 	go func() { _ = sc.conn.Close() }()
 }
 
@@ -647,94 +600,76 @@ func (c *browserConnector) runConnReadLoop(sc *socketConn) {
 			js.CopyBytesToJS(chunk, buf[:n])
 			sc.listener.callbacks.Call("onData", float64(sc.id), chunk)
 		}
-		if err != nil {
-			if sc.ctx.Err() != nil {
-				return
-			}
-			if errors.Is(err, io.EOF) {
-				if transportDone != nil {
-					select {
-					case <-transportDone:
-						c.closeSocketConn(sc)
-						return
-					default:
-					}
-				}
-				sc.listener.callbacks.Call("onEnd", float64(sc.id))
-				if transportDone != nil {
-					go c.closeConnWhenTransportDone(sc, transportDone)
-				}
-				return
-			}
-			if errors.Is(err, net.ErrClosed) {
+		if err == nil {
+			continue
+		}
+		if sc.ctx.Err() != nil {
+			return
+		}
+		if errors.Is(err, io.EOF) {
+			select {
+			case <-transportDone:
 				c.closeSocketConn(sc)
 				return
+			default:
 			}
+			sc.listener.callbacks.Call("onEnd", float64(sc.id))
+			// A peer FIN leaves the other direction usable until the carrier dies.
+			select {
+			case <-sc.ctx.Done():
+			case <-transportDone:
+				c.closeSocketConn(sc)
+			}
+			return
+		}
+		if !errors.Is(err, net.ErrClosed) {
 			sc.listener.callbacks.Call("onConnError", float64(sc.id), err.Error())
-			c.closeSocketConn(sc)
-			return
 		}
-	}
-}
-
-func (c *browserConnector) closeConnWhenTransportDone(sc *socketConn, transportDone <-chan struct{}) {
-	select {
-	case <-transportDone:
 		c.closeSocketConn(sc)
-	case <-sc.ctx.Done():
+		return
 	}
 }
 
-func (c *browserConnector) runConnWriteLoop(sc *socketConn) {
-	for {
-		batch, closed := sc.nextWriteBatch()
-		for _, req := range batch {
-			c.executeWriteRequest(sc, req)
+func (sc *socketConn) runWrites() {
+	for req := range sc.writes {
+		err := sc.write(req.data)
+		if req.data != nil {
+			sc.releaseWrite(len(req.data))
 		}
-		if closed {
-			return
-		}
-	}
-}
-
-func (c *browserConnector) executeWriteRequest(sc *socketConn, req writeRequest) {
-	if !req.closeWrite {
-		defer sc.releaseWrite(len(req.data))
-	}
-	if sc.ctx.Err() != nil {
-		rejectError(req.reject, errSocketClosed)
-		return
-	}
-	if req.closeWrite {
-		if sc.useTLS {
-			rejectError(req.reject, errTLSHalfCloseUnsupported)
-			return
-		}
-		var err error
-		if half, ok := sc.conn.(interface{ CloseWrite() error }); ok {
-			err = half.CloseWrite()
-		}
-		if err != nil && !errors.Is(err, net.ErrClosed) {
-			rejectError(req.reject, err)
-			return
-		}
-		req.resolve.Invoke(js.Undefined())
-		return
-	}
-	written := 0
-	for written < len(req.data) {
-		n, err := sc.conn.Write(req.data[written:])
 		if err != nil {
 			rejectError(req.reject, err)
-			return
+		} else {
+			req.resolve.Invoke(js.Undefined())
+		}
+	}
+}
+
+func (sc *socketConn) write(data []byte) error {
+	if sc.ctx.Err() != nil {
+		return errSocketClosed
+	}
+	if data == nil {
+		if sc.useTLS {
+			return errTLSHalfCloseUnsupported
+		}
+		if half, ok := sc.conn.(interface{ CloseWrite() error }); ok {
+			if err := half.CloseWrite(); !errors.Is(err, net.ErrClosed) {
+				return err
+			}
+		}
+		return nil
+	}
+	for len(data) > 0 {
+		n, err := sc.conn.Write(data)
+		if err != nil {
+			return err
 		}
 		if n == 0 {
-			rejectError(req.reject, io.ErrShortWrite)
-			return
+			return io.ErrShortWrite
 		}
-		written += n
+		data = data[n:]
 	}
-	req.resolve.Invoke(js.Undefined())
+	return nil
 }
 
 func (sc *socketConn) addBuffered(n int) {
@@ -778,7 +713,7 @@ func (sc *socketConn) waitReadWindow(transportDone <-chan struct{}) int {
 func (sc *socketConn) reserveWrite(length int) error {
 	sc.writeMu.Lock()
 	defer sc.writeMu.Unlock()
-	if sc.connClosed {
+	if sc.ctx.Err() != nil {
 		return errSocketClosed
 	}
 	if sc.writeClosed {
@@ -794,78 +729,35 @@ func (sc *socketConn) reserveWrite(length int) error {
 
 func (sc *socketConn) releaseWrite(length int) {
 	sc.writeMu.Lock()
-	sc.pendingWriteBytes = max(sc.pendingWriteBytes-length, 0)
-	sc.pendingWriteCount = max(sc.pendingWriteCount-1, 0)
+	sc.pendingWriteBytes -= length
+	sc.pendingWriteCount--
 	sc.writeMu.Unlock()
 }
 
-func (sc *socketConn) enqueueReservedWrite(req writeRequest) {
+// Copying from JS can re-enter the bridge. Recheck closure after the copy,
+// and never invoke a JS callback under writeMu.
+func (sc *socketConn) enqueueWrite(data []byte) js.Value {
+	p, resolve, reject := newDeferredPromise()
 	sc.writeMu.Lock()
-	if sc.connClosed || sc.writeClosed {
-		closed := sc.connClosed
-		sc.pendingWriteBytes = max(sc.pendingWriteBytes-len(req.data), 0)
-		sc.pendingWriteCount = max(sc.pendingWriteCount-1, 0)
+	closed := sc.ctx.Err() != nil
+	if !closed && !sc.writeClosed {
+		sc.writeClosed = data == nil
+		sc.writes <- &writeRequest{data: data, resolve: resolve, reject: reject}
 		sc.writeMu.Unlock()
-		if closed {
-			rejectError(req.reject, errSocketClosed)
-		} else {
-			rejectError(req.reject, errSocketWriteClosed)
-		}
-		return
+		return p
 	}
-	sc.writeQueue = append(sc.writeQueue, req)
 	sc.writeMu.Unlock()
-
-	select {
-	case sc.writeSignal <- struct{}{}:
-	default:
+	if data == nil {
+		resolve.Invoke(js.Undefined())
+		return p
 	}
-}
-
-func (sc *socketConn) enqueueCloseWrite(req writeRequest) {
-	sc.writeMu.Lock()
-	if sc.connClosed || sc.writeClosed {
-		sc.writeMu.Unlock()
-		req.resolve.Invoke(js.Undefined())
-		return
+	sc.releaseWrite(len(data))
+	if closed {
+		rejectError(reject, errSocketClosed)
+	} else {
+		rejectError(reject, errSocketWriteClosed)
 	}
-	sc.writeClosed = true
-	sc.writeQueue = append(sc.writeQueue, req)
-	sc.writeMu.Unlock()
-
-	select {
-	case sc.writeSignal <- struct{}{}:
-	default:
-	}
-}
-
-func (sc *socketConn) nextWriteBatch() ([]writeRequest, bool) {
-	for {
-		sc.writeMu.Lock()
-		if len(sc.writeQueue) > 0 {
-			batch := sc.writeQueue
-			sc.writeQueue = nil
-			closed := sc.connClosed
-			sc.writeMu.Unlock()
-			return batch, closed
-		}
-		if sc.connClosed {
-			sc.writeMu.Unlock()
-			return nil, true
-		}
-		sc.writeMu.Unlock()
-
-		select {
-		case <-sc.ctx.Done():
-			sc.writeMu.Lock()
-			batch := sc.writeQueue
-			sc.writeQueue = nil
-			sc.connClosed = true
-			sc.writeMu.Unlock()
-			return batch, true
-		case <-sc.writeSignal:
-		}
-	}
+	return p
 }
 
 func promise(run func() (any, error)) js.Value {
@@ -893,9 +785,7 @@ func newDeferredPromise() (promiseVal, resolve, reject js.Value) {
 }
 
 func rejectedPromise(err error) js.Value {
-	p, _, reject := newDeferredPromise()
-	rejectError(reject, err)
-	return p
+	return js.Global().Get("Promise").Call("reject", js.Global().Get("Error").New(err.Error()))
 }
 
 func rejectError(reject js.Value, err error) {

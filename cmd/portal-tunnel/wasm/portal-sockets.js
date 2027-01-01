@@ -15,7 +15,7 @@
   }
 
   class PortalConnection {
-    constructor(bridge, listener, id, tls) {
+    constructor(bridge, listener, id, tls, readWindow) {
       this._bridge = bridge;
       this._listener = listener;
       this.id = id;
@@ -29,90 +29,56 @@
         tls,
       });
 
-      this._readQueue = [];
-      this._readController = null;
-      this._pullPending = false;
+      this._readWindow = readWindow;
+      this._outstanding = 0;
       this._readEnded = false;
-      this._readCancelled = false;
-      this._readSettled = false;
-      this._writeController = null;
-      this._writeCloseSettled = false;
+      this._writeSettled = false;
       this._closed = false;
-      this._error = null;
-
       this.closed = new Promise((resolve) => {
         this._resolveClosed = resolve;
       });
 
-      this.readable = new ReadableStream(
-        {
-          start: (controller) => {
-            this._readController = controller;
-          },
-          pull: (controller) => {
-            if (this._readQueue.length > 0) {
-              const chunk = this._readQueue.shift();
-              controller.enqueue(chunk);
-              this._bridge.readCredit(this._listener.id, this.id, chunk.byteLength);
-              if (this._readQueue.length === 0 && this._readEnded && !this._error) {
-                this._settleRead(null);
-              }
-              return;
-            }
-            if (this._error) {
-              this._settleRead(this._error);
-              return;
-            }
-            if (this._readEnded || this._closed) {
-              this._settleRead(null);
-              return;
-            }
-            this._pullPending = true;
-          },
-          cancel: () => {
-            this._readCancelled = true;
-            this._readSettled = true;
-            this._pullPending = false;
-            this._drainReadQueue(true);
-            this._maybeTerminateWhenDrained();
-          },
+      // The stream owns the only byte queue. Go never sends more than one
+      // window ahead, including bytes delivered directly to pending reads.
+      this.readable = new ReadableStream({
+        start: (controller) => { this._readController = controller; },
+        pull: () => this._syncRead(),
+        cancel: () => {
+          this._readController = null;
+          this._syncRead();
         },
-        new CountQueuingStrategy({ highWaterMark: 0 })
-      );
+      }, new ByteLengthQueuingStrategy({ highWaterMark: readWindow }));
 
       this.writable = new WritableStream(
         {
           start: (controller) => {
             this._writeController = controller;
             // The sink's abort callback would wait for a blocked write to finish.
-            controller.signal.addEventListener("abort", () => this._terminate(null, true), { once: true });
+            controller.signal.addEventListener("abort", () => this.close(), { once: true });
           },
           write: async (chunk) => {
-            if (this._closed) throw this._error || new Error("Socket is closed");
+            if (this._closed) throw new Error("Socket is closed");
             try {
               const bytes = toUint8Array(chunk);
-              if (bytes.byteLength === 0) return;
               for (let offset = 0; offset < bytes.byteLength; offset += MAX_WRITE_CHUNK) {
-                const end = Math.min(offset + MAX_WRITE_CHUNK, bytes.byteLength);
-                const slice = offset === 0 && end === bytes.byteLength ? bytes : bytes.subarray(offset, end);
-                await this._bridge.writeConn(this._listener.id, this.id, slice);
+                const slice = bytes.byteLength <= MAX_WRITE_CHUNK ? bytes : bytes.subarray(offset, offset + MAX_WRITE_CHUNK);
+                await bridge.writeConn(listener.id, id, slice);
               }
             } catch (err) {
-              this._writeCloseSettled = true;
-              this._maybeTerminateWhenDrained();
+              this._writeSettled = true;
+              this._finish();
               throw err;
             }
           },
           close: async () => {
             try {
-              await this._bridge.closeWriteConn(this._listener.id, this.id);
+              await bridge.closeWriteConn(listener.id, id);
             } finally {
-              this._writeCloseSettled = true;
-              this._maybeTerminateWhenDrained();
+              this._writeSettled = true;
+              this._finish();
             }
           },
-        },
-        new CountQueuingStrategy({ highWaterMark: 1 })
+        }
       );
     }
 
@@ -120,99 +86,71 @@
       return this._closed;
     }
 
-    _drainReadQueue(grantCredit) {
-      if (this._readQueue.length === 0) return;
-      let bytes = 0;
-      for (const chunk of this._readQueue) {
-        bytes += chunk.byteLength;
+    _syncRead() {
+      const controller = this._readController;
+      const queued = controller ? this._readWindow - controller.desiredSize : 0;
+      const consumed = this._outstanding - queued;
+      this._outstanding = queued;
+      if (this._readEnded && !queued && controller) {
+        this._readController = null;
+        controller.close();
       }
-      this._readQueue.length = 0;
-      if (grantCredit && bytes > 0 && !this._closed) {
-        this._bridge.readCredit(this._listener.id, this.id, bytes);
+      if (consumed && !this._readEnded && this._bridge) {
+        this._bridge.readCredit(this._listener.id, this.id, consumed);
       }
-    }
-
-    _settleRead(err) {
-      if (this._readSettled || !this._readController) return;
-      this._readSettled = true;
-      this._pullPending = false;
-      try {
-        if (err) {
-          this._readController.error(err);
-        } else {
-          this._readController.close();
-        }
-      } catch (_) {}
-      this._maybeTerminateWhenDrained();
+      this._finish();
     }
 
     _pushData(chunk) {
-      if (this._closed) return;
-      if (this._readCancelled || this._readSettled) {
-        this._bridge.readCredit(this._listener.id, this.id, chunk.byteLength);
-        return;
-      }
-      if (this._pullPending && this._readController) {
-        this._pullPending = false;
+      this._outstanding += chunk.byteLength;
+      if (this._readController) {
         this._readController.enqueue(chunk);
-        this._bridge.readCredit(this._listener.id, this.id, chunk.byteLength);
-        if (this._readEnded && !this._error) {
-          this._settleRead(null);
-        }
-        return;
+      } else {
+        // A cancelled reader still allows the writer to send a response.
+        this._syncRead();
       }
-      this._readQueue.push(chunk);
     }
 
     _pushEnd() {
       this._readEnded = true;
-      if (this._readQueue.length === 0) {
-        this._settleRead(null);
-      }
-      this._maybeTerminateWhenDrained();
+      this._syncRead();
     }
 
-    _pushError(message) {
-      const err = new Error(message || "Socket error");
-      this._terminate(err, false);
+    _finish() {
+      if (!this._writeSettled || (this._readController && !this._readEnded)) return;
+      // After both halves finish, unread bytes belong to the page. A later
+      // carrier disconnect must not turn their clean EOF into a stream error.
+      this._releaseTransport();
+      if (!this._readController) this._terminate();
     }
 
-    _pushClose(err) {
-      this._terminate(err || null, false);
+    _releaseTransport() {
+      // Keep the child registered until drain or listener shutdown settles closed.
+      const bridge = this._bridge;
+      this._bridge = null;
+      bridge?.closeConn(this._listener.id, this.id);
     }
 
-    _terminate(err, notifyBridge) {
+    _terminate(err) {
       if (this._closed) return;
       this._closed = true;
-      this._readEnded = true;
-      if (err && !this._error) this._error = err;
-
       this._listener._deleteConnection(this.id);
-      this._drainReadQueue(false);
-      if (!this._readSettled) {
-        this._settleRead(this._error || new Error("Socket is closed"));
+      this._bridge = null;
+      if (this._readEnded && this._writeSettled) {
+        // ReadableStream.close preserves already queued data for a late reader.
+        this._readController?.close();
+      } else {
+        const reason = err || new Error("Socket is closed");
+        this._readController?.error(reason);
+        if (!this._writeController.signal.aborted) this._writeController.error(reason);
       }
-
-      if (this._writeController && !this._writeController.signal.aborted) {
-        try {
-          this._writeController.error(this._error || new Error("Socket is closed"));
-        } catch (_) {}
-      }
-
-      if (notifyBridge) {
-        this._bridge.closeConn(this._listener.id, this.id);
-      }
+      this._readController = null;
       this._resolveClosed();
     }
 
-    _maybeTerminateWhenDrained() {
-      if (!this._closed && this._readSettled && this._writeCloseSettled) {
-        this._terminate(null, true);
-      }
-    }
-
     async close() {
-      this._terminate(null, true);
+      this._releaseTransport();
+      this._terminate();
     }
   }
 
@@ -231,9 +169,7 @@
 
       this._conns = new Map();
       this._acceptQueue = new Map();
-      this._acceptController = null;
       this._acceptPullPending = false;
-      this._acceptSettled = false;
       this._acceptReader = null;
       this._closePromise = null;
 
@@ -254,15 +190,10 @@
               this._bridge.acceptAck(this.id);
               return;
             }
-            if (this.state === "closed") {
-              this._settleAccept(this.closeError);
-              return;
-            }
             this._acceptPullPending = true;
           },
           cancel: () => {
-            this._acceptSettled = true;
-            this._acceptPullPending = false;
+            this._acceptController = null;
             void this.close();
           },
         },
@@ -277,32 +208,14 @@
       }
     }
 
-    _settleAccept(err) {
-      if (this._acceptSettled || !this._acceptController) return;
-      this._acceptSettled = true;
-      this._acceptPullPending = false;
-      try {
-        if (err) {
-          this._acceptController.error(err);
-        } else {
-          this._acceptController.close();
-        }
-      } catch (_) {}
-    }
-
     _finalize(err) {
       if (this.state === "closed") return;
       this.state = "closed";
-      if (err && !this.closeError) {
-        this.closeError = err;
-      }
-
+      this.closeError = err;
       this._acceptQueue.clear();
-      for (const conn of this._conns.values()) {
-        conn._terminate(this.closeError, false);
-      }
-
-      this._settleAccept(this.closeError);
+      for (const conn of this._conns.values()) conn._terminate(err);
+      if (err) this._acceptController?.error(err);
+      else this._acceptController?.close();
       this._resolveClosed();
     }
 
@@ -316,47 +229,27 @@
           this.aliasURL = aliasURL;
           this.relayURL = relayURL;
         },
-        onAccept: (connID, tls) => {
+        onAccept: (connID, tls, readWindow) => {
           if (this.state === "closed" || this.state === "closing") {
             this._bridge.closeConn(this.id, connID);
             this._bridge.acceptAck(this.id);
             return;
           }
-          const conn = new PortalConnection(this._bridge, this, connID, tls);
+          const conn = new PortalConnection(this._bridge, this, connID, tls, readWindow);
           this._conns.set(connID, conn);
-          if (this._acceptSettled) {
-            conn._terminate(null, true);
-            this._bridge.acceptAck(this.id);
-            return;
-          }
-          if (this._acceptPullPending && this._acceptController) {
+          if (this._acceptPullPending) {
             this._acceptPullPending = false;
             this._acceptController.enqueue(conn);
             this._bridge.acceptAck(this.id);
-            return;
+          } else {
+            this._acceptQueue.set(connID, conn);
           }
-          this._acceptQueue.set(connID, conn);
         },
-        onData: (connID, chunk) => {
-          const conn = this._conns.get(connID);
-          if (conn) conn._pushData(chunk);
-        },
-        onEnd: (connID) => {
-          const conn = this._conns.get(connID);
-          if (conn) conn._pushEnd();
-        },
-        onConnError: (connID, message) => {
-          const conn = this._conns.get(connID);
-          if (conn) conn._pushError(message);
-        },
-        onConnClose: (connID) => {
-          const conn = this._conns.get(connID);
-          if (conn) conn._pushClose(this.closeError);
-        },
-        onListenerClose: (errMsg) => {
-          const err = typeof errMsg === "string" && errMsg !== "" ? new Error(errMsg) : null;
-          this._finalize(err);
-        },
+        onData: (id, chunk) => this._conns.get(id)?._pushData(chunk),
+        onEnd: (id) => this._conns.get(id)?._pushEnd(),
+        onConnError: (id, message) => this._conns.get(id)?._terminate(new Error(message || "Socket error")),
+        onConnClose: (id) => this._conns.get(id)?._terminate(this.closeError),
+        onListenerClose: (message) => this._finalize(message ? new Error(message) : null),
       };
 
       const abort = () => { void this.close(); };
@@ -381,9 +274,7 @@
     }
 
     async accept() {
-      if (!this._acceptReader) {
-        this._acceptReader = this.connections.getReader();
-      }
+      this._acceptReader ??= this.connections.getReader();
       const { value, done } = await this._acceptReader.read();
       if (done) return null;
       return value;
