@@ -1,14 +1,9 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import type { ReactNode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { RELAY_API_PATHS } from "@/lib/apiPaths";
 import { APIClientError, apiClient } from "@/lib/apiClient";
 import { ThemeProvider } from "@/components/ThemeProvider";
 import { Admin } from "./Admin";
-
-vi.mock("@ssgoi/react", () => ({
-  SsgoiTransition: ({ children }: { children?: ReactNode }) => <>{children}</>,
-}));
 
 vi.mock("@/lib/apiClient", async () => {
   const actual = await vi.importActual<typeof import("@/lib/apiClient")>("@/lib/apiClient");
