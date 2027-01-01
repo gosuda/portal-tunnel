@@ -21,7 +21,6 @@
     "@types/bun": "^1.5.0",
     "mdsvex": "^1.2.0",
     "pagefind": "^1.6.0",
-    "rehype-slug": "6.0.0",
     "svelte": "^5.63.0",
     "svelte-check": "^4.8.2",
     "tailwindcss": "^4.3.5",
