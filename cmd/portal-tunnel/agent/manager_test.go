@@ -763,6 +763,32 @@ func TestTunnelRestartTimeoutRetainsRuntimeUntilRetry(t *testing.T) {
 	})
 }
 
+func TestUpdateKeepsConfigEditedWhileTunnelStops(t *testing.T) {
+	m, path := testManager(t, testTunnel("web"), testTunnel("other"))
+	edited := bytes.ReplaceAll(readConfigFixture(t, path), []byte("127.0.0.1:3000"), []byte("127.0.0.1:9999"))
+	done := make(chan struct{})
+	m.tunnels["web"].done = done
+	m.tunnels["web"].cancel = func() {
+		writeConfigFixture(t, path, string(edited))
+		close(done)
+	}
+
+	token := "token"
+	req := AgentTunnelUpdateRequest{X402FacilitatorToken: &token}
+	if err := m.UpdateTunnel("web", req); err == nil {
+		t.Fatal("update replaced a config that was edited in the meantime")
+	}
+	if got := readConfigFixture(t, path); !bytes.Equal(got, edited) {
+		t.Fatalf("config after the refused update:\n%s\nwant:\n%s", got, edited)
+	}
+	if err := m.UpdateTunnel("web", req); err != nil {
+		t.Fatalf("retry on the edited config: %v", err)
+	}
+	if got := readConfigFixture(t, path); !bytes.Contains(got, []byte("127.0.0.1:9999")) || !bytes.Contains(got, []byte(token)) {
+		t.Fatalf("retry lost one of the two edits:\n%s", got)
+	}
+}
+
 func TestTunnelConfigRetryAfterDelayedDeletion(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		m, path := testManager(t, testTunnel("old"))

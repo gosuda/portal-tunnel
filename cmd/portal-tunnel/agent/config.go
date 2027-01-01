@@ -1,6 +1,7 @@
 package agent
 
 import (
+	"bytes"
 	"cmp"
 	"errors"
 	"fmt"
@@ -135,8 +136,9 @@ type stagedConfig struct {
 	path string
 	// temp is the document beside path, or empty where the folder refuses it.
 	temp string
-	data []byte
-	mode os.FileMode
+	// old is the live content that data replaces.
+	old, data []byte
+	mode      os.FileMode
 }
 
 // stageConfigDocument prepares a document for the caller to commit or discard.
@@ -147,11 +149,12 @@ func stageConfigDocument(path string, mode os.FileMode, cfg Config) (*stagedConf
 	if mode&0o222 == 0 {
 		return nil, &os.PathError{Op: "write", Path: path, Err: os.ErrPermission}
 	}
-	current, err := os.OpenFile(path, os.O_WRONLY, 0)
+	current, err := os.OpenFile(path, os.O_RDWR, 0)
 	if err != nil {
 		return nil, err
 	}
-	if err := current.Close(); err != nil {
+	old, err := io.ReadAll(current)
+	if err = errors.Join(err, current.Close()); err != nil {
 		return nil, err
 	}
 
@@ -162,10 +165,11 @@ func stageConfigDocument(path string, mode os.FileMode, cfg Config) (*stagedConf
 	if slices.ContainsFunc(cfg.Tunnels, TunnelConfig.holdsSecret) {
 		mode &^= 0o077
 	}
-	staged := &stagedConfig{path: path, data: data, mode: mode}
+	staged := &stagedConfig{path: path, old: old, data: data, mode: mode}
 	tmp, err := os.CreateTemp(filepath.Dir(path), ".agent-config-*")
 	if folderRefusesReplacement(err) {
-		return staged, nil
+		// A refusal here still leaves every tunnel running.
+		return staged, staged.restrict()
 	}
 	if err != nil {
 		return nil, err
@@ -196,6 +200,14 @@ func (s *stagedConfig) discard() {
 }
 
 func (s *stagedConfig) commit() error {
+	// Someone may have edited the file while the tunnels stopped.
+	live, err := os.ReadFile(s.path)
+	if err != nil {
+		return err
+	}
+	if !bytes.Equal(live, s.old) {
+		return errors.New("agent config changed on disk during the update; try again")
+	}
 	if s.temp != "" {
 		if err := os.Rename(s.temp, s.path); !folderRefusesReplacement(err) {
 			return err
@@ -204,28 +216,33 @@ func (s *stagedConfig) commit() error {
 	return s.overwrite()
 }
 
+// restrict removes the access of others before a secret enters the live file.
+func (s *stagedConfig) restrict() error {
+	// Loading the config already made it private on Windows.
+	if runtime.GOOS == "windows" {
+		return nil
+	}
+	info, err := os.Stat(s.path)
+	if err == nil && info.Mode().Perm() != s.mode {
+		err = os.Chmod(s.path, s.mode)
+	}
+	if err != nil {
+		return fmt.Errorf("restrict agent config that holds a secret: %w", err)
+	}
+	return nil
+}
+
 // overwrite serves a config whose folder refuses a replacement. It is not atomic,
 // so a failed write, such as on a full disk, puts the old content back.
 func (s *stagedConfig) overwrite() error {
-	file, err := os.OpenFile(s.path, os.O_RDWR, 0)
+	if err := s.restrict(); err != nil {
+		return err
+	}
+	file, err := os.OpenFile(s.path, os.O_WRONLY, 0)
 	if err != nil {
 		return err
 	}
 	defer file.Close()
-	old, err := io.ReadAll(file)
-	if err != nil {
-		return err
-	}
-	info, err := file.Stat()
-	if err != nil {
-		return err
-	}
-	// Loading the config already made it private on Windows.
-	if runtime.GOOS != "windows" && info.Mode().Perm() != s.mode {
-		if err := file.Chmod(s.mode); err != nil {
-			return fmt.Errorf("restrict agent config that holds a secret: %w", err)
-		}
-	}
 	write := func(data []byte) error {
 		if _, err := file.WriteAt(data, 0); err != nil {
 			return err
@@ -236,7 +253,7 @@ func (s *stagedConfig) overwrite() error {
 		return file.Sync()
 	}
 	if err := write(s.data); err != nil {
-		return errors.Join(err, write(old))
+		return errors.Join(err, write(s.old))
 	}
 	return nil
 }
