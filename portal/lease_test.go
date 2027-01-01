@@ -3013,7 +3013,7 @@ func TestFailedPortUpgradePreservesLiveLeaseAndBridge(t *testing.T) {
 	req.UDPEnabled = true
 	occupied := listenOccupiedUDPPort(t, r.udpPorts.available[0])
 	defer occupied.Close()
-	rejectOccupiedPortWithoutReserve(t, r, req)
+	rejectOccupiedPortWithoutReserve(t, r, req, errUDPPortExhausted)
 	_ = occupied.Close()
 	checkBridge()
 

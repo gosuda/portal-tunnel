@@ -5,6 +5,7 @@ import (
 	"errors"
 	"net"
 	"net/netip"
+	"runtime"
 	"sync"
 	"syscall"
 	"time"
@@ -85,9 +86,13 @@ func (r *leaseRecord) isExpired(now time.Time) bool {
 // Only newly reserved ports are bound here, before publication. Existing
 // sockets stay with their live lease until the registry commits the handoff.
 func (r *leaseRecord) bindPorts() error {
+	addressInUse := syscall.EADDRINUSE
+	if runtime.GOOS == "windows" {
+		addressInUse = syscall.Errno(10048) // WSAEADDRINUSE
+	}
 	if r.datagram != nil {
 		if err := r.datagram.Start(); err != nil {
-			if errors.Is(err, syscall.EADDRINUSE) {
+			if errors.Is(err, addressInUse) {
 				return errUDPPortExhausted
 			}
 			return err
@@ -95,7 +100,7 @@ func (r *leaseRecord) bindPorts() error {
 	}
 	if r.tcpPort > 0 {
 		listener, err := net.ListenTCP("tcp", &net.TCPAddr{Port: r.tcpPort})
-		if errors.Is(err, syscall.EADDRINUSE) {
+		if errors.Is(err, addressInUse) {
 			return errTCPPortExhausted
 		}
 		if err != nil {

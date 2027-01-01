@@ -112,7 +112,7 @@ func TestReverseMuxHalfClosePreservesResponse(t *testing.T) {
 			t.Fatal("idle half-closed stream retained alongside active response")
 		}
 		_ = peer.Close()
-		if _, err := conn.Read(make([]byte, 1)); err != io.EOF {
+		if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
 			t.Fatalf("response ended with %v, want EOF", err)
 		}
 	})

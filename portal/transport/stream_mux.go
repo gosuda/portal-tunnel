@@ -126,7 +126,7 @@ func (c *reverseMuxConn) expire() {
 	}
 	c.closed = true
 	c.mu.Unlock()
-	_ = c.Stream.Reset()
+	_ = c.Reset()
 }
 
 func (c *reverseMuxConn) Close() error {
@@ -140,7 +140,7 @@ func (c *reverseMuxConn) Close() error {
 	// Reply to a peer FIN before resetting. Reset is a no-op after both
 	// FINs, but wakes a peer still blocked writing beyond its window.
 	_ = c.Stream.CloseWrite()
-	return c.Stream.Reset()
+	return c.Reset()
 }
 
 // OpenYamuxStream lets yamux finish publishing its SYN. Canceling midway
