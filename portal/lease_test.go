@@ -19,8 +19,10 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -2045,47 +2047,87 @@ func newTestRegistry(t *testing.T, udpEnabled, tcpPortEnabled bool) *leaseRegist
 	return registry
 }
 
+var (
+	testPortsMu   sync.Mutex
+	usedTestPorts = map[int]struct{}{}
+)
+
 func testPortRange(t *testing.T, size int) (int, int) {
 	t.Helper()
-	for range 100 {
-		first, err := net.ListenTCP("tcp", &net.TCPAddr{Port: 0})
-		if err != nil {
-			t.Fatalf("reserve ephemeral TCP port: %v", err)
-		}
-		minPort := first.Addr().(*net.TCPAddr).Port
-		maxPort := minPort + size - 1
-		listeners, available := reserveEphemeralListeners(minPort, maxPort, first)
-		for _, listener := range listeners {
-			_ = listener.Close()
-		}
-		if available {
-			return minPort, maxPort
-		}
+	if size <= 0 {
+		t.Fatalf("invalid raw transport test port range size %d", size)
 	}
-	t.Fatal("could not find an ephemeral port range for raw transport test")
+	testPortsMu.Lock()
+	defer testPortsMu.Unlock()
+
+	start, end := nonEphemeralTestPortBounds()
+	for minPort := start; minPort+size-1 <= end; minPort++ {
+		maxPort := minPort + size - 1
+		if hasClaimedTestPortLocked(minPort, maxPort) {
+			continue
+		}
+		if !probeRawTransportPortRange(minPort, maxPort) {
+			continue
+		}
+		for port := minPort; port <= maxPort; port++ {
+			usedTestPorts[port] = struct{}{}
+		}
+		return minPort, maxPort
+	}
+	t.Fatalf("could not find %d contiguous non-ephemeral ports in [%d, %d]", size, start, end)
 	return 0, 0
 }
 
-func reserveEphemeralListeners(minPort, maxPort int, first io.Closer) ([]io.Closer, bool) {
-	listeners := []io.Closer{first}
-	available := maxPort <= 65535
-	for port := minPort; available && port <= maxPort; port++ {
-		if port != minPort {
-			listener, listenErr := net.ListenTCP("tcp", &net.TCPAddr{Port: port})
-			if listenErr != nil {
-				available = false
-				break
-			}
-			listeners = append(listeners, listener)
-		}
-		packet, listenErr := net.ListenUDP("udp", &net.UDPAddr{Port: port})
-		if listenErr != nil {
-			available = false
-			break
-		}
-		listeners = append(listeners, packet)
+func nonEphemeralTestPortBounds() (int, int) {
+	start, end := 28000, 30999
+	data, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
+	if err != nil {
+		return start, end
 	}
-	return listeners, available
+	fields := strings.Fields(string(data))
+	if len(fields) != 2 {
+		return start, end
+	}
+	lo, loErr := strconv.Atoi(fields[0])
+	hi, hiErr := strconv.Atoi(fields[1])
+	if loErr == nil && hiErr == nil && start <= hi && end >= lo {
+		return hi + 1, min(hi+3000, 65535)
+	}
+	return start, end
+}
+
+func hasClaimedTestPortLocked(minPort, maxPort int) bool {
+	for port := minPort; port <= maxPort; port++ {
+		if _, claimed := usedTestPorts[port]; claimed {
+			return true
+		}
+	}
+	return false
+}
+
+func probeRawTransportPortRange(minPort, maxPort int) bool {
+	listeners := make([]io.Closer, 0, (maxPort-minPort+1)*2)
+	defer func() {
+		for _, listener := range listeners {
+			_ = listener.Close()
+		}
+	}()
+	if maxPort > 65535 {
+		return false
+	}
+	for port := minPort; port <= maxPort; port++ {
+		tcpLn, err := net.ListenTCP("tcp", &net.TCPAddr{Port: port})
+		if err != nil {
+			return false
+		}
+		listeners = append(listeners, tcpLn)
+		udpConn, err := net.ListenUDP("udp", &net.UDPAddr{Port: port})
+		if err != nil {
+			return false
+		}
+		listeners = append(listeners, udpConn)
+	}
+	return true
 }
 
 func newTestLeaseIdentity(t *testing.T, name string) types.Identity {
@@ -3216,4 +3258,99 @@ func TestStoppedUDPPortRebindSurvivesConcurrentExpiredCleanup(t *testing.T) {
 	if err != nil || second.UDPAddr != first.UDPAddr {
 		t.Fatalf("commitRegister after stopped owner cleanup = %q, %v (want %q)", second.UDPAddr, err, first.UDPAddr)
 	}
+}
+
+// Property: testPortRange allocates contiguous, pairwise-disjoint [minPort, maxPort]
+// intervals strictly outside OS dynamic/ephemeral TCP and UDP port bands so
+// concurrent :0 binds and parallel raw-transport registry tests never steal a
+// probed range before leaseRegistry.Register binds it.
+// Seam: testPortRange + leaseRegistry.Register raw TCP/UDP port binding.
+// Fault detected: probing :0 inside the kernel ephemeral range and releasing the
+// probe socket without a process-wide non-ephemeral reservation ledger.
+func TestPortRangeIsolatesNonEphemeralDisjointRangesUnderConcurrentChurn(t *testing.T) {
+	ephemeralTCP, err := net.ListenTCP("tcp", &net.TCPAddr{Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcpSample := ephemeralTCP.Addr().(*net.TCPAddr).Port
+	_ = ephemeralTCP.Close()
+
+	ephemeralUDP, err := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	udpSample := ephemeralUDP.LocalAddr().(*net.UDPAddr).Port
+	_ = ephemeralUDP.Close()
+
+	stopChurn := make(chan struct{})
+	var churnWG sync.WaitGroup
+	for range 4 {
+		churnWG.Go(func() {
+			for {
+				select {
+				case <-stopChurn:
+					return
+				default:
+				}
+				if l, lErr := net.ListenTCP("tcp", &net.TCPAddr{Port: 0}); lErr == nil {
+					_ = l.Close()
+				}
+				if u, uErr := net.ListenUDP("udp", &net.UDPAddr{Port: 0}); uErr == nil {
+					_ = u.Close()
+				}
+			}
+		})
+	}
+	defer func() {
+		close(stopChurn)
+		churnWG.Wait()
+	}()
+
+	type portInterval struct {
+		minPort int
+		maxPort int
+	}
+	const allocations = 24
+	got := make([]portInterval, allocations)
+	var allocWG sync.WaitGroup
+	for idx := range allocations {
+		allocWG.Go(func() {
+			minPort, maxPort := testPortRange(t, 2)
+			got[idx] = portInterval{minPort: minPort, maxPort: maxPort}
+		})
+	}
+	allocWG.Wait()
+
+	claimed := make(map[int]int, allocations*2)
+	for idx, rng := range got {
+		if rng.maxPort-rng.minPort != 1 {
+			t.Fatalf("allocation %d size = [%d, %d], want contiguous pair", idx, rng.minPort, rng.maxPort)
+		}
+		for port := rng.minPort; port <= rng.maxPort; port++ {
+			if !isIsolatedRawTransportTestPort(port) {
+				t.Fatalf("testPortRange returned non-isolated port %d (ephemeral samples tcp=%d udp=%d)", port, tcpSample, udpSample)
+			}
+			if prev, exists := claimed[port]; exists {
+				t.Fatalf("testPortRange reused port %d across allocations %d and %d without isolation", port, prev, idx)
+			}
+			claimed[port] = idx
+		}
+	}
+}
+
+func isIsolatedRawTransportTestPort(port int) bool {
+	if data, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range"); err == nil {
+		fields := strings.Fields(string(data))
+		if len(fields) == 2 {
+			lo, loErr := strconv.Atoi(fields[0])
+			hi, hiErr := strconv.Atoi(fields[1])
+			if loErr == nil && hiErr == nil && port >= lo && port <= hi {
+				return false
+			}
+			if loErr == nil && hiErr == nil && 28000 <= hi && 30999 >= lo {
+				return port > hi && port <= 65535
+			}
+		}
+	}
+	return port >= 28000 && port <= 30999
 }
