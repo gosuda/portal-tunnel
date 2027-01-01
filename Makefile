@@ -1,4 +1,4 @@
-.PHONY: scoreboard scoreboard-check help install install-lint fmt vet lint lint-auto test test-unit test-go-unit test-e2e tidy all run build build-frontend build-docs build-tunnel build-wasm build-server build-server-bin clean check-env-example check-charts env-reference
+.PHONY: scoreboard scoreboard-check verify-merge help install install-lint fmt vet lint lint-auto test test-unit test-go-unit test-e2e tidy all run build build-frontend build-docs build-tunnel build-wasm build-server build-server-bin clean check-env-example check-charts env-reference
 
 .DEFAULT_GOAL := help
 
@@ -19,6 +19,7 @@ help:
 	@echo "  make fmt               - Apply gofmt/goimports"
 	@echo "  make lint-auto         - Run autofix lint/format pipeline"
 	@echo "  make test              - Run Go and frontend tests"
+	@echo "  make verify-merge      - Run Go CI checks on HEAD merged with origin/main"
 	@echo "  make check-env-example - Fail if .env.example is missing a configuration key"
 	@echo "  make check-charts      - Lint the Helm charts and validate the Kubernetes examples"
 	@echo "  make scoreboard        - Measure every feature and rewrite docs/maintainer/scoreboard.md"
@@ -66,6 +67,23 @@ test-go-unit:
 
 test-e2e:
 	go test -count=1 -v -parallel=4 ./e2e/...
+
+verify-merge:
+	@set -e; \
+	if [ -n "$$(git status --porcelain)" ]; then \
+		echo "[verify-merge] working tree is dirty; commit or clean changes first" >&2; \
+		exit 1; \
+	fi; \
+	git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main; \
+	wt="$$(mktemp -d "$${TMPDIR:-/tmp}/portal-verify-merge.XXXXXX")"; \
+	cleanup() { git worktree remove --force "$$wt" >/dev/null 2>&1 || { rm -rf "$$wt"; git worktree prune >/dev/null 2>&1 || true; }; }; \
+	trap cleanup EXIT; \
+	trap 'exit 130' INT; \
+	trap 'exit 143' TERM; \
+	git worktree add --detach "$$wt" HEAD >/dev/null; \
+	git -C "$$wt" -c user.name="verify-merge" -c user.email="verify-merge@localhost" -c commit.gpgsign=false merge --no-gpg-sign --no-verify --no-edit --no-ff origin/main; \
+	(cd "$$wt" && GOTOOLCHAIN="$$(awk '/^go / { print "go" $$2; exit }' go.mod)" go mod tidy && git diff --exit-code -- go.mod go.sum); \
+	$(MAKE) -C "$$wt" vet lint test-go-unit
 
 scoreboard: build-wasm
 	go run ./cmd/internal/scoreboard
