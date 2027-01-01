@@ -43,7 +43,7 @@ export function TunnelCommandForm(): JSX.Element {
 
   const currentOrigin = readCurrentOrigin();
   const share = classifyShareInput(target);
-  const { installBlock, runBlock } = buildTunnelCommandParts({
+  const { installBlock, runBlock, command } = buildTunnelCommandParts({
     currentOrigin,
     target: share.target,
     name,
@@ -51,7 +51,7 @@ export function TunnelCommandForm(): JSX.Element {
     shareKind: share.kind,
     servePath: share.path,
   });
-  const copied = copiedKey !== null;
+  const copied = copiedKey === command;
 
   return (
     <div className="space-y-4 py-1">
@@ -148,7 +148,7 @@ export function TunnelCommandForm(): JSX.Element {
           </pre>
           <button
             type="button"
-            onClick={() => void copy(`${installBlock}\n${runBlock}`)}
+            onClick={() => void copy(command, command)}
             className="absolute right-2 top-1/2 -translate-y-1/2 rounded-md p-2 transition-colors hover:bg-background/70 dark:hover:bg-black/20"
             aria-label="Copy command"
           >

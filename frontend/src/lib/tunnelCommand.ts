@@ -24,6 +24,7 @@ export function buildTunnelCommandParts({
 }: TunnelCommandOptions): {
   installBlock: string;
   runBlock: string;
+  command: string;
 } {
   const isFile = shareKind === "file";
   const targetValue = target.trim() === "" ? "3000" : target.trim();
@@ -52,34 +53,18 @@ export function buildTunnelCommandParts({
     : [...leadingArgs, ...exposeArgs];
   const runBlock = ["portal expose", ...exposeOptions].join(" ");
 
-  if (os === "windows") {
-    const installPowerShellURL = new URL(
-      RELAY_API_PATHS.install.powershell,
-      currentOrigin
-    ).toString();
-    return {
-      installBlock: [
-        `$ProgressPreference = 'SilentlyContinue';`,
-        `irm ${formatToken(installPowerShellURL, os)} | iex;`,
-      ].join("\n"),
-      runBlock,
-    };
-  }
-
-  const installScriptURL = new URL(
-    RELAY_API_PATHS.install.shell,
-    currentOrigin
-  ).toString();
-  const curlFlags = isLocalRelayOrigin(currentOrigin) ? "-fksSL" : "-fsSL";
-  return {
-    installBlock: `curl ${curlFlags} ${formatToken(installScriptURL, os)} | bash && export PATH="$HOME/.local/bin:$HOME/bin:$PATH"`,
-    runBlock,
-  };
+  const installBlock = buildInstallBlock(currentOrigin, os);
+  return { installBlock, runBlock, command: `${installBlock}\n${runBlock}` };
 }
 
-export function buildTunnelCommand(options: TunnelCommandOptions): string {
-  const { installBlock, runBlock } = buildTunnelCommandParts(options);
-  return `${installBlock}\n${runBlock}`;
+function buildInstallBlock(currentOrigin: string, os: TunnelCommandOS): string {
+  const path = os === "windows" ? RELAY_API_PATHS.install.powershell : RELAY_API_PATHS.install.shell;
+  const url = formatToken(new URL(path, currentOrigin).toString(), os);
+  if (os === "windows") {
+    return `$ProgressPreference = 'SilentlyContinue';\nirm ${url} | iex;`;
+  }
+  const curlFlags = isLocalRelayOrigin(currentOrigin) ? "-fksSL" : "-fsSL";
+  return `curl ${curlFlags} ${url} | bash && export PATH="$HOME/.local/bin:$HOME/bin:$PATH"`;
 }
 
 export function isLocalRelayOrigin(origin: string): boolean {

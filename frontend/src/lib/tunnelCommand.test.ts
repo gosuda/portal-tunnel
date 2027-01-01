@@ -1,10 +1,10 @@
-import { fireEvent, render, screen } from "@testing-library/react";
+import { act, fireEvent, render, screen } from "@testing-library/react";
 import { createElement } from "react";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 import { TunnelCommandForm } from "@/components/TunnelCommandForm";
 import {
-  buildTunnelCommand,
+  buildTunnelCommandParts,
   isLocalRelayOrigin,
 } from "@/lib/tunnelCommand";
 
@@ -33,8 +33,29 @@ describe("tunnelCommand", () => {
     expect(screen.getByText(/install\.ps1/)).toBeTruthy();
   });
 
+  it("copies the current platform prelude and expose command on separate lines", async () => {
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    try {
+      render(createElement(TunnelCommandForm));
+      fireEvent.click(screen.getByRole("button", { name: /^Windows$/ }));
+      fireEvent.click(screen.getByRole("button", { name: /^File\b/ }));
+      await act(async () => {
+        fireEvent.click(screen.getByRole("button", { name: "Copy command" }));
+      });
+      const origin = window.location.origin;
+      expect(writeText).toHaveBeenCalledWith([
+        `$ProgressPreference = 'SilentlyContinue';`,
+        `irm ${origin}/api/install.ps1 | iex;`,
+        `portal expose --serve index.html --relays ${origin}`,
+      ].join("\n"));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("keeps copied unix commands flat and directly pasteable", () => {
-    const command = buildTunnelCommand({
+    const { command } = buildTunnelCommandParts({
       currentOrigin: "https://localhost",
       target: "3000",
       name: "My App",
@@ -53,12 +74,12 @@ describe("tunnelCommand", () => {
 
   it("keeps Windows commands flat with their install prelude", () => {
     expect(
-      buildTunnelCommand({
+      buildTunnelCommandParts({
         currentOrigin: "https://relay.example.com",
         target: "localhost:3000",
         name: "my-app",
         os: "windows",
-      })
+      }).command
     ).toBe(
       [
         `$ProgressPreference = 'SilentlyContinue';`,
@@ -70,14 +91,14 @@ describe("tunnelCommand", () => {
 
   it("serves a static path with --serve for file share links", () => {
     expect(
-      buildTunnelCommand({
+      buildTunnelCommandParts({
         currentOrigin: "https://localhost",
         target: "",
         name: "my-app",
         os: "unix",
         shareKind: "file",
         servePath: "/Users/me/site/main.html",
-      })
+      }).command
     ).toBe(
       [
         `curl -fksSL https://localhost/api/install.sh | bash && export PATH="$HOME/.local/bin:$HOME/bin:$PATH"`,
@@ -87,7 +108,7 @@ describe("tunnelCommand", () => {
   });
 
   it("quotes an option-like serve path as one shell token", () => {
-    const command = buildTunnelCommand({
+    const { command } = buildTunnelCommandParts({
       currentOrigin: "https://localhost",
       target: "",
       name: "my-app",
@@ -108,24 +129,24 @@ describe("tunnelCommand", () => {
     };
 
     expect(
-      buildTunnelCommand({
+      buildTunnelCommandParts({
         ...base,
         os: "unix",
         servePath: "/Users/me/my site/main.html",
-      })
+      }).command
     ).toContain("portal expose --serve '/Users/me/my site/main.html' --name my-app");
 
     expect(
-      buildTunnelCommand({
+      buildTunnelCommandParts({
         ...base,
         os: "windows",
         servePath: "C:\\Users\\me\\site\\main.html",
-      })
+      }).command
     ).toContain(`portal expose --serve 'C:\\Users\\me\\site\\main.html' --name my-app`);
   });
 
   it("omits --name when name is blank", () => {
-    const command = buildTunnelCommand({
+    const { command } = buildTunnelCommandParts({
       currentOrigin: "https://localhost",
       target: "3000",
       name: "",
@@ -142,7 +163,7 @@ describe("tunnelCommand", () => {
   });
 
   it("uses -fsSL for public relays and guards option-like targets behind --", () => {
-    const command = buildTunnelCommand({
+    const { command } = buildTunnelCommandParts({
       currentOrigin: "https://relay.example.com",
       target: "--serve=.",
       name: "my-app",
