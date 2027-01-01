@@ -51,13 +51,20 @@ Before switching back to a Service, shrink the lease range to fit the cluster
 and load balancer. Charts through v2.9.0 do not have this value. See
 [Run the relay on the node network](/kubernetes#run-the-relay-on-the-node-network).
 
-### Go packages: four exported names are gone
+### Go packages: some exported names changed
 
-`portal.BPSManager.SetIdentityBPS`, `portal.OverlayConfig.CarrierFactory`,
-`utils.HTTPDoJSON` and `utils.RandomServiceName` are removed.
-`BPSManager.SetServiceIdentityBPSLimits` replaces the first one and sets all
-limits at once. The `sdk`, `sdk/appauth` and `types` packages have no
-incompatible change.
+| Package | v2.9.0 | v2.9.1 |
+| --- | --- | --- |
+| `portal` | `BPSManager.SetIdentityBPS` | `BPSManager.SetServiceIdentityBPSLimits`, which sets all limits at once |
+| `portal` | `OverlayConfig.CarrierFactory` | Removed |
+| `portal/overlay` | `Carrier`, `CarrierFactory`, `Config.CarrierFactory` | Removed |
+| `portal/overlay` | `Runtime.HandleConnect` returns three values | Returns two, without the service key |
+| `portal/ivnpnet` | `Node.ListenAddrs`, `Node.NotifyNetworkChange`, `Node.UpdateAdvertisedAddrs` | Removed |
+| `portal/localtls` | `Client.TenantCertPool` | Removed |
+| `utils` | `HTTPDoJSON` | Removed |
+| `utils` | `RandomServiceName` | Moved to `portal/namespace` |
+
+The `sdk`, `sdk/appauth` and `types` packages have no incompatible change.
 
 ## v2.9.0
 
