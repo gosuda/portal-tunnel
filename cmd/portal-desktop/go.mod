@@ -24,7 +24,7 @@ require (
 	github.com/go-jose/go-jose/v4 v4.1.9 // indirect
 	github.com/gogpu/naga v0.22.8 // indirect
 	github.com/golang/protobuf v1.5.4 // indirect
-	github.com/gosuda/keyless_tls v0.0.7 // indirect
+	github.com/gosuda/keyless_tls v0.0.8-0.20270101142459-e0213baf8393 // indirect
 	github.com/gosuda/x402-facilitator v0.0.6-0.20261222201804-0a27b6f73359 // indirect
 	github.com/iotaledger/bcs-go v0.0.0-20250716100925-71f848cac593 // indirect
 	github.com/iotaledger/hive.go/constraints v0.0.0-20240520064018-c635e5900894 // indirect

@@ -37,8 +37,8 @@ github.com/golang/protobuf v1.5.4 h1:i7eJL8qZTpSEXOPTxNKhASYpMn+8e5Q6AdndVa1dWek
 github.com/golang/protobuf v1.5.4/go.mod h1:lnTiLA8Wa4RWRcIUkrtSVa5nRhsEGBg48fD6rSs7xps=
 github.com/google/go-cmp v0.7.0 h1:wk8382ETsv4JYUZwIsn6YpYiWiBsYLSJiTsyBybVuN8=
 github.com/google/go-cmp v0.7.0/go.mod h1:pXiqmnSA92OHEEa9HXL2W4E7lf9JzCmGVUdgjX3N/iU=
-github.com/gosuda/keyless_tls v0.0.7 h1:79y1XHYKLrRiGwu+Cntuio7IIdj47Q+bgJN43X05eHQ=
-github.com/gosuda/keyless_tls v0.0.7/go.mod h1:KPiEp3LW8odCdj+0Bq0waS56ch5+wegCSwaRwFk1wJs=
+github.com/gosuda/keyless_tls v0.0.8-0.20270101142459-e0213baf8393 h1:eWOGsZtqKigvx3TLxEY5gxuH9dt2CKrEfzdyx0Mgg7I=
+github.com/gosuda/keyless_tls v0.0.8-0.20270101142459-e0213baf8393/go.mod h1:KPiEp3LW8odCdj+0Bq0waS56ch5+wegCSwaRwFk1wJs=
 github.com/gosuda/x402-facilitator v0.0.6-0.20261222201804-0a27b6f73359 h1:x8P7xdgDN0rxzkYpa+j/BlHacvBd3giFSZdBhaVJUK0=
 github.com/gosuda/x402-facilitator v0.0.6-0.20261222201804-0a27b6f73359/go.mod h1:UBs1GIj/Jx1o0GKx9EWSJzo3Yxi2AKA7B5X6e/GEQzE=
 github.com/hashicorp/yamux v0.1.2 h1:XtB8kyFOyHXYVFnwT5C3+Bdo8gArse7j2AQ0DA0Uey8=

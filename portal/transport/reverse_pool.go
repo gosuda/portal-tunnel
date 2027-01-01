@@ -19,23 +19,25 @@ var (
 // Idle keepalives detect disconnected peers; activation framing and carriers
 // belong to the caller.
 type ReversePool struct {
-	mu           sync.Mutex
-	cond         *sync.Cond
-	notify       chan struct{}
-	ready        []*pooledConn
-	idleInterval time.Duration
-	readyLimit   int
-	reserved     int
-	paused       bool
-	closing      bool
-	closeOnce    sync.Once
+	mu            sync.Mutex
+	cond          *sync.Cond
+	notify        chan struct{}
+	ready         []*pooledConn
+	idleInterval  time.Duration
+	readyLimit    int
+	reserved      int
+	probing       int
+	pauseGen      uint64
+	paused        bool
+	closing       bool
+	keepaliveStop chan struct{}
+	keepaliveDone chan struct{}
+	closeOnce     sync.Once
 }
 
 type pooledConn struct {
 	net.Conn
-	stop chan struct{}
-	done chan struct{}
-	err  error
+	nextKeepalive time.Time
 }
 
 type offerReservation struct {
@@ -75,7 +77,7 @@ func (p *ReversePool) ReserveOffer(conn net.Conn) (*offerReservation, error) {
 	if p.closing {
 		return nil, net.ErrClosed
 	}
-	if p.readyLimit > 0 && len(p.ready)+p.reserved >= p.readyLimit {
+	if p.readyLimit > 0 && len(p.ready)+p.reserved+p.probing >= p.readyLimit {
 		return nil, errPoolFull
 	}
 	p.reserved++
@@ -95,9 +97,13 @@ func (r *offerReservation) Commit() error {
 		p.cond.Broadcast()
 		return errPoolPaused
 	}
-	c := &pooledConn{Conn: r.conn, stop: make(chan struct{}), done: make(chan struct{})}
-	p.ready = append(p.ready, c)
-	go p.keepIdle(c)
+	// Close drains acknowledged reservations after their ownership transfers.
+	var nextKeepalive time.Time
+	if p.idleInterval > 0 {
+		nextKeepalive = time.Now().Add(p.idleInterval)
+		p.ensureKeepaliveLocked()
+	}
+	p.ready = append(p.ready, &pooledConn{Conn: r.conn, nextKeepalive: nextKeepalive})
 	p.signalLocked()
 	p.cond.Broadcast()
 	return nil
@@ -114,8 +120,8 @@ func (r *offerReservation) Cancel() {
 	}
 }
 
-// Acquire stops idle writes before transferring a connection to its caller.
-// It does not write a raw/TLS start frame or retain the acquired connection.
+// Acquire transfers a ready connection to its caller with no concurrent idle
+// writes. It does not write a raw/TLS start frame or retain the connection.
 func (p *ReversePool) Acquire(ctx context.Context) (net.Conn, error) {
 	return p.acquire(ctx, true)
 }
@@ -136,22 +142,11 @@ func (p *ReversePool) acquire(ctx context.Context, wait bool) (net.Conn, error) 
 			p.mu.Unlock()
 			return nil, net.ErrClosed
 		}
-		if len(p.ready) > 0 {
-			c := p.ready[0]
-			p.ready[0] = nil
-			p.ready = p.ready[1:]
-			close(c.stop)
+		if n := len(p.ready); n > 0 {
+			c := p.ready[n-1]
+			p.ready[n-1] = nil
+			p.ready = p.ready[:n-1]
 			p.mu.Unlock()
-			select {
-			case <-c.done:
-			case <-ctx.Done():
-				_ = c.Close()
-				<-c.done
-				return nil, ctx.Err()
-			}
-			if c.err != nil {
-				continue
-			}
 			if err := ctx.Err(); err != nil {
 				_ = c.Close()
 				return nil, err
@@ -186,6 +181,7 @@ func (p *ReversePool) Pause() (closeIdle func()) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.paused = true
+	p.pauseGen++
 	ready := p.detachReadyLocked()
 	if len(ready) == 0 {
 		return nil
@@ -204,29 +200,34 @@ func (p *ReversePool) Close() {
 	p.closeOnce.Do(func() {
 		p.mu.Lock()
 		p.closing = true
+		stop := p.keepaliveStop
+		done := p.keepaliveDone
+		p.keepaliveStop = nil
+		if stop != nil {
+			close(stop)
+		}
 		p.signalLocked()
-		for p.reserved > 0 {
+		for p.reserved > 0 || p.probing > 0 {
 			p.cond.Wait()
 		}
 		ready := p.detachReadyLocked()
 		p.mu.Unlock()
 		closeDetached(ready)
+		if done != nil {
+			<-done
+		}
 	})
 }
 
 func (p *ReversePool) detachReadyLocked() []*pooledConn {
 	ready := p.ready
 	p.ready = nil
-	for _, c := range ready {
-		close(c.stop)
-	}
 	return ready
 }
 
 func closeDetached(ready []*pooledConn) {
 	for _, c := range ready {
 		_ = c.Close()
-		<-c.done
 	}
 }
 
@@ -241,35 +242,82 @@ func (p *ReversePool) signalLocked() {
 	p.notify = make(chan struct{})
 }
 
-func (p *ReversePool) removeConnLocked(c *pooledConn) {
-	for i, queued := range p.ready {
-		if queued == c {
-			p.ready = append(p.ready[:i], p.ready[i+1:]...)
-			break
+func (p *ReversePool) ensureKeepaliveLocked() {
+	if p.idleInterval <= 0 || p.closing || p.keepaliveStop != nil {
+		return
+	}
+	stop := make(chan struct{})
+	done := make(chan struct{})
+	p.keepaliveStop = stop
+	p.keepaliveDone = done
+	go p.runKeepalive(stop, done)
+}
+
+func (p *ReversePool) runKeepalive(stop <-chan struct{}, done chan<- struct{}) {
+	defer close(done)
+	step := max(p.idleInterval/2, 5*time.Millisecond)
+	ticker := time.NewTicker(step)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-stop:
+			return
+		case now := <-ticker.C:
+			p.probeDueIdle(now)
 		}
 	}
 }
 
-func (p *ReversePool) keepIdle(c *pooledConn) {
-	defer close(c.done)
-	if p.idleInterval <= 0 {
-		<-c.stop
-		return
-	}
-	ticker := time.NewTicker(p.idleInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-c.stop:
+func (p *ReversePool) probeDueIdle(now time.Time) {
+	const maxConcurrentProbes = 4
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	for p.probing < maxConcurrentProbes {
+		c := p.takeDueLocked(now)
+		if c == nil {
 			return
-		case <-ticker.C:
 		}
-		if c.err = WriteKeepalive(c.Conn); c.err != nil {
+		p.probing++
+		go p.probeIdle(c, p.pauseGen, now)
+	}
+}
+
+// Offers and successful probes append under mu with the same idle interval.
+// The oldest deadline is always at the front; acquisitions pop from the back.
+func (p *ReversePool) takeDueLocked(now time.Time) *pooledConn {
+	if p.closing || p.paused || len(p.ready) == 0 || now.Before(p.ready[0].nextKeepalive) {
+		return nil
+	}
+	c := p.ready[0]
+	p.ready[0] = nil
+	p.ready = p.ready[1:]
+	return c
+}
+
+func (p *ReversePool) probeIdle(c *pooledConn, gen uint64, now time.Time) {
+	for {
+		err := WriteKeepalive(c.Conn)
+		p.mu.Lock()
+		if err == nil && !p.closing && !p.paused && p.pauseGen == gen {
+			c.nextKeepalive = time.Now().Add(p.idleInterval)
+			p.ready = append(p.ready, c)
+			p.signalLocked()
+		} else {
+			p.mu.Unlock()
 			_ = c.Close()
 			p.mu.Lock()
-			p.removeConnLocked(c)
+		}
+		if p.pauseGen != gen {
+			c = nil
+		} else {
+			c = p.takeDueLocked(now)
+		}
+		if c == nil {
+			p.probing--
+			p.cond.Broadcast()
 			p.mu.Unlock()
 			return
 		}
+		p.mu.Unlock()
 	}
 }

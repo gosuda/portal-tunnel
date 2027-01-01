@@ -118,11 +118,14 @@ func stageDesktop(version, dst string) (string, string, error) {
 	if !ok {
 		return "", "", fmt.Errorf("no Portal Desktop release for %s/%s", runtime.GOOS, runtime.GOARCH)
 	}
+	assetURL, err := releaseAssetURL(version, filename)
+	if err != nil {
+		return "", "", err
+	}
 	dir, err := os.MkdirTemp(filepath.Dir(dst), ".portal-desktop-update-")
 	if err != nil {
 		return "", "", err
 	}
-	assetURL := releaseAssetURL(version, filename)
 	asset, err := fetchUpdateBinary(dir, assetURL)
 	if errors.Is(err, errReleaseAssetNotFound) {
 		return "", dir, desktopMissingError(version, dst)

@@ -9,23 +9,23 @@
   "scripts": {
     "dev": "vite dev",
     "build": "vite build && npx pagefind --site build && cp -r build/pagefind static/",
-    "typecheck": "svelte-kit sync && tsc --noEmit && svelte-check --tsconfig ./tsconfig.json",
+    "typecheck": "svelte-kit sync && tsc --noEmit --runExternalCode && svelte-check --tsconfig ./tsconfig.json",
     "test": "bun test",
     "preview": "vite preview"
   },
   "devDependencies": {
     "@sveltejs/adapter-static": "^4.0.2",
     "@sveltejs/kit": "^3.7.0",
+    "@sveltejs/ts-content-mapper": "^0.2.2",
     "@tailwindcss/typography": "^0.5.20",
     "@tailwindcss/vite": "^4.3.5",
     "@types/bun": "^1.5.0",
-    "mdsvex": "^0.12.8",
+    "mdsvex": "^1.2.0",
     "pagefind": "^1.6.0",
-    "rehype-slug": "6.0.0",
     "svelte": "^5.63.0",
     "svelte-check": "^4.8.2",
     "tailwindcss": "^4.3.5",
-    "typescript": "^6.0.3",
+    "typescript": "^7.1.2",
     "vite": "^8.4.6"
   },
   "type": "module",

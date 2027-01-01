@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"io"
-	"maps"
 	"net"
 	"sync"
 	"sync/atomic"
@@ -14,6 +13,13 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
+
+var bridgeBufferPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 64*1024)
+		return &b
+	},
+}
 
 type proxy struct {
 	activeConns  atomic.Int64
@@ -41,8 +47,10 @@ func (p *proxy) bridge(ctx context.Context, left, right net.Conn, identityKey ty
 		transport.AbortReverseStream(right)
 	})
 	pump := func(dst, src net.Conn) {
+		bufPtr := bridgeBufferPool.Get().(*[]byte)
+		defer bridgeBufferPool.Put(bufPtr)
 		writer := throttledConn{dst, ctx, p, identityKey, bpsManager}
-		if _, err := io.Copy(&writer, src); err != nil && !errors.Is(err, io.EOF) {
+		if _, err := io.CopyBuffer(&writer, src, *bufPtr); err != nil && !errors.Is(err, io.EOF) {
 			cancel()
 			return
 		}
@@ -148,16 +156,13 @@ type BPSManager struct {
 func NewBPSManager(defaultBPS int64) *BPSManager {
 	return &BPSManager{
 		defaultBPS:       defaultBPS,
-		identityBPS:      utils.NewSnapshot(map[types.ServiceIdentityKey]int64{}, maps.Clone[map[types.ServiceIdentityKey]int64]),
+		identityBPS:      utils.NewSnapshot(map[types.ServiceIdentityKey]int64{}),
 		identityLimiters: make(map[types.ServiceIdentityKey]*bpsLimiter),
 	}
 }
 
 func (m *BPSManager) IdentityBPS(key types.ServiceIdentityKey) int64 {
 	if m == nil || !key.Valid() {
-		return 0
-	}
-	if m.identityBPS == nil {
 		return 0
 	}
 	if bps, configured := m.identityBPS.Load()[key]; configured {
@@ -187,10 +192,8 @@ func (m *BPSManager) SetServiceIdentityBPSLimits(next map[types.ServiceIdentityK
 			limits[key] = bps
 		}
 	}
-	if m.identityBPS != nil {
-		m.identityBPS.Store(limits)
-	}
 	m.mu.Lock()
+	m.identityBPS.Store(limits)
 	for key := range m.identityLimiters {
 		bps, configured := limits[key]
 		if !configured {
@@ -207,7 +210,7 @@ func (m *BPSManager) ThrottleIdentityBPS(ctx context.Context, key types.ServiceI
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
-	if m == nil || !key.Valid() || maxBytes <= 0 {
+	if maxBytes <= 0 {
 		return maxBytes, nil
 	}
 

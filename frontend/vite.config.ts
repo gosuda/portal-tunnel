@@ -23,7 +23,19 @@ export default defineConfig({
     emptyOutDir: true,
     rollupOptions: {
       output: {
-        manualChunks: undefined,
+        manualChunks(id) {
+          if (!id.includes("node_modules")) {
+            return undefined;
+          }
+          const path = id.replace(/\\/g, "/");
+          if (/\/node_modules\/(react|react-dom|react-router|react-router-dom|scheduler)\//.test(path)) {
+            return "react-vendor";
+          }
+          if (/\/node_modules\/(@radix-ui|lucide-react|@ssgoi)\//.test(path)) {
+            return "ui-vendor";
+          }
+          return undefined;
+        },
       },
     },
   },

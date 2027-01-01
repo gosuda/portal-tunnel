@@ -1,15 +1,10 @@
 // @vitest-environment-options {"url":"https://remote-svc.example.com/"}
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import type { ReactNode } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { BaseServer } from "@/lib/server";
 import type { ReputationSummary } from "@/types/api";
 import { ServerDetail } from "./ServerDetail";
-
-vi.mock("@ssgoi/react", () => ({
-  SsgoiTransition: ({ children }: { children?: ReactNode }) => <>{children}</>,
-}));
 
 const FLAGGED: ReputationSummary = {
   hostname: "svc.example.com",

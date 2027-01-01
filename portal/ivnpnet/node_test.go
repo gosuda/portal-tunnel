@@ -55,9 +55,15 @@ func TestBuildRouterEnforcesPublicPeerPolicyAndI2POnDemand(t *testing.T) {
 	if ivnpNet.TransitLimits.MaxTunnels != DefaultRelayMaxTransitTunnels || ivnpNet.TransitLimits.MaxBandwidthBytesS != DefaultRelayMaxTransitBPS {
 		t.Fatalf("ivnp_net transit limits = %+v, want (%d, %d)", ivnpNet.TransitLimits, DefaultRelayMaxTransitTunnels, DefaultRelayMaxTransitBPS)
 	}
+	if !ivnpNet.VQUIC.HighThroughput {
+		t.Fatal("ivnp_net VQUIC.HighThroughput = false, want true")
+	}
 	i2pNet := rCfg.Networks[1]
 	if i2pNet.Name != NetworkNamePublicI2P || i2pNet.Participation != ivnp.ParticipationOnDemand {
 		t.Fatalf("i2p fallback = (%q, %v), want (%q, ParticipationOnDemand)", i2pNet.Name, i2pNet.Participation, NetworkNamePublicI2P)
+	}
+	if i2pNet.VQUIC.HighThroughput {
+		t.Fatal("i2p VQUIC.HighThroughput = true, want false")
 	}
 	if i2pNet.PeerAddressPolicy != ivnp.PeerAddressPolicyPublicOnly {
 		t.Fatalf("i2p policy = %q, want public", i2pNet.PeerAddressPolicy)
