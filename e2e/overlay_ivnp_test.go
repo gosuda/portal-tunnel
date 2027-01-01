@@ -34,7 +34,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
-func startHermeticOverlaySeedMesh(t *testing.T, ctx context.Context, netID uint32) (string, string) {
+func startHermeticOverlaySeedMesh(t testing.TB, ctx context.Context, netID uint32) (string, string) {
 	t.Helper()
 	mesh := &ivnpnet.MeshConfig{
 		NetID:     netID,
@@ -75,7 +75,7 @@ func startHermeticOverlaySeedMesh(t *testing.T, ctx context.Context, netID uint3
 	return meshPath, meshName
 }
 
-func waitOverlayReady(t *testing.T, relay *portal.Server) {
+func waitOverlayReady(t testing.TB, relay *portal.Server) {
 	t.Helper()
 	deadline := time.Now().Add(15 * time.Second)
 	for !relay.OverlayStats().Ready {
@@ -274,26 +274,6 @@ func TestTwoRelayOverlayEndToEndHTTPAndStrictMode(t *testing.T) {
 	ingressDir := t.TempDir()
 	gatewayDir := t.TempDir()
 
-	ingress := startControlRelay(t, ctx, portal.ServerConfig{
-		PortalURL:        ingressURL,
-		StateDir:         ingressDir,
-		Bootstraps:       []string{gatewayURL},
-		SNIListenAddr:    ingressSNI,
-		SNIPort:          ingressPort,
-		DiscoveryEnabled: true,
-		Overlay: portal.OverlayConfig{
-			Mode:              ivnpnet.ModeOn,
-			Listen:            "127.0.0.1:0",
-			Advertise:         "127.0.0.1:0",
-			Participation:     ivnpnet.ParticipationContributor,
-			MeshConfigPath:    meshPath,
-			DrainTimeout:      200 * time.Millisecond,
-			AllowPrivatePeers: true,
-			DisableReseed:     true,
-		},
-	})
-	t.Cleanup(func() { stopRelay(t, ingress) })
-
 	gateway := startControlRelay(t, ctx, portal.ServerConfig{
 		PortalURL:        gatewayURL,
 		StateDir:         gatewayDir,
@@ -313,9 +293,28 @@ func TestTwoRelayOverlayEndToEndHTTPAndStrictMode(t *testing.T) {
 		},
 	})
 	t.Cleanup(func() { stopRelay(t, gateway) })
-
-	waitOverlayReady(t, ingress)
 	waitOverlayReady(t, gateway)
+
+	ingress := startControlRelay(t, ctx, portal.ServerConfig{
+		PortalURL:        ingressURL,
+		StateDir:         ingressDir,
+		Bootstraps:       []string{gatewayURL},
+		SNIListenAddr:    ingressSNI,
+		SNIPort:          ingressPort,
+		DiscoveryEnabled: true,
+		Overlay: portal.OverlayConfig{
+			Mode:              ivnpnet.ModeOn,
+			Listen:            "127.0.0.1:0",
+			Advertise:         "127.0.0.1:0",
+			Participation:     ivnpnet.ParticipationContributor,
+			MeshConfigPath:    meshPath,
+			DrainTimeout:      200 * time.Millisecond,
+			AllowPrivatePeers: true,
+			DisableReseed:     true,
+		},
+	})
+	t.Cleanup(func() { stopRelay(t, ingress) })
+	waitOverlayReady(t, ingress)
 
 	ingressClient := relayControlClient(t, ingressDir)
 	waitForDiscoveryPeer(t, ctx, ingressClient, ingressURL, gatewayURL, true)
@@ -577,7 +576,7 @@ func (l *overlayChanListener) Close() error {
 
 func (l *overlayChanListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)} }
 
-func waitForDiscoveryPeer(t *testing.T, ctx context.Context, client *http.Client, relayURL, peerURL string, wantOverlay bool) {
+func waitForDiscoveryPeer(t testing.TB, ctx context.Context, client *http.Client, relayURL, peerURL string, wantOverlay bool) {
 	t.Helper()
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, relayURL+types.PathDiscovery, nil)
 	if err != nil {

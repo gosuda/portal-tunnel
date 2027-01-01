@@ -1,7 +1,5 @@
 version: 2
 
-# cmd/internal/scoreboard/tailscale is intentionally omitted so automated bumps
-# do not shift the pinned Tailscale benchmark baseline in docs/maintainer/scoreboard.md.
 updates:
   - package-ecosystem: "gomod"
     directory: "/"
