@@ -5,10 +5,10 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build",
+    "build": "npm run typecheck && vite build",
     "lint": "eslint . --max-warnings 0",
     "lint:fix": "eslint . --fix",
-    "typecheck": "tsc --noEmit",
+    "typecheck": "node node_modules/@typescript/native/bin/tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:coverage": "vitest run --coverage",
@@ -36,7 +36,8 @@
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@typescript-eslint/eslint-plugin": "^8.79.0",
-    "@typescript-eslint/parser": "^8.73.0",
+    "@typescript-eslint/parser": "^8.79.0",
+    "@typescript/native": "npm:typescript@~7.1.2",
     "@vitejs/plugin-react": "^6.4.0",
     "babel-plugin-react-compiler": "1.0.0",
     "eslint": "^10.17.0",
@@ -44,7 +45,7 @@
     "eslint-plugin-react-refresh": "^0.5.8",
     "jsdom": "^31.3.0",
     "tailwindcss": "^4.3.5",
-    "typescript": "^7.1.2",
+    "typescript": "~6.0.3",
     "vite": "^8.4.6",
     "vitest": "^5.1.2"
   }
