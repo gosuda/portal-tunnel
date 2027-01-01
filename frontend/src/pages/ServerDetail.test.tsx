@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { MemoryRouter, Route, Routes } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { BaseServer } from "@/lib/server";
 import type { ReputationSummary } from "@/types/api";
 import { ServerDetail } from "./ServerDetail";
 
@@ -17,7 +18,7 @@ const FLAGGED: ReputationSummary = {
   viewer_vote: "",
 };
 
-const SERVER_STATE = {
+const SERVER_STATE: BaseServer = {
   id: "svc.example.com",
   name: "svc",
   description: "a service",
@@ -29,14 +30,14 @@ const SERVER_STATE = {
   link: "https://svc.example.com/",
 };
 
-function renderDetail(reputation?: ReputationSummary) {
+function renderDetail(reputation?: ReputationSummary, overrides: Partial<BaseServer> = {}) {
   return render(
     <MemoryRouter
       initialEntries={[
         "/",
         {
           pathname: "/server/svc.example.com",
-          state: { ...SERVER_STATE, reputation },
+          state: { ...SERVER_STATE, ...overrides, reputation },
         },
       ]}
       initialIndex={1}
@@ -79,6 +80,44 @@ describe("ServerDetail reputation gate", () => {
 
     expect(sessionStorage.getItem("isPush")).toBe("true");
     expect(localStorage.getItem("isPush")).toBeNull();
+  });
+
+  it("falls back to a live HTTPS discovered location when link is empty", () => {
+    renderDetail(FLAGGED, {
+      link: "",
+      remoteOnly: true,
+      locations: [
+        {
+          relay_url: "https://relay.example.com",
+          url: "https://remote-svc.example.com/",
+          reported_ready: true,
+          expires_at: new Date(Date.now() + 60_000).toISOString(),
+        },
+      ],
+    });
+
+    expect(screen.getByRole("button", { name: /open anyway/i })).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: /open anyway/i }));
+    expect(sessionStorage.getItem("isPush")).toBe("true");
+  });
+
+  it("redirects to the directory when no navigable HTTPS link exists", () => {
+    renderDetail(FLAGGED, {
+      link: "",
+      remoteOnly: true,
+      locations: [
+        {
+          relay_url: "https://relay.example.com",
+          url: "https://tcp-only.example.com/",
+          tcp_addr: "relay.example.com:40001",
+          reported_ready: true,
+          expires_at: new Date(Date.now() + 60_000).toISOString(),
+        },
+      ],
+    });
+
+    expect(screen.getByText("directory")).toBeTruthy();
+    expect(sessionStorage.getItem("isPush")).toBeNull();
   });
 
   it("returns to the directory when this tab already left for the service", () => {
