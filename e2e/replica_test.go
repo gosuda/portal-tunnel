@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/sdk"
 	"github.com/gosuda/portal-tunnel/v2/sdk/appauth"
@@ -229,5 +230,109 @@ func TestHTTPReplicaAliasSessionSurvivesJoiningAndRestarting(t *testing.T) {
 	_ = resp.Body.Close()
 	if err != nil || resp.StatusCode != http.StatusOK || string(body) != "restarted" {
 		t.Fatalf("session on restarted replica: status %d, %s, %v", resp.StatusCode, body, err)
+	}
+}
+
+func TestHTTPReplicas(t *testing.T) {
+	t.Parallel()
+	testHTTPReplicas(t, false)
+}
+
+func TestAgentHTTPReplicas(t *testing.T) {
+	t.Parallel()
+	testHTTPReplicas(t, true)
+}
+
+func testHTTPReplicas(t *testing.T, viaAgent bool) {
+	t.Helper()
+	relay := startMembershipRelay(t, context.Background())
+	shared, err := identity.Generate("replicas-e2e")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyJSON, err := identity.Marshal(shared)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	startReplica := func(label string) (string, func()) {
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = io.WriteString(w, label)
+		}))
+		t.Cleanup(origin.Close)
+		cfg := tunnel.Config{
+			IdentityJSON: string(keyJSON),
+			TargetAddr:   origin.Listener.Addr().String(),
+			RelayURLs:    []string{relay.relayURL},
+			Discovery:    new(false),
+			Replica:      true,
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		if viaAgent {
+			dir := startAgentWithConfig(t, ctx, cancel, cfg)
+			return waitAgentRelay(t, ctx, dir, relay.relayURL), cancel
+		}
+		runtime, startErr := tunnel.Start(ctx, cfg)
+		if startErr != nil {
+			cancel()
+			t.Fatal(startErr)
+		}
+		stop := runTunnel(t, ctx, runtime)
+		readyCtx, readyCancel := context.WithTimeout(ctx, 20*time.Second)
+		defer readyCancel()
+		ready, waitErr := runtime.Exposure.WaitReady(readyCtx)
+		if waitErr != nil || len(ready) != 1 {
+			t.Fatalf("replica ready: %v, %v", ready, waitErr)
+		}
+		return ready[0].PublicURL, func() {
+			stop()
+			cancel()
+		}
+	}
+
+	urlOne, stopOne := startReplica("replica-one")
+	urlTwo, stopTwo := startReplica("replica-two")
+	defer stopTwo()
+	if urlOne != urlTwo {
+		t.Fatalf("replica URLs differ: %q vs %q", urlOne, urlTwo)
+	}
+
+	client, transport, ok := tenantTLSClient(relay.sniAddr, relay.certPath)
+	if !ok {
+		t.Fatal("load relay trust")
+	}
+	transport.DisableKeepAlives = true
+	defer transport.CloseIdleConnections()
+
+	seen := make(map[string]bool)
+	for range 16 {
+		resp, getErr := client.Get(urlOne)
+		if getErr != nil {
+			t.Fatal(getErr)
+		}
+		data, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if readErr != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("replica GET = %d, %v", resp.StatusCode, readErr)
+		}
+		seen[string(data)] = true
+	}
+	if !seen["replica-one"] || !seen["replica-two"] {
+		t.Fatalf("requests did not reach both replicas: %v", seen)
+	}
+
+	stopOne()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(50 * time.Millisecond) {
+		resp, getErr := client.Get(urlOne)
+		if getErr == nil {
+			data, _ := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode == http.StatusOK && string(data) == "replica-two" {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("surviving replica did not continue serving after peer stopped")
+		}
 	}
 }

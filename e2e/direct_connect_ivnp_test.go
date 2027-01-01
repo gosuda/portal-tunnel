@@ -4,14 +4,19 @@ package e2e_test
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
 	"github.com/gosuda/portal-tunnel/v2/portal"
 	"github.com/gosuda/portal-tunnel/v2/portal/direct"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
@@ -524,5 +529,206 @@ func TestDirectConnectUDPDatagram2ViaPortalMetadata(t *testing.T) {
 	}
 	if err := <-udpProxyErr; err != nil {
 		t.Fatalf("ProxyUDP(): %v", err)
+	}
+}
+
+func TestDirectConnectTunnel(t *testing.T) {
+	testDirectConnectTunnel(t, exposeTunnel)
+}
+
+func TestAgentDirectConnectTunnel(t *testing.T) {
+	testDirectConnectTunnel(t, exposeAgentTunnel)
+}
+
+func startHermeticDirectAllowlistMesh(t *testing.T, ctx context.Context, netID uint32) (meshPath, tunnelStateDir, dialerStateDir string) {
+	t.Helper()
+	i2pEnc := base64.NewEncoding("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-~")
+	mesh := &ivnpnet.MeshConfig{NetID: netID, Exclusive: new(true)}
+	meshName := mesh.NetworkName()
+
+	newTempMeshNode := func(stateDir string) *ivnpnet.Node {
+		node, err := ivnpnet.New(ctx, ivnpnet.Config{
+			Role:              ivnpnet.RoleRelay,
+			StateDir:          stateDir,
+			Listen:            "127.0.0.1:0",
+			Advertise:         "127.0.0.1:0",
+			Participation:     ivnpnet.ParticipationContributor,
+			AllowPrivatePeers: true,
+			DisableReseed:     true,
+			Mesh:              mesh,
+		})
+		if err != nil {
+			t.Fatalf("ivnpnet.New(%s): %v", stateDir, err)
+		}
+		return node
+	}
+
+	seedNode := newTempMeshNode(t.TempDir())
+	t.Cleanup(func() { _ = seedNode.Close() })
+	seedRI, err := seedNode.ExportLocalRouterInfo(meshName)
+	if err != nil {
+		t.Fatalf("ExportLocalRouterInfo(seed): %v", err)
+	}
+
+	tunnelStateDir = t.TempDir()
+	dialerStateDir = t.TempDir()
+	tunnelPrep := newTempMeshNode(tunnelStateDir)
+	tunnelRI, err := tunnelPrep.ExportLocalRouterInfo(meshName)
+	if err != nil {
+		_ = tunnelPrep.Close()
+		t.Fatalf("ExportLocalRouterInfo(tunnel): %v", err)
+	}
+	seedHash, err := tunnelPrep.ImportRouterInfo(ctx, meshName, seedRI)
+	_ = tunnelPrep.Close()
+	if err != nil {
+		t.Fatalf("ImportRouterInfo(seed): %v", err)
+	}
+
+	dialerPrep := newTempMeshNode(dialerStateDir)
+	dialerRI, err := dialerPrep.ExportLocalRouterInfo(meshName)
+	_ = dialerPrep.Close()
+	if err != nil {
+		t.Fatalf("ExportLocalRouterInfo(dialer): %v", err)
+	}
+
+	tunnelHash, err := seedNode.ImportRouterInfo(ctx, meshName, tunnelRI)
+	if err != nil {
+		t.Fatalf("ImportRouterInfo(tunnel): %v", err)
+	}
+	dialerHash, err := seedNode.ImportRouterInfo(ctx, meshName, dialerRI)
+	if err != nil {
+		t.Fatalf("ImportRouterInfo(dialer): %v", err)
+	}
+
+	raw, err := json.Marshal(ivnpnet.MeshConfig{
+		NetID:      netID,
+		Exclusive:  new(true),
+		Advertise:  "127.0.0.1:0",
+		Admission:  ivnpnet.MeshAdmissionAllowlist,
+		Floodfills: []string{base64.StdEncoding.EncodeToString(seedRI)},
+		AllowRouters: []string{
+			i2pEnc.EncodeToString(seedHash[:]),
+			i2pEnc.EncodeToString(tunnelHash[:]),
+			i2pEnc.EncodeToString(dialerHash[:]),
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal direct mesh config: %v", err)
+	}
+	meshPath = filepath.Join(t.TempDir(), "direct-mesh.json")
+	if err := os.WriteFile(meshPath, raw, 0o600); err != nil {
+		t.Fatalf("write direct mesh config: %v", err)
+	}
+	return meshPath, tunnelStateDir, dialerStateDir
+}
+
+func testDirectConnectTunnel(t *testing.T, start startTunnel) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+
+	service, originURL := listenOriginService(t, "127.0.0.1")
+	t.Cleanup(service.Close)
+
+	port := harnessPort(t, "127.0.0.1")
+	sniAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(port))
+	relayURL := "https://" + sniAddr
+	stateDir := t.TempDir()
+
+	relay, err := portal.NewServer(portal.ServerConfig{
+		PortalURL:     relayURL,
+		StateDir:      stateDir,
+		SNIListenAddr: sniAddr,
+		SNIPort:       port,
+	})
+	if err != nil {
+		t.Fatalf("portal.NewServer(): %v", err)
+	}
+	apiMux := http.NewServeMux()
+	apiMux.HandleFunc(types.PathServices, relay.HandleServices)
+	if err := relay.Start(ctx, relayHandler(relay, apiMux)); err != nil {
+		t.Fatalf("relay.Start(): %v", err)
+	}
+	t.Cleanup(func() { stopRelay(t, relay) })
+
+	meshPath, tunnelStateDir, dialerStateDir := startHermeticDirectAllowlistMesh(t, ctx, 213)
+	started := start(t, tunnel.Config{
+		Name:                "direct-web",
+		TargetAddr:          originURL.Host,
+		RelayURLs:           []string{relayURL},
+		Direct:              true,
+		DirectListen:        "127.0.0.1:0",
+		DirectStateDir:      tunnelStateDir,
+		DirectParticipation: string(ivnpnet.ParticipationContributor),
+		DirectLAN:           new(false),
+		DirectMeshConfig:    meshPath,
+	})
+	publicURL := started.urls[relayURL]
+
+	resolved, err := direct.ResolveTarget(ctx, publicURL, direct.ResolveOptions{})
+	if err != nil {
+		t.Fatalf("ResolveTarget(%q): %v", publicURL, err)
+	}
+
+	dialer, err := direct.NewDialer(ctx, direct.DialerConfig{
+		StateDir:            dialerStateDir,
+		Listen:              "127.0.0.1:0",
+		Advertise:           "127.0.0.1:0",
+		DisableAutoNAT:      true,
+		Participation:       ivnpnet.ParticipationContributor,
+		EnableInboundDirect: true,
+		MeshConfigPath:      meshPath,
+		AllowPrivatePeers:   true,
+		DisableReseed:       true,
+	})
+	if err != nil {
+		t.Fatalf("direct.NewDialer(): %v", err)
+	}
+	t.Cleanup(func() { _ = dialer.Close() })
+	if err := dialer.WaitReady(ctx); err != nil {
+		t.Fatalf("dialer.WaitReady(): %v", err)
+	}
+
+	localLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen local TCP: %v", err)
+	}
+	fwdCtx, fwdCancel := context.WithCancel(ctx)
+	defer fwdCancel()
+	fwdErr := make(chan error, 1)
+	go func() {
+		fwdErr <- dialer.ServeTCPForward(fwdCtx, localLn, resolved)
+	}()
+
+	httpClient := &http.Client{Timeout: 15 * time.Second}
+	var lastErr error
+	for deadline := time.Now().Add(20 * time.Second); ; time.Sleep(100 * time.Millisecond) {
+		resp, reqErr := httpClient.Get("http://" + localLn.Addr().String() + "/marker")
+		if reqErr == nil {
+			body, readErr := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if readErr == nil && resp.StatusCode == http.StatusOK && string(body) == marker {
+				break
+			}
+			lastErr = readErr
+		} else {
+			lastErr = reqErr
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Direct Connect GET did not succeed within deadline: %v", lastErr)
+		}
+	}
+
+	waitServesMarker(t, "untouched HTTPS relay path", membershipRelay{
+		relayURL: relayURL,
+		sniAddr:  sniAddr,
+		sniPort:  port,
+		certPath: filepath.Join(stateDir, "fullchain.pem"),
+		stateDir: stateDir,
+	}, publicURL, 15*time.Second)
+
+	fwdCancel()
+	if err := <-fwdErr; err != nil {
+		t.Fatalf("ServeTCPForward(): %v", err)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -158,4 +159,59 @@ func TestAgentSettingsPreserveRuntimeRelayMembership(t *testing.T) {
 		t.Fatal("saved changes reconnected the removed relay")
 	}
 	assertSavedAgentTunnel(t, filepath.Join(dir, "config.toml"), relayA.relayURL, description, maxRelays)
+}
+
+func TestPortalAgentServiceCLI(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and runs the portal binary")
+	}
+	portalBin := buildPortalTunnelBinary(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 45*time.Second)
+	defer cancel()
+
+	relay := startMembershipRelay(t, ctx)
+	service := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, marker)
+	}))
+	t.Cleanup(service.Close)
+
+	dir := t.TempDir()
+	configPath := writeAgentConfig(t, dir, tunnel.Config{
+		Name:       "agent-cli",
+		TargetAddr: service.Listener.Addr().String(),
+		RelayURLs:  []string{relay.relayURL},
+		Discovery:  new(false),
+	})
+
+	cmd := exec.CommandContext(ctx, portalBin, "agent", "run", "--service", "--config", configPath)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("start portal agent run --service: %v", err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	t.Cleanup(func() {
+		if cmd.Process != nil {
+			_ = cmd.Process.Kill()
+		}
+		select {
+		case <-done:
+		default:
+		}
+	})
+
+	publicURL := waitAgentRelay(t, ctx, dir, relay.relayURL)
+	waitServesMarker(t, "portal agent CLI tunnel", relay, publicURL, 15*time.Second)
+
+	stopCmd := exec.CommandContext(ctx, portalBin, "agent", "stop", "--config", configPath)
+	if out, err := stopCmd.CombinedOutput(); err != nil {
+		t.Fatalf("portal agent stop failed: %v\n%s", err, out)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("portal agent run exited with error after stop: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("portal agent run did not exit after portal agent stop")
+	}
 }

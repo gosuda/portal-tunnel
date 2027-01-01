@@ -26,12 +26,17 @@
 cli = [
   "TestCasperPayment",
   "TestCertificateMonitoring",
+  "TestCustomHostname",
+  "TestDirectConnectTunnel",
   "TestENSNames",
   "TestEmailSignInInARealBrowser",
   "TestEmailSignInLegacyAliasAuthority",
+  "TestHTTPReplicas",
   "TestLocalInspector",
+  "TestMITMSelfProbe",
   "TestManualProtocol10Compatibility",
   "TestNanoPayment",
+  "TestPortalAgentServiceCLI",
   "TestPortalExposeJSONRelayLifecycleLogs",
   "TestPortalExposeStdinLifetime",
   "TestPortalExposeWaitsForRelayApproval",
@@ -40,6 +45,7 @@ cli = [
   "TestRelayFailover",
   "TestRoutedHTTP",
   "TestSessionsFollowTheHostsATunnelHolds",
+  "TestStaticCacheTunnel",
   "TestStaticServing",
   "TestSuiPayment",
   "TestTCPProxyOriginEOFOnShutdownOrPublicReset",
@@ -54,14 +60,22 @@ cli = [
 agent = [
   "TestAgentCasperPayment",
   "TestAgentCertificateMonitoring",
+  "TestAgentCustomHostname",
+  "TestAgentDirectConnectTunnel",
   "TestAgentENSNames",
+  "TestAgentExposureReRegistersAfterRelayRestart",
+  "TestAgentHTTPReplicas",
   "TestAgentLocalInspector",
+  "TestAgentMITMSelfProbe",
   "TestAgentNanoPayment",
+  "TestAgentRawTCPPortRelay",
   "TestAgentRelayFailover",
   "TestAgentRoutedHTTP",
+  "TestAgentSessionsFollowTheHostsATunnelHolds",
   "TestAgentSettingsPreserveRuntimeRelayMembership",
   "TestAgentStaticServing",
   "TestAgentSuiPayment",
+  "TestAgentUDPPortRelay",
 ]
 sdk = [
   "TestAliasURLOnlyForAliasOwner",
@@ -155,14 +169,14 @@ id = "relay-cache"
 name = "Opt-in relay static cache"
 needs = ["static-serving", "keyless-tls"]
 code = ["types/cache.go"]
-proof = ["TestStaticCacheOffloadAndOfflineTLS"]
+proof = ["TestStaticCacheOffloadAndOfflineTLS", "TestStaticCacheTunnel"]
 guard = ["TestManualModeRevokesOfflineCache", "TestNamespaceCanonicalNeverUsesAliasCache", "TestStalledMultipartUploadReleasesAdmission"]
 
 [[feature]]
 id = "raw-tcp"
 name = "Dedicated raw TCP"
 needs = ["keyless-tls"]
-proof = ["TestRawTCPPortRelay"]
+proof = ["TestAgentRawTCPPortRelay", "TestRawTCPPortRelay"]
 guard = [
   "TestTCPLeaseBoundsReverseWaitersAndRecovers",
   "TestTCPLeaseBridgeLifecycle",
@@ -177,14 +191,14 @@ id = "udp"
 name = "UDP relay"
 needs = ["keyless-tls"]
 code = ["portal/transport/datagram_relay.go", "portal/transport/datagram_session.go", "portal/transport/quic_backhaul.go"]
-proof = ["TestUDPPortRelay"]
+proof = ["TestAgentUDPPortRelay", "TestUDPPortRelay"]
 guard = ["TestUDPOversizedPacketsDropWhole", "TestUDPProxyCloseReleasesOriginSocket", "TestUDPRelayRestartIsolatesSenderSockets", "TestUDPRuntimeToggle"]
 
 [[feature]]
 id = "ipv6"
 name = "IPv6-only and dual-stack connectivity"
 needs = ["https-tunnel", "raw-tcp", "udp"]
-proof = ["TestCanonicalTunnel/::1", "TestRawTCPPortRelay/::1", "TestUDPRelayAddressFallback"]
+proof = ["TestAgentRawTCPPortRelay/::1", "TestCanonicalTunnel/::1", "TestRawTCPPortRelay/::1", "TestUDPRelayAddressFallback"]
 speed = "uses the same paths as IPv4"
 
 [[feature]]
@@ -192,7 +206,13 @@ id = "direct-connect"
 name = "Direct Connect"
 needs = ["https-tunnel"]
 code = ["portal/direct", "portal/internal/directstatement", "portal/ivnpnet", "cmd/portal-tunnel/connect.go", "types/services.go"]
-proof = ["TestDirectConnectParallelWithUntouchedHTTPSPath", "TestDirectConnectUDPDatagram2ViaPortalMetadata", "TestDirectConnectViaPortalAddressMetadataAndIVNPNet"]
+proof = [
+  "TestAgentDirectConnectTunnel",
+  "TestDirectConnectParallelWithUntouchedHTTPSPath",
+  "TestDirectConnectTunnel",
+  "TestDirectConnectUDPDatagram2ViaPortalMetadata",
+  "TestDirectConnectViaPortalAddressMetadataAndIVNPNet",
+]
 
 [[feature]]
 id = "relay-discovery"
@@ -217,13 +237,19 @@ id = "replicas"
 name = "HTTP replicas"
 needs = ["https-tunnel", "local-tls", "app-auth"]
 code = ["cmd/portal-tunnel/gateway"]
-proof = ["TestHTTPReplicaAliasSessionSurvivesJoiningAndRestarting", "TestHTTPReplicasShareURLAndSurviveOneClientStopping"]
+proof = [
+  "TestAgentHTTPReplicas",
+  "TestHTTPReplicaAliasSessionSurvivesJoiningAndRestarting",
+  "TestHTTPReplicas",
+  "TestHTTPReplicasShareURLAndSurviveOneClientStopping",
+]
 
 [[feature]]
 id = "restart-recovery"
 name = "Relay restart recovery"
 needs = ["https-tunnel"]
 proof = [
+  "TestAgentExposureReRegistersAfterRelayRestart",
   "TestExposureReRegistersAfterAuthorityRotation",
   "TestExposureReRegistersAfterRelayRestart",
   "TestPortalExposeJSONRelayLifecycleLogs",
@@ -235,7 +261,8 @@ id = "overlay"
 name = "IVNP-backed overlay networking"
 needs = ["https-tunnel", "relay-discovery"]
 code = ["portal/overlay", "portal/ivnpnet"]
-guard = ["TestRelayOverlayCapabilitiesAndDirectPathPreservation", "TestTwoRelayOverlayEndToEndHTTPAndStrictMode"]
+proof = ["TestTwoRelayOverlayEndToEndHTTPAndStrictMode"]
+guard = ["TestRelayOverlayCapabilitiesAndDirectPathPreservation"]
 
 [[feature]]
 id = "keyless-tls"
@@ -250,7 +277,14 @@ id = "local-tls"
 name = "Local TLS service namespace"
 needs = ["tenant-tls", "relay-certificates"]
 code = ["portal/localtls", "portal/acme/tenant.go", "cmd/portal-tunnel/gateway"]
-proof = ["TestAutomaticTenantCertificate", "TestCanonicalTunnel", "TestLocalTenantCertificate", "TestSessionsFollowTheHostsATunnelHolds", "TestUnnamedCanonicalTunnel"]
+proof = [
+  "TestAgentSessionsFollowTheHostsATunnelHolds",
+  "TestAutomaticTenantCertificate",
+  "TestCanonicalTunnel",
+  "TestLocalTenantCertificate",
+  "TestSessionsFollowTheHostsATunnelHolds",
+  "TestUnnamedCanonicalTunnel",
+]
 guard = [
   "TestLocalCertificateExpiryWithdrawsCanonical",
   "TestLocalTenantCertificateWrongHostnameFailsReady",
@@ -263,7 +297,7 @@ id = "hostnames"
 name = "Custom hostnames"
 needs = ["identity"]
 code = ["portal/namespace"]
-proof = ["TestChosenRandomShapedName"]
+proof = ["TestAgentCustomHostname", "TestChosenRandomShapedName", "TestCustomHostname"]
 guard = ["TestAliasURLOnlyForAliasOwner", "TestPublishedDefaultNameSurvivesLateConflict", "TestUnnamedAliasCollisionRetry"]
 speed = "decided once per registration"
 
@@ -310,14 +344,24 @@ id = "tenant-tls"
 name = "Endpoint tenant TLS"
 needs = ["explicit-relays"]
 code = ["portal/keyless"]
-proof = ["TestCanonicalTunnel", "TestTLSChannelBindingThroughRelays"]
+proof = [
+  "TestAgentSessionsFollowTheHostsATunnelHolds",
+  "TestCanonicalTunnel",
+  "TestSessionsFollowTheHostsATunnelHolds",
+  "TestTLSChannelBindingThroughRelays",
+]
 speed = "measured as keyless-tls and local-tls"
 
 [[feature]]
 id = "http2"
 name = "Canonical HTTP/2"
 needs = ["local-tls"]
-proof = ["TestServiceNamespaceHTTPAndSiblingIsolation", "TestUnnamedNamespaceReservesDefaultService"]
+proof = [
+  "TestAgentSessionsFollowTheHostsATunnelHolds",
+  "TestServiceNamespaceHTTPAndSiblingIsolation",
+  "TestSessionsFollowTheHostsATunnelHolds",
+  "TestUnnamedNamespaceReservesDefaultService",
+]
 
 [[feature]]
 id = "certificate-monitoring"
@@ -331,7 +375,12 @@ speed = "runs beside traffic"
 id = "mitm-probe"
 name = "MITM self-probe"
 needs = ["tenant-tls"]
-proof = ["TestMITMSelfProbeRunsWithoutTenantTraffic", "TestMITMTerminationExcludesRelay"]
+proof = [
+  "TestAgentMITMSelfProbe",
+  "TestMITMSelfProbe",
+  "TestMITMSelfProbeRunsWithoutTenantTraffic",
+  "TestMITMTerminationExcludesRelay",
+]
 guard = ["TestMITMProbeFailureBudget"]
 speed = "runs beside traffic"
 
@@ -339,7 +388,7 @@ speed = "runs beside traffic"
 id = "identity"
 name = "Local secp256k1 identity"
 code = ["portal/identity"]
-proof = ["TestSessionsFollowTheHostsATunnelHolds"]
+proof = ["TestAgentSessionsFollowTheHostsATunnelHolds", "TestSessionsFollowTheHostsATunnelHolds"]
 speed = "used once per registration"
 
 [[feature]]
@@ -347,7 +396,13 @@ id = "app-auth"
 name = "Application authentication"
 needs = ["routed-http"]
 code = ["sdk/appauth"]
-proof = ["TestEmailSignInInARealBrowser", "TestEmailSignInLegacyAliasAuthority", "TestEmbeddedApplicationAuth", "TestSessionsFollowTheHostsATunnelHolds"]
+proof = [
+  "TestAgentSessionsFollowTheHostsATunnelHolds",
+  "TestEmailSignInInARealBrowser",
+  "TestEmailSignInLegacyAliasAuthority",
+  "TestEmbeddedApplicationAuth",
+  "TestSessionsFollowTheHostsATunnelHolds",
+]
 
 [[feature]]
 id = "x402-sui"
@@ -376,7 +431,7 @@ id = "agent"
 name = "Portal Agent"
 needs = ["https-tunnel", "raw-tcp", "udp"]
 code = ["cmd/portal-tunnel/agent", "cmd/portal-tunnel/agent.go"]
-proof = ["TestAgentSettingsPreserveRuntimeRelayMembership"]
+proof = ["TestAgentSettingsPreserveRuntimeRelayMembership", "TestPortalAgentServiceCLI"]
 speed = "runs the same tunnels as the CLI"
 
 [[feature]]

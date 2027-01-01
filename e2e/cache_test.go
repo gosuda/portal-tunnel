@@ -23,6 +23,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
 	"github.com/gosuda/portal-tunnel/v2/portal"
 	"github.com/gosuda/portal-tunnel/v2/portal/cache"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
@@ -438,4 +439,46 @@ func TestNamespaceCanonicalNeverUsesAliasCache(t *testing.T) {
 		response.Body.Close()
 		t.Fatalf("offline canonical completed TLS and returned %d", response.StatusCode)
 	}
+}
+
+func TestStaticCacheTunnel(t *testing.T) {
+	t.Parallel()
+	const offlineTTL = 2 * time.Second
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	siteDir := writeCacheSite(t)
+	base, stateDir, relay := startCacheRelay(t, ctx, cache.Config{Enabled: true, MaxBytes: 4096, MaxTTL: offlineTTL})
+	t.Cleanup(func() {
+		cancel()
+		_ = relay.Shutdown(context.Background())
+		_ = relay.Wait()
+	})
+	runtime, err := tunnel.Start(ctx, tunnel.Config{
+		Name:         "cached-cli",
+		RelayURLs:    []string{base.String()},
+		Discovery:    new(false),
+		IdentityPath: filepath.Join(t.TempDir(), "identity.json"),
+		Serve:        siteDir,
+		Cache:        &tunnel.CacheConfig{TTL: offlineTTL},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop := runTunnel(t, ctx, runtime)
+	readyCtx, readyCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer readyCancel()
+	ready, err := runtime.Exposure.WaitReady(readyCtx)
+	if err != nil || len(ready) != 1 {
+		t.Fatalf("ready: %v, %v", ready, err)
+	}
+	client, transport, ok := tenantTLSClient(base.Host, filepath.Join(stateDir, "fullchain.pem"))
+	if !ok {
+		t.Fatal("load relay certificate")
+	}
+	transport.DisableKeepAlives = true
+	defer transport.CloseIdleConnections()
+	publicURL := ready[0].AliasURL
+	awaitCachePopulated(readyCtx, t, client, publicURL)
+	stop()
+	assertOfflineCacheAvailable(t, client, publicURL)
 }

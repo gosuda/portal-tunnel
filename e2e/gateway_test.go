@@ -31,8 +31,12 @@ type startTunnel func(t *testing.T, config tunnel.Config) startedTunnel
 
 func exposeTunnel(t *testing.T, config tunnel.Config) startedTunnel {
 	t.Helper()
-	config.Discovery = new(false)
-	config.IdentityPath = filepath.Join(t.TempDir(), "identity.json")
+	if config.Discovery == nil {
+		config.Discovery = new(false)
+	}
+	if config.IdentityPath == "" && config.IdentityJSON == "" {
+		config.IdentityPath = filepath.Join(t.TempDir(), "identity.json")
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	runtime, err := tunnel.Start(ctx, config)
@@ -43,7 +47,7 @@ func exposeTunnel(t *testing.T, config tunnel.Config) startedTunnel {
 	return waitStarted(t, config, func() startedTunnel {
 		started := startedTunnel{urls: make(map[string]string), inspectorURL: runtime.InspectorURL}
 		for _, relay := range runtime.Exposure.Relays() {
-			if relay.State == sdk.RelayReady {
+			if relay.State == sdk.RelayReady && relay.PublicURL != "" {
 				started.urls[relay.RelayURL] = relay.PublicURL
 			}
 		}
@@ -54,7 +58,9 @@ func exposeTunnel(t *testing.T, config tunnel.Config) startedTunnel {
 func exposeAgentTunnel(t *testing.T, config tunnel.Config) startedTunnel {
 	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
-	config.Discovery = new(false)
+	if config.Discovery == nil {
+		config.Discovery = new(false)
+	}
 	dir := startAgentWithConfig(t, ctx, cancel, config)
 	return waitStarted(t, config, func() startedTunnel {
 		started := startedTunnel{urls: make(map[string]string)}
@@ -64,7 +70,7 @@ func exposeAgentTunnel(t *testing.T, config tunnel.Config) startedTunnel {
 		}
 		started.inspectorURL = status.Tunnels[0].InspectorURL
 		for _, relay := range status.Tunnels[0].Relays {
-			if relay.State == sdk.RelayReady {
+			if relay.State == sdk.RelayReady && relay.PublicURL != "" {
 				started.urls[relay.RelayURL] = relay.PublicURL
 			}
 		}
@@ -77,7 +83,7 @@ func waitStarted(t *testing.T, config tunnel.Config, look func() startedTunnel) 
 	deadline := time.Now().Add(20 * time.Second)
 	for {
 		started := look()
-		if len(started.urls) == len(config.RelayURLs) {
+		if len(started.urls) >= len(config.RelayURLs) {
 			return started
 		}
 		if time.Now().After(deadline) {
@@ -344,5 +350,35 @@ func testStaticServing(t *testing.T, start startTunnel) {
 		if response.StatusCode != tc.status || body != tc.body {
 			t.Errorf("GET %s = %d %q, want %d %q", tc.path, response.StatusCode, body, tc.status, tc.body)
 		}
+	}
+}
+
+func TestCustomHostname(t *testing.T) {
+	t.Parallel()
+	testCustomHostname(t, exposeTunnel)
+}
+
+func TestAgentCustomHostname(t *testing.T) {
+	t.Parallel()
+	testCustomHostname(t, exposeAgentTunnel)
+}
+
+func testCustomHostname(t *testing.T, start startTunnel) {
+	t.Helper()
+	service, target := listenOriginService(t, "127.0.0.1")
+	t.Cleanup(service.Close)
+	relay := startMembershipRelay(t, context.Background())
+	started := start(t, tunnel.Config{Name: "chosen-host", TargetAddr: target.Host, RelayURLs: []string{relay.relayURL}})
+	publicURL := started.urls[relay.relayURL]
+	parsed, err := url.Parse(publicURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(parsed.Hostname(), "chosen-host.") {
+		t.Fatalf("public hostname = %q, want chosen-host.* prefix", parsed.Hostname())
+	}
+	visitor := newVisitor(t, relay)
+	if response, body := visitPath(t, visitor, publicURL); response.StatusCode != http.StatusOK || body != marker {
+		t.Fatalf("custom hostname response = (%d, %q), want (200, %q)", response.StatusCode, body, marker)
 	}
 }

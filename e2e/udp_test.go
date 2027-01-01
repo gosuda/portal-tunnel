@@ -14,8 +14,10 @@ import (
 
 	"github.com/miekg/dns"
 
+	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/agent"
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
 	"github.com/gosuda/portal-tunnel/v2/portal"
+	"github.com/gosuda/portal-tunnel/v2/sdk"
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
 
@@ -23,6 +25,62 @@ func TestUDPPortRelay(t *testing.T) {
 	for _, host := range []string{"127.0.0.1", "::1"} {
 		t.Run(host, func(t *testing.T) {
 			testUDPPortRelay(t, host, host, host)
+		})
+	}
+}
+
+func TestAgentUDPPortRelay(t *testing.T) {
+	for _, host := range []string{"127.0.0.1", "::1"} {
+		t.Run(host, func(t *testing.T) {
+			origin, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP(host)})
+			if err != nil {
+				if host == "::1" {
+					t.Skipf("IPv6 loopback is unavailable: %v", err)
+				}
+				t.Fatalf("listen UDP origin: %v", err)
+			}
+			originDone := make(chan struct{})
+			go runUDPEchoServer(origin, originDone)
+			t.Cleanup(func() {
+				_ = origin.Close()
+				<-originDone
+			})
+			ctx, cancel := context.WithCancel(t.Context())
+			udpPort := harnessPort(t, host)
+			port := harnessPort(t, host)
+			relayURL := "https://" + net.JoinHostPort(host, strconv.Itoa(port))
+			_ = ownUDPServerRestart(t, ctx, portal.ServerConfig{
+				PortalURL:     relayURL,
+				StateDir:      t.TempDir(),
+				SNIListenAddr: net.JoinHostPort(host, strconv.Itoa(port)),
+				SNIPort:       port,
+				MinPort:       udpPort,
+				MaxPort:       udpPort,
+			}, host, port)
+			dir := startAgentWithConfig(t, ctx, cancel, tunnel.Config{
+				Name: "udp-agent", RelayURLs: []string{relayURL}, Discovery: new(false),
+				TargetAddr: origin.LocalAddr().String(), UDPEnabled: true,
+			})
+			for deadline := time.Now().Add(30 * time.Second); ; <-time.After(50 * time.Millisecond) {
+				status, statusErr := agent.Status(ctx, dir)
+				if statusErr == nil && len(status.Tunnels) == 1 && len(status.Tunnels[0].Relays) == 1 && status.Tunnels[0].Relays[0].State == sdk.RelayReady {
+					probe, dialErr := net.DialUDP("udp", &net.UDPAddr{IP: net.ParseIP(host)}, &net.UDPAddr{IP: net.ParseIP(host), Port: udpPort})
+					if dialErr == nil {
+						_ = probe.SetDeadline(time.Now().Add(200 * time.Millisecond))
+						_, _ = probe.Write([]byte("ready"))
+						var reply [16]byte
+						n, readErr := probe.Read(reply[:])
+						_ = probe.Close()
+						if readErr == nil && string(reply[:n]) == "ready" {
+							break
+						}
+					}
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("agent UDP tunnel never became datagram-ready")
+				}
+			}
+			assertUDPEchoRoundTrip(t, host, udpPort)
 		})
 	}
 }

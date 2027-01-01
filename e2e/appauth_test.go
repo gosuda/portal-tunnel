@@ -28,6 +28,7 @@ import (
 	"github.com/go-jose/go-jose/v4"
 	"github.com/go-jose/go-jose/v4/jwt"
 
+	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/agent"
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
 	"github.com/gosuda/portal-tunnel/v2/portal"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
@@ -452,7 +453,9 @@ func openSessionPage(t *testing.T, ctx context.Context, client *http.Client, pub
 		t.Fatal(err)
 	}
 	req.Host = host
-	req.AddCookie(session)
+	if session != nil {
+		req.AddCookie(session)
+	}
 	return sendSessionRequest(t, client, req).StatusCode
 }
 func TestEmbeddedApplicationAuth(t *testing.T) {
@@ -543,5 +546,114 @@ func TestSessionsFollowTheHostsATunnelHolds(t *testing.T) {
 	}
 	if code := openSessionPage(t, ctx, client, restarted.AliasURL, signInSession(t, ctx, client, id, restarted.AliasURL), ""); code != http.StatusNoContent {
 		t.Fatalf("new alias session = %d; want 204", code)
+	}
+	assertCanonicalHTTP2AndChannelBinding(t, ctx, sniAddr, restarted.PublicURL, canonicalSession)
+}
+
+func TestAgentSessionsFollowTheHostsATunnelHolds(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	sniAddr, _ := bootLocalhostRelay(t, ctx)
+
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }))
+	t.Cleanup(upstream.Close)
+	identityPath := filepath.Join(t.TempDir(), "identity.json")
+	client := newHeldSessionClient(sniAddr)
+
+	startHeldAgent := func() (agent.AgentRelayStatus, func(), types.Identity) {
+		agentCtx, agentCancel := context.WithCancel(ctx)
+		dir := startAgentWithConfig(t, agentCtx, agentCancel, tunnel.Config{
+			TLSAuto:         true,
+			TLSStateDir:     identityPath + ".tls",
+			TLSRequireLocal: true,
+			Name:            "held",
+			IdentityPath:    identityPath,
+			RelayURLs:       []string{"https://" + sniAddr},
+			Discovery:       new(false),
+			TargetAddr:      strings.TrimPrefix(upstream.URL, "http://"),
+			AuthConfig:      appauth.Config{Provider: appauth.ProviderCredential},
+		})
+		var ready agent.AgentRelayStatus
+		for deadline := time.Now().Add(30 * time.Second); ready.PublicURL == "" || ready.AliasURL == ""; <-time.After(50 * time.Millisecond) {
+			status, err := agent.Status(agentCtx, dir)
+			if err == nil && len(status.Tunnels) == 1 && len(status.Tunnels[0].Relays) == 1 {
+				r := status.Tunnels[0].Relays[0]
+				if r.State == sdk.RelayReady && r.PublicURL != "" && r.AliasURL != "" {
+					ready = r
+				}
+			}
+			if (ready.PublicURL == "" || ready.AliasURL == "") && time.Now().After(deadline) {
+				t.Fatalf("agent canonical tunnel never became ready on %s", sniAddr)
+			}
+		}
+		id, err := identity.LoadOrCreate("held", identityPath, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return ready, agentCancel, id
+	}
+
+	status, stopAgent, id := startHeldAgent()
+	if code := openSessionPage(t, ctx, client, status.PublicURL, nil, ""); code != http.StatusSeeOther {
+		t.Fatalf("unauthenticated canonical request = %d; want 303", code)
+	}
+	canonicalSession := signInSession(t, ctx, client, id, status.PublicURL)
+	aliasSession := signInSession(t, ctx, client, id, status.AliasURL)
+	if code := openSessionPage(t, ctx, client, status.PublicURL, canonicalSession, ""); code != http.StatusNoContent {
+		t.Fatalf("canonical session = %d; want 204", code)
+	}
+	assertCanonicalHTTP2AndChannelBinding(t, ctx, sniAddr, status.PublicURL, canonicalSession)
+
+	stopAgent()
+	restarted, stopRestarted, _ := startHeldAgent()
+	t.Cleanup(stopRestarted)
+	if restarted.PublicURL != status.PublicURL {
+		t.Fatalf("restarted agent canonical URL = %q, want %q", restarted.PublicURL, status.PublicURL)
+	}
+	if code := openSessionPage(t, ctx, client, restarted.PublicURL, canonicalSession, ""); code != http.StatusNoContent {
+		t.Fatalf("canonical session after agent restart = %d; want 204", code)
+	}
+	if code := openSessionPage(t, ctx, client, restarted.AliasURL, aliasSession, ""); code != http.StatusSeeOther {
+		t.Fatalf("alias session after agent restart = %d; want login redirect", code)
+	}
+}
+
+func assertCanonicalHTTP2AndChannelBinding(t *testing.T, ctx context.Context, sniAddr, publicURL string, session *http.Cookie) {
+	t.Helper()
+	parsed, err := url.Parse(publicURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	boundConn, err := sdk.DialCanonicalTLS(ctx, sniAddr, parsed.Hostname(), &tls.Config{InsecureSkipVerify: true})
+	if err != nil {
+		t.Fatalf("sdk.DialCanonicalTLS(%q): %v", parsed.Hostname(), err)
+	}
+	_ = boundConn.Close()
+
+	h2Transport := &http.Transport{
+		ForceAttemptHTTP2: true,
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, sniAddr)
+		},
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12, NextProtos: []string{"h2", "http/1.1"}},
+	}
+	defer h2Transport.CloseIdleConnections()
+	h2Client := &http.Client{
+		Timeout:       15 * time.Second,
+		Transport:     h2Transport,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, publicURL+"/private", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.AddCookie(session)
+	resp, err := h2Client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusNoContent || resp.ProtoMajor != 2 {
+		t.Fatalf("canonical HTTP/2 response = (%d, %s), want (204, HTTP/2.0)", resp.StatusCode, resp.Proto)
 	}
 }

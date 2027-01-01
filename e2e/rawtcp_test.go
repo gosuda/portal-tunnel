@@ -10,14 +10,51 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/agent"
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
 	"github.com/gosuda/portal-tunnel/v2/portal"
+	"github.com/gosuda/portal-tunnel/v2/sdk"
 )
 
 func TestRawTCPPortRelay(t *testing.T) {
 	for _, host := range []string{"127.0.0.1", "::1"} {
 		t.Run(host, func(t *testing.T) {
 			testRawTCPPortRelay(t, host)
+		})
+	}
+}
+
+func TestAgentRawTCPPortRelay(t *testing.T) {
+	for _, host := range []string{"127.0.0.1", "::1"} {
+		t.Run(host, func(t *testing.T) {
+			target, stopEcho := startTCPEcho(t, host)
+			defer stopEcho()
+			ctx, cancel := context.WithCancel(t.Context())
+			relayURL := bootRawTCPServer(t, ctx, host)
+			dir := startAgentWithConfig(t, ctx, cancel, tunnel.Config{
+				Name: "rawtcp-agent", RelayURLs: []string{relayURL}, Discovery: new(false),
+				TargetAddr: target, TCPEnabled: true,
+			})
+			var leasePort string
+			for deadline := time.Now().Add(30 * time.Second); leasePort == ""; <-time.After(50 * time.Millisecond) {
+				status, err := agent.Status(ctx, dir)
+				if err == nil && len(status.Tunnels) == 1 {
+					for _, relay := range status.Tunnels[0].Relays {
+						if relay.State == sdk.RelayReady && relay.TCPAddr != "" {
+							_, leasePort, err = net.SplitHostPort(relay.TCPAddr)
+							if err != nil {
+								t.Fatal(err)
+							}
+						}
+					}
+				}
+				if leasePort == "" && time.Now().After(deadline) {
+					t.Fatal("agent raw TCP tunnel never acquired a TCP port")
+				}
+			}
+			for round := range 2 {
+				assertRawTCPEchoRoundTrip(t, net.JoinHostPort(host, leasePort), round)
+			}
 		})
 	}
 }

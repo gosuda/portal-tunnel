@@ -244,3 +244,26 @@ func waitServesMarker(t *testing.T, label string, relay membershipRelay, publicU
 		<-time.After(250 * time.Millisecond)
 	}
 }
+
+func TestAgentExposureReRegistersAfterRelayRestart(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	service, origin := listenOriginService(t, "127.0.0.1")
+	t.Cleanup(service.Close)
+
+	relay, server := startMembershipRelayServer(t, ctx)
+	started := exposeAgentTunnel(t, tunnel.Config{
+		Name:       "recover-agent",
+		TargetAddr: origin.Host,
+		RelayURLs:  []string{relay.relayURL},
+	})
+	publicURL := started.urls[relay.relayURL]
+	waitServesMarker(t, "agent before relay restart", relay, publicURL, 15*time.Second)
+
+	stopRelay(t, server)
+	stopJSONRelay(t, relay.sniAddr)
+	restarted := restartJSONRelay(t, ctx, relay.stateDir, relay.sniAddr, relay.sniPort)
+	t.Cleanup(func() { stopRelay(t, restarted) })
+
+	waitServesMarker(t, "agent after relay restart", relay, publicURL, 30*time.Second)
+}

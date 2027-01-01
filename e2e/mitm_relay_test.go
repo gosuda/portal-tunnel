@@ -21,6 +21,7 @@ import (
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 
+	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
 	"github.com/gosuda/portal-tunnel/v2/sdk"
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
@@ -390,5 +391,45 @@ func TestMITMSelfProbeRunsWithoutTenantTraffic(t *testing.T) {
 
 	if got := h.get(publicURL); got != marker {
 		t.Fatalf("post-probe tenant response = %q, want %q", got, marker)
+	}
+}
+
+func TestMITMSelfProbe(t *testing.T) {
+	testMITMSelfProbe(t, exposeTunnel)
+}
+
+func TestAgentMITMSelfProbe(t *testing.T) {
+	testMITMSelfProbe(t, exposeAgentTunnel)
+}
+
+func testMITMSelfProbe(t *testing.T, start startTunnel) {
+	t.Helper()
+	logs := captureSDKLogs(t)
+	service, origin := listenOriginService(t, "127.0.0.1")
+	t.Cleanup(service.Close)
+	relay := startMembershipRelay(t, context.Background())
+
+	started := start(t, tunnel.Config{
+		Name:       "mitm-guarded",
+		TargetAddr: origin.Host,
+		RelayURLs:  []string{relay.relayURL},
+		BanMITM:    new(true),
+	})
+	publicURL := started.urls[relay.relayURL]
+
+	deadline := time.Now().Add(20 * time.Second)
+	for !logs.contains("tls passthrough self-probe passed") {
+		if logs.contains(types.MITMProbeReasonProbeTimeout) || logs.contains(types.MITMProbeReasonExporterMismatch) {
+			t.Fatalf("mitm self-probe failed on clean relay; logs: %s", logs.snapshot())
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("mitm self-probe did not report passthrough within 20s; logs: %s", logs.snapshot())
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+
+	visitor := newVisitor(t, relay)
+	if resp, body := visitPath(t, visitor, publicURL); resp.StatusCode != http.StatusOK || body != marker {
+		t.Fatalf("post-probe visitor GET = (%d, %q), want (200, %q)", resp.StatusCode, body, marker)
 	}
 }
