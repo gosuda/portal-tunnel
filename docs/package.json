@@ -30,7 +30,7 @@
   },
   "type": "module",
   "dependencies": {
-    "mermaid": "^12.3.0",
+    "mermaid": "^13.0.0",
     "mode-watcher": "^1.1.0",
     "runed": "^0.38.0"
   }
