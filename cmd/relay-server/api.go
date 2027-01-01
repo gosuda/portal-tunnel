@@ -212,14 +212,17 @@ func (api *RelayAPI) serveAdmin(w http.ResponseWriter, r *http.Request) {
 		if !utils.RequireMethod(w, r, http.MethodGet) {
 			return
 		}
+		authenticated, limited := api.authenticateAdminBearer(w, r)
+		if limited {
+			return
+		}
 		utils.WriteAPIData(w, http.StatusOK, types.AdminAuthStatusResponse{
-			Authenticated: api.authenticatedAdmin(r),
+			Authenticated: authenticated,
 		})
 		return
 	}
 
-	if !api.authenticatedAdmin(r) {
-		utils.WriteAPIError(w, http.StatusUnauthorized, types.APIErrorCodeUnauthorized, "unauthorized")
+	if !api.requireAdmin(w, r) {
 		return
 	}
 
@@ -393,8 +396,7 @@ func (api *RelayAPI) persistPolicyLocked(w http.ResponseWriter, next policy.Stat
 
 func (api *RelayAPI) servePolicy(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimSuffix(strings.TrimSpace(r.URL.Path), "/")
-	if !api.authenticatedAdmin(r) {
-		utils.WriteAPIError(w, http.StatusUnauthorized, types.APIErrorCodeUnauthorized, "unauthorized")
+	if !api.requireAdmin(w, r) {
 		return
 	}
 	settings, update, proceed := api.routePolicyRequest(w, r, path)
@@ -445,8 +447,39 @@ func (api *RelayAPI) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (api *RelayAPI) authenticatedAdmin(r *http.Request) bool {
-	return api.tokenAllowed(adminAccessToken(r))
+func (api *RelayAPI) authenticateAdminBearer(w http.ResponseWriter, r *http.Request) (authenticated, limited bool) {
+	if strings.TrimSpace(r.Header.Get("Authorization")) == "" {
+		return false, false
+	}
+	source := api.ingress.SourceAddr(r)
+	if api.adminLoginLimiter != nil {
+		if retry := api.adminLoginLimiter.SourceRetry(source, 1); retry > 0 {
+			policy.WriteRetryAfter(w, retry, "admin login request budget exhausted")
+			return false, true
+		}
+	}
+	if api.tokenAllowed(adminAccessToken(r)) {
+		return true, false
+	}
+	if api.adminLoginLimiter != nil {
+		if retry := api.adminLoginLimiter.Penalize(source, 1); retry > 0 {
+			policy.WriteRetryAfter(w, retry, "admin login request budget exhausted")
+			return false, true
+		}
+	}
+	return false, false
+}
+
+func (api *RelayAPI) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
+	authenticated, limited := api.authenticateAdminBearer(w, r)
+	if limited {
+		return false
+	}
+	if !authenticated {
+		utils.WriteAPIError(w, http.StatusUnauthorized, types.APIErrorCodeUnauthorized, "unauthorized")
+		return false
+	}
+	return true
 }
 
 func adminAccessToken(r *http.Request) string {
