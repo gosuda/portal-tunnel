@@ -84,11 +84,11 @@
     "test": "pnpm run compile-tests && node --test out/extensions/vscode/src/test/extension.test.js"
   },
   "devDependencies": {
-    "@types/vscode": "^1.146.0",
-    "@types/node": "^26.6.6",
+    "@types/vscode": "^1.150.0",
+    "@types/node": "^26.6.12",
     "@vscode/vsce": "^4.1.1",
-    "typescript-eslint": "^8.73.0",
-    "eslint": "^10.15.0",
+    "typescript-eslint": "^8.79.0",
+    "eslint": "^10.17.0",
     "esbuild": "^0.28.2",
     "typescript": "^6.0.3"
   }
