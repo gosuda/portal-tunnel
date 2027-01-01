@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"syscall/js"
+	"time"
 
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/sdk"
@@ -31,6 +32,7 @@ const (
 	maxConnReadWindow      = 256 * 1024
 	maxConnWriteWindow     = 256 * 1024
 	maxConnWriteRequests   = 64
+	connResetProbeInterval = 50 * time.Millisecond
 )
 
 var (
@@ -40,6 +42,7 @@ var (
 	errRelayDidNotReturnTCPAddress     = errors.New("relay did not return a public TCP address")
 	errListenerOptionsAreRequired      = errors.New("listener options and callbacks are required")
 	errSocketClosed                    = errors.New("socket is closed")
+	errSocketStreamReset               = errors.New("stream reset")
 	errSocketWriteClosed               = errors.New("socket write side is closed")
 	errInvalidWriteBuffer              = errors.New("write payload must be a Uint8Array")
 	errWritePayloadTooLarge            = errors.New("write payload exceeds socket write window")
@@ -589,6 +592,9 @@ func (c *browserConnector) runConnReadLoop(sc *socketConn) {
 		credit := sc.waitReadWindow(transportDone)
 		if credit == 0 {
 			if sc.ctx.Err() == nil {
+				if probeStreamReset(sc.conn) {
+					sc.listener.callbacks.Call("onConnError", float64(sc.id), errSocketStreamReset.Error())
+				}
 				c.closeSocketConn(sc)
 			}
 			return
@@ -691,20 +697,42 @@ func (sc *socketConn) grantReadCredit(delta int) {
 	}
 }
 
+func probeStreamReset(conn net.Conn) bool {
+	prober, ok := conn.(interface{ ProbeReset() bool })
+	return ok && prober.ProbeReset()
+}
+
 func (sc *socketConn) waitReadWindow(transportDone <-chan struct{}) int {
+	sc.creditMu.Lock()
+	credit := maxConnReadWindow - sc.buffered
+	sc.creditMu.Unlock()
+	if credit > 0 {
+		return credit
+	}
+
+	var resetTicks <-chan time.Time
+	if _, ok := sc.conn.(interface{ ProbeReset() bool }); ok {
+		ticker := time.NewTicker(connResetProbeInterval)
+		defer ticker.Stop()
+		resetTicks = ticker.C
+	}
 	for sc.ctx.Err() == nil {
-		sc.creditMu.Lock()
-		credit := maxConnReadWindow - sc.buffered
-		sc.creditMu.Unlock()
-		if credit > 0 {
-			return credit
-		}
 		select {
 		case <-sc.ctx.Done():
 			return 0
 		case <-transportDone:
 			return 0
+		case <-resetTicks:
+			if probeStreamReset(sc.conn) {
+				return 0
+			}
 		case <-sc.creditSignal:
+			sc.creditMu.Lock()
+			credit = maxConnReadWindow - sc.buffered
+			sc.creditMu.Unlock()
+			if credit > 0 {
+				return credit
+			}
 		}
 	}
 	return 0

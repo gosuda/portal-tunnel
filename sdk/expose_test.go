@@ -180,7 +180,7 @@ func TestExposureTransportDone(t *testing.T) {
 			var done chan struct{}
 			if name != "absent" {
 				done = make(chan struct{})
-				conn = admissionCarrier{Conn: conn, done: done}
+				conn = admissionCarrier{Conn: conn, done: done, reset: true}
 			}
 			if name == "buffered" || name == "absent" {
 				reader := bufio.NewReader(strings.NewReader("GET / HTTP/1.1\r\nHost: example.org\r\n\r\n"))
@@ -211,6 +211,9 @@ func TestExposureTransportDone(t *testing.T) {
 			if got != done {
 				t.Fatalf("TransportDone() = %v, want carrier channel %v", got, done)
 			}
+			if reset := accepted.(interface{ ProbeReset() bool }).ProbeReset(); reset != (name != "absent") {
+				t.Fatalf("ProbeReset() = %v, want %v", reset, name != "absent")
+			}
 			if done != nil {
 				close(done)
 				select {
@@ -225,11 +228,16 @@ func TestExposureTransportDone(t *testing.T) {
 
 type admissionCarrier struct {
 	net.Conn
-	done <-chan struct{}
+	done  <-chan struct{}
+	reset bool
 }
 
 func (c admissionCarrier) TransportDone() <-chan struct{} {
 	return c.done
+}
+
+func (c admissionCarrier) ProbeReset() bool {
+	return c.reset
 }
 
 type hidingTenantTLS struct {

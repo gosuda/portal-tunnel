@@ -710,11 +710,12 @@ func deriveSelectionKey(identity types.Identity) []byte {
 
 type exposureConn struct {
 	net.Conn
-	done       <-chan struct{}
-	id         uint64
-	localAddr  string
-	remoteAddr string
-	closeOnce  sync.Once
+	done        <-chan struct{}
+	resetSource net.Conn
+	id          uint64
+	localAddr   string
+	remoteAddr  string
+	closeOnce   sync.Once
 }
 
 func (c *exposureConn) ConnectionState() tls.ConnectionState {
@@ -736,6 +737,13 @@ func (c *exposureConn) TransportDone() <-chan struct{} {
 		return c.done
 	}
 	return transportDone(c.Conn)
+}
+
+func (c *exposureConn) ProbeReset() bool {
+	if c.resetSource != nil {
+		return probeReset(c.resetSource)
+	}
+	return probeReset(c.Conn)
 }
 
 func (c *exposureConn) Close() error {
@@ -797,8 +805,10 @@ func (e *Exposure) wrapAccepted(conn net.Conn) (net.Conn, error) {
 	}
 
 	var done <-chan struct{}
+	var resetSource net.Conn
 	if admitted, ok := conn.(*bufferedConn); ok && admitted.reader == nil {
 		done = admitted.done
+		resetSource = admitted.resetSource
 		conn = admitted.Conn
 	}
 
@@ -810,11 +820,12 @@ func (e *Exposure) wrapAccepted(conn net.Conn) (net.Conn, error) {
 		Msg("exposure connection accepted")
 
 	return &exposureConn{
-		Conn:       conn,
-		done:       done,
-		id:         connID,
-		localAddr:  conn.LocalAddr().String(),
-		remoteAddr: conn.RemoteAddr().String(),
+		Conn:        conn,
+		done:        done,
+		resetSource: resetSource,
+		id:          connID,
+		localAddr:   conn.LocalAddr().String(),
+		remoteAddr:  conn.RemoteAddr().String(),
 	}, nil
 }
 

@@ -211,6 +211,62 @@ func halfClosedRequest(t *testing.T, relay, connector *ReverseMux) (net.Conn, ne
 	return conn, peer
 }
 
+func TestReverseMuxProbeReset(t *testing.T) {
+	relay, connector := newReverseMuxPair(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	conn, peer := openReverseMuxStream(ctx, t, relay, connector)
+	defer conn.Close()
+	defer peer.Close()
+	sibling, siblingPeer := openReverseMuxStream(ctx, t, relay, connector)
+	defer sibling.Close()
+	defer siblingPeer.Close()
+	prober := conn.(interface{ ProbeReset() bool })
+
+	const held = "held behind the probe"
+	if _, err := io.WriteString(peer, held); err != nil {
+		t.Fatal(err)
+	}
+	if prober.ProbeReset() {
+		t.Fatal("probe reported a reset before the peer reset the stream")
+	}
+	got := make([]byte, len(held))
+	if err := conn.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(conn, got); err != nil || string(got) != held {
+		t.Fatalf("buffered data after probe = %q, %v; want %q", got, err, held)
+	}
+	if err := conn.SetReadDeadline(time.Time{}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := peer.(*reverseMuxConn).Reset(); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for !prober.ProbeReset() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !prober.ProbeReset() {
+		t.Fatal("probe did not report the reset stream")
+	}
+	if _, err := conn.Read(make([]byte, 1)); !errors.Is(err, yamux.ErrStreamReset) {
+		t.Fatalf("reset stream read error = %v, want stream reset", err)
+	}
+
+	if _, err := io.WriteString(sibling, "sibling"); err != nil {
+		t.Fatal(err)
+	}
+	var one [7]byte
+	if err := siblingPeer.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(siblingPeer, one[:]); err != nil || string(one[:]) != "sibling" {
+		t.Fatalf("sibling stream after reset = %q, %v", one, err)
+	}
+}
+
 func TestReverseMuxClosePreservesBufferedLegacyResponse(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		local, remote := net.Pipe()

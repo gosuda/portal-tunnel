@@ -89,6 +89,10 @@ type reverseMuxConn struct {
 	idle   *time.Timer
 	until  time.Time
 	closed bool
+
+	readMu       sync.Mutex
+	activeReads  int
+	readDeadline time.Time
 }
 
 func (c *reverseMuxConn) CloseWrite() error {
@@ -101,6 +105,44 @@ func (c *reverseMuxConn) CloseWrite() error {
 
 func (c *reverseMuxConn) TransportDone() <-chan struct{} {
 	return c.Stream.Session().CloseChan()
+}
+
+func (c *reverseMuxConn) SetReadDeadline(t time.Time) error {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	if err := c.Stream.SetReadDeadline(t); err != nil {
+		return err
+	}
+	c.readDeadline = t
+	return nil
+}
+
+func (c *reverseMuxConn) SetDeadline(t time.Time) error {
+	if err := c.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return c.SetWriteDeadline(t)
+}
+
+// ProbeReset reports a reset without consuming buffered stream bytes. yamux
+// exposes reset state only through Read, so the probe uses an already-expired
+// deadline and restores the caller's deadline. It refuses to race an active
+// reader because the temporary deadline is shared stream state.
+func (c *reverseMuxConn) ProbeReset() bool {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	if c.activeReads != 0 {
+		return false
+	}
+	previous := c.readDeadline
+	if err := c.Stream.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
+		return true
+	}
+	_, err := c.Stream.Read(nil)
+	if restoreErr := c.Stream.SetReadDeadline(previous); restoreErr != nil {
+		return true
+	}
+	return errors.Is(err, yamux.ErrStreamReset)
 }
 
 func (c *reverseMuxConn) startIdle() {
@@ -121,6 +163,15 @@ func (c *reverseMuxConn) progress() {
 }
 
 func (c *reverseMuxConn) Read(p []byte) (int, error) {
+	c.readMu.Lock()
+	c.activeReads++
+	c.readMu.Unlock()
+	defer func() {
+		c.readMu.Lock()
+		c.activeReads--
+		c.readMu.Unlock()
+	}()
+
 	n, err := c.Stream.Read(p)
 	if n > 0 {
 		c.progress()

@@ -43,8 +43,9 @@ var (
 
 type bufferedConn struct {
 	net.Conn
-	reader *bytes.Reader
-	done   <-chan struct{}
+	reader      *bytes.Reader
+	done        <-chan struct{}
+	resetSource net.Conn
 }
 
 func transportDone(conn net.Conn) <-chan struct{} {
@@ -54,11 +55,25 @@ func transportDone(conn net.Conn) <-chan struct{} {
 	return nil
 }
 
+func probeReset(conn net.Conn) bool {
+	if carrier, ok := conn.(interface{ ProbeReset() bool }); ok {
+		return carrier.ProbeReset()
+	}
+	return false
+}
+
 func (c *bufferedConn) TransportDone() <-chan struct{} {
 	if c.done != nil {
 		return c.done
 	}
 	return transportDone(c.Conn)
+}
+
+func (c *bufferedConn) ProbeReset() bool {
+	if c.resetSource != nil {
+		return probeReset(c.resetSource)
+	}
+	return probeReset(c.Conn)
 }
 
 func (c *bufferedConn) ConnectionState() tls.ConnectionState {

@@ -657,7 +657,7 @@ func (l *listener) admit(ctx context.Context, conn net.Conn, tenantTLS tenantTLS
 	}
 
 	if done != nil && transportDone(nextConn) == nil {
-		nextConn = &bufferedConn{Conn: nextConn, done: done}
+		nextConn = &bufferedConn{Conn: nextConn, done: done, resetSource: raw}
 	}
 	l.enqueueAccepted(ctx, nextConn)
 }

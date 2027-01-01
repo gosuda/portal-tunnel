@@ -12,6 +12,10 @@ import (
 	"syscall/js"
 	"testing"
 	"time"
+
+	"github.com/libp2p/go-yamux/v5"
+
+	"github.com/gosuda/portal-tunnel/v2/portal/transport"
 )
 
 func TestSocketTransportWriteFailure(t *testing.T) {
@@ -82,6 +86,76 @@ func TestSocketCarrierLossAtFullReadWindow(t *testing.T) {
 	if _, err := peer.Write([]byte{1}); !errors.Is(err, io.ErrClosedPipe) {
 		t.Fatalf("write after carrier loss = %v, want closed pipe", err)
 	}
+}
+
+func TestSocketStreamResetAtFullReadWindow(t *testing.T) {
+	serverConn, clientConn := net.Pipe()
+	defer serverConn.Close()
+	defer clientConn.Close()
+	server, err := yamux.Server(serverConn, transport.ReverseMuxConfig(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	client, err := yamux.Client(clientConn, transport.ReverseMuxConfig(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	stream, peer := openWasmYamuxStream(t, client, server)
+	defer peer.Close()
+	listener, queue := pipeListener(t)
+	queue(transport.WrapYamuxStream(stream))
+	conn := awaitSocket(t, listener.Call("accept"), nil)
+	if err := peer.SetWriteDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peer.Write(make([]byte, maxConnReadWindow)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := peer.Reset(); err != nil {
+		t.Fatal(err)
+	}
+	awaitSocket(t, conn.Get("closed"), nil)
+	awaitSocket(t, conn.Get("readable").Call("getReader").Call("read"), errSocketStreamReset)
+
+	sibling, siblingPeer := openWasmYamuxStream(t, client, server)
+	defer sibling.Close()
+	defer siblingPeer.Close()
+	if _, err := sibling.Write([]byte("ok")); err != nil {
+		t.Fatal(err)
+	}
+	if err := siblingPeer.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var got [2]byte
+	if _, err := io.ReadFull(siblingPeer, got[:]); err != nil || string(got[:]) != "ok" {
+		t.Fatalf("sibling stream after reset = %q, %v", got, err)
+	}
+}
+
+func openWasmYamuxStream(t *testing.T, client, server *yamux.Session) (*yamux.Stream, *yamux.Stream) {
+	t.Helper()
+	type openResult struct {
+		stream *yamux.Stream
+		err    error
+	}
+	opened := make(chan openResult, 1)
+	go func() {
+		stream, err := client.OpenStream(t.Context())
+		opened <- openResult{stream: stream, err: err}
+	}()
+	peer, err := server.AcceptStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := <-opened
+	if result.err != nil {
+		t.Fatal(result.err)
+	}
+	return result.stream, peer
 }
 
 type drainingCarrier struct {
