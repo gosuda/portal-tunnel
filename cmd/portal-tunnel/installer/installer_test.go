@@ -3,6 +3,7 @@ package installer
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -156,6 +157,13 @@ func TestNativeInstallerChecksNamedPublisherChecksum(t *testing.T) {
 		}))
 		defer publisher.Close()
 
+		caPath := filepath.Join(work, "publisher-ca.pem")
+		caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: publisher.Certificate().Raw})
+		if err := os.WriteFile(caPath, caPEM, 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CURL_CA_BUNDLE", caPath)
+		t.Setenv("SSL_CERT_FILE", caPath)
 		t.Setenv("PORTAL_INSTALL_VERSION", "")
 		t.Setenv("PORTAL_RELEASE_BASE_URL", publisher.URL)
 		t.Setenv("BASE_URL", strings.TrimSuffix(fileURL(source), "/"+binary))
