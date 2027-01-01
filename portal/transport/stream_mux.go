@@ -103,10 +103,10 @@ func (c *reverseMuxConn) SetReadDeadline(t time.Time) error {
 	return c.Stream.SetReadDeadline(t)
 }
 
-func (c *reverseMuxConn) readExpired() bool {
+func (c *reverseMuxConn) currentReadDeadline() time.Time {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return !c.readDeadline.IsZero() && !time.Now().Before(c.readDeadline)
+	return c.readDeadline
 }
 
 func (c *reverseMuxConn) CloseWrite() error {
@@ -135,14 +135,16 @@ func (c *reverseMuxConn) progress() {
 }
 
 func (c *reverseMuxConn) Read(p []byte) (int, error) {
+	before := c.currentReadDeadline()
 	n, err := c.Stream.Read(p)
 	if n > 0 {
 		c.progress()
 		// go-yamux returns data together with a failed window update, for example
 		// after the session closed. The rest of a finished response is still
 		// buffered, so the next Read reports how the stream ended. A passed
-		// deadline must stay visible: the peer never got the update.
-		if !errors.Is(err, yamux.ErrTimeout) || !c.readExpired() {
+		// deadline must stay visible, also when it moved during this Read:
+		// the peer never got the update.
+		if !errors.Is(err, yamux.ErrTimeout) || !passed(before) && !passed(c.currentReadDeadline()) {
 			return n, nil
 		}
 	}
@@ -152,6 +154,10 @@ func (c *reverseMuxConn) Read(p []byte) (int, error) {
 		c.startIdle()
 	}
 	return n, err
+}
+
+func passed(deadline time.Time) bool {
+	return !deadline.IsZero() && !time.Now().Before(deadline)
 }
 
 func (c *reverseMuxConn) Write(p []byte) (int, error) {
