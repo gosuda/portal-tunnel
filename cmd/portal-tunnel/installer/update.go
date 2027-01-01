@@ -32,8 +32,8 @@ var updateCheckClient = utils.NewHTTPClient(
 var updateDownloadClient = utils.NewHTTPClient(utils.WithHTTPTimeout(120 * time.Second))
 
 func StartUpdateCheck(currentVersion string) {
-	binURL, _, ok := assetURLs("")
-	if !ok {
+	binURL, _, err := assetURLs("")
+	if err != nil {
 		return
 	}
 
@@ -223,9 +223,9 @@ func digestVerifyUpdateChecksumFile(tmpPath string) (string, error) {
 }
 
 func UpdateCurrentBinary(version string) error {
-	binURL, checksumURL, ok := assetURLs(version)
-	if !ok {
-		return fmt.Errorf("unsupported platform: %s/%s", runtime.GOOS, runtime.GOARCH)
+	binURL, checksumURL, err := assetURLs(version)
+	if err != nil {
+		return err
 	}
 
 	execPath, err := resolveExecutablePath()
@@ -250,28 +250,26 @@ func UpdateCurrentBinary(version string) error {
 	return nil
 }
 
-func assetURLs(version string) (binURL, checksumURL string, ok bool) {
+func assetURLs(version string) (binURL, checksumURL string, err error) {
 	slug := runtime.GOOS + "-" + runtime.GOARCH
 	filename, ok := AssetFilename(slug)
 	if !ok {
-		return "", "", false
+		return "", "", fmt.Errorf("unsupported platform: %s/%s", runtime.GOOS, runtime.GOARCH)
 	}
 
 	baseURL := types.OfficialReleaseBaseURL + "/latest/download"
 	version = strings.TrimSpace(version)
 	if version != "" {
-		if !strings.HasPrefix(version, "v") {
-			version = "v" + version
+		tag := "v" + strings.TrimPrefix(version, "v")
+		if !semver.IsValid(tag) {
+			return "", "", fmt.Errorf("invalid release version: %q", version)
 		}
-		if !semver.IsValid(version) || strings.ContainsAny(version, "/\\?# \t\r\n") {
-			return "", "", false
-		}
-		escapedVersion := strings.ReplaceAll(url.PathEscape(version), "+", "%2B")
+		escapedVersion := strings.ReplaceAll(url.PathEscape(tag), "+", "%2B")
 		baseURL = types.OfficialReleaseBaseURL + "/download/" + escapedVersion
 	}
 
 	binURL = baseURL + "/" + filename
-	return binURL, binURL + ".sha256", true
+	return binURL, binURL + ".sha256", nil
 }
 
 func replaceBinary(srcPath, dstPath string) error {

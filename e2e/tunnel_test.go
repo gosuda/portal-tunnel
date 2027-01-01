@@ -440,13 +440,6 @@ func TestChosenRandomShapedName(t *testing.T) {
 	waitServesMarker(t, "explicit owner remains available", relay, publicURL, 15*time.Second)
 }
 
-// Property: when a TLS 1.3 visitor writes a request and half-closes its write
-// side with RFC 8446 close_notify (CloseWrite), Keyless TLS propagates clean
-// EOF (CloseWrite) to the local origin without aborting the reverse direction,
-// delivering the origin's full response back to the visitor.
-// Seam: sdk.Expose + sdk.Proxy over a real Keyless TLS relay.
-// Fault detected: TerminateConn returning non-EOF errClosedRecord on
-// close_notify, causing sdk.Proxy copyHalf to call abort() and drop the reply.
 func TestKeylessTLSTunnelPreservesResponseAfterClientCloseWrite(t *testing.T) {
 	originLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

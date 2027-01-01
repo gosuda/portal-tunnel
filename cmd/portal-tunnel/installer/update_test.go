@@ -18,22 +18,16 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
 
-// Property: assetURLs maps empty version to /latest/download/<asset>, normalizes
-// valid semver tags (with or without leading "v", percent-encoding "+" build
-// metadata) to /download/<tag>/<asset>, and rejects path-traversal, query/fragment
-// injection, or non-semver version strings fail-closed.
-// Seam: package-level URL builder assetURLs backing UpdateCurrentBinary / StartUpdateCheck.
-// Fault detected: path traversal or malformed --version accepted into release download URL.
 func TestUpdateAssetURLsRejectsInvalidTagsAndNormalizesSemver(t *testing.T) {
 	filename, supported := AssetFilename(runtime.GOOS + "-" + runtime.GOARCH)
 	if !supported {
 		t.Skip("no native release binary for this platform")
 	}
 
-	gotBin, gotSum, ok := assetURLs("  ")
+	gotBin, gotSum, err := assetURLs("  ")
 	wantLatest := types.OfficialReleaseBaseURL + "/latest/download/" + filename
-	if !ok || gotBin != wantLatest || gotSum != wantLatest+".sha256" {
-		t.Fatalf("assetURLs(empty) = (%q, %q, %v), want (%q, %q, true)", gotBin, gotSum, ok, wantLatest, wantLatest+".sha256")
+	if err != nil || gotBin != wantLatest || gotSum != wantLatest+".sha256" {
+		t.Fatalf("assetURLs(empty) = (%q, %q, %v), want (%q, %q, nil)", gotBin, gotSum, err, wantLatest, wantLatest+".sha256")
 	}
 
 	for _, tc := range []struct {
@@ -45,10 +39,10 @@ func TestUpdateAssetURLsRejectsInvalidTagsAndNormalizesSemver(t *testing.T) {
 		{"  v2.10.0-rc.1  ", "v2.10.0-rc.1"},
 		{"v2.9.0+build.7", "v2.9.0%2Bbuild.7"},
 	} {
-		binURL, sumURL, valid := assetURLs(tc.input)
+		binURL, sumURL, err := assetURLs(tc.input)
 		want := types.OfficialReleaseBaseURL + "/download/" + tc.tag + "/" + filename
-		if !valid || binURL != want || sumURL != want+".sha256" {
-			t.Fatalf("assetURLs(%q) = (%q, %q, %v), want (%q, %q, true)", tc.input, binURL, sumURL, valid, want, want+".sha256")
+		if err != nil || binURL != want || sumURL != want+".sha256" {
+			t.Fatalf("assetURLs(%q) = (%q, %q, %v), want (%q, %q, nil)", tc.input, binURL, sumURL, err, want, want+".sha256")
 		}
 	}
 
@@ -62,18 +56,13 @@ func TestUpdateAssetURLsRejectsInvalidTagsAndNormalizesSemver(t *testing.T) {
 		"v2.9.0?foo=bar",
 		"v2.9.0#frag",
 	} {
-		if binURL, sumURL, valid := assetURLs(bad); valid {
-			t.Fatalf("assetURLs(%q) unexpectedly accepted malformed version: (%q, %q)", bad, binURL, sumURL)
+		binURL, sumURL, err := assetURLs(bad)
+		if binURL != "" || sumURL != "" || err == nil || !strings.Contains(err.Error(), "invalid release version") {
+			t.Fatalf("assetURLs(%q) = (%q, %q, %v), want no URLs and an invalid version error", bad, binURL, sumURL, err)
 		}
 	}
 }
 
-// Property: checkForAvailableUpdate issues a single HEAD probe without following
-// redirects to the binary asset, and writes an upgrade notice to stderr iff the
-// redirect Location names a valid v-prefixed semver strictly greater than currentVersion.
-// Seam: checkForAvailableUpdate(currentVersion, binURL).
-// Fault detected: following redirects to download full binaries during background
-// checks, notifying on older/equal/prerelease-lower versions, or crashing on malformed Location.
 func TestCheckForAvailableUpdateHonorsSemverOrderingWithoutFollowingRedirect(t *testing.T) {
 	var assetFollows atomic.Int32
 	var locationHeader atomic.Value
@@ -197,12 +186,6 @@ func TestCheckForAvailableUpdateHonorsSemverOrderingWithoutFollowingRedirect(t *
 	}
 }
 
-// Property: fetchUpdateBinary and verifyUpdateChecksum accept an exact SHA-256
-// match and fail closed (removing any downloaded temp file) on HTTP failures or
-// single-bit payload tampering.
-// Seam: fetchUpdateBinary + verifyUpdateChecksum.
-// Fault detected: corrupted or mismatched binary passing verification, or failed
-// HTTP status leaving orphan temporary files on disk.
 func TestFetchAndVerifyUpdateBinaryIntegrityAndFailClosedCleanup(t *testing.T) {
 	payload := []byte("ELF-portal-release-binary-payload-v2.10.0")
 	sum := sha256.Sum256(payload)
@@ -253,13 +236,6 @@ func TestFetchAndVerifyUpdateBinaryIntegrityAndFailClosedCleanup(t *testing.T) {
 	}
 }
 
-// Property: both replaceBinaryUnix and replaceBinaryWindows atomically replace
-// an existing target binary with the staged payload, remove stale .old backups,
-// and preserve the original live binary untouched when staging/source reading fails.
-// Seam: replaceBinaryUnix and replaceBinaryWindows.
-// Fault detected: replaceBinaryWindows renaming the live destination binary to
-// .old before staging on the destination volume, leaving the installation broken
-// or failing when source staging fails.
 func TestReplaceBinaryPreservesLiveTargetOnFailureAndSwapsCleanly(t *testing.T) {
 	for _, fn := range []struct {
 		name    string

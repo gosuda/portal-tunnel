@@ -2072,6 +2072,13 @@ func testPortRange(t *testing.T, size int) (int, int) {
 		for port := minPort; port <= maxPort; port++ {
 			usedTestPorts[port] = struct{}{}
 		}
+		t.Cleanup(func() {
+			testPortsMu.Lock()
+			defer testPortsMu.Unlock()
+			for port := minPort; port <= maxPort; port++ {
+				delete(usedTestPorts, port)
+			}
+		})
 		return minPort, maxPort
 	}
 	t.Fatalf("could not find %d contiguous non-ephemeral ports in [%d, %d]", size, start, end)
@@ -2079,21 +2086,27 @@ func testPortRange(t *testing.T, size int) (int, int) {
 }
 
 func nonEphemeralTestPortBounds() (int, int) {
-	start, end := 28000, 30999
-	data, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
-	if err != nil {
-		return start, end
-	}
+	data, _ := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range")
 	fields := strings.Fields(string(data))
-	if len(fields) != 2 {
-		return start, end
+	if len(fields) == 2 {
+		lo, loErr := strconv.Atoi(fields[0])
+		hi, hiErr := strconv.Atoi(fields[1])
+		if loErr == nil && hiErr == nil {
+			return testPortBoundsOutside(lo, hi)
+		}
 	}
-	lo, loErr := strconv.Atoi(fields[0])
-	hi, hiErr := strconv.Atoi(fields[1])
-	if loErr == nil && hiErr == nil && start <= hi && end >= lo {
-		return hi + 1, min(hi+3000, 65535)
+	return 28000, 30999
+}
+
+func testPortBoundsOutside(lo, hi int) (int, int) {
+	if hi < 28000 || lo > 30999 {
+		return 28000, 30999
 	}
-	return start, end
+	// Prefer the larger unprivileged band when the default range overlaps.
+	if lo-1024 > 65535-hi {
+		return max(1024, lo-3000), lo - 1
+	}
+	return hi + 1, min(hi+3000, 65535)
 }
 
 func hasClaimedTestPortLocked(minPort, maxPort int) bool {
@@ -3260,28 +3273,17 @@ func TestStoppedUDPPortRebindSurvivesConcurrentExpiredCleanup(t *testing.T) {
 	}
 }
 
-// Property: testPortRange allocates contiguous, pairwise-disjoint [minPort, maxPort]
-// intervals strictly outside OS dynamic/ephemeral TCP and UDP port bands so
-// concurrent :0 binds and parallel raw-transport registry tests never steal a
-// probed range before leaseRegistry.Register binds it.
-// Seam: testPortRange + leaseRegistry.Register raw TCP/UDP port binding.
-// Fault detected: probing :0 inside the kernel ephemeral range and releasing the
-// probe socket without a process-wide non-ephemeral reservation ledger.
+func TestPortBoundsAvoidEphemeralRange(t *testing.T) {
+	for _, band := range [][2]int{{32768, 60999}, {20000, 65535}, {1024, 32000}} {
+		lo, hi := band[0], band[1]
+		start, end := testPortBoundsOutside(lo, hi)
+		if start < 1024 || end > 65535 || end-start < 1 || (start <= hi && end >= lo) {
+			t.Fatalf("unusable range [%d,%d] for ephemeral ports [%d,%d]", start, end, lo, hi)
+		}
+	}
+}
+
 func TestPortRangeIsolatesNonEphemeralDisjointRangesUnderConcurrentChurn(t *testing.T) {
-	ephemeralTCP, err := net.ListenTCP("tcp", &net.TCPAddr{Port: 0})
-	if err != nil {
-		t.Fatal(err)
-	}
-	tcpSample := ephemeralTCP.Addr().(*net.TCPAddr).Port
-	_ = ephemeralTCP.Close()
-
-	ephemeralUDP, err := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
-	if err != nil {
-		t.Fatal(err)
-	}
-	udpSample := ephemeralUDP.LocalAddr().(*net.UDPAddr).Port
-	_ = ephemeralUDP.Close()
-
 	stopChurn := make(chan struct{})
 	var churnWG sync.WaitGroup
 	for range 4 {
@@ -3327,30 +3329,10 @@ func TestPortRangeIsolatesNonEphemeralDisjointRangesUnderConcurrentChurn(t *test
 			t.Fatalf("allocation %d size = [%d, %d], want contiguous pair", idx, rng.minPort, rng.maxPort)
 		}
 		for port := rng.minPort; port <= rng.maxPort; port++ {
-			if !isIsolatedRawTransportTestPort(port) {
-				t.Fatalf("testPortRange returned non-isolated port %d (ephemeral samples tcp=%d udp=%d)", port, tcpSample, udpSample)
-			}
 			if prev, exists := claimed[port]; exists {
 				t.Fatalf("testPortRange reused port %d across allocations %d and %d without isolation", port, prev, idx)
 			}
 			claimed[port] = idx
 		}
 	}
-}
-
-func isIsolatedRawTransportTestPort(port int) bool {
-	if data, err := os.ReadFile("/proc/sys/net/ipv4/ip_local_port_range"); err == nil {
-		fields := strings.Fields(string(data))
-		if len(fields) == 2 {
-			lo, loErr := strconv.Atoi(fields[0])
-			hi, hiErr := strconv.Atoi(fields[1])
-			if loErr == nil && hiErr == nil && port >= lo && port <= hi {
-				return false
-			}
-			if loErr == nil && hiErr == nil && 28000 <= hi && 30999 >= lo {
-				return port > hi && port <= 65535
-			}
-		}
-	}
-	return port >= 28000 && port <= 30999
 }

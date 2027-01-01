@@ -582,13 +582,7 @@ func TestExpiredRelayCertificateRecovers(t *testing.T) {
 	}
 }
 
-// Property: when a TLS 1.3 visitor sends application bytes followed by a standard
-// RFC 8446 close_notify alert (CloseWrite), TerminateConn delivers the plaintext
-// followed by io.EOF while keeping the server write direction open for the reply.
-// Seam: (*Client).TerminateConn returned net.Conn.
-// Fault detected: t13server errClosedRecord ("tls connection closed by peer")
-// leaking past TerminateConn instead of io.EOF, breaking io.ReadAll and half-close proxies.
-func TestTerminatedConnTranslatesCloseNotifyToEOFWhileStillWritable(t *testing.T) {
+func TestTerminateConnPreservesResponseAfterPeerCloseWrite(t *testing.T) {
 	t.Parallel()
 	issuer := newTestIssuer(t)
 	relay := newRelayStandIn(t, issuer.issue(t, 2))
