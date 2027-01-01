@@ -579,6 +579,9 @@ func checkUpdateRejectionUnchanged(t *testing.T, m *manager, path, secret string
 }
 
 func TestAgentUpdatePreservesConfigSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows refuses a config that is a symlink")
+	}
 	target := filepath.Join(t.TempDir(), "actual.toml")
 	writeConfigFixture(t, target, "[[tunnels]]\nid = 'site'\nserve = './site'\n")
 	link := filepath.Join(t.TempDir(), "config.toml")
