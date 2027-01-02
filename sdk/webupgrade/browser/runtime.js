@@ -235,7 +235,7 @@ async function ensurePortalWorkerActive(signal) {
   if (ctrlURL.origin !== window.location.origin || ctrlURL.pathname !== WORKER_SCRIPT_PATH) {
     throw new Error("Origin is controlled by an application Service Worker");
   }
-  return { reg, worker };
+  return navigator.serviceWorker.controller;
 }
 
 class ProtocolMismatchError extends Error {
@@ -656,19 +656,6 @@ export async function startWebUpgrade(options = {}) {
   } catch {
     await shutdown(false);
     return { active: false, reason: "revoked", stats: snapshotStats, close: () => shutdown(false) };
-  }
-
-  let workerHandle;
-  try {
-    workerHandle = await ensurePortalWorkerActive(lifecycle.signal);
-  } catch {
-    await shutdown(false);
-    return { active: false, reason: "worker-registration-failed", stats: snapshotStats, close: () => shutdown(false) };
-  }
-
-  if (closed || lifecycle.signal.aborted) {
-    await shutdown(false);
-    return { active: false, reason: "aborted", stats: snapshotStats, close: () => shutdown(false) };
   }
 
   const maxConcurrent = options.maxConcurrentTransfers ?? DEFAULT_MAX_CONCURRENT;
@@ -1248,13 +1235,6 @@ export async function startWebUpgrade(options = {}) {
     }
     const channel = new MessageChannel();
     swChannelPort = channel.port1;
-    swChannelPort.onmessage = (ev) => {
-      const d = ev.data;
-      if (d && d.type === "request" && ev.ports && ev.ports[0]) {
-        void handleDelegatedRequest(d, ev.ports[0]);
-      }
-    };
-    swChannelPort.start();
     targetWorker.postMessage(
       {
         type: "portal-upgrade:bind",
@@ -1268,9 +1248,43 @@ export async function startWebUpgrade(options = {}) {
       },
       [channel.port2],
     );
+
+    // A fetch can reach the worker before it processes the bind message.
+    return new Promise((resolve) => {
+      const finish = (ready) => {
+        clearTimeout(timer);
+        lifecycle.signal.removeEventListener("abort", onAbort);
+        resolve(ready);
+      };
+      const onAbort = () => finish(false);
+      const timer = setTimeout(onAbort, 2000);
+      lifecycle.signal.addEventListener("abort", onAbort, { once: true });
+      channel.port1.onmessage = (ev) => {
+        const d = ev.data;
+        if (d?.type === "bound") {
+          finish(d.generation === discovery.generation);
+        } else if (d?.type === "request" && ev.ports[0]) {
+          void handleDelegatedRequest(d, ev.ports[0]);
+        }
+      };
+    });
   }
 
-  bindChannelToWorker(workerHandle.worker);
+  let bound = false;
+  try {
+    const controller = await ensurePortalWorkerActive(lifecycle.signal);
+    if (!lifecycle.signal.aborted) {
+      bound = await bindChannelToWorker(controller);
+    }
+  } catch {
+    await shutdown(false);
+    return { active: false, reason: "worker-registration-failed", stats: snapshotStats, close: () => shutdown(false) };
+  }
+  if (!bound || lifecycle.signal.aborted) {
+    const reason = lifecycle.signal.aborted ? "aborted" : "worker-binding-failed";
+    await shutdown(false);
+    return { active: false, reason, stats: snapshotStats, close: () => shutdown(false) };
+  }
 
   return {
     active: true,
@@ -1278,7 +1292,7 @@ export async function startWebUpgrade(options = {}) {
     stats: snapshotStats,
     rebind: () => {
       if (!closed && !revoked && navigator.serviceWorker.controller) {
-        bindChannelToWorker(navigator.serviceWorker.controller);
+        return bindChannelToWorker(navigator.serviceWorker.controller);
       }
     },
     close: () => shutdown(false),

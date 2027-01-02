@@ -1749,8 +1749,11 @@ async function main() {
     } catch {
       streamFailedClosed = true;
     }
-    assert(streamFailedClosed === true, "resumable transfer did NOT fail closed on " + fault);
-    assert(fh.stats().failedClosed >= 1, "failedClosed counter not incremented on " + fault);
+    const stats = fh.stats();
+    assert(stats.directBytes === 1024 * 1024,
+      "expected 1 MiB before HTTPS recovery on " + fault + ": " + JSON.stringify(stats));
+    assert(streamFailedClosed && stats.failedClosed >= 1,
+      "resumable transfer did NOT fail closed on " + fault + ": " + JSON.stringify(stats));
     await fh.close();
   }
   await ctrl("set-https-fault", { fault: "" });
