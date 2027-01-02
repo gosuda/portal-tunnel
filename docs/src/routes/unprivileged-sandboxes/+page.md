@@ -108,17 +108,27 @@ Keep this terminal running. If the app needs internet access, review its destina
 curl --fail --max-time 5 http://127.0.0.1:8080/
 ```
 
-For a private preview, set `RELAY` to the selected HTTPS relay URL and keep the identity outside the repository and guest mounts:
+For a private preview, agree on the reviewer and review window, then set `RELAY` to the approved HTTPS relay URL. This example creates a fresh identity and service name for each review so a previous reviewer's unexpired link cannot grant access to the next app. Keep the identity directory outside the repository, document root and guest mounts.
 
 ```bash
-umask 077
-mkdir -p "$HOME/.local/state/portal/sandbox-preview"
-portal expose 127.0.0.1:8080 --relays "$RELAY" --discovery=false \
-  --ban-mitm --hide --auth credential --auth-allow alice \
-  --identity-path "$HOME/.local/state/portal/sandbox-preview/identity.json"
+(
+  set -eu
+  : "${RELAY:?Set RELAY to the approved HTTPS relay URL}"
+  unset IDENTITY_JSON
+  umask 077
+  mkdir -p "$HOME/.local/state/portal"
+  dir=$(mktemp -d "$HOME/.local/state/portal/review-XXXXXXXXXX")
+  name=$(printf '%s' "${dir##*/}" | LC_ALL=C tr 'A-Z' 'a-z')
+  printf 'Preview identity path: %s\n' "$dir/identity.json"
+  portal expose 127.0.0.1:8080 --name "$name" --relays "$RELAY" --discovery=false \
+    --ban-mitm --hide --auth credential --auth-allow alice-review \
+    --identity-path "$dir/identity.json"
+)
 ```
 
-Verify anonymous requests redirect to Portal login. Issue a [short-lived credential](/siwe-authentication#portal-credentials) for `alice` using the granted hostname and the same identity file. Only share the redeem URL privately. The guest still controls the content visitors receive.
+**Host terminal 3:** Once Portal is ready, follow [Private Agent Preview](/siwe-authentication#private-agent-preview) in a private terminal with `IDENTITY_JSON` unset. Use the exact granted hostname and the identity path printed in terminal 2. Require anonymous GET and HEAD to redirect to Portal login (`303`) and POST to return `401`. Stop Portal if any check fails.
+
+Issue the link for `alice-review` with an explicit lifetime within the remaining review window (for example, `--expires 1h`). Verify authorized access to the intended app and share only the redeem URL privately. The guest still controls the content visitors receive. After stopping Portal, discard the disposable identity created for this review.
 
 ## Pattern 2: In-Sandbox Portal for Trusted Workloads
 

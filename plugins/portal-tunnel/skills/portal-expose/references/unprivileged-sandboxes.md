@@ -54,17 +54,25 @@ JSON
 
 Keep the foreground handle. Do not silently drop the policy: `-net=nat,isolate-lan` alone permits public internet and DNS. Confirm required outbound access before relaxing it.
 
-Host session 2: verify the sandbox is still running and `curl --fail --max-time 5 http://127.0.0.1:8080/` returns the intended app. Never expose a stale listener after a bind failure. For a private review follow `application-auth.md` and use the approved relay in `RELAY` and the agreed reviewer instead of the example `alice`:
+Host session 2: verify the sandbox is still running and `curl --fail --max-time 5 http://127.0.0.1:8080/` returns the intended app. Never expose a stale listener after a bind failure. For a private review, confirm the review window, set `RELAY` to the approved HTTPS relay URL and replace `alice-review` with the agreed subject. Use a fresh identity and service name per review. Keep the identity outside the repository, document root and guest mounts.
 
 ```bash
-umask 077
-mkdir -p "$HOME/.local/state/portal/sandbox-preview"
-portal expose 127.0.0.1:8080 --relays "$RELAY" --discovery=false \
-  --ban-mitm --hide --auth credential --auth-allow alice \
-  --identity-path "$HOME/.local/state/portal/sandbox-preview/identity.json"
+(
+  set -eu
+  : "${RELAY:?Set RELAY to the approved HTTPS relay URL}"
+  unset IDENTITY_JSON
+  umask 077
+  mkdir -p "$HOME/.local/state/portal"
+  dir=$(mktemp -d "$HOME/.local/state/portal/review-XXXXXXXXXX")
+  name=$(printf '%s' "${dir##*/}" | LC_ALL=C tr 'A-Z' 'a-z')
+  printf 'Preview identity path: %s\n' "$dir/identity.json"
+  portal expose 127.0.0.1:8080 --name "$name" --relays "$RELAY" --discovery=false \
+    --ban-mitm --hide --auth credential --auth-allow alice-review \
+    --identity-path "$dir/identity.json"
+)
 ```
 
-Keep the identity outside the repository, document root and every sandbox mount. A persistent identity stays on this host. The host has a loopback listener, but needs no public listener or inbound firewall rule. The guest still controls the application's responses.
+In a separate session with `IDENTITY_JSON` unset, follow [Private Agent Preview](application-auth.md#private-agent-preview) with the printed identity path and exact granted hostname. Require anonymous GET/HEAD to redirect to Portal login (`303`) and POST to return `401`. Stop Portal on failure. Issue a credential for the same subject with an explicit lifetime within the remaining review window (for example, `--expires 1h`). Verify the authorized response and hand off only the redeem URL privately. After stopping Portal, discard only this review's disposable identity.
 
 ## Pattern 2: In-Sandbox Portal (Trusted Workloads Only)
 
