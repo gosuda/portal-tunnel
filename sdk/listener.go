@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/quic-go/quic-go"
 	"github.com/rs/zerolog/log"
 
 	"github.com/gosuda/portal-tunnel/v2/portal/cache"
@@ -25,12 +24,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
-var (
-	errDatagramFrameTargetsStaleAddress = errors.New("datagram frame targets stale address")
-	errRelayTLSConfigIsUnavailable      = errors.New("relay tls config is unavailable")
-	errAccessTokenIsNotAvailable        = errors.New("access token is not available")
-	errRelayAuthorityIsUnavailable      = errors.New("relay authority is unavailable")
-)
+var errDatagramFrameTargetsStaleAddress = errors.New("datagram frame targets stale address")
 
 const (
 	defaultDialTimeout        = 15 * time.Second
@@ -42,6 +36,7 @@ const (
 	defaultRetryWait          = 3 * time.Second
 	maxOverlayRetryWait       = time.Minute
 	defaultChainCheckInterval = time.Hour
+	tcpFallbackDrainGrace     = 5 * time.Second
 
 	// Matches the relay's bridge limit per lease, so handshakes in progress
 	// never hold back a reverse session.
@@ -238,7 +233,7 @@ func newListener(ctx context.Context, relayURL string, cfg listenerConfig) (*lis
 	if l.udpEnabled {
 		relayStr := l.api.relayURL.String()
 		onDatagram := cfg.OnDatagram
-		l.datagram = transport.NewDatagramSessionWithHandler(func(sessionDone, connDone <-chan struct{}, frame types.DatagramFrame) bool {
+		l.datagram = transport.NewDatagramSession(func(sessionDone, connDone <-chan struct{}, frame types.DatagramFrame) bool {
 			if onDatagram == nil {
 				return false
 			}
@@ -623,6 +618,34 @@ func (l *listener) Accept() (net.Conn, error) {
 
 // admit completes the tenant handshake outside the reverse session loop: a
 // visitor that stalls its handshake must not occupy one of the few sessions.
+func (l *listener) claimReverseSession(waitCtx, leaseCtx context.Context, conn net.Conn, tenantTLS tenantTLSClient, admitWG *sync.WaitGroup) error {
+	defer l.reportStreamClosed()
+
+	// Unacquired fallback sockets receive EOF from ReversePool.AttachQUIC, while
+	// a socket acquired on the relay moments earlier may still have its start
+	// frame in flight when waitCtx cancels.
+	readCtx, cancelRead := context.WithCancel(leaseCtx)
+	defer cancelRead()
+	stopDrain := context.AfterFunc(waitCtx, func() {
+		timer := time.AfterFunc(tcpFallbackDrainGrace, cancelRead)
+		context.AfterFunc(readCtx, func() { timer.Stop() })
+	})
+	defer stopDrain()
+
+	binding, err := transport.ReadStart(readCtx, conn, defaultHandshakeTimeout)
+	if err != nil {
+		return err
+	}
+	select {
+	case <-leaseCtx.Done():
+		transport.AbortReverseStream(conn)
+		return leaseCtx.Err()
+	case l.admitting <- struct{}{}:
+	}
+	admitWG.Go(func() { l.admit(leaseCtx, conn, tenantTLS, binding) })
+	return nil
+}
+
 func (l *listener) admit(ctx context.Context, conn net.Conn, tenantTLS tenantTLSClient, binding []byte) {
 	defer func() { <-l.admitting }()
 	raw := conn
@@ -761,13 +784,14 @@ func (l *listener) runLease(ctx context.Context) error {
 	}
 	leaseCtx, cancel := context.WithCancel(ctx)
 	probeReady := make(chan struct{}, 1)
-	errCh := make(chan error, defaultReadyTarget+1)
+	errCh := make(chan error, 3)
 	var workers sync.WaitGroup
 	var admitWG sync.WaitGroup
-	reverseTransport := &leaseReverseTransport{listener: l}
+	reverseTransport := newLeaseReverseTransport(l, lease.tenantTLS, probeReady, &admitWG, errCh)
+	reverseTransport.start(leaseCtx)
 	defer func() {
 		cancel()
-		_ = reverseTransport.Close()
+		reverseTransport.stop()
 		workers.Wait()
 		admitWG.Wait()
 	}()
@@ -775,14 +799,6 @@ func (l *listener) runLease(ctx context.Context) error {
 	workers.Go(func() { l.mitmManager.run(leaseCtx, probeReady) })
 	if l.cache != nil {
 		workers.Go(func() { l.runStaticCache(leaseCtx) })
-	}
-	for sessionSlot := range defaultReadyTarget {
-		sessionSlot++
-		workers.Go(func() {
-			if err := l.runReverseSessionLoop(leaseCtx, lease.tenantTLS, sessionSlot, reverseTransport, probeReady, &admitWG); err != nil {
-				l.runLeaseReportError(leaseCtx, errCh, err)
-			}
-		})
 	}
 	// Certificate events update local status immediately. The renewal loop
 	// remains the owner of remote reports and access-token rotation.
@@ -794,13 +810,6 @@ func (l *listener) runLease(ctx context.Context) error {
 			renew <- struct{}{}
 		}
 		workers.Go(func() { l.runCertificateStatus(leaseCtx, endpoint.local, renew) })
-	}
-	if l.udpEnabled {
-		workers.Go(func() {
-			if err := l.runDatagramLoop(leaseCtx); err != nil {
-				l.runLeaseReportError(leaseCtx, errCh, err)
-			}
-		})
 	}
 	workers.Go(func() {
 		if err := l.runRenewLoop(leaseCtx, renew); err != nil {
@@ -850,161 +859,6 @@ func (l *listener) runCertificateStatus(ctx context.Context, client *localtls.Cl
 		default:
 		}
 	}
-}
-
-func (l *listener) runReverseSessionLoop(ctx context.Context, tenantTLS tenantTLSClient, sessionSlot int, reverseTransport *leaseReverseTransport, probeReady chan<- struct{}, admitWG *sync.WaitGroup) error {
-	var retries int
-	for {
-		lease, _ := l.leaseSnapshot()
-		operation := "reverse endpoint connect"
-		conn, err := reverseTransport.Open(ctx)
-		if err == nil {
-			l.reportStreamReady()
-			select {
-			case probeReady <- struct{}{}:
-			default:
-			}
-			err = l.claimReverseSession(ctx, conn, tenantTLS, admitWG)
-			if err == nil {
-				retries = 0
-				continue
-			}
-			operation = "reverse endpoint session"
-		}
-		// A disconnected WebSocket can report net.ErrClosed to every
-		// stream. Only the lease context retires a reverse worker.
-		if canceled := ctx.Err(); canceled != nil {
-			return canceled
-		}
-		if conn == nil {
-			if staleLeaseError(err) {
-				return errLeaseRefreshRequired
-			}
-			l.reportRefusal(err)
-		}
-		if l.isAlternateReverseEndpoint(lease.reverse.URL) {
-			if refreshErr := l.refreshReverseEndpointAfterFailure(ctx, lease.reverse.Capability); refreshErr != nil {
-				return refreshErr
-			}
-			if !l.waitRetry(ctx, operation, err, 1, sessionSlot) {
-				return ctx.Err()
-			}
-			continue
-		}
-		retries++
-		if !l.waitRetry(ctx, "reverse session connect", err, retries, sessionSlot) {
-			return ctx.Err()
-		}
-	}
-}
-
-func (l *listener) claimReverseSession(ctx context.Context, conn net.Conn, tenantTLS tenantTLSClient, admitWG *sync.WaitGroup) error {
-	defer l.reportStreamClosed()
-	binding, err := transport.ReadStart(ctx, conn, defaultHandshakeTimeout)
-	if err != nil {
-		return err
-	}
-
-	select {
-	case <-ctx.Done():
-		transport.AbortReverseStream(conn)
-		return ctx.Err()
-	case l.admitting <- struct{}{}:
-	}
-	admitWG.Go(func() { l.admit(ctx, conn, tenantTLS, binding) })
-	return nil
-}
-
-func (l *listener) runDatagramLoop(ctx context.Context) error {
-	if l.datagram == nil {
-		return nil
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			l.datagram.Clear("lease stopped")
-			return nil
-		default:
-		}
-
-		conn, err := l.openQUICBackhaulSession(ctx)
-		if err != nil {
-			if staleLeaseError(err) {
-				l.datagram.Clear("lease refresh required")
-				return errLeaseRefreshRequired
-			}
-			log.Info().
-				Err(err).
-				Str("component", "sdk-quic-backhaul").
-				Str("address", l.identity.Address).
-				Msg("quic backhaul unavailable; retrying")
-			if !utils.SleepOrDone(ctx, 2*time.Second) {
-				l.datagram.Clear("lease stopped")
-				return nil
-			}
-			continue
-		}
-
-		log.Info().
-			Str("component", "sdk-quic-backhaul").
-			Str("address", l.identity.Address).
-			Str("remote_addr", conn.RemoteAddr().String()).
-			Msg("quic backhaul connected")
-
-		recvDone, err := l.datagram.Bind(conn)
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			log.Info().
-				Err(err).
-				Str("component", "sdk-quic-backhaul").
-				Str("address", l.identity.Address).
-				Msg("quic backhaul did not bind cleanly; retrying")
-			if !utils.SleepOrDone(ctx, time.Second) {
-				return nil
-			}
-			continue
-		}
-
-		l.reportAvailable()
-
-		select {
-		case <-ctx.Done():
-			l.datagram.Clear("lease stopped")
-			return nil
-		case err := <-recvDone:
-			if err != nil {
-				log.Info().
-					Err(err).
-					Str("component", "sdk-quic-backhaul").
-					Str("address", l.identity.Address).
-					Msg("quic backhaul disconnected; waiting to reconnect")
-				l.reportAvailable()
-			}
-		}
-
-		if !utils.SleepOrDone(ctx, time.Second) {
-			return nil
-		}
-	}
-}
-
-func (l *listener) openQUICBackhaulSession(ctx context.Context) (*quic.Conn, error) {
-	lease, ok := l.leaseSnapshot()
-	if !ok || lease.accessToken == "" {
-		return nil, errAccessTokenIsNotAvailable
-	}
-	tlsCfg := l.api.tlsConfigClone()
-	if tlsCfg == nil {
-		return nil, errRelayTLSConfigIsUnavailable
-	}
-	dialAddr := relayAuthority(l.api.relayURL, "")
-	if dialAddr == "" {
-		return nil, errRelayAuthorityIsUnavailable
-	}
-	return transport.DialQUICBackhaul(ctx, dialAddr, tlsCfg, lease.accessToken)
 }
 
 func (l *listener) runRenewLoop(ctx context.Context, renew <-chan struct{}) error {
