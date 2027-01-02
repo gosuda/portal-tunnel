@@ -4,6 +4,7 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -209,29 +210,7 @@ func agentDashboardParseAddHTTPRoutes(value string) ([]tunnel.HTTPRoute, error) 
 	if value == "" {
 		return nil, nil
 	}
-	var routes []tunnel.HTTPRoute
-	seen := make(map[string]struct{})
-
-	for rawSegment := range strings.SplitSeq(value, ";") {
-		segment := strings.TrimSpace(rawSegment)
-		if segment == "" {
-			continue
-		}
-		route, err := tunnel.ParseHTTPRoute(segment)
-		if err != nil {
-			return nil, fmt.Errorf("invalid http route %q: %w", segment, err)
-		}
-		if _, ok := seen[route.Prefix]; ok {
-			return nil, fmt.Errorf("duplicate route path %q", route.Prefix)
-		}
-		seen[route.Prefix] = struct{}{}
-		routes = append(routes, route)
-	}
-
-	if len(routes) == 0 {
-		return nil, fmt.Errorf("at least one http route is required")
-	}
-	return routes, nil
+	return tunnel.ParseHTTPRouteList(slices.Collect(strings.SplitSeq(value, ";")))
 }
 
 func (m agentDashboardModel) startOrAddTunnel() (tea.Model, tea.Cmd) {

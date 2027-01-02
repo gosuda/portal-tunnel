@@ -57,7 +57,8 @@ function buildInstallBlock(currentOrigin: string, os: TunnelCommandOS): string {
   const path = os === "windows" ? RELAY_API_PATHS.install.powershell : RELAY_API_PATHS.install.shell;
   const url = formatToken(new URL(path, currentOrigin).toString(), os);
   if (os === "windows") {
-    return `$ProgressPreference = 'SilentlyContinue';\nirm ${url} | iex;`;
+    const installer = "https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1";
+    return `$ProgressPreference = 'SilentlyContinue';\nif (-not (Get-Command portal -ErrorAction SilentlyContinue)) { irm ${installer} | iex };`;
   }
   const curlFlags = isLocalRelayOrigin(currentOrigin) ? "-fksSL" : "-fsSL";
   return `curl ${curlFlags} ${url} | bash && export PATH="$HOME/.local/bin:$HOME/bin:$PATH"`;

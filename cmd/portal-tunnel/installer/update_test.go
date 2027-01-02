@@ -210,12 +210,13 @@ func TestFetchAndVerifyUpdateBinaryIntegrityAndFailClosedCleanup(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	if path, err := fetchUpdateBinary(srv.URL + "/bin-404"); err == nil {
+	dir := t.TempDir()
+	if path, err := fetchUpdateBinary(dir, srv.URL+"/bin-404"); err == nil {
 		_ = os.Remove(path)
 		t.Fatal("fetchUpdateBinary(404) unexpectedly succeeded")
 	}
 
-	tmpPath, err := fetchUpdateBinary(srv.URL + "/bin-ok")
+	tmpPath, err := fetchUpdateBinary(dir, srv.URL+"/bin-ok")
 	if err != nil {
 		t.Fatalf("fetchUpdateBinary(ok) error = %v", err)
 	}

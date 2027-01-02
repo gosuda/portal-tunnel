@@ -47,7 +47,7 @@ describe("tunnelCommand", () => {
       const origin = window.location.origin;
       expect(writeText).toHaveBeenCalledWith([
         `$ProgressPreference = 'SilentlyContinue';`,
-        `irm ${origin}/api/install.ps1 | iex;`,
+        `if (-not (Get-Command portal -ErrorAction SilentlyContinue)) { irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 | iex };`,
         `portal expose --serve index.html --relays ${origin}`,
       ].join("\n"));
     } finally {
@@ -84,7 +84,7 @@ describe("tunnelCommand", () => {
     ).toBe(
       [
         `$ProgressPreference = 'SilentlyContinue';`,
-        `irm https://relay.example.com/api/install.ps1 | iex;`,
+        `if (-not (Get-Command portal -ErrorAction SilentlyContinue)) { irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 | iex };`,
         `portal expose localhost:3000 --name my-app --relays https://relay.example.com`,
       ].join("\n")
     );

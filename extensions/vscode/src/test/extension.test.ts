@@ -1,12 +1,7 @@
 import * as assert from "node:assert/strict";
-import { execFile } from "node:child_process";
 import * as fs from "node:fs";
-import { copyFile, mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
 import * as path from "node:path";
-import { delimiter, join } from "node:path";
 import { describe, it } from "node:test";
-import { promisify } from "node:util";
 
 import {
   buildCommand,
@@ -100,7 +95,7 @@ describe("Portal commands", () => {
     const windows = buildCommand(opts, { platform: "win32", arch: "x64" });
 
     assert.ok(unix.includes("\"$PORTAL_BIN\" expose --name my-app -- 'http://[::1]:8080/'"), unix);
-    assert.ok(windows.includes("& $InstallPath expose --name my-app -- 'http://[::1]:8080/'"), windows);
+    assert.ok(windows.includes("& $PortalBin expose --name my-app -- 'http://[::1]:8080/'"), windows);
   });
 
   it("resolveTunnelInstallerURL maps supported platforms to release installers", () => {
@@ -150,7 +145,7 @@ describe("Portal commands", () => {
     assert.match(command, /"\$PORTAL_BIN" expose -- localhost:3000/);
   });
 
-  it("buildCommand runs the PowerShell release installer on windows", () => {
+  it("buildCommand installs on windows only when elevated, else names the elevated install", () => {
     const command = buildCommand({
       host: "localhost:3000",
       name: "my-app",
@@ -161,50 +156,11 @@ describe("Portal commands", () => {
       arch: "x64",
     });
 
-    assert.match(command, /irm https:\/\/github\.com\/gosuda\/portal-tunnel\/releases\/latest\/download\/install\.ps1 \| iex/);
-    assert.match(command, /& \$InstallPath expose --name my-app --relays https:\/\/relay\.example\.com --thumbnail https:\/\/example\.com\/thumb\.png -- localhost:3000/);
-  });
-
-  it("launches the Windows installer's chosen PATH binary even with a stale default copy", async (t) => {
-    const shell = process.platform === "win32" ? "powershell.exe" : "pwsh";
-    const run = promisify(execFile);
-    const dir = await mkdtemp(join(tmpdir(), "portal launch "));
-    t.after(() => rm(dir, { recursive: true, force: true }));
-    const tools = join(dir, "custom tools");
-    const installed = join(tools, "portal.exe");
-    const fallback = join(dir, "portal", "bin");
-    await mkdir(tools);
-    await copyFile(process.execPath, installed);
-    await writeFile(join(dir, "expose"), "process.stdout.write(JSON.stringify([process.execPath, ...process.argv.slice(2)]));");
-    await writeFile(join(dir, "install.ps1"), "$InstallPath = (Get-Command portal.exe -CommandType Application -ErrorAction Stop).Source");
-
-    const command = buildCommand(
-      { host: "localhost:3000", name: "", relayList: "", thumbnail: "" },
-      { platform: "win32", arch: "x64" }
-    );
-    const fetch = `irm ${resolveTunnelInstallerURL("win32", "x64")}`;
-    assert.ok(command.includes(fetch));
-    const offline = command.replace(fetch, "Get-Content -Raw -LiteralPath ./install.ps1");
-    const options = {
-      cwd: dir,
-      timeout: 15000,
-      env: { ...process.env, LOCALAPPDATA: dir, PATH: tools + delimiter + process.env.PATH },
-    };
-    for (const stale of [false, true]) {
-      if (stale) {
-        await mkdir(fallback, { recursive: true });
-        await copyFile(process.execPath, join(fallback, "portal.exe"));
-      }
-      try {
-        const { stdout } = await run(shell, ["-NoProfile", "-NonInteractive", "-Command", offline], options);
-        assert.deepEqual(JSON.parse(stdout), [installed, "--", "localhost:3000"]);
-      } catch (error) {
-        if (process.platform !== "win32" && (error as NodeJS.ErrnoException).code === "ENOENT") {
-          return t.skip("PowerShell is not installed");
-        }
-        throw error;
-      }
-    }
+    assert.match(command, /\$PortalBin = Join-Path \$PortalProgramFiles 'Portal\\bin\\portal\.exe'/);
+    assert.doesNotMatch(command, /\$env:ProgramFiles/);
+    assert.match(command, /\$PortalAdmin = \(\[Security\.Principal\.WindowsPrincipal\]\[Security\.Principal\.WindowsIdentity\]::GetCurrent\(\)\)\.IsInRole\(\[Security\.Principal\.WindowsBuiltInRole\]::Administrator\)/);
+    assert.match(command, /if \(-not \(Test-Path \$PortalBin\)\) \{ if \(\$PortalAdmin\) \{ irm https:\/\/github\.com\/gosuda\/portal-tunnel\/releases\/latest\/download\/install\.ps1 \| iex \} else \{ throw 'Portal is not installed\. Run PowerShell as administrator, then install it:/);
+    assert.match(command, /& \$PortalBin expose --name my-app --relays https:\/\/relay\.example\.com --thumbnail https:\/\/example\.com\/thumb\.png -- localhost:3000/);
   });
 
   it("matches shared exposeName and shellToken vectors", () => {

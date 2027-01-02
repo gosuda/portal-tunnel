@@ -255,6 +255,14 @@ func TestNodePersistsDestinationIdentityAndStreamsOverLoopback(t *testing.T) {
 	if err := nodeB.WaitReadyNetwork(ctx, meshName); err != nil {
 		t.Fatalf("WaitReady(B): %v", err)
 	}
+	// B looks up the LeaseSet of A before it dials, so both destinations
+	// must publish theirs first.
+	if err := nodeA.dest.WaitReady(ctx); err != nil {
+		t.Fatalf("destination WaitReady(A): %v", err)
+	}
+	if err := nodeB.dest.WaitReady(ctx); err != nil {
+		t.Fatalf("destination WaitReady(B): %v", err)
+	}
 
 	ln, err := nodeA.ListenStream(ctx, "4017")
 	if err != nil {

@@ -3,6 +3,7 @@ package agent
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"errors"
 	"fmt"
@@ -34,13 +35,16 @@ const (
 )
 
 var (
-	ErrNotRunning     = errors.New("portal agent is not running")
-	controlHTTPClient = utils.NewHTTPClient(utils.WithHTTPTimeout(5 * time.Second))
+	ErrNotRunning        = errors.New("portal agent is not running")
+	ErrStopTargetChanged = errors.New("the agent or its service changed. Check the config and confirm again")
+	ErrStopTargetUnknown = errors.New("the service name at startup is unknown. Restart the agent with the updated CLI after checking the config")
+	controlHTTPClient    = utils.NewHTTPClient(utils.WithHTTPTimeout(5 * time.Second))
 )
 
 type endpoint struct {
 	ControlAddr string `json:"control_addr"`
 	Token       string `json:"token"`
+	StopTarget  string `json:"stop_target,omitempty"`
 }
 
 type controlHandler struct {
@@ -186,6 +190,55 @@ func Shutdown(ctx context.Context, stateDir string) error {
 	return controlRequest(ctx, stateDir, http.MethodPost, types.PathAgentShutdown, nil, nil)
 }
 
+// StopTarget identifies the service and listener a user is confirming.
+// Include both the configured address (often port zero) and the bound one.
+// The CLI compares this value after loading the config again. It carries no
+// credentials and does not change when a tunnel is edited.
+func (cfg Config) StopTarget(controlAddr string) string {
+	fields := []string{cfg.sourcePath, cfg.Agent.StateDir, cfg.Agent.ServiceName, cfg.Agent.ControlAddr, controlAddr}
+	return fmt.Sprintf("%x", sha256.Sum256(fmt.Appendf(nil, "%q", fields)))
+}
+
+// CheckStopTarget lets Portal Desktop reject an unverifiable stop even
+// when paired with a CLI that only checks the current config.
+func (cfg Config) CheckStopTarget(ctx context.Context, target string) error {
+	_, err := cfg.stopEndpoint(ctx, target)
+	return err
+}
+
+func (cfg Config) stopEndpoint(ctx context.Context, target string) (endpoint, error) {
+	ep, err := readEndpoint(cfg.Agent.StateDir)
+	if err != nil {
+		return endpoint{}, err
+	}
+	// Reopening the dialog can confirm an edited config. Only the startup
+	// settings identify the service that actually launched this agent.
+	if ep.StopTarget == "" {
+		return endpoint{}, ErrStopTargetUnknown
+	}
+	if ep.StopTarget != target || cfg.StopTarget(ep.ControlAddr) != target {
+		return endpoint{}, ErrStopTargetChanged
+	}
+	var status AgentStatusResponse
+	if err := ep.request(ctx, http.MethodGet, types.PathAgentStatus, nil, &status); err != nil {
+		return endpoint{}, err
+	}
+	if status.ConfigPath != cfg.sourcePath || status.ControlAddr != ep.ControlAddr {
+		return endpoint{}, ErrStopTargetChanged
+	}
+	return ep, nil
+}
+
+// ShutdownIfTarget uses one endpoint for both requests. A replacement
+// endpoint file between the status check and shutdown cannot redirect it.
+func (cfg Config) ShutdownIfTarget(ctx context.Context, target string) error {
+	ep, err := cfg.stopEndpoint(ctx, target)
+	if err != nil {
+		return err
+	}
+	return ep.request(ctx, http.MethodPost, types.PathAgentShutdown, nil, nil)
+}
+
 func AddTunnel(ctx context.Context, stateDir string, req AgentTunnelRequest) error {
 	req.X402FacilitatorToken = cmp.Or(strings.TrimSpace(req.X402FacilitatorToken), strings.TrimSpace(req.FacilitatorToken))
 	return controlRequest(ctx, stateDir, http.MethodPost, types.PathAgentTunnels, req, nil)
@@ -212,28 +265,40 @@ func UpdateTunnel(ctx context.Context, stateDir, tunnelID string, req AgentTunne
 }
 
 func controlRequest(ctx context.Context, stateDir, method, path string, payload any, out any) error {
-	stateDir = strings.TrimSpace(stateDir)
-	if stateDir == "" {
-		return errStateDirIsRequired
-	}
-	var endpoint endpoint
-	if err := utils.ReadJSONFile(filepath.Join(stateDir, endpointFilename), &endpoint); err != nil {
-		if os.IsNotExist(err) {
-			return ErrNotRunning
-		}
-		if runtime.GOOS == "windows" && os.IsPermission(err) {
-			return fmt.Errorf("read agent endpoint: %w; run the CLI from an elevated terminal to control a Windows service", err)
-		}
-		return err
-	}
-	if strings.TrimSpace(endpoint.ControlAddr) == "" || strings.TrimSpace(endpoint.Token) == "" {
-		return errAgentEndpointStateIsIncomplete
-	}
-	baseURL, err := url.Parse("http://" + endpoint.ControlAddr)
+	ep, err := readEndpoint(stateDir)
 	if err != nil {
 		return err
 	}
-	headers := http.Header{"Authorization": []string{"Bearer " + endpoint.Token}}
+	return ep.request(ctx, method, path, payload, out)
+}
+
+func readEndpoint(stateDir string) (endpoint, error) {
+	stateDir = strings.TrimSpace(stateDir)
+	if stateDir == "" {
+		return endpoint{}, errStateDirIsRequired
+	}
+	var ep endpoint
+	if err := utils.ReadJSONFile(filepath.Join(stateDir, endpointFilename), &ep); err != nil {
+		if os.IsNotExist(err) {
+			return endpoint{}, ErrNotRunning
+		}
+		if runtime.GOOS == "windows" && os.IsPermission(err) {
+			return endpoint{}, fmt.Errorf("read agent endpoint: %w; run the CLI from an elevated terminal to control a Windows service", err)
+		}
+		return endpoint{}, err
+	}
+	if strings.TrimSpace(ep.ControlAddr) == "" || strings.TrimSpace(ep.Token) == "" {
+		return endpoint{}, errAgentEndpointStateIsIncomplete
+	}
+	return ep, nil
+}
+
+func (ep endpoint) request(ctx context.Context, method, path string, payload any, out any) error {
+	baseURL, err := url.Parse("http://" + ep.ControlAddr)
+	if err != nil {
+		return err
+	}
+	headers := http.Header{"Authorization": []string{"Bearer " + ep.Token}}
 	err = utils.HTTPDoAPIPath(ctx, controlHTTPClient, baseURL, method, path, payload, headers, out)
 	if controlDialError(err) {
 		return ErrNotRunning

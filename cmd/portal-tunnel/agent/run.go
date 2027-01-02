@@ -85,7 +85,8 @@ func (m *manager) openControlServer(runtimeCtx context.Context, cancel context.C
 }
 
 func (s *agentControlServer) publishEndpoint(token string) error {
-	if err := utils.WriteJSONFile(s.endpointPath, endpoint{ControlAddr: s.listenAddr, Token: token}, 0o600); err != nil {
+	ep := endpoint{ControlAddr: s.listenAddr, Token: token, StopTarget: s.manager.cfg.StopTarget(s.listenAddr)}
+	if err := utils.WriteJSONFile(s.endpointPath, ep, 0o600); err != nil {
 		_ = s.listener.Close()
 		return err
 	}

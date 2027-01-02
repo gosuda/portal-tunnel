@@ -112,6 +112,59 @@ func ParseHTTPRoute(value string) (HTTPRoute, error) {
 	return route, nil
 }
 
+// ParseHTTPRouteList parses repeated PATH=UPSTREAM entries and refuses two
+// entries for the same public path.
+func ParseHTTPRouteList(entries []string) ([]HTTPRoute, error) {
+	var routes []HTTPRoute
+	seen := make(map[string]struct{})
+	for _, entry := range entries {
+		entry = strings.TrimSpace(entry)
+		if entry == "" {
+			continue
+		}
+		route, err := ParseHTTPRoute(entry)
+		if err != nil {
+			return nil, fmt.Errorf("invalid http route %q: %w", entry, err)
+		}
+		if _, ok := seen[route.Prefix]; ok {
+			return nil, fmt.Errorf("duplicate route path %q", route.Prefix)
+		}
+		seen[route.Prefix] = struct{}{}
+		routes = append(routes, route)
+	}
+	if len(routes) == 0 {
+		return nil, fmt.Errorf("at least one http route is required")
+	}
+	return routes, nil
+}
+
+// X402ForRoutes normalizes x402 and checks its cross-field relationship
+// with routes: a paid route needs a recipient, while testnet and network
+// settings mean nothing without one.
+func X402ForRoutes(routes []HTTPRoute, x402 gateway.X402Config) (gateway.X402Config, error) {
+	x402 = x402.Normalize()
+	hasPaidRoute := false
+	for _, route := range routes {
+		if strings.TrimSpace(route.Amount) != "" {
+			hasPaidRoute = true
+			break
+		}
+	}
+	if hasPaidRoute && x402.PayTo == "" {
+		return gateway.X402Config{}, fmt.Errorf("paid routes require X402 Pay To")
+	}
+	if len(routes) == 0 && x402.PayTo != "" {
+		return gateway.X402Config{}, fmt.Errorf("X402 Pay To requires routes")
+	}
+	if x402.Testnet && !hasPaidRoute {
+		return gateway.X402Config{}, fmt.Errorf("X402 Testnet requires paid routes")
+	}
+	if x402.Network != "" && !hasPaidRoute {
+		return gateway.X402Config{}, fmt.Errorf("X402 Network requires paid routes")
+	}
+	return x402, nil
+}
+
 // Normalize puts c in the form a config stores: values without surrounding
 // spaces, relay URLs in their canonical form, the methods of an HTTP route in
 // upper case and once each, and each component as its owner normalizes it. Paths

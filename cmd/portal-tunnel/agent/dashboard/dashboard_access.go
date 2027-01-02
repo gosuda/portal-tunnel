@@ -460,7 +460,7 @@ func (m agentDashboardModel) renderAccess(width, height int) agentDashboardView 
 	content.addView(body.window(focusLine, rows))
 
 	var out agentDashboardView
-	out.addFrame(th, "ACCESS: "+tunnelDashboardName(tunnel), true, width, max(0, height-agentDashboardFrameHeight), content)
+	out.addFrame(th, "ACCESS: "+tunnel.Label(), true, width, max(0, height-agentDashboardFrameHeight), content)
 	return out
 }
 
@@ -726,24 +726,12 @@ func (a agentDashboardAccess) accessProviderConfigs() (appauth.OIDCConfig, appau
 }
 
 func (a agentDashboardAccess) secretChanges(stored agent.AgentTunnelStatus) map[string]json.RawMessage {
-	var changes map[string]json.RawMessage
-	for _, owned := range []struct{ provider, key string }{
-		{appauth.ProviderOIDC, "auth_oidc_client_secret"},
-		{appauth.ProviderEmail, "auth_smtp_password"},
-	} {
-		var secret string
-		if a.provider == owned.provider {
-			secret = strings.TrimSpace(a.secret.Value())
-		}
-		removeSecret := agentDashboardSecretSet(owned.provider, stored) && (a.provider != owned.provider || a.clearSecret)
-		if secret != "" || removeSecret {
-			if changes == nil {
-				changes = make(map[string]json.RawMessage)
-			}
-			changes[owned.key], _ = json.Marshal(secret)
-		}
-	}
-	return changes
+	return agent.AgentAuthSecretDraft{
+		OIDCClientSecret:      a.secret.Value(),
+		ClearOIDCClientSecret: a.clearSecret,
+		SMTPPassword:          a.secret.Value(),
+		ClearSMTPPassword:     a.clearSecret,
+	}.Changes(a.provider, stored)
 }
 func (m agentDashboardModel) applyAccess() (tea.Model, tea.Cmd) {
 	tunnel, ok := m.accessTunnel()
