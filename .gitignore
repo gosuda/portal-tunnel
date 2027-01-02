@@ -25,7 +25,6 @@ profile.cov
 
 # Dependency directories (remove the comment below to include it)
 # vendor/
-/sdk/webupgrade/browser/node_modules/
 
 # env file
 .env

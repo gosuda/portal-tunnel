@@ -64,20 +64,6 @@ const (
 	PathApplicationAuthEmailRedeem  = PathApplicationAuthPrefix + "email/redeem"
 	PathApplicationAuthSAMLACS      = PathApplicationAuthPrefix + "saml/acs"
 	PathApplicationAuthSAMLMetadata = PathApplicationAuthPrefix + "saml/metadata"
-
-	// PathWebUpgradePrefix is reserved by the opt-in browser download upgrade
-	// runtime. Activation is skipped when an application route conflicts with it.
-	PathWebUpgradePrefix            = "/_portal/upgrade/"
-	PathWebUpgradeBootstrap         = PathWebUpgradePrefix + "bootstrap.js"
-	PathWebUpgradeRuntime           = PathWebUpgradePrefix + "runtime.js"
-	PathWebUpgradePolicy            = PathWebUpgradePrefix + "policy.js"
-	PathWebUpgradeCrypto            = PathWebUpgradePrefix + "crypto.js"
-	PathWebUpgradeWorker            = PathWebUpgradePrefix + "sw.js"
-	PathWebUpgradeProviderIVNP      = PathWebUpgradePrefix + "providers/ivnp.js"
-	PathWebUpgradeDiscovery         = PathWebUpgradePrefix + "discovery"
-	PathWebUpgradeSignal            = PathWebUpgradePrefix + "signal"
-	PathWebUpgradeDisable           = PathWebUpgradePrefix + "disable"
-	PathWebUpgradePublisherManifest = "/.well-known/portal-upgrade.json"
 )
 
 const (
