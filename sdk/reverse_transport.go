@@ -444,15 +444,13 @@ func (t *leaseReverseTransport) runQUICBackhaulLoop(ctx context.Context, wantStr
 	if !wantStreams && l.datagram == nil {
 		return
 	}
-
-	for {
-		if ctx.Err() != nil {
-			if l.datagram != nil {
-				l.datagram.Clear("lease stopped")
-			}
-			return
+	defer func() {
+		if l.datagram != nil && ctx.Err() != nil {
+			l.datagram.Clear("lease stopped")
 		}
+	}()
 
+	for ctx.Err() == nil {
 		conn, streamsAccepted, err := t.openQUICBackhaulSession(ctx, wantStreams)
 		if err != nil {
 			if staleLeaseError(err) {
@@ -473,9 +471,6 @@ func (t *leaseReverseTransport) runQUICBackhaulLoop(ctx context.Context, wantStr
 				Str("address", l.identity.Address).
 				Msg("quic backhaul unavailable; retrying")
 			if !utils.SleepOrDone(ctx, 2*time.Second) {
-				if l.datagram != nil {
-					l.datagram.Clear("lease stopped")
-				}
 				return
 			}
 			continue
@@ -515,37 +510,13 @@ func (t *leaseReverseTransport) runQUICBackhaulLoop(ctx context.Context, wantStr
 			Bool("streams", streamsAccepted).
 			Msg("quic backhaul connected")
 
-		if !streamsAccepted {
-			t.enableTCPFallback()
-			l.reportAvailable()
-			select {
-			case <-ctx.Done():
-				l.datagram.Clear("lease stopped")
-				return
-			case recvErr := <-recvDone:
-				if recvErr != nil {
-					log.Info().
-						Err(recvErr).
-						Str("component", "sdk-quic-backhaul").
-						Str("address", l.identity.Address).
-						Msg("quic backhaul disconnected; waiting to reconnect")
-					l.reportAvailable()
-				}
-			}
-			if !utils.SleepOrDone(ctx, time.Second) {
-				return
-			}
-			continue
-		}
-
-		t.serveQUICStreams(ctx, conn, recvDone)
-		if ctx.Err() != nil {
+		if !t.serveQUICSession(ctx, conn, streamsAccepted, recvDone) {
 			return
 		}
 	}
 }
 
-func (t *leaseReverseTransport) serveQUICStreams(ctx context.Context, conn *quic.Conn, recvDone <-chan error) {
+func (t *leaseReverseTransport) serveQUICSession(ctx context.Context, conn *quic.Conn, streamsAccepted bool, recvDone <-chan error) bool {
 	l := t.listener
 	stopConn := context.AfterFunc(ctx, func() {
 		if l.datagram != nil {
@@ -556,25 +527,43 @@ func (t *leaseReverseTransport) serveQUICStreams(ctx context.Context, conn *quic
 	})
 	defer stopConn()
 
-	t.markStreamReady()
-	t.setQUICStreamsActive(true)
-
-	err := t.acceptQUICStreams(ctx, conn)
-	_ = conn.CloseWithError(0, "backhaul closed")
-	if recvDone != nil {
-		if recvErr := <-recvDone; recvErr != nil && err == nil {
-			err = recvErr
+	var err error
+	if !streamsAccepted {
+		t.enableTCPFallback()
+		l.reportAvailable()
+		select {
+		case <-ctx.Done():
+			return false
+		case err = <-recvDone:
 		}
+	} else {
+		t.markStreamReady()
+		t.setQUICStreamsActive(true)
+		err = t.acceptQUICStreams(ctx, conn)
+		_ = conn.CloseWithError(0, "backhaul closed")
+		if recvDone != nil {
+			if recvErr := <-recvDone; recvErr != nil && err == nil {
+				err = recvErr
+			}
+		}
+		t.setQUICStreamsActive(false)
+		l.reportStreamClosed()
 	}
-	t.setQUICStreamsActive(false)
-	l.reportStreamClosed()
+
 	if ctx.Err() == nil && err != nil {
 		log.Info().
 			Err(err).
 			Str("component", "sdk-quic-backhaul").
 			Str("address", l.identity.Address).
 			Msg("quic backhaul disconnected; reconnecting")
+		if !streamsAccepted {
+			l.reportAvailable()
+		}
 	}
+	if !streamsAccepted {
+		return utils.SleepOrDone(ctx, time.Second)
+	}
+	return ctx.Err() == nil
 }
 
 func (t *leaseReverseTransport) acceptQUICStreams(ctx context.Context, conn *quic.Conn) error {

@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -243,13 +244,18 @@ func awaitBackhaulRace(ctx context.Context, timer *time.Timer, results <-chan ba
 
 func backhaulRejectionCode(errText string) string {
 	switch errText {
-	case types.APIErrorCodeUnauthorized,
-		types.APIErrorCodeLeaseNotFound,
-		types.APIErrorCodeLeaseRejected,
-		types.APIErrorCodeLeaseDenied,
-		types.APIErrorCodeTransportMismatch,
-		types.APIErrorCodeInvalidRequest:
-		return errText
+	case types.APIErrorCodeUnauthorized:
+		return types.APIErrorCodeUnauthorized
+	case types.APIErrorCodeLeaseNotFound, "lease not found":
+		return types.APIErrorCodeLeaseNotFound
+	case types.APIErrorCodeLeaseRejected, "lease rejected":
+		return types.APIErrorCodeLeaseRejected
+	case types.APIErrorCodeLeaseDenied, "lease denied":
+		return types.APIErrorCodeLeaseDenied
+	case types.APIErrorCodeTransportMismatch, "transport mismatch":
+		return types.APIErrorCodeTransportMismatch
+	case types.APIErrorCodeInvalidRequest, "invalid control message":
+		return types.APIErrorCodeInvalidRequest
 	}
 	return ""
 }
@@ -375,6 +381,11 @@ type quicStreamConn struct {
 	conn *quic.Conn
 	*quic.Stream
 	idle halfCloseIdle
+
+	mu          sync.Mutex
+	writing     int
+	writeClosed bool
+	writeReset  bool
 }
 
 func (c *quicStreamConn) LocalAddr() net.Addr {
@@ -403,7 +414,23 @@ func (c *quicStreamConn) Read(p []byte) (int, error) {
 }
 
 func (c *quicStreamConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	if c.writeClosed || c.writeReset {
+		c.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	c.writing++
+	c.mu.Unlock()
+
 	n, err := c.Stream.Write(p)
+
+	c.mu.Lock()
+	c.writing--
+	if c.writing == 0 && c.writeClosed && !c.writeReset {
+		_ = c.Stream.Close()
+	}
+	c.mu.Unlock()
+
 	if n > 0 {
 		c.idle.progress()
 	}
@@ -411,16 +438,47 @@ func (c *quicStreamConn) Write(p []byte) (int, error) {
 }
 
 func (c *quicStreamConn) CloseWrite() error {
-	if err := c.Stream.Close(); err != nil {
-		return err
+	c.mu.Lock()
+	if c.writeReset {
+		c.mu.Unlock()
+		return net.ErrClosed
 	}
+	if c.writeClosed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.writeClosed = true
+	var err error
+	if c.writing > 0 {
+		_ = c.SetWriteDeadline(time.Now())
+	} else {
+		err = c.Stream.Close()
+	}
+	c.mu.Unlock()
+
 	c.idle.start(c.reset)
-	return nil
+	return err
 }
 
 func (c *quicStreamConn) Close() error {
 	c.idle.stop()
 	c.CancelRead(0)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.writeReset {
+		return nil
+	}
+	if c.writing > 0 {
+		c.writeClosed = true
+		c.writeReset = true
+		c.CancelWrite(0)
+		return nil
+	}
+	if c.writeClosed {
+		return nil
+	}
+	c.writeClosed = true
 	return c.Stream.Close()
 }
 
@@ -431,5 +489,9 @@ func (c *quicStreamConn) abort() {
 
 func (c *quicStreamConn) reset() {
 	c.CancelRead(1)
+	c.mu.Lock()
+	c.writeClosed = true
+	c.writeReset = true
 	c.CancelWrite(1)
+	c.mu.Unlock()
 }

@@ -1137,3 +1137,63 @@ func TestCanonicalBindingCoversSiblingNonceAndExporter(t *testing.T) {
 		})
 	}
 }
+
+func TestClaimReverseSessionPreservesInFlightStartAcrossFallbackCancel(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fx := newStalledClientFixture(t)
+		fx.listener.tcpEnabled = true
+
+		// 1. A TCP fallback socket already acquired on the relay right before
+		// QUIC activates must still admit its in-flight start frame after
+		// waitCtx (tcpCtx) is canceled.
+		waitCtx, cancelWait := context.WithCancel(t.Context())
+		relay, tunnel := net.Pipe()
+		defer relay.Close()
+		var admitWG sync.WaitGroup
+		defer admitWG.Wait()
+
+		claimErr := make(chan error, 1)
+		go func() {
+			claimErr <- fx.listener.claimReverseSession(waitCtx, t.Context(), tunnel, nil, &admitWG)
+		}()
+		synctest.Wait()
+
+		cancelWait()
+		synctest.Wait()
+		time.Sleep(100 * time.Millisecond)
+
+		if err := transport.WriteRawStart(relay); err != nil {
+			t.Fatalf("in-flight WriteRawStart after fallback cancel failed: %v", err)
+		}
+		if err := <-claimErr; err != nil {
+			t.Fatalf("claimReverseSession aborted in-flight visitor stream: %v", err)
+		}
+		accepted, err := fx.listener.Accept()
+		if err != nil {
+			t.Fatalf("Accept() error = %v", err)
+		}
+		defer accepted.Close()
+
+		// 2. A half-open blackholed TCP socket whose relay FIN never arrives
+		// still drains within tcpFallbackDrainGrace instead of hanging 60 s.
+		deadWaitCtx, cancelDeadWait := context.WithCancel(t.Context())
+		deadRelay, deadTunnel := net.Pipe()
+		defer deadRelay.Close()
+		deadErr := make(chan error, 1)
+		go func() {
+			deadErr <- fx.listener.claimReverseSession(deadWaitCtx, t.Context(), deadTunnel, nil, &admitWG)
+		}()
+		synctest.Wait()
+		cancelDeadWait()
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		select {
+		case err := <-deadErr:
+			if err == nil {
+				t.Fatal("blackholed idle fallback socket succeeded without start frame")
+			}
+		default:
+			t.Fatal("blackholed idle fallback socket did not drain after fallback cancel")
+		}
+	})
+}

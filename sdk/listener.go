@@ -36,6 +36,7 @@ const (
 	defaultRetryWait          = 3 * time.Second
 	maxOverlayRetryWait       = time.Minute
 	defaultChainCheckInterval = time.Hour
+	tcpFallbackDrainGrace     = 5 * time.Second
 
 	// Matches the relay's bridge limit per lease, so handshakes in progress
 	// never hold back a reverse session.
@@ -619,7 +620,19 @@ func (l *listener) Accept() (net.Conn, error) {
 // visitor that stalls its handshake must not occupy one of the few sessions.
 func (l *listener) claimReverseSession(waitCtx, leaseCtx context.Context, conn net.Conn, tenantTLS tenantTLSClient, admitWG *sync.WaitGroup) error {
 	defer l.reportStreamClosed()
-	binding, err := transport.ReadStart(waitCtx, conn, defaultHandshakeTimeout)
+
+	// Unacquired fallback sockets receive EOF from ReversePool.AttachQUIC, while
+	// a socket acquired on the relay moments earlier may still have its start
+	// frame in flight when waitCtx cancels.
+	readCtx, cancelRead := context.WithCancel(leaseCtx)
+	defer cancelRead()
+	stopDrain := context.AfterFunc(waitCtx, func() {
+		timer := time.AfterFunc(tcpFallbackDrainGrace, cancelRead)
+		context.AfterFunc(readCtx, func() { timer.Stop() })
+	})
+	defer stopDrain()
+
+	binding, err := transport.ReadStart(readCtx, conn, defaultHandshakeTimeout)
 	if err != nil {
 		return err
 	}

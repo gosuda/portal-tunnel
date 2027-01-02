@@ -136,6 +136,39 @@ func TestQUICBackhaulControlStreamCapabilityNegotiation(t *testing.T) {
 			t.Fatalf("rejection error = %v, want APIErrorCodeLeaseDenied", err)
 		}
 	})
+
+	t.Run("legacy relay space-separated close reasons map to APIRequestError", func(t *testing.T) {
+		for _, tc := range []struct {
+			reason   string
+			wantCode string
+		}{
+			{"transport mismatch", types.APIErrorCodeTransportMismatch},
+			{"lease not found", types.APIErrorCodeLeaseNotFound},
+			{"lease rejected", types.APIErrorCodeLeaseRejected},
+			{"invalid control message", types.APIErrorCodeInvalidRequest},
+		} {
+			key, der := generateAuthCertificate(t)
+			listener := openAuthListener(t, key, der)
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+
+			go func(reason string) {
+				conn, err := listener.Accept(ctx)
+				if err != nil {
+					return
+				}
+				if _, err := AcceptQUICBackhaulControl(ctx, conn); err != nil {
+					return
+				}
+				_ = conn.CloseWithError(1, reason)
+			}(tc.reason)
+
+			_, _, err := DialQUICBackhaul(ctx, listener.Addr().String(), &tls.Config{InsecureSkipVerify: true}, "tok-1", "cap-1")
+			if !errors.Is(err, &types.APIRequestError{Code: tc.wantCode}) {
+				t.Fatalf("legacy close reason %q mapped to %v, want %s", tc.reason, err, tc.wantCode)
+			}
+		}
+	})
 }
 
 func TestQUICStreamConnHalfCloseAndAbort(t *testing.T) {
@@ -235,5 +268,60 @@ func TestQUICStreamConnHalfCloseAndAbort(t *testing.T) {
 	gotSibling, err := io.ReadAll(siblingClient)
 	if err != nil || string(gotSibling) != "sibling-ok" {
 		t.Fatalf("sibling stream after abort = %q, %v", gotSibling, err)
+	}
+}
+
+func TestQUICStreamConnCloseUnblocksFlowControlBlockedWrite(t *testing.T) {
+	t.Parallel()
+	tightCfg := quicBackhaulClientConfig(true)
+	tightCfg.InitialStreamReceiveWindow = 1024
+	tightCfg.MaxStreamReceiveWindow = 1024
+	server, _ := newAuthTestConnections(t, tightCfg)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	serverRaw, err := server.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverConn := WrapQUICStream(server, serverRaw)
+
+	writeErr := make(chan error, 1)
+	go func() {
+		_, err := serverConn.Write(make([]byte, 64<<10))
+		writeErr <- err
+	}()
+
+	select {
+	case err := <-writeErr:
+		t.Fatalf("64 KiB write returned before Close despite 1 KiB stream receive window: %v", err)
+	case <-time.After(30 * time.Millisecond):
+	}
+
+	if err := serverConn.Close(); err != nil {
+		t.Fatalf("Close() while Write blocked: %v", err)
+	}
+
+	select {
+	case err := <-writeErr:
+		if err == nil {
+			t.Fatal("blocked Write succeeded after Close()")
+		}
+	case <-time.After(time.Second):
+		_ = server.CloseWithError(1, "unblock hung writer")
+		<-writeErr
+		t.Fatal("Close() did not unblock concurrent flow-control-blocked Write()")
+	}
+
+	// AbortReverseStream followed by Close() (as in defer conn.Close()) must
+	// also remain safe without calling Stream.Close() after CancelWrite.
+	secondRaw, err := server.OpenStreamSync(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	secondConn := WrapQUICStream(server, secondRaw)
+	AbortReverseStream(secondConn)
+	if err := secondConn.Close(); err != nil {
+		t.Fatalf("Close() after AbortReverseStream: %v", err)
 	}
 }

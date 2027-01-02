@@ -26,10 +26,11 @@ services:
     # Requires Docker Compose 2.24.4+. Preserve every optional mapping that the
     # deployment already uses; omitted mappings are dropped.
     ports: !override
+      # Unified QUIC tunnel backhaul reaches Portal directly on 443/udp while nginx owns 443/tcp.
+      - "443:443/udp"
       # Keep public DNS reachable when using the default embedded provider.
       - "${EMBEDDED_DNS_PORT:-53}:${EMBEDDED_DNS_PORT:-53}/tcp"
       - "${EMBEDDED_DNS_PORT:-53}:${EMBEDDED_DNS_PORT:-53}/udp"
-      # - "443:443/udp"
       # A small TCP/UDP lease range, with MIN_PORT and MAX_PORT set to match.
       # The host network does not work here, because nginx holds port 443.
       # - "40000-40009:40000-40009/udp"

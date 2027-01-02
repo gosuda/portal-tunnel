@@ -22,91 +22,157 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/types"
 )
 
-func newCountingRelayHandler(relay *portal.Server, tcpConnects *atomic.Int64) http.Handler {
-	base := relayHandler(relay, nil)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == types.PathSDKConnect {
-			tcpConnects.Add(1)
-		}
-		base.ServeHTTP(w, r)
-	})
+type quicTestRelay struct {
+	ctx         context.Context
+	relay       *portal.Server
+	sniPort     int
+	sniAddr     string
+	relayURL    string
+	tcpConnects atomic.Int64
 }
 
-func newLoopbackTenantHTTPClient(sniAddr string) *http.Client {
-	dialer := &net.Dialer{Timeout: 5 * time.Second}
-	tr := &http.Transport{
-		ForceAttemptHTTP2: false,
-		MaxConnsPerHost:   32,
-		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, sniAddr)
-		},
-		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
-	}
-	return &http.Client{Transport: tr, Timeout: 10 * time.Second}
-}
-
-func TestUnifiedQUICBackhaulCarriesHTTPAndRawTCPWithoutTCPConnect(t *testing.T) {
+func startQUICTestRelay(t *testing.T, leasePorts int, configure func(*portal.ServerConfig)) *quicTestRelay {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
 	sniPort := harnessPort(t, "127.0.0.1")
-	tcpLeasePort := harnessPort(t, "127.0.0.1")
-	udpLeasePort := harnessPort(t, "127.0.0.1")
-	minPort, maxPort := min(tcpLeasePort, udpLeasePort), max(tcpLeasePort, udpLeasePort)
 	sniAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(sniPort))
 	relayURL := "https://" + sniAddr
 
-	// 1. Even with UDP leases disabled on the relay, HTTPS exposures use the
-	// unified QUIC stream backhaul and open zero /sdk/connect TCP upgrades.
-	relay, err := portal.NewServer(portal.ServerConfig{
+	cfg := portal.ServerConfig{
 		PortalURL:     relayURL,
 		StateDir:      t.TempDir(),
 		SNIListenAddr: sniAddr,
 		SNIPort:       sniPort,
-		MinPort:       minPort,
-		MaxPort:       maxPort,
-	})
+	}
+	if leasePorts > 0 {
+		first := harnessPort(t, "127.0.0.1")
+		cfg.MinPort, cfg.MaxPort = first, first
+		for range leasePorts - 1 {
+			p := harnessPort(t, "127.0.0.1")
+			cfg.MinPort = min(cfg.MinPort, p)
+			cfg.MaxPort = max(cfg.MaxPort, p)
+		}
+	}
+	if configure != nil {
+		configure(&cfg)
+	}
+
+	env := &quicTestRelay{
+		ctx:      ctx,
+		sniPort:  sniPort,
+		sniAddr:  sniAddr,
+		relayURL: relayURL,
+	}
+	relay, err := portal.NewServer(cfg)
 	if err != nil {
+		cancel()
 		t.Fatal(err)
 	}
-	var tcpConnects atomic.Int64
-	if err := relay.Start(ctx, newCountingRelayHandler(relay, &tcpConnects)); err != nil {
-		t.Fatal(err)
+	env.relay = relay
+	base := relayHandler(relay, nil)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == types.PathSDKConnect {
+			env.tcpConnects.Add(1)
+		}
+		base.ServeHTTP(w, r)
+	})
+	if err := relay.Start(ctx, handler); err != nil {
+		cancel()
+		t.Fatalf("start relay: %v", err)
 	}
 	t.Cleanup(func() {
+		cancel()
 		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer shutdownCancel()
 		_ = relay.Shutdown(shutdownCtx)
 		_ = relay.Wait()
 	})
+	return env
+}
 
-	httpID, err := identity.Generate("quic-http")
+func (e *quicTestRelay) expose(t *testing.T, name string, opts ...sdk.Option) *sdk.Exposure {
+	t.Helper()
+	id, err := identity.Generate(name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	httpExp, err := sdk.Expose(ctx, httpID, []string{relayURL})
+	exp, err := sdk.Expose(e.ctx, id, []string{e.relayURL}, opts...)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer httpExp.Close()
-	go func() {
-		_ = sdk.RunHTTP(ctx, httpExp, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			_, _ = io.WriteString(w, "quic-ok:"+r.URL.Query().Get("i"))
-		}), "")
-	}()
+	t.Cleanup(func() { _ = exp.Close() })
+	return exp
+}
 
-	readyCtx, readyCancel := context.WithTimeout(ctx, 10*time.Second)
+func (e *quicTestRelay) exposeHTTP(t *testing.T, name string, handler http.Handler, opts ...sdk.Option) string {
+	t.Helper()
+	exp := e.expose(t, name, opts...)
+	go func() { _ = sdk.RunHTTP(e.ctx, exp, handler, "") }()
+	readyCtx, readyCancel := context.WithTimeout(e.ctx, 10*time.Second)
 	defer readyCancel()
-	statuses, err := httpExp.WaitReady(readyCtx)
+	statuses, err := exp.WaitReady(readyCtx)
 	if err != nil || len(statuses) != 1 {
-		t.Fatalf("WaitReady: %v, %+v", err, statuses)
+		t.Fatalf("WaitReady(%s): %v, %+v", name, err, statuses)
 	}
-	publicURL := statuses[0].PublicURL
+	return statuses[0].PublicURL
+}
 
-	// Fire 20 concurrent HTTP/1.1 requests (> defaultReadyTarget 8) to prove
-	// on-demand 0-RTT QUIC stream multiplexing handles bursts without TCP pool churn.
-	client := newLoopbackTenantHTTPClient(sniAddr)
-	defer client.CloseIdleConnections()
+func (e *quicTestRelay) waitRelay(t *testing.T, exp *sdk.Exposure, match func(sdk.RelayStatus) bool) sdk.RelayStatus {
+	t.Helper()
+	deadline := time.After(10 * time.Second)
+	for {
+		relays := exp.Relays()
+		if len(relays) == 1 && relays[0].State == sdk.RelayReady && match(relays[0]) {
+			return relays[0]
+		}
+		select {
+		case <-deadline:
+			t.Fatalf("exposure did not reach expected ready state: %+v", relays)
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
+func (e *quicTestRelay) newHTTPClient(t *testing.T) *http.Client {
+	t.Helper()
+	dialer := &net.Dialer{Timeout: 5 * time.Second}
+	tr := &http.Transport{
+		ForceAttemptHTTP2: false,
+		MaxConnsPerHost:   32,
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, e.sniAddr)
+		},
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true},
+	}
+	client := &http.Client{Transport: tr, Timeout: 10 * time.Second}
+	t.Cleanup(client.CloseIdleConnections)
+	return client
+}
+
+func serveTCPEcho(exp *sdk.Exposure) {
+	go func() {
+		for {
+			conn, err := exp.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = io.Copy(c, c)
+			}(conn)
+		}
+	}()
+}
+
+func TestUnifiedQUICBackhaulCarriesHTTPAndRawTCPWithoutTCPConnect(t *testing.T) {
+	env := startQUICTestRelay(t, 2, nil)
+
+	// 1. Even with UDP leases disabled on the relay, HTTPS exposures use the
+	// unified QUIC stream backhaul and open zero /sdk/connect TCP upgrades.
+	publicURL := env.exposeHTTP(t, "quic-http", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, "quic-ok:"+r.URL.Query().Get("i"))
+	}))
+	client := env.newHTTPClient(t)
 
 	const burst = 20
 	errs := make(chan error, burst)
@@ -135,28 +201,17 @@ func TestUnifiedQUICBackhaulCarriesHTTPAndRawTCPWithoutTCPConnect(t *testing.T) 
 	for err := range errs {
 		t.Fatalf("concurrent HTTPS request over QUIC backhaul failed: %v", err)
 	}
-	if got := tcpConnects.Load(); got != 0 {
+	if got := env.tcpConnects.Load(); got != 0 {
 		t.Fatalf("relay saw %d /sdk/connect TCP requests while QUIC backhaul was reachable, want 0", got)
 	}
 
 	// 2. Enable raw TCP + UDP on the relay and verify a single lease carries
 	// both raw TCP streams and UDP datagrams over QUIC with zero /sdk/connect calls.
-	if err := relay.SetTransportPolicy(true, 0, true, 0); err != nil {
+	if err := env.relay.SetTransportPolicy(true, 0, true, 0); err != nil {
 		t.Fatalf("SetTransportPolicy(UDP+TCP): %v", err)
 	}
-	dualID, err := identity.Generate("quic-dual")
-	if err != nil {
-		t.Fatal(err)
-	}
-	dualExp, err := sdk.Expose(ctx, dualID, []string{relayURL},
-		sdk.WithTCP(),
-		sdk.WithUDP(),
-	)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer dualExp.Close()
-
+	dualExp := env.expose(t, "quic-dual", sdk.WithTCP(), sdk.WithUDP())
+	serveTCPEcho(dualExp)
 	go func() {
 		for {
 			frame, err := dualExp.AcceptDatagram()
@@ -173,34 +228,9 @@ func TestUnifiedQUICBackhaulCarriesHTTPAndRawTCPWithoutTCPConnect(t *testing.T) 
 		}
 	}()
 
-	go func() {
-		for {
-			conn, err := dualExp.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				_, _ = io.Copy(c, c)
-			}(conn)
-		}
-	}()
-
-	var dualReady sdk.RelayStatus
-	deadline := time.After(10 * time.Second)
-	for {
-		relays := dualExp.Relays()
-		if len(relays) == 1 && relays[0].State == sdk.RelayReady && relays[0].TCPAddr != "" && relays[0].UDPAddr != "" {
-			dualReady = relays[0]
-			break
-		}
-		select {
-		case <-deadline:
-			t.Fatalf("dual TCP+UDP exposure did not become ready: %+v", relays)
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
-
+	dualReady := env.waitRelay(t, dualExp, func(s sdk.RelayStatus) bool {
+		return s.TCPAddr != "" && s.UDPAddr != ""
+	})
 	_, tcpPortStr, err := net.SplitHostPort(dualReady.TCPAddr)
 	if err != nil {
 		t.Fatal(err)
@@ -229,80 +259,34 @@ func TestUnifiedQUICBackhaulCarriesHTTPAndRawTCPWithoutTCPConnect(t *testing.T) 
 	if err != nil || string(udpBuf[:n]) != "echo:ping" {
 		t.Fatalf("UDP datagram over unified QUIC backhaul = %q, %v; want %q", udpBuf[:n], err, "echo:ping")
 	}
-	if got := tcpConnects.Load(); got != 0 {
+	if got := env.tcpConnects.Load(); got != 0 {
 		t.Fatalf("dual TCP+UDP exposure made %d /sdk/connect calls, want 0", got)
 	}
 }
 
 func TestUnifiedQUICBackhaulFallsBackToTCPWhenUDPBlocked(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	sniPort := harnessPort(t, "127.0.0.1")
-	sniAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(sniPort))
-	relayURL := "https://" + sniAddr
-
-	// Occupy the UDP port with a silent socket that drops packets without
-	// replying, simulating a firewall blackholing UDP :443.
-	blackhole, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: sniPort})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer blackhole.Close()
-	go func() {
-		var discard [2048]byte
-		for {
-			if _, _, err := blackhole.ReadFromUDP(discard[:]); err != nil {
-				return
-			}
+	var blackhole *net.UDPConn
+	env := startQUICTestRelay(t, 0, func(cfg *portal.ServerConfig) {
+		var err error
+		blackhole, err = net.ListenUDP("udp", &net.UDPAddr{IP: net.ParseIP("127.0.0.1"), Port: cfg.SNIPort})
+		if err != nil {
+			t.Fatal(err)
 		}
-	}()
-
-	relay, err := portal.NewServer(portal.ServerConfig{
-		PortalURL:     relayURL,
-		StateDir:      t.TempDir(),
-		SNIListenAddr: sniAddr,
-		SNIPort:       sniPort,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var tcpConnects atomic.Int64
-	if err := relay.Start(ctx, newCountingRelayHandler(relay, &tcpConnects)); err != nil {
-		t.Fatalf("relay Start failed when UDP port was occupied and UDP leases disabled: %v", err)
-	}
-	t.Cleanup(func() {
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer shutdownCancel()
-		_ = relay.Shutdown(shutdownCtx)
-		_ = relay.Wait()
+		t.Cleanup(func() { _ = blackhole.Close() })
+		go func() {
+			var discard [2048]byte
+			for {
+				if _, _, err := blackhole.ReadFromUDP(discard[:]); err != nil {
+					return
+				}
+			}
+		}()
 	})
 
-	id, err := identity.Generate("tcp-fallback")
-	if err != nil {
-		t.Fatal(err)
-	}
-	exp, err := sdk.Expose(ctx, id, []string{relayURL})
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer exp.Close()
-	go func() {
-		_ = sdk.RunHTTP(ctx, exp, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = io.WriteString(w, "tcp-fallback-ok")
-		}), "")
-	}()
-
-	readyCtx, readyCancel := context.WithTimeout(ctx, 5*time.Second)
-	defer readyCancel()
-	statuses, err := exp.WaitReady(readyCtx)
-	if err != nil || len(statuses) != 1 {
-		t.Fatalf("WaitReady under UDP blackhole: %v, %+v", err, statuses)
-	}
-
-	client := newLoopbackTenantHTTPClient(sniAddr)
-	defer client.CloseIdleConnections()
-	resp, err := client.Get(statuses[0].PublicURL)
+	publicURL := env.exposeHTTP(t, "tcp-fallback", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "tcp-fallback-ok")
+	}))
+	resp, err := env.newHTTPClient(t).Get(publicURL)
 	if err != nil {
 		t.Fatalf("HTTPS GET over TCP fallback: %v", err)
 	}
@@ -311,47 +295,18 @@ func TestUnifiedQUICBackhaulFallsBackToTCPWhenUDPBlocked(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || string(body) != "tcp-fallback-ok" {
 		t.Fatalf("fallback response = %d %q, want 200 tcp-fallback-ok", resp.StatusCode, body)
 	}
-	if tcpConnects.Load() == 0 {
+	if env.tcpConnects.Load() == 0 {
 		t.Fatal("expected TCP /sdk/connect fallback calls when UDP was blackholed")
 	}
 }
 
 func TestLegacyDatagramOnlyQUICClientDoesNotCaptureTCPStreams(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	sniPort := harnessPort(t, "127.0.0.1")
-	rawPort := harnessPort(t, "127.0.0.1")
-	udpPort := harnessPort(t, "127.0.0.1")
-	minPort, maxPort := min(rawPort, udpPort), max(rawPort, udpPort)
-	sniAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(sniPort))
-	relayURL := "https://" + sniAddr
-
-	relay, err := portal.NewServer(portal.ServerConfig{
-		PortalURL:     relayURL,
-		StateDir:      t.TempDir(),
-		SNIListenAddr: sniAddr,
-		SNIPort:       sniPort,
-		MinPort:       minPort,
-		MaxPort:       maxPort,
-	})
-	if err != nil {
+	env := startQUICTestRelay(t, 2, nil)
+	if err := env.relay.SetTransportPolicy(true, 0, true, 0); err != nil {
 		t.Fatal(err)
 	}
-	if err := relay.SetTransportPolicy(true, 0, true, 0); err != nil {
-		t.Fatal(err)
-	}
-	if err := relay.Start(ctx, relayHandler(relay, nil)); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer shutdownCancel()
-		_ = relay.Shutdown(shutdownCtx)
-		_ = relay.Wait()
-	})
 
-	base, err := url.Parse(relayURL)
+	base, err := url.Parse(env.relayURL)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,7 +320,7 @@ func TestLegacyDatagramOnlyQUICClientDoesNotCaptureTCPStreams(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	reg, err := tryRegisterLease(ctx, apiClient, base, types.RegisterChallengeRequest{
+	reg, err := tryRegisterLease(env.ctx, apiClient, base, types.RegisterChallengeRequest{
 		Identity:   id,
 		UDPEnabled: true,
 		TCPEnabled: true,
@@ -374,10 +329,7 @@ func TestLegacyDatagramOnlyQUICClientDoesNotCaptureTCPStreams(t *testing.T) {
 		t.Fatalf("register lease: %v", err)
 	}
 
-	// Simulate a legacy SDK that dials QUIC without reverse stream opt-in
-	// (empty reverseCapability -> Streams=false) and never calls AcceptStream,
-	// while offering one TCP reverse socket on /sdk/connect.
-	quicConn, streamsAccepted, err := transport.DialQUICBackhaul(ctx, sniAddr, &tls.Config{InsecureSkipVerify: true}, reg.AccessToken, "")
+	quicConn, streamsAccepted, err := transport.DialQUICBackhaul(env.ctx, env.sniAddr, &tls.Config{InsecureSkipVerify: true}, reg.AccessToken, "")
 	if err != nil {
 		t.Fatalf("legacy DialQUICBackhaul: %v", err)
 	}
@@ -386,12 +338,12 @@ func TestLegacyDatagramOnlyQUICClientDoesNotCaptureTCPStreams(t *testing.T) {
 		t.Fatal("relay enabled reverse streams for legacy datagram-only QUIC client")
 	}
 
-	rawConn, err := tls.Dial("tcp", sniAddr, &tls.Config{InsecureSkipVerify: true})
+	rawConn, err := tls.Dial("tcp", env.sniAddr, &tls.Config{InsecureSkipVerify: true})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer rawConn.Close()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, reg.ReverseEndpoint.URL, nil)
+	req, err := http.NewRequestWithContext(env.ctx, http.MethodGet, reg.ReverseEndpoint.URL, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -401,15 +353,14 @@ func TestLegacyDatagramOnlyQUICClientDoesNotCaptureTCPStreams(t *testing.T) {
 	if err := req.Write(rawConn); err != nil {
 		t.Fatal(err)
 	}
-	reader := bufio.NewReader(rawConn)
-	resp, err := http.ReadResponse(reader, req)
+	resp, err := http.ReadResponse(bufio.NewReader(rawConn), req)
 	if err != nil || resp.StatusCode != http.StatusSwitchingProtocols {
 		t.Fatalf("Upgrade: raw = %v, %v", resp, err)
 	}
 
 	reverseServed := make(chan error, 1)
 	go func() {
-		binding, err := transport.ReadStart(ctx, rawConn, 5*time.Second)
+		binding, err := transport.ReadStart(env.ctx, rawConn, 5*time.Second)
 		if err != nil {
 			reverseServed <- err
 			return
@@ -450,58 +401,12 @@ func TestLegacyDatagramOnlyQUICClientDoesNotCaptureTCPStreams(t *testing.T) {
 }
 
 func TestUnifiedQUICBackhaulOverlaySkipsDirectQUIC(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+	env := startQUICTestRelay(t, 0, nil)
+	publicURL := env.exposeHTTP(t, "overlay-skips-quic", http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "overlay-stream-ok")
+	}), sdk.WithOverlay())
 
-	sniPort := harnessPort(t, "127.0.0.1")
-	sniAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(sniPort))
-	relayURL := "https://" + sniAddr
-
-	relay, err := portal.NewServer(portal.ServerConfig{
-		PortalURL:     relayURL,
-		StateDir:      t.TempDir(),
-		SNIListenAddr: sniAddr,
-		SNIPort:       sniPort,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	var tcpConnects atomic.Int64
-	if err := relay.Start(ctx, newCountingRelayHandler(relay, &tcpConnects)); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer shutdownCancel()
-		_ = relay.Shutdown(shutdownCtx)
-		_ = relay.Wait()
-	})
-
-	id, err := identity.Generate("overlay-skips-quic")
-	if err != nil {
-		t.Fatal(err)
-	}
-	exp, err := sdk.Expose(ctx, id, []string{relayURL}, sdk.WithOverlay())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer exp.Close()
-	go func() {
-		_ = sdk.RunHTTP(ctx, exp, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-			_, _ = io.WriteString(w, "overlay-stream-ok")
-		}), "")
-	}()
-
-	readyCtx, readyCancel := context.WithTimeout(ctx, 5*time.Second)
-	defer readyCancel()
-	statuses, err := exp.WaitReady(readyCtx)
-	if err != nil || len(statuses) != 1 {
-		t.Fatalf("WaitReady with WithOverlay: %v, %+v", err, statuses)
-	}
-
-	client := newLoopbackTenantHTTPClient(sniAddr)
-	defer client.CloseIdleConnections()
-	resp, err := client.Get(statuses[0].PublicURL)
+	resp, err := env.newHTTPClient(t).Get(publicURL)
 	if err != nil {
 		t.Fatalf("HTTPS GET with WithOverlay: %v", err)
 	}
@@ -510,89 +415,28 @@ func TestUnifiedQUICBackhaulOverlaySkipsDirectQUIC(t *testing.T) {
 	if resp.StatusCode != http.StatusOK || string(body) != "overlay-stream-ok" {
 		t.Fatalf("overlay stream response = %d %q, want 200 overlay-stream-ok", resp.StatusCode, body)
 	}
-	if tcpConnects.Load() == 0 {
+	if env.tcpConnects.Load() == 0 {
 		t.Fatal("WithOverlay exposure did not use /sdk/connect reverse streams; direct QUIC stream backhaul must stay disabled")
 	}
 }
 
 func TestUnifiedQUICBackhaulLoadOver128Streams(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-
-	sniPort := harnessPort(t, "127.0.0.1")
-	rawPort := harnessPort(t, "127.0.0.1")
-	sniAddr := net.JoinHostPort("127.0.0.1", strconv.Itoa(sniPort))
-	relayURL := "https://" + sniAddr
-
-	// Disable per-source 96-bridge sharing cap (proxy mode: InspectionsPerSource=0)
-	// so loopback traffic exercises the full 128-bridge per-lease policy and >128 load.
-	relay, err := portal.NewServer(portal.ServerConfig{
-		PortalURL:            relayURL,
-		StateDir:             t.TempDir(),
-		SNIListenAddr:        sniAddr,
-		SNIPort:              sniPort,
-		MinPort:              rawPort,
-		MaxPort:              rawPort,
-		InspectionsPerSource: 0,
+	env := startQUICTestRelay(t, 1, func(cfg *portal.ServerConfig) {
+		// Disable per-source 96-bridge cap so loopback exercises the full 128-bridge lease cap.
+		cfg.InspectionsPerSource = 0
 	})
+	if err := env.relay.SetTransportPolicy(false, 0, true, 0); err != nil {
+		t.Fatal(err)
+	}
+
+	exp := env.expose(t, "quic-128-load", sdk.WithTCP())
+	serveTCPEcho(exp)
+	ready := env.waitRelay(t, exp, func(s sdk.RelayStatus) bool { return s.TCPAddr != "" })
+	_, portStr, err := net.SplitHostPort(ready.TCPAddr)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := relay.SetTransportPolicy(false, 0, true, 0); err != nil {
-		t.Fatal(err)
-	}
-	var tcpConnects atomic.Int64
-	if err := relay.Start(ctx, newCountingRelayHandler(relay, &tcpConnects)); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() {
-		shutdownCtx, shutdownCancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer shutdownCancel()
-		_ = relay.Shutdown(shutdownCtx)
-		_ = relay.Wait()
-	})
-
-	id, err := identity.Generate("quic-128-load")
-	if err != nil {
-		t.Fatal(err)
-	}
-	exp, err := sdk.Expose(ctx, id, []string{relayURL}, sdk.WithTCP())
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer exp.Close()
-
-	go func() {
-		for {
-			conn, err := exp.Accept()
-			if err != nil {
-				return
-			}
-			go func(c net.Conn) {
-				defer c.Close()
-				_, _ = io.Copy(c, c)
-			}(conn)
-		}
-	}()
-
-	var tcpAddr string
-	deadline := time.After(10 * time.Second)
-	for {
-		relays := exp.Relays()
-		if len(relays) == 1 && relays[0].State == sdk.RelayReady && relays[0].TCPAddr != "" {
-			_, portStr, splitErr := net.SplitHostPort(relays[0].TCPAddr)
-			if splitErr != nil {
-				t.Fatal(splitErr)
-			}
-			tcpAddr = net.JoinHostPort("127.0.0.1", portStr)
-			break
-		}
-		select {
-		case <-deadline:
-			t.Fatalf("TCP exposure did not become ready: %+v", relays)
-		case <-time.After(20 * time.Millisecond):
-		}
-	}
+	tcpAddr := net.JoinHostPort("127.0.0.1", portStr)
 
 	// 1. Hold 128 concurrent long-lived streams open up to the per-lease bridge limit.
 	const leaseBridgeCap = 128
@@ -640,7 +484,7 @@ func TestUnifiedQUICBackhaulLoadOver128Streams(t *testing.T) {
 	for err := range openErrs {
 		t.Fatalf("opening 128 concurrent long-lived QUIC streams failed: %v", err)
 	}
-	if got := relay.Stats().ActiveConnections; got != leaseBridgeCap {
+	if got := env.relay.Stats().ActiveConnections; got != leaseBridgeCap {
 		t.Fatalf("relay ActiveConnections = %d, want %d", got, leaseBridgeCap)
 	}
 
@@ -671,7 +515,6 @@ func TestUnifiedQUICBackhaulLoadOver128Streams(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// Confirm the 128 held long-lived connections remain healthy after overflow rejections.
 	if err := held[0].SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -693,9 +536,9 @@ func TestUnifiedQUICBackhaulLoadOver128Streams(t *testing.T) {
 		// Client Close (including the previous wave's deferred closes) can
 		// return before the relay finishes tearing down those bridges.
 		deadline := time.Now().Add(3 * time.Second)
-		for relay.Stats().ActiveConnections != 0 {
+		for env.relay.Stats().ActiveConnections != 0 {
 			if time.Now().After(deadline) {
-				t.Fatalf("before wave %d: %d relay connections still active", wave, relay.Stats().ActiveConnections)
+				t.Fatalf("before wave %d: %d relay connections still active", wave, env.relay.Stats().ActiveConnections)
 			}
 			time.Sleep(5 * time.Millisecond)
 		}
@@ -733,7 +576,7 @@ func TestUnifiedQUICBackhaulLoadOver128Streams(t *testing.T) {
 		}
 	}
 
-	if got := tcpConnects.Load(); got != 0 {
+	if got := env.tcpConnects.Load(); got != 0 {
 		t.Fatalf("relay saw %d /sdk/connect fallback calls during >128 stream load, want 0", got)
 	}
 }

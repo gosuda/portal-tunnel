@@ -85,11 +85,9 @@ spec:
             - name: https
               containerPort: {{ $httpsPort }}
               protocol: TCP
-            {{- if eq (include "portal-relay.udp" .) "true" }}
             - name: quic
               containerPort: {{ $httpsPort }}
               protocol: UDP
-            {{- end }}
             {{- if eq (include "portal-relay.embeddedDNS" .) "true" }}
             - name: dns-tcp
               containerPort: {{ $dnsPort }}
