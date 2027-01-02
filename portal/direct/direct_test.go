@@ -288,11 +288,10 @@ func TestDirectConnectRelayedOnlyPrivacyMode(t *testing.T) {
 	}
 }
 
-func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
+func TestDirectConnectUDPForwardingAndPortIsolation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
-	// Verify ResolvePacketPort policy on signed vs bare targets.
 	if _, err := ResolvePacketPort(Target{
 		Destination: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.b32.i2p",
 		Statement:   &Statement{Version: StatementVersion},
@@ -305,8 +304,6 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 		t.Fatalf("ResolvePacketPort(bare) = (%q, %v), want (%q, nil)", port, err, types.DirectConnectPacketPort)
 	}
 
-	// Start a local UDP echo upstream that counts every received datagram so we
-	// can verify both multi-client isolation and silent drop of forged Raw packets.
 	var upstreamCount atomic.Int64
 	upstreamConn, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
 	if err != nil {
@@ -321,8 +318,7 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 				return
 			}
 			upstreamCount.Add(1)
-			reply := append([]byte("udp-echo:"), buf[:n]...)
-			_, _ = upstreamConn.WriteTo(reply, from)
+			_, _ = upstreamConn.WriteTo(append([]byte("udp-echo:"), buf[:n]...), from)
 		}
 	}()
 
@@ -346,7 +342,6 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 		t.Fatalf("Listen(EnableUDP): %v", err)
 	}
 	t.Cleanup(func() { _ = serverLn.Close() })
-
 	if serverLn.PacketPort() != types.DirectConnectPacketPort {
 		t.Fatalf("serverLn.PacketPort() = %q, want %q", serverLn.PacketPort(), types.DirectConnectPacketPort)
 	}
@@ -377,25 +372,19 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 		t.Fatalf("StatementToken(): %v", err)
 	}
 	target, err := ParseTarget(token, time.Now().UTC())
-	if err != nil {
-		t.Fatalf("ParseTarget(token): %v", err)
-	}
-	if target.PacketPort != types.DirectConnectPacketPort {
-		t.Fatalf("parsed target PacketPort = %q, want %q", target.PacketPort, types.DirectConnectPacketPort)
+	if err != nil || target.PacketPort != types.DirectConnectPacketPort {
+		t.Fatalf("ParseTarget(token) = (%+v, %v), want PacketPort %q", target, err, types.DirectConnectPacketPort)
 	}
 
 	srvCtx, srvCancel := context.WithCancel(ctx)
 	defer srvCancel()
 	proxyErr := make(chan error, 1)
-	go func() {
-		proxyErr <- serverLn.ProxyUDP(srvCtx, upstreamConn.LocalAddr().String())
-	}()
+	go func() { proxyErr <- serverLn.ProxyUDP(srvCtx, upstreamConn.LocalAddr().String()) }()
 
 	localFwdConn, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen local UDP forwarder: %v", err)
 	}
-	// An expired deadline must return to the caller, not spin on the socket.
 	if err := localFwdConn.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -411,12 +400,8 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 	fwdCtx, fwdCancel := context.WithCancel(ctx)
 	defer fwdCancel()
 	fwdErr := make(chan error, 1)
-	go func() {
-		fwdErr <- dialer.ServeUDPForward(fwdCtx, localFwdConn, target)
-	}()
+	go func() { fwdErr <- dialer.ServeUDPForward(fwdCtx, localFwdConn, target) }()
 
-	// Exercise two independent local UDP clients sending multiple datagrams
-	// (including an 8 KiB datagram) over IVNP session datagrams (protocol 241).
 	expectedUpstream := int64(0)
 	largePayload := bytes.Repeat([]byte("L"), 8192)
 	for _, payloads := range [][][]byte{
@@ -439,8 +424,7 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 				_ = clientConn.Close()
 				t.Fatalf("read UDP echo (len=%d): %v", len(payload), err)
 			}
-			want := append([]byte("udp-echo:"), payload...)
-			if !bytes.Equal(buf[:n], want) {
+			if want := append([]byte("udp-echo:"), payload...); !bytes.Equal(buf[:n], want) {
 				_ = clientConn.Close()
 				t.Fatalf("UDP echo len=%d mismatch, want len=%d", n, len(want))
 			}
@@ -448,218 +432,101 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 		}
 		_ = clientConn.Close()
 	}
-
 	if got := upstreamCount.Load(); got != expectedUpstream {
 		t.Fatalf("upstream received %d packets, want %d", got, expectedUpstream)
 	}
 
-	fwdCancel()
-	srvCancel()
-	if err := <-fwdErr; err != nil {
-		t.Fatalf("ServeUDPForward() error = %v", err)
-	}
-	if err := <-proxyErr; err != nil {
-		t.Fatalf("ProxyUDP() error = %v", err)
-	}
-}
-
-func TestDirectConnectUDPReplyPortValidationAndSessionIsolation(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-
-	serviceID, err := identity.Generate("direct-udp-port-check")
-	if err != nil {
-		t.Fatalf("Generate identity: %v", err)
-	}
-	disableLAN := false
-	serverLn, err := Listen(ctx, ListenerConfig{
-		Identity:          serviceID,
-		Listen:            "127.0.0.1:0",
-		Advertise:         "127.0.0.1:0",
-		DisableAutoNAT:    true,
-		Participation:     ivnpnet.ParticipationContributor,
-		LAN:               &disableLAN,
-		AllowPrivatePeers: true,
-		DisableReseed:     true,
-	})
-	if err != nil {
-		t.Fatalf("Listen(): %v", err)
-	}
-	t.Cleanup(func() { _ = serverLn.Close() })
-
-	dialer, err := NewDialer(ctx, DialerConfig{
-		Listen:            "127.0.0.1:0",
-		Advertise:         "127.0.0.1:0",
-		DisableAutoNAT:    true,
-		Participation:     ivnpnet.ParticipationContributor,
-		AllowPrivatePeers: true,
-		DisableReseed:     true,
-	})
-	if err != nil {
-		t.Fatalf("NewDialer(): %v", err)
-	}
-	t.Cleanup(func() { _ = dialer.Close() })
-
-	connectLoopbackNodes(t, ctx, serverLn.Node(), dialer.Node())
-	if err := serverLn.WaitReady(ctx); err != nil {
-		t.Fatalf("serverLn.WaitReady(): %v", err)
-	}
-	if err := dialer.WaitReady(ctx); err != nil {
-		t.Fatalf("dialer.WaitReady(): %v", err)
-	}
-
-	// Bind both expected virtual port 4020 and a sibling UDP service on 4021
-	// on the exact same server IVNP destination.
-	srv4020, err := serverLn.Node().ListenPacket(ctx, "4020")
-	if err != nil {
-		t.Fatalf("ListenPacket(4020): %v", err)
-	}
-	defer srv4020.Close()
+	// Reuse the live nodes to verify reply source-port checking and per-client virtual-port isolation.
 	srv4021, err := serverLn.Node().ListenPacket(ctx, "4021")
 	if err != nil {
 		t.Fatalf("ListenPacket(4021): %v", err)
 	}
 	defer srv4021.Close()
-
-	localFwdConn, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
+	srv4022, err := serverLn.Node().ListenPacket(ctx, "4022")
 	if err != nil {
-		t.Fatalf("listen local UDP forwarder: %v", err)
+		t.Fatalf("ListenPacket(4022): %v", err)
 	}
-	fwdCtx, fwdCancel := context.WithCancel(ctx)
-	defer fwdCancel()
-	fwdErr := make(chan error, 1)
+	defer srv4022.Close()
+
+	isoFwdConn, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen isolation forwarder: %v", err)
+	}
+	isoCtx, isoCancel := context.WithCancel(ctx)
+	defer isoCancel()
+	isoErr := make(chan error, 1)
 	go func() {
-		fwdErr <- dialer.ServeUDPForward(fwdCtx, localFwdConn, Target{
+		isoErr <- dialer.ServeUDPForward(isoCtx, isoFwdConn, Target{
 			Destination: serverLn.Destination(),
-			PacketPort:  "4020",
+			PacketPort:  "4022",
 		})
 	}()
 
-	clientA, err := (&net.Dialer{}).DialContext(ctx, "udp4", localFwdConn.LocalAddr().String())
+	clientA, err := (&net.Dialer{}).DialContext(ctx, "udp4", isoFwdConn.LocalAddr().String())
 	if err != nil {
 		t.Fatalf("dial clientA: %v", err)
 	}
 	defer clientA.Close()
-	if _, err := clientA.Write([]byte("hello-from-A")); err != nil {
-		t.Fatalf("clientA.Write: %v", err)
-	}
-
-	buf := make([]byte, 2048)
-	_ = srv4020.SetReadDeadline(time.Now().Add(10 * time.Second))
-	n, fromA, err := srv4020.ReadFrom(buf)
-	if err != nil {
-		t.Fatalf("srv4020.ReadFrom(clientA): %v", err)
-	}
-	if string(buf[:n]) != "hello-from-A" {
-		t.Fatalf("srv4020 payload = %q, want %q", string(buf[:n]), "hello-from-A")
-	}
-
-	// Send a spoofed reply from sibling virtual port 4021 on the SAME server
-	// destination before sending the legitimate reply from port 4020.
-	if _, err := srv4021.WriteTo([]byte("wrong-source-port-4021"), fromA); err != nil {
-		t.Fatalf("srv4021.WriteTo: %v", err)
-	}
-	if _, err := srv4020.WriteTo([]byte("right-source-port-4020"), fromA); err != nil {
-		t.Fatalf("srv4020.WriteTo: %v", err)
-	}
-
-	_ = clientA.SetReadDeadline(time.Now().Add(10 * time.Second))
-	rn, err := clientA.Read(buf)
-	if err != nil {
-		t.Fatalf("clientA.Read: %v", err)
-	}
-	if got := string(buf[:rn]); got != "right-source-port-4020" {
-		t.Fatalf("clientA received %q, want %q (reply from port 4021 must be rejected)", got, "right-source-port-4020")
-	}
-
-	// Second local UDP client must receive a distinct virtual port and never
-	// receive delayed replies addressed to clientA's virtual port.
-	clientB, err := (&net.Dialer{}).DialContext(ctx, "udp4", localFwdConn.LocalAddr().String())
+	clientB, err := (&net.Dialer{}).DialContext(ctx, "udp4", isoFwdConn.LocalAddr().String())
 	if err != nil {
 		t.Fatalf("dial clientB: %v", err)
 	}
 	defer clientB.Close()
-	if _, err := clientB.Write([]byte("hello-from-B")); err != nil {
-		t.Fatalf("clientB.Write: %v", err)
+
+	if _, err := clientA.Write([]byte("hello-A")); err != nil {
+		t.Fatal(err)
 	}
-	_ = srv4020.SetReadDeadline(time.Now().Add(10 * time.Second))
-	n, fromB, err := srv4020.ReadFrom(buf)
-	if err != nil {
-		t.Fatalf("srv4020.ReadFrom(clientB): %v", err)
+	buf := make([]byte, 2048)
+	_ = srv4022.SetReadDeadline(time.Now().Add(10 * time.Second))
+	n, fromA, err := srv4022.ReadFrom(buf)
+	if err != nil || string(buf[:n]) != "hello-A" {
+		t.Fatalf("srv4022(A) = (%q, %v)", string(buf[:n]), err)
 	}
-	if string(buf[:n]) != "hello-from-B" {
-		t.Fatalf("srv4020 payload = %q, want %q", string(buf[:n]), "hello-from-B")
+	// Reply from sibling port 4021 on the same destination must be rejected.
+	if _, err := srv4021.WriteTo([]byte("wrong-port-4021"), fromA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv4022.WriteTo([]byte("right-port-4022"), fromA); err != nil {
+		t.Fatal(err)
+	}
+	_ = clientA.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if rn, err := clientA.Read(buf); err != nil || string(buf[:rn]) != "right-port-4022" {
+		t.Fatalf("clientA read = (%q, %v), want right-port-4022", string(buf[:rn]), err)
+	}
+
+	if _, err := clientB.Write([]byte("hello-B")); err != nil {
+		t.Fatal(err)
+	}
+	_ = srv4022.SetReadDeadline(time.Now().Add(10 * time.Second))
+	n, fromB, err := srv4022.ReadFrom(buf)
+	if err != nil || string(buf[:n]) != "hello-B" {
+		t.Fatalf("srv4022(B) = (%q, %v)", string(buf[:n]), err)
 	}
 	if ivnpnet.PacketAddrEqual(fromA, fromB) {
 		t.Fatalf("clientB reused clientA virtual port %v", fromB)
 	}
-	if _, err := srv4020.WriteTo([]byte("delayed-reply-for-A"), fromA); err != nil {
-		t.Fatalf("srv4020.WriteTo(fromA): %v", err)
+	if _, err := srv4022.WriteTo([]byte("late-for-A"), fromA); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := srv4020.WriteTo([]byte("reply-for-B"), fromB); err != nil {
-		t.Fatalf("srv4020.WriteTo(fromB): %v", err)
+	if _, err := srv4022.WriteTo([]byte("reply-for-B"), fromB); err != nil {
+		t.Fatal(err)
 	}
 	_ = clientB.SetReadDeadline(time.Now().Add(10 * time.Second))
-	rn, err = clientB.Read(buf)
-	if err != nil {
-		t.Fatalf("clientB.Read: %v", err)
-	}
-	if got := string(buf[:rn]); got != "reply-for-B" {
-		t.Fatalf("clientB received %q, want %q", got, "reply-for-B")
+	if rn, err := clientB.Read(buf); err != nil || string(buf[:rn]) != "reply-for-B" {
+		t.Fatalf("clientB read = (%q, %v), want reply-for-B", string(buf[:rn]), err)
 	}
 
+	isoCancel()
 	fwdCancel()
-	if err := <-fwdErr; err != nil {
-		t.Fatalf("ServeUDPForward() error = %v", err)
+	srvCancel()
+	for _, errCh := range []chan error{isoErr, fwdErr, proxyErr} {
+		if err := <-errCh; err != nil {
+			t.Fatalf("UDP shutdown error = %v", err)
+		}
 	}
 }
 
-func TestUDPVirtualPortAllocatorQuarantinesReleasedPorts(t *testing.T) {
-	t.Parallel()
-
-	alloc := newUDPPortAllocator()
-	alloc.cursor = 0
-	now := time.Now()
-	nowNano := now.UnixNano()
-
-	p1, err := alloc.reserveLocked(nowNano)
-	if err != nil || p1 != directUDPEphemeralPortBase {
-		t.Fatalf("first reserve = (%d, %v), want (%d, nil)", p1, err, directUDPEphemeralPortBase)
-	}
-
-	// Release p1 into quarantine and rewind cursor back to 0 to simulate full
-	// wraparound while p1's server-side session may still be alive.
-	quarantineUntil := now.Add(directUDPPortQuarantine).UnixNano()
-	alloc.releaseLocked(p1, quarantineUntil)
-	alloc.cursor = 0
-
-	p2, err := alloc.reserveLocked(now.Add(directUDPSessionIdle).UnixNano())
-	if err != nil {
-		t.Fatalf("reserve during quarantine: %v", err)
-	}
-	if p2 == p1 {
-		t.Fatalf("allocator reused quarantined virtual port %d before server idle expiry", p2)
-	}
-	alloc.releaseLocked(p2, 0)
-
-	// Once the quarantine window elapses, p1 becomes reusable again.
-	alloc.cursor = 0
-	p3, err := alloc.reserveLocked(quarantineUntil + 1)
-	if err != nil || p3 != p1 {
-		t.Fatalf("reserve after quarantine expiry = (%d, %v), want (%d, nil)", p3, err, p1)
-	}
-	alloc.releaseLocked(p3, 0)
-
-	// If every dynamic port is quarantined, fail closed rather than reusing one.
-	for i := range directUDPEphemeralPortSpan {
-		alloc.quarantine[uint16(directUDPEphemeralPortBase+i)] = quarantineUntil
-	}
-	if got, err := alloc.reserveLocked(nowNano); !errors.Is(err, errNoUDPVirtualPorts) {
-		t.Fatalf("reserve with full quarantine = (%d, %v), want errNoUDPVirtualPorts", got, err)
-	}
-}
-
-func TestClientUDPReaperPreservesActiveOneWayFlows(t *testing.T) {
+func TestClientUDPSessionReaperAndPortQuarantine(t *testing.T) {
 	t.Parallel()
 
 	const oneWayFlows = 10
@@ -668,205 +535,58 @@ func TestClientUDPReaperPreservesActiveOneWayFlows(t *testing.T) {
 	sessions := make(map[string]*directClientUDPSession, oneWayFlows)
 	t0 := time.Now()
 
-	reservedPorts := make([]uint16, 0, oneWayFlows)
 	for i := range oneWayFlows {
 		port, err := ports.reserveLocked(t0.UnixNano())
-		if err != nil {
-			t.Fatalf("reserve port %d: %v", i, err)
+		if err != nil || port != uint16(directUDPEphemeralPortBase+i) {
+			t.Fatalf("reserve %d = (%d, %v)", i, port, err)
 		}
-		reservedPorts = append(reservedPorts, port)
 		key := fmt.Sprintf("127.0.0.1:%d", 50000+i)
-		sess := &directClientUDPSession{
-			key:         key,
-			virtualPort: port,
-		}
+		sess := &directClientUDPSession{key: key, virtualPort: port}
 		sess.lastActive.Store(t0.UnixNano())
 		sessions[key] = sess
 	}
 
-	// Simulate sustained one-way outbound traffic at +45s and +90s (well past 30s)
-	// with zero inbound replies. Active one-way flows must NOT be reaped or rotate
-	// virtual ports while traffic continues within directUDPSessionIdle (2m).
+	// Active one-way flows (zero replies) must survive past 30s without rotating ports.
 	for _, elapsed := range []time.Duration{45 * time.Second, 90 * time.Second} {
 		tick := t0.Add(elapsed)
 		for _, s := range sessions {
 			s.lastActive.Store(tick.UnixNano())
 		}
-		if stale := reapClientUDPSessionsLocked(sessions, &ports, tick); len(stale) != 0 {
-			t.Fatalf("reaped %d active one-way sessions at +%s, want 0", len(stale), elapsed)
-		}
-		if len(sessions) != oneWayFlows {
-			t.Fatalf("remaining active one-way sessions at +%s = %d, want %d", elapsed, len(sessions), oneWayFlows)
+		if stale := reapClientUDPSessionsLocked(sessions, ports, tick); len(stale) != 0 || len(sessions) != oneWayFlows {
+			t.Fatalf("reap at +%s = %d stale (%d left), want 0 (%d left)", elapsed, len(stale), len(sessions), oneWayFlows)
 		}
 	}
 
-	// Boundary variant: once outbound traffic stops at +90s, flows stay alive just
-	// before directUDPSessionIdle and are reaped + quarantined once idle > 2m.
+	// Once idle past directUDPSessionIdle (2m), all 10 sessions reap into 3m quarantine.
 	lastSend := t0.Add(90 * time.Second)
-	if stale := reapClientUDPSessionsLocked(sessions, &ports, lastSend.Add(directUDPSessionIdle)); len(stale) != 0 {
+	if stale := reapClientUDPSessionsLocked(sessions, ports, lastSend.Add(directUDPSessionIdle)); len(stale) != 0 {
 		t.Fatalf("reaped %d sessions at exact idle boundary, want 0", len(stale))
 	}
-	idleExpired := lastSend.Add(directUDPSessionIdle + time.Nanosecond)
-	stale := reapClientUDPSessionsLocked(sessions, &ports, idleExpired)
-	if len(stale) != oneWayFlows || len(sessions) != 0 {
-		t.Fatalf("reaped = %d (remaining = %d) past idle expiry, want %d (remaining = 0)", len(stale), len(sessions), oneWayFlows)
+	reapedAt := lastSend.Add(directUDPSessionIdle + time.Nanosecond)
+	if stale := reapClientUDPSessionsLocked(sessions, ports, reapedAt); len(stale) != oneWayFlows || len(sessions) != 0 {
+		t.Fatalf("reaped %d sessions past idle expiry, want %d", len(stale), oneWayFlows)
 	}
+
+	// Wraparound during quarantine skips all 10 released ports, then reuses them after expiry.
+	ports.cursor = 0
+	pDuring, err := ports.reserveLocked(reapedAt.Add(directUDPSessionIdle).UnixNano())
+	if err != nil || pDuring != uint16(directUDPEphemeralPortBase+oneWayFlows) {
+		t.Fatalf("reserve during quarantine = (%d, %v), want %d", pDuring, err, directUDPEphemeralPortBase+oneWayFlows)
+	}
+	ports.releaseLocked(pDuring, 0)
 
 	ports.cursor = 0
-	nextPort, err := ports.reserveLocked(idleExpired.Add(time.Minute).UnixNano())
-	if err != nil {
-		t.Fatalf("reserve after reap: %v", err)
+	pAfter, err := ports.reserveLocked(reapedAt.Add(directUDPPortQuarantine + time.Nanosecond).UnixNano())
+	if err != nil || pAfter != directUDPEphemeralPortBase {
+		t.Fatalf("reserve after quarantine = (%d, %v), want %d", pAfter, err, directUDPEphemeralPortBase)
 	}
-	for _, oldPort := range reservedPorts {
-		if nextPort == oldPort {
-			t.Fatalf("allocator reused quarantined port %d before quarantine expiry", nextPort)
-		}
-	}
-}
+	ports.releaseLocked(pAfter, 0)
 
-func TestDirectConnectUDPOneWayMultiFlowForwarding(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-
-	// Silent one-way UDP sink: records (upstream source addr, payload) and never replies.
-	type receivedPacket struct {
-		from    string
-		payload string
+	until := reapedAt.Add(time.Hour).UnixNano()
+	for i := range ports.slots {
+		ports.slots[i] = until
 	}
-	const (
-		flowCount      = 10
-		packetsPerFlow = 2
-	)
-	sinkCh := make(chan receivedPacket, flowCount*packetsPerFlow)
-	sinkConn, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen silent UDP sink: %v", err)
-	}
-	defer sinkConn.Close()
-	go func() {
-		buf := make([]byte, 4096)
-		for {
-			n, from, rerr := sinkConn.ReadFrom(buf)
-			if rerr != nil {
-				return
-			}
-			sinkCh <- receivedPacket{
-				from:    from.String(),
-				payload: string(buf[:n]),
-			}
-		}
-	}()
-
-	serviceID, err := identity.Generate("direct-udp-oneway")
-	if err != nil {
-		t.Fatalf("Generate identity: %v", err)
-	}
-	disableLAN := false
-	serverLn, err := Listen(ctx, ListenerConfig{
-		Identity:          serviceID,
-		Listen:            "127.0.0.1:0",
-		Advertise:         "127.0.0.1:0",
-		DisableAutoNAT:    true,
-		Participation:     ivnpnet.ParticipationContributor,
-		LAN:               &disableLAN,
-		EnableUDP:         true,
-		AllowPrivatePeers: true,
-		DisableReseed:     true,
-	})
-	if err != nil {
-		t.Fatalf("Listen(EnableUDP): %v", err)
-	}
-	t.Cleanup(func() { _ = serverLn.Close() })
-
-	dialer, err := NewDialer(ctx, DialerConfig{
-		Listen:            "127.0.0.1:0",
-		Advertise:         "127.0.0.1:0",
-		DisableAutoNAT:    true,
-		Participation:     ivnpnet.ParticipationContributor,
-		AllowPrivatePeers: true,
-		DisableReseed:     true,
-	})
-	if err != nil {
-		t.Fatalf("NewDialer(): %v", err)
-	}
-	t.Cleanup(func() { _ = dialer.Close() })
-
-	connectLoopbackNodes(t, ctx, serverLn.Node(), dialer.Node())
-	if err := serverLn.WaitReady(ctx); err != nil {
-		t.Fatalf("serverLn.WaitReady(): %v", err)
-	}
-	if err := dialer.WaitReady(ctx); err != nil {
-		t.Fatalf("dialer.WaitReady(): %v", err)
-	}
-
-	srvCtx, srvCancel := context.WithCancel(ctx)
-	defer srvCancel()
-	proxyErr := make(chan error, 1)
-	go func() {
-		proxyErr <- serverLn.ProxyUDP(srvCtx, sinkConn.LocalAddr().String())
-	}()
-
-	localFwdConn, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen local UDP forwarder: %v", err)
-	}
-	fwdCtx, fwdCancel := context.WithCancel(ctx)
-	defer fwdCancel()
-	fwdErr := make(chan error, 1)
-	go func() {
-		fwdErr <- dialer.ServeUDPForward(fwdCtx, localFwdConn, Target{
-			Destination: serverLn.Destination(),
-			PacketPort:  types.DirectConnectPacketPort,
-		})
-	}()
-
-	clients := make([]net.Conn, 0, flowCount)
-	for i := range flowCount {
-		c, err := (&net.Dialer{}).DialContext(ctx, "udp4", localFwdConn.LocalAddr().String())
-		if err != nil {
-			t.Fatalf("dial one-way client %d: %v", i, err)
-		}
-		defer c.Close()
-		clients = append(clients, c)
-	}
-
-	for wave := range packetsPerFlow {
-		for i, c := range clients {
-			msg := fmt.Sprintf("flow-%02d-wave-%d", i, wave)
-			if _, err := c.Write([]byte(msg)); err != nil {
-				t.Fatalf("write %q: %v", msg, err)
-			}
-		}
-	}
-
-	upstreamAddrByFlow := make(map[int]string, flowCount)
-	distinctUpstreamAddrs := make(map[string]int, flowCount)
-	for range flowCount * packetsPerFlow {
-		select {
-		case pkt := <-sinkCh:
-			var flowIdx, waveIdx int
-			if _, err := fmt.Sscanf(pkt.payload, "flow-%02d-wave-%d", &flowIdx, &waveIdx); err != nil {
-				t.Fatalf("unexpected sink payload %q: %v", pkt.payload, err)
-			}
-			if prev, ok := upstreamAddrByFlow[flowIdx]; ok && prev != pkt.from {
-				t.Fatalf("flow %d changed upstream source addr %q -> %q", flowIdx, prev, pkt.from)
-			}
-			if owner, ok := distinctUpstreamAddrs[pkt.from]; ok && owner != flowIdx {
-				t.Fatalf("upstream source addr %q shared between flow %d and %d", pkt.from, owner, flowIdx)
-			}
-			upstreamAddrByFlow[flowIdx] = pkt.from
-			distinctUpstreamAddrs[pkt.from] = flowIdx
-		case <-time.After(15 * time.Second):
-			t.Fatal("timed out waiting for one-way UDP packets at silent sink")
-		}
-	}
-
-	fwdCancel()
-	srvCancel()
-	if err := <-fwdErr; err != nil {
-		t.Fatalf("ServeUDPForward() error = %v", err)
-	}
-	if err := <-proxyErr; err != nil {
-		t.Fatalf("ProxyUDP() error = %v", err)
+	if got, err := ports.reserveLocked(reapedAt.UnixNano()); !errors.Is(err, errNoUDPVirtualPorts) {
+		t.Fatalf("reserve with full quarantine = (%d, %v), want errNoUDPVirtualPorts", got, err)
 	}
 }

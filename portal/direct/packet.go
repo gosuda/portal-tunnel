@@ -315,56 +315,34 @@ type directClientUDPSession struct {
 }
 
 type udpPortAllocator struct {
-	cursor     uint32
-	active     map[uint16]struct{}
-	quarantine map[uint16]int64
+	cursor uint32
+	slots  [directUDPEphemeralPortSpan]int64 // -1 = active, >0 = quarantined until UnixNano
 }
 
-func newUDPPortAllocator() udpPortAllocator {
+func newUDPPortAllocator() *udpPortAllocator {
 	var seed [4]byte
 	_, _ = rand.Read(seed[:])
-	return udpPortAllocator{
-		cursor:     binary.BigEndian.Uint32(seed[:]) % directUDPEphemeralPortSpan,
-		active:     make(map[uint16]struct{}),
-		quarantine: make(map[uint16]int64),
+	return &udpPortAllocator{
+		cursor: binary.BigEndian.Uint32(seed[:]) % directUDPEphemeralPortSpan,
 	}
 }
 
 func (a *udpPortAllocator) reserveLocked(nowNano int64) (uint16, error) {
 	for i := range uint32(directUDPEphemeralPortSpan) {
 		idx := (a.cursor + i) % directUDPEphemeralPortSpan
-		port := uint16(directUDPEphemeralPortBase + idx)
-		if _, busy := a.active[port]; busy {
+		if until := a.slots[idx]; until < 0 || nowNano < until {
 			continue
 		}
-		if until, quarantined := a.quarantine[port]; quarantined {
-			if nowNano < until {
-				continue
-			}
-			delete(a.quarantine, port)
-		}
-		a.active[port] = struct{}{}
+		a.slots[idx] = -1
 		a.cursor = (idx + 1) % directUDPEphemeralPortSpan
-		return port, nil
+		return uint16(directUDPEphemeralPortBase + idx), nil
 	}
 	return 0, errNoUDPVirtualPorts
 }
 
-func (a *udpPortAllocator) releaseLocked(port uint16, quarantineUntilNano int64) {
-	if port == 0 {
-		return
-	}
-	delete(a.active, port)
-	if quarantineUntilNano > 0 {
-		a.quarantine[port] = quarantineUntilNano
-	}
-}
-
-func (a *udpPortAllocator) pruneLocked(nowNano int64) {
-	for port, until := range a.quarantine {
-		if nowNano >= until {
-			delete(a.quarantine, port)
-		}
+func (a *udpPortAllocator) releaseLocked(port uint16, untilNano int64) {
+	if port >= directUDPEphemeralPortBase {
+		a.slots[port-directUDPEphemeralPortBase] = max(0, untilNano)
 	}
 }
 
@@ -385,10 +363,8 @@ func reapClientUDPSessionsLocked(
 	ports *udpPortAllocator,
 	now time.Time,
 ) []*directClientUDPSession {
-	nowNano := now.UnixNano()
 	cutoff := now.Add(-directUDPSessionIdle).UnixNano()
 	quarantineUntil := now.Add(directUDPPortQuarantine).UnixNano()
-	ports.pruneLocked(nowNano)
 	var stale []*directClientUDPSession
 	for k, s := range sessions {
 		if s.lastActive.Load() < cutoff {
@@ -477,7 +453,7 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 				return
 			case <-ticker.C:
 				mu.Lock()
-				stale := reapClientUDPSessionsLocked(sessions, &ports, time.Now())
+				stale := reapClientUDPSessionsLocked(sessions, ports, time.Now())
 				mu.Unlock()
 				for _, s := range stale {
 					s.close()
@@ -488,41 +464,45 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 
 	getOrCreateSession := func(clientAddr net.Addr) (*directClientUDPSession, error) {
 		key := clientAddr.String()
+		mu.Lock()
+		if existing, ok := sessions[key]; ok {
+			existing.touch()
+			mu.Unlock()
+			return existing, nil
+		}
+		if len(sessions) >= maxDirectUDPSessions {
+			mu.Unlock()
+			return nil, nil
+		}
+		mu.Unlock()
+
 		var (
 			port       uint16
 			remoteConn net.PacketConn
 		)
 		for range directUDPEphemeralPortSpan {
 			mu.Lock()
-			if existing, ok := sessions[key]; ok {
-				existing.touch()
-				mu.Unlock()
-				return existing, nil
-			}
-			if len(sessions) >= maxDirectUDPSessions {
-				mu.Unlock()
-				return nil, nil
-			}
 			reserved, perr := ports.reserveLocked(time.Now().UnixNano())
 			mu.Unlock()
 			if perr != nil {
 				return nil, perr
 			}
 			conn, listenErr := d.node.ListenPacket(ctx, strconv.Itoa(int(reserved)))
-			if listenErr != nil {
-				mu.Lock()
-				if ivnpnet.IsAddressInUse(listenErr) {
-					ports.releaseLocked(reserved, time.Now().Add(directUDPReapPeriod).UnixNano())
-					mu.Unlock()
-					continue
-				}
-				ports.releaseLocked(reserved, 0)
-				mu.Unlock()
+			if listenErr == nil {
+				port = reserved
+				remoteConn = conn
+				break
+			}
+			mu.Lock()
+			var backoff int64
+			if ivnpnet.IsAddressInUse(listenErr) {
+				backoff = time.Now().Add(directUDPReapPeriod).UnixNano()
+			}
+			ports.releaseLocked(reserved, backoff)
+			mu.Unlock()
+			if !ivnpnet.IsAddressInUse(listenErr) {
 				return nil, listenErr
 			}
-			port = reserved
-			remoteConn = conn
-			break
 		}
 		if remoteConn == nil {
 			return nil, errNoUDPVirtualPorts
@@ -542,19 +522,6 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 			mu.Unlock()
 			sess.close()
 			return nil, ctx.Err()
-		}
-		if existing, ok := sessions[key]; ok {
-			existing.touch()
-			ports.releaseLocked(port, 0)
-			mu.Unlock()
-			sess.close()
-			return existing, nil
-		}
-		if len(sessions) >= maxDirectUDPSessions {
-			ports.releaseLocked(port, 0)
-			mu.Unlock()
-			sess.close()
-			return nil, nil
 		}
 		sessions[key] = sess
 		mu.Unlock()
