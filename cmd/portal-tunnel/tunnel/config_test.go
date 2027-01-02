@@ -158,6 +158,43 @@ func TestConfigResolveModes(t *testing.T) {
 		{name: "headers without provider", edit: func(c *Config) { c.TargetAddr, c.IdentityHeaders = "localhost:3000", true }},
 		{name: "auth and tcp", edit: func(c *Config) { c.TargetAddr, c.Provider, c.TCPEnabled = "localhost:3000", "siwe", true }},
 		{name: "auth and udp", edit: func(c *Config) { c.TargetAddr, c.Provider, c.UDPEnabled = "localhost:3000", "siwe", true }},
+		{name: "upgrade path with target", edit: func(c *Config) {
+			c.TargetAddr, c.UpgradePaths = "localhost:3000", []string{"/downloads/"}
+		}, valid: true},
+		{name: "upgrade path with serve and min size", edit: func(c *Config) {
+			c.Serve, c.UpgradePaths, c.UpgradeMinSize = "./dist", []string{"/media/"}, 8<<20
+		}, valid: true},
+		{name: "upgrade root path rejected", edit: func(c *Config) {
+			c.Serve, c.UpgradePaths = "./dist", []string{"/"}
+		}},
+		{name: "upgrade min size without path rejected", edit: func(c *Config) {
+			c.Serve, c.UpgradeMinSize = "./dist", 8<<20
+		}},
+		{name: "upgrade negative min size rejected", edit: func(c *Config) {
+			c.Serve, c.UpgradePaths, c.UpgradeMinSize = "./dist", []string{"/media"}, -1
+		}},
+		{name: "upgrade with auth rejected", edit: func(c *Config) {
+			c.Serve, c.Provider, c.UpgradePaths = "./dist", "siwe", []string{"/media"}
+		}},
+		{name: "upgrade with relay cache rejected", edit: func(c *Config) {
+			c.Serve, c.Cache, c.UpgradePaths = "./dist", &CacheConfig{}, []string{"/media"}
+		}},
+		{name: "upgrade with tcp rejected", edit: func(c *Config) {
+			c.TargetAddr, c.TCPEnabled, c.UpgradePaths = "localhost:3000", true, []string{"/media"}
+		}},
+		{name: "upgrade overlapping paid route rejected", edit: func(c *Config) {
+			c.PayTo = "recipient"
+			c.HTTPRoutes = []HTTPRoute{{Prefix: "/downloads/pro", Upstream: "http://localhost:4000", Methods: []string{"GET"}, Amount: "1"}}
+			c.UpgradePaths = []string{"/downloads/"}
+		}},
+		{name: "upgrade disjoint from paid route allowed", edit: func(c *Config) {
+			c.PayTo = "recipient"
+			c.HTTPRoutes = []HTTPRoute{
+				{Prefix: "/paid", Upstream: "http://localhost:4000", Methods: []string{"GET"}, Amount: "1"},
+				{Prefix: "/downloads", Upstream: "http://localhost:4001"},
+			}
+			c.UpgradePaths = []string{"/downloads/"}
+		}, valid: true},
 		{name: "oidc", edit: func(c *Config) {
 			c.TargetAddr, c.Provider, c.Allow = "localhost:3000", "oidc", []string{"alice@example.com"}
 			c.OIDCIssuerURL, c.OIDCClientID = "https://accounts.google.com", "client-123"

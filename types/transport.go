@@ -21,6 +21,7 @@ const (
 	OverlayMuxPort          = "4018"
 	DirectConnectStreamPort = "4019"
 	DirectConnectPacketPort = "4020"
+	WebUpgradeStreamPort    = "4021"
 )
 
 // Overlay reverse-offer responses. Older peers treat pending and denied as unavailable.

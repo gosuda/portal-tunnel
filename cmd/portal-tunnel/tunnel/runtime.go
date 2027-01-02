@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -20,6 +21,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
 	"github.com/gosuda/portal-tunnel/v2/sdk"
 	"github.com/gosuda/portal-tunnel/v2/sdk/appauth"
+	"github.com/gosuda/portal-tunnel/v2/sdk/webupgrade"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
@@ -32,6 +34,7 @@ type Runtime struct {
 	Direct       *direct.Listener
 	InspectorURL string
 	gateway      *gateway.HTTPGateway
+	webUpgrade   *webupgrade.Handler
 	handler      http.Handler
 	target       string
 	udpTarget    string
@@ -113,6 +116,29 @@ func composeTunnelHandler(resolved Config, runtime *Runtime, listenerIdentity ty
 		if err == nil {
 			log.Info().Str("inspector_url", runtime.InspectorURL).Bool("capture_bodies", resolved.InspectBodies).
 				Msg("local HTTP inspector listening; captures are in memory; bodies may contain secrets when enabled")
+		}
+	}
+	if err == nil && len(resolved.UpgradePaths) > 0 {
+		var staticRoot string
+		routePrefixes := make([]string, 0, len(routes))
+		for _, r := range routes {
+			if r.StaticRoot != "" && r.Prefix == "/" {
+				staticRoot = r.StaticRoot
+			}
+			routePrefixes = append(routePrefixes, r.Prefix)
+		}
+		runtime.webUpgrade, err = webupgrade.New(handler, webupgrade.Config{
+			Identity:        listenerIdentity,
+			UpgradePaths:    resolved.UpgradePaths,
+			UpgradeMinSize:  resolved.UpgradeMinSize,
+			StaticRoot:      staticRoot,
+			RoutePrefixes:   routePrefixes,
+			RelayedOnly:     resolved.DirectRelayedOnly,
+			DirectStatement: runtime.CurrentDirectStatement,
+			AllowedHost:     runtime.allowsPublicHost,
+		})
+		if err == nil {
+			handler = runtime.webUpgrade
 		}
 	}
 	if err == nil && !resolved.IsZero() {
@@ -257,6 +283,91 @@ func (runtime *Runtime) publicHosts() []appauth.PublicHost {
 	return hosts
 }
 
+func (runtime *Runtime) allowsPublicHost(rawHost string) bool {
+	if runtime == nil || runtime.Exposure == nil {
+		return strings.TrimSpace(rawHost) != ""
+	}
+	want := canonicalAuthority(rawHost)
+	if want == "" {
+		return false
+	}
+	parsedWant, err := url.Parse("https://" + want)
+	if err != nil {
+		return false
+	}
+	wantHost := utils.NormalizeHostname(parsedWant.Hostname())
+	wantPort := parsedWant.Port()
+
+	expectedLabel := strings.ToLower(strings.TrimSpace(runtime.Identity.Name))
+	if expectedLabel == "" {
+		expectedLabel = types.UnnamedServiceLabel
+	}
+	var canonicalRoot string
+	if addr, addrErr := namespace.CanonicalAddress(wantHost); addrErr == nil && strings.EqualFold(addr, runtime.Identity.Address) {
+		label, rest, _ := strings.Cut(wantHost, ".")
+		_, root, _ := strings.Cut(rest, ".")
+		if strings.EqualFold(label, expectedLabel) && root != "" {
+			canonicalRoot = root
+		}
+	}
+
+	for _, relay := range runtime.Exposure.Relays() {
+		if !relay.Active() {
+			continue
+		}
+		for _, candidateURL := range []string{relay.PublicURL, relay.AliasURL} {
+			if candidateURL == "" {
+				continue
+			}
+			if canonicalAuthority(candidateURL) == want {
+				return true
+			}
+			if canonicalRoot != "" {
+				if u, uErr := url.Parse(candidateURL); uErr == nil && u.Port() == wantPort {
+					_, candRoot, ok := strings.Cut(utils.NormalizeHostname(u.Hostname()), ".")
+					if ok && strings.EqualFold(candRoot, canonicalRoot) {
+						return true
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func canonicalAuthority(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	if !strings.Contains(raw, "://") {
+		raw = "https://" + raw
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil || parsed.Host == "" || parsed.User != nil {
+		return ""
+	}
+	host := strings.TrimSuffix(strings.ToLower(parsed.Host), ":443")
+	return strings.TrimSuffix(host, ".")
+}
+
+// WebUpgradeStreamHandler returns the tunnel-enforced HTTP handler for upgraded
+// browser download streams, or nil when browser download upgrade is not active.
+func (runtime *Runtime) WebUpgradeStreamHandler() http.Handler {
+	if runtime == nil || runtime.webUpgrade == nil || !runtime.webUpgrade.Enabled() {
+		return nil
+	}
+	return runtime.webUpgrade.StreamHandler()
+}
+
+// WebUpgradeStats returns tunnel-side browser download upgrade counters.
+func (runtime *Runtime) WebUpgradeStats() webupgrade.Stats {
+	if runtime == nil || runtime.webUpgrade == nil {
+		return webupgrade.Stats{}
+	}
+	return runtime.webUpgrade.Stats()
+}
+
 // AuthProviderCheck reports whether the startup check of the application auth
 // provider has finished and, if it failed, why the provider is not usable.
 func (runtime *Runtime) AuthProviderCheck() (checked bool, err error) {
@@ -274,33 +385,54 @@ func (runtime *Runtime) runDirect(ctx context.Context) error {
 		}
 		return direct.ProxyTCP(runCtx, streamLn, runtime.target)
 	}
-	if runtime.udpTarget == "" || runtime.Direct.PacketPort() == "" {
+	upgradeHandler := runtime.WebUpgradeStreamHandler()
+	hasUDP := runtime.udpTarget != "" && runtime.Direct.PacketPort() != ""
+	if !hasUDP && (upgradeHandler == nil || runtime.Direct.Node() == nil) {
 		return runStream(ctx)
 	}
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	var (
-		wg        sync.WaitGroup
-		streamErr error
-		udpErr    error
+		wg         sync.WaitGroup
+		streamErr  error
+		udpErr     error
+		upgradeErr error
 	)
-	wg.Add(2)
+	wg.Add(1)
 	go func() {
 		defer wg.Done()
 		streamErr = runStream(runCtx)
 		cancel()
 	}()
-	go func() {
-		defer wg.Done()
-		udpErr = runtime.Direct.ProxyUDP(runCtx, runtime.udpTarget)
-		cancel()
-	}()
+	if hasUDP {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			udpErr = runtime.Direct.ProxyUDP(runCtx, runtime.udpTarget)
+			cancel()
+		}()
+	}
+	if upgradeHandler != nil && runtime.Direct.Node() != nil {
+		upgradeLn, err := runtime.Direct.Node().ListenStream(runCtx, types.WebUpgradeStreamPort)
+		if err != nil {
+			cancel()
+			wg.Wait()
+			return fmt.Errorf("listen web upgrade stream port %s: %w", types.WebUpgradeStreamPort, err)
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer upgradeLn.Close()
+			upgradeErr = direct.ServeHTTP(runCtx, upgradeLn, upgradeHandler)
+			cancel()
+		}()
+	}
 	wg.Wait()
 	if ctx.Err() != nil {
 		return nil
 	}
-	return errors.Join(streamErr, udpErr)
+	return errors.Join(streamErr, udpErr, upgradeErr)
 }
 
 func (runtime *Runtime) runExposure(ctx context.Context) error {
@@ -464,6 +596,9 @@ func (runtime *Runtime) Run(ctx context.Context) error {
 // releases the gateway's payment runtime, such as RPC connections and claim logs.
 func (runtime *Runtime) Close() error {
 	var errs []error
+	if runtime.webUpgrade != nil {
+		errs = append(errs, runtime.webUpgrade.Close())
+	}
 	if runtime.Direct != nil {
 		drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		_ = runtime.Direct.Drain(drainCtx)
