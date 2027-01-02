@@ -11,8 +11,6 @@
 
 [English](./README.md) | [简体中文](./README.zh-CN.md)
 
-<p align="center"><img width="800" alt="Portal Demo" src="./portal.gif" /></p>
-
 <p align="center"><b>通过自托管或公共中继公开本地服务。</b><br/>无需端口转发。无需入站防火墙规则。无需手动 DNS 配置。无需账户。</p>
 
 ## 为什么选择 Portal？
