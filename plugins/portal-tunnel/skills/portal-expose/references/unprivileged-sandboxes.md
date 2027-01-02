@@ -10,7 +10,7 @@ Use the existing CohotFS CLI on the caller's machine for local and SSH-backed wo
 2. For a private review, follow the main skill's private preview workflow and `application-auth.md`. With the approved HTTPS relay in `RELAY`, `IDENTITY_JSON` unset and a private identity directory outside the project and guest, run:
 
    ```bash
-   portal expose 127.0.0.1:13000 --relays "$RELAY" --discovery=false \
+   portal http 127.0.0.1:13000 --relays "$RELAY" --discovery=false \
      --ban-mitm --hide --auth credential --auth-allow alice \
      --identity-path "$HOME/.config/portal-tunnel/identities/api-review.json"
    ```
@@ -66,7 +66,7 @@ Host session 2: verify the sandbox is still running and `curl --fail --max-time 
   dir=$(mktemp -d "$HOME/.local/state/portal/review-XXXXXXXXXX")
   name=$(printf '%s' "${dir##*/}" | LC_ALL=C tr 'A-Z' 'a-z')
   printf 'Preview identity path: %s\n' "$dir/identity.json"
-  portal expose 127.0.0.1:8080 --name "$name" --relays "$RELAY" --discovery=false \
+  portal http 127.0.0.1:8080 --name "$name" --relays "$RELAY" --discovery=false \
     --ban-mitm --hide --auth credential --auth-allow alice-review \
     --identity-path "$dir/identity.json"
 )
@@ -102,7 +102,7 @@ curl --fail --max-time 5 --retry 5 --retry-connrefused --retry-delay 1 http://12
 unset IDENTITY_JSON
 umask 077
 identity_dir="$(mktemp -d /tmp/portal-preview.XXXXXX)"
-portal expose 127.0.0.1:8080 --name my-sandbox-preview \
+portal http 127.0.0.1:8080 --name my-sandbox-preview \
   --identity-path "$identity_dir/identity.json"
 ```
 
