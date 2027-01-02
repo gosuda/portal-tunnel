@@ -72,6 +72,11 @@ granted friendly alias. The Local TLS canonical origin remains tunnel-owned.
   Relay selection returns public relay priorities; Portal does not construct an
   ordered list of intermediate relays. Explicit relay URLs, transport eligibility,
   admission, expiry, health, and load remain Portal responsibilities.
+  `Controller` polls active public relays alongside bootstrap and observed peers
+  and forwards verified peer descriptors missing from an active or bootstrap
+  relay's `/discovery` response to `/discovery/announce` under a per-peer
+  cooldown, while candidate promotion still requires each relay's own direct
+  `/discovery` verification.
   [Relay behavior evidence](relay-behavior.md) records current signal provenance,
   local response boundaries, owner regressions and unobserved attack classes.
 

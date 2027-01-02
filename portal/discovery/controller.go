@@ -47,6 +47,7 @@ type Controller struct {
 	mu              sync.Mutex
 	explicitRelays  []string
 	activeRelays    []string
+	bridgePending   bool
 	maxActiveRelays int
 	requireUDP      bool
 	requireTCP      bool
@@ -60,7 +61,7 @@ func NewController(bootstrapRelayURLs []string) *Controller {
 	relaySet := NewRelaySet(bootstrapRelayURLs)
 	return &Controller{
 		relaySet:  relaySet,
-		refresher: NewRefresher(relaySet),
+		refresher: newControllerRefresher(relaySet),
 		changed:   make(chan struct{}, 1),
 	}
 }
@@ -106,19 +107,33 @@ func (c *Controller) SetExplicitRelays(urls []string) {
 }
 
 // SetActiveRelays supplies the runtime's current active-session snapshot for
-// selection stickiness. Discovery retains the value but does not own or query
-// the sessions that produced it.
+// selection stickiness and peer-descriptor bridging across active relays.
+// Discovery retains the value but does not own or query the sessions that produced it.
 func (c *Controller) SetActiveRelays(urls []string) {
 	if c == nil {
 		return
 	}
-	urls = append([]string(nil), urls...)
+	if normalized, err := utils.NormalizeRelayURLs(urls...); err == nil {
+		urls = normalized
+	} else {
+		urls = append([]string(nil), urls...)
+	}
 	c.mu.Lock()
 	if slices.Equal(c.activeRelays, urls) {
 		c.mu.Unlock()
 		return
 	}
+	hasAdded := false
+	for _, relayURL := range urls {
+		if !slices.Contains(c.activeRelays, relayURL) {
+			hasAdded = true
+		}
+		c.relaySet.EnsureRelayURL(relayURL)
+	}
 	c.activeRelays = urls
+	if hasAdded {
+		c.bridgePending = true
+	}
 	c.mu.Unlock()
 	c.signal()
 }
@@ -234,17 +249,29 @@ func (c *Controller) signal() {
 
 // Next refreshes discovery as needed and blocks until the desired relay set
 // changes. The caller remains responsible for reconciling the result.
-func (c *Controller) refreshControllerNext(ctx context.Context, refresh bool) error {
-	if !refresh {
+func (c *Controller) takeRefreshPlan(now time.Time) (fullRefresh, bridgeNow bool, activeRelays []string) {
+	fullRefresh = !c.published || !now.Before(c.refreshAt)
+	c.mu.Lock()
+	bridgeNow = c.bridgePending
+	c.bridgePending = false
+	activeRelays = slices.Clone(c.activeRelays)
+	c.mu.Unlock()
+	return fullRefresh, bridgeNow, activeRelays
+}
+
+func (c *Controller) refreshControllerNext(ctx context.Context, fullRefresh, bridgeNow bool, activeRelays []string) error {
+	if !fullRefresh && !bridgeNow {
 		return nil
 	}
-	if err := c.refresher.Refresh(ctx, nil); err != nil {
+	if err := c.refresher.RefreshController(ctx, activeRelays, fullRefresh); err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
 		log.Warn().Err(err).Msg("relay discovery refresh failed; will retry")
 	}
-	c.refreshAt = time.Now().Add(DiscoveryPollInterval)
+	if fullRefresh {
+		c.refreshAt = time.Now().Add(DiscoveryPollInterval)
+	}
 	return nil
 }
 
@@ -279,7 +306,8 @@ func (c *Controller) Next(ctx context.Context) ([]string, error) {
 	}
 	for {
 		now := time.Now()
-		if err := c.refreshControllerNext(ctx, !c.published || !now.Before(c.refreshAt)); err != nil {
+		fullRefresh, bridgeNow, activeRelays := c.takeRefreshPlan(now)
+		if err := c.refreshControllerNext(ctx, fullRefresh, bridgeNow, activeRelays); err != nil {
 			return nil, err
 		}
 		rs := c.buildRouteState()

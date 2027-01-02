@@ -96,8 +96,22 @@ func (s *RelaySet) currentRelayStates(now time.Time) []relayState {
 }
 
 func (s *RelaySet) refreshCandidates(now time.Time) []relayState {
+	return s.refreshCandidatesWithActive(now, nil, false)
+}
+
+func (s *RelaySet) refreshCandidatesWithActive(now time.Time, activeRelayURLs []string, onlyUnobservedActive bool) []relayState {
 	if now.IsZero() {
 		now = time.Now().UTC()
+	}
+	var activePublic map[string]struct{}
+	for _, rawURL := range activeRelayURLs {
+		if requirePublicRelayURL(rawURL) != nil {
+			continue
+		}
+		if activePublic == nil {
+			activePublic = make(map[string]struct{}, len(activeRelayURLs))
+		}
+		activePublic[rawURL] = struct{}{}
 	}
 	states := s.currentRelayStates(now)
 	out := make([]relayState, 0, len(states))
@@ -105,10 +119,22 @@ func (s *RelaySet) refreshCandidates(now time.Time) []relayState {
 		if state.Banned {
 			continue
 		}
-		if !state.Bootstrap && (!state.hasObservedDescriptor() || state.nextDiscoveryRefreshAt.After(now)) {
+		relayURL := state.Descriptor.APIHTTPSAddr
+		if relayURL == "" {
 			continue
 		}
-		if state.Descriptor.APIHTTPSAddr == "" {
+		_, isActive := activePublic[relayURL]
+		if onlyUnobservedActive {
+			if !isActive || state.nextDiscoveryRefreshAt.After(now) {
+				continue
+			}
+			if state.hasObservedDescriptor() && state.Descriptor.ExpiresAt.After(now) {
+				continue
+			}
+			out = append(out, state)
+			continue
+		}
+		if !state.Bootstrap && ((!state.hasObservedDescriptor() && !isActive) || state.nextDiscoveryRefreshAt.After(now)) {
 			continue
 		}
 		out = append(out, state)

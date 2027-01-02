@@ -448,7 +448,7 @@ Result: raw public UDP exposure with an internal QUIC datagram backhaul. UDP and
 ## Relay Discovery Boundary
 
 - Discovery bootstraps from public HTTPS relay URLs, then expands through relay-to-relay `/discovery` polling and periodic self-announces to bootstrap relays through `/discovery/announce`.
-- SDK exposures consume relay discovery results to choose relays, but they do not announce themselves and do not serve `/discovery`.
+- SDK exposures do not announce themselves and do not serve `/discovery`. When discovery is enabled, an exposure polls `/discovery` on its active public relays and forwards verified signed peer descriptors missing from an active or bootstrap relay's `/discovery` view to `/discovery/announce`, allowing isolated relays to discover and verify one another directly.
 - Discovery descriptors are signed relay self-descriptions. They bind public relay metadata such as `api_https_addr` and transport support to the relay identity. Lease access tokens remain separate and authorize tenant lease operations only.
 - `/discovery/announce` accepts only signed relay descriptors. Loopback or localhost relay descriptors are rejected because they cannot join the public discovery mesh.
 

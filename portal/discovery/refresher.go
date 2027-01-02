@@ -17,17 +17,32 @@ import (
 )
 
 const (
-	defaultRequestTimeout   = 15 * time.Second
-	DiscoveryPollInterval   = 30 * time.Second
-	defaultRecoveryFailures = 5
-	maxConcurrentRefresh    = 8
-	maxConcurrentAnnounce   = 8
+	defaultRequestTimeout        = 15 * time.Second
+	DiscoveryPollInterval        = 30 * time.Second
+	defaultRecoveryFailures      = 5
+	maxConcurrentRefresh         = 8
+	maxConcurrentAnnounce        = 8
+	maxBridgedAnnouncesPerTarget = 4
 )
+
+type peerBridgeMemory struct {
+	observed  map[string]time.Time
+	announced map[string]time.Time
+}
+
+type bridgeAnnounceJob struct {
+	targetURL  string
+	descriptor types.RelayDescriptor
+}
 
 type Refresher struct {
 	relaySet         *RelaySet
 	httpClient       *http.Client
 	publicHTTPClient *http.Client
+	trackBridge      bool
+
+	bridgeMu sync.Mutex
+	bridge   map[string]*peerBridgeMemory
 }
 
 func NewRefresher(relaySet *RelaySet) *Refresher {
@@ -47,6 +62,13 @@ func NewRefresher(relaySet *RelaySet) *Refresher {
 	}
 }
 
+func newControllerRefresher(relaySet *RelaySet) *Refresher {
+	r := NewRefresher(relaySet)
+	r.trackBridge = true
+	r.bridge = make(map[string]*peerBridgeMemory)
+	return r
+}
+
 func (r *Refresher) Refresh(ctx context.Context, self *types.RelayDescriptor) error {
 	if err := r.refreshHTTPS(ctx); err != nil {
 		return err
@@ -57,6 +79,20 @@ func (r *Refresher) Refresh(ctx context.Context, self *types.RelayDescriptor) er
 		}
 	}
 	return nil
+}
+
+func (r *Refresher) RefreshController(ctx context.Context, activeRelayURLs []string, fullRefresh bool) error {
+	now := time.Now().UTC()
+	candidates := r.relaySet.refreshCandidatesWithActive(now, activeRelayURLs, !fullRefresh)
+	if len(candidates) > 0 {
+		candidates = sortRefreshCandidates(candidates)
+		if err := parallel(candidates, maxConcurrentRefresh, func(state relayState) error {
+			return r.refreshOneHTTPS(ctx, state)
+		}); err != nil {
+			return err
+		}
+	}
+	return r.bridgeActiveRelays(ctx, activeRelayURLs)
 }
 
 func (r *Refresher) announceSelf(ctx context.Context, descriptor types.RelayDescriptor) error {
@@ -158,6 +194,9 @@ func (r *Refresher) refreshOneHTTPSFetch(ctx context.Context, state relayState, 
 		return nil
 	}
 	r.relaySet.RecordDiscoveryRTT(relayURL, time.Since(startedAt), measuredAt)
+	if r.trackBridge {
+		r.recordPeerObservations(relayURL, resp.Relays, measuredAt)
+	}
 	return nil
 }
 
@@ -235,4 +274,192 @@ func (r *Refresher) logDiscoveryFailure(state relayState, err error) {
 		return
 	}
 	event.Msg("discovery source retry delayed")
+}
+
+func (r *Refresher) ensureBridgeMemoryLocked(targetURL string, now time.Time) *peerBridgeMemory {
+	if r.bridge == nil {
+		r.bridge = make(map[string]*peerBridgeMemory)
+	}
+	mem, ok := r.bridge[targetURL]
+	if !ok {
+		if len(r.bridge) >= MaxAnnouncedRelays {
+			for existingURL := range r.bridge {
+				delete(r.bridge, existingURL)
+				break
+			}
+		}
+		mem = &peerBridgeMemory{
+			observed:  make(map[string]time.Time),
+			announced: make(map[string]time.Time),
+		}
+		r.bridge[targetURL] = mem
+		return mem
+	}
+	for peerURL, until := range mem.announced {
+		if !until.After(now) {
+			delete(mem.announced, peerURL)
+		}
+	}
+	return mem
+}
+
+func (r *Refresher) recordPeerObservations(targetURL string, relays []types.RelayDescriptor, now time.Time) {
+	if targetURL == "" {
+		return
+	}
+	observed := make(map[string]time.Time, len(relays))
+	for _, desc := range relays {
+		if !desc.ExpiresAt.After(now) {
+			continue
+		}
+		peerURL, err := utils.NormalizeRelayURL(desc.APIHTTPSAddr)
+		if err != nil || peerURL == "" {
+			continue
+		}
+		if prev, exists := observed[peerURL]; !exists || desc.ExpiresAt.After(prev) {
+			observed[peerURL] = desc.ExpiresAt
+		}
+	}
+	r.bridgeMu.Lock()
+	mem := r.ensureBridgeMemoryLocked(targetURL, now)
+	mem.observed = observed
+	r.bridgeMu.Unlock()
+}
+
+func relayOriginHost(rawURL string) string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return ""
+	}
+	return utils.NormalizeHostname(parsed.Hostname())
+}
+
+func (r *Refresher) bridgeActiveRelays(ctx context.Context, activeRelayURLs []string) error {
+	if !r.trackBridge || len(activeRelayURLs) == 0 {
+		return nil
+	}
+	now := time.Now().UTC()
+	descriptors := r.relaySet.Descriptors(types.RelayDescriptor{})
+	verifiedByURL := make(map[string]types.RelayDescriptor, len(descriptors))
+	verifiedURLs := make([]string, 0, len(descriptors))
+	for _, desc := range descriptors {
+		if !desc.ExpiresAt.After(now) || requirePublicRelayURL(desc.APIHTTPSAddr) != nil {
+			continue
+		}
+		verifiedByURL[desc.APIHTTPSAddr] = desc
+		verifiedURLs = append(verifiedURLs, desc.APIHTTPSAddr)
+	}
+	if len(verifiedByURL) < 2 {
+		return nil
+	}
+	slices.Sort(verifiedURLs)
+
+	activeVerified := make([]string, 0, len(activeRelayURLs))
+	for _, relayURL := range activeRelayURLs {
+		if _, ok := verifiedByURL[relayURL]; ok && !slices.Contains(activeVerified, relayURL) {
+			activeVerified = append(activeVerified, relayURL)
+		}
+	}
+	if len(activeVerified) == 0 {
+		return nil
+	}
+
+	bootstrapVerified := make([]string, 0)
+	for _, relayURL := range r.relaySet.BootstrapRelayURLs() {
+		if _, ok := verifiedByURL[relayURL]; ok && !slices.Contains(activeVerified, relayURL) && !slices.Contains(bootstrapVerified, relayURL) {
+			bootstrapVerified = append(bootstrapVerified, relayURL)
+		}
+	}
+	slices.Sort(bootstrapVerified)
+
+	prioritizedAll := make([]string, 0, len(verifiedURLs))
+	prioritizedAll = append(prioritizedAll, activeVerified...)
+	prioritizedAll = append(prioritizedAll, bootstrapVerified...)
+	for _, relayURL := range verifiedURLs {
+		if !slices.Contains(prioritizedAll, relayURL) {
+			prioritizedAll = append(prioritizedAll, relayURL)
+		}
+	}
+
+	jobs := r.planBridgeJobs(now, verifiedByURL, activeVerified, bootstrapVerified, prioritizedAll)
+	if len(jobs) == 0 {
+		return nil
+	}
+
+	return parallel(jobs, maxConcurrentAnnounce, func(job bridgeAnnounceJob) error {
+		baseURL, err := url.Parse(job.targetURL)
+		if err != nil {
+			log.Debug().Err(err).Str("target_relay", job.targetURL).Msg("tunnel relay discovery bridge target skipped")
+			return nil
+		}
+		req := types.DiscoveryAnnounceRequest{
+			ProtocolVersion: types.DiscoveryVersion,
+			Descriptor:      job.descriptor,
+		}
+		if err := utils.HTTPDoAPIPath(ctx, r.publicHTTPClient, baseURL, http.MethodPost, types.PathDiscoveryAnnounce, req, nil, nil); err != nil {
+			if ctx.Err() != nil {
+				r.clearBridgeCooldown(job.targetURL, job.descriptor.APIHTTPSAddr)
+				return ctx.Err()
+			}
+			log.Debug().Err(err).Str("target_relay", job.targetURL).Str("announced_relay", job.descriptor.APIHTTPSAddr).Msg("tunnel relay discovery bridge announce failed")
+			return nil
+		}
+		log.Debug().Str("target_relay", job.targetURL).Str("announced_relay", job.descriptor.APIHTTPSAddr).Msg("tunnel relay discovery bridge announce succeeded")
+		return nil
+	})
+}
+
+func (r *Refresher) planBridgeJobs(
+	now time.Time,
+	verifiedByURL map[string]types.RelayDescriptor,
+	activeVerified []string,
+	bootstrapVerified []string,
+	prioritizedAll []string,
+) []bridgeAnnounceJob {
+	r.bridgeMu.Lock()
+	defer r.bridgeMu.Unlock()
+
+	var jobs []bridgeAnnounceJob
+	planForTarget := func(targetURL string, candidates []string) {
+		targetHost := relayOriginHost(targetURL)
+		mem := r.ensureBridgeMemoryLocked(targetURL, now)
+		count := 0
+		for _, peerURL := range candidates {
+			if count >= maxBridgedAnnouncesPerTarget {
+				break
+			}
+			if peerURL == targetURL {
+				continue
+			}
+			if peerHost := relayOriginHost(peerURL); targetHost != "" && peerHost == targetHost {
+				continue
+			}
+			desc := verifiedByURL[peerURL]
+			if seenExpiresAt, ok := mem.observed[peerURL]; ok && seenExpiresAt.After(now) {
+				continue
+			}
+			if until, ok := mem.announced[peerURL]; ok && until.After(now) {
+				continue
+			}
+			mem.announced[peerURL] = now.Add(DiscoveryDescriptorTTL)
+			jobs = append(jobs, bridgeAnnounceJob{targetURL: targetURL, descriptor: desc})
+			count++
+		}
+	}
+
+	for _, activeURL := range activeVerified {
+		planForTarget(activeURL, prioritizedAll)
+	}
+	for _, bootURL := range bootstrapVerified {
+		planForTarget(bootURL, activeVerified)
+	}
+	return jobs
+}
+
+func (r *Refresher) clearBridgeCooldown(targetURL, peerURL string) {
+	r.bridgeMu.Lock()
+	if mem := r.bridge[targetURL]; mem != nil {
+		delete(mem.announced, peerURL)
+	}
+	r.bridgeMu.Unlock()
 }
