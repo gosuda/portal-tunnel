@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gateway"
+	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gvx"
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
 	"github.com/gosuda/portal-tunnel/v2/sdk/appauth"
 )
@@ -111,6 +112,30 @@ func TestConfigResolveModes(t *testing.T) {
 		}},
 		{name: "udp_addr port above 65535", edit: func(c *Config) {
 			c.TargetAddr, c.UDPEnabled, c.UDPAddr = "localhost:3000", true, "localhost:65536"
+		}},
+		{name: "udp_addr without udp", edit: func(c *Config) {
+			c.TargetAddr, c.UDPAddr = "localhost:3000", "localhost:5353"
+		}},
+		{name: "gvx workload", edit: func(c *Config) {
+			c.Gvx = &gvx.Config{Target: " nginx:alpine ", GuestPort: 80}
+		}, valid: true},
+		{name: "gvx with target", edit: func(c *Config) {
+			c.Gvx, c.TargetAddr = &gvx.Config{Target: "nginx:alpine", GuestPort: 80}, "localhost:3000"
+		}},
+		{name: "gvx with static", edit: func(c *Config) {
+			c.Gvx, c.Serve = &gvx.Config{Target: "nginx:alpine", GuestPort: 80}, "./dist"
+		}},
+		{name: "gvx with routes", edit: func(c *Config) {
+			c.Gvx, c.HTTPRoutes = &gvx.Config{Target: "nginx:alpine", GuestPort: 80}, routes
+		}},
+		{name: "gvx with cache", edit: func(c *Config) {
+			c.Gvx, c.Cache = &gvx.Config{Target: "nginx:alpine", GuestPort: 80}, &CacheConfig{}
+		}},
+		{name: "gvx with tcp", edit: func(c *Config) {
+			c.Gvx, c.TCPEnabled = &gvx.Config{Target: "nginx:alpine", GuestPort: 80}, true
+		}},
+		{name: "gvx with invalid port", edit: func(c *Config) {
+			c.Gvx = &gvx.Config{Target: "nginx:alpine", GuestPort: 0}
 		}},
 		{name: "name of 63 characters", edit: func(c *Config) { c.TargetAddr, c.Name = "localhost:3000", strings.Repeat("a", 63) }, valid: true},
 		{name: "name over 63 characters", edit: func(c *Config) { c.TargetAddr, c.Name = "localhost:3000", strings.Repeat("a", 64) }},
@@ -314,7 +339,7 @@ func TestConfigResolveHTTPMode(t *testing.T) {
 			if (err != nil) != tc.hasError {
 				t.Fatalf("Resolve() error = %v, want error=%v", err, tc.hasError)
 			}
-			if (resolved.usesHTTP()) != tc.http || (resolved.usesHTTP() && !resolved.IsZero()) != tc.auth {
+			if resolved.usesHTTP() != tc.http || (resolved.usesHTTP() && !resolved.IsZero()) != tc.auth {
 				t.Fatalf("HTTP = %+v, want http=%v auth=%v", resolved, tc.http, tc.auth)
 			}
 		})

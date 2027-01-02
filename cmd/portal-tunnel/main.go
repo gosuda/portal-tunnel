@@ -35,20 +35,15 @@ import (
 )
 
 var (
-	errCacheTTLRequiresCache        = errors.New("--cache-ttl requires --cache")
-	errAuthSubcommandMustBeIssue    = errors.New("auth subcommand must be issue")
-	errTunnelIsRequired             = errors.New("tunnel is required")
-	errSubjectIsRequired            = errors.New("--subject is required")
-	errExpiresMustBePositive        = errors.New("--expires must be positive")
-	errNoRelayURLsConfigured        = errors.New("no relay URLs configured")
-	errStdinPipeRequired            = errors.New("--exit-on-stdin-eof requires a caller-owned stdin pipe")
-	errGvxEgressRequiresGvx         = errors.New("--gvx-egress requires --gvx")
-	errGvxGuestArgsRequireGvx       = errors.New("guest command arguments after -- require --gvx")
-	errGvxIncompatibleWithServe     = errors.New("--gvx cannot be combined with --serve")
-	errGvxIncompatibleWithHTTPRoute = errors.New("--gvx cannot be combined with --http-route")
-	errGvxIncompatibleWithCache     = errors.New("--gvx cannot be combined with --cache")
-	errGvxIncompatibleWithRaw       = errors.New("--gvx cannot be combined with --tcp, --udp, or --udp-addr")
-	errWorkloadExitedCleanly        = errors.New("gvx workload exited")
+	errCacheTTLRequiresCache     = errors.New("--cache-ttl requires --cache")
+	errAuthSubcommandMustBeIssue = errors.New("auth subcommand must be issue")
+	errTunnelIsRequired          = errors.New("tunnel is required")
+	errSubjectIsRequired         = errors.New("--subject is required")
+	errExpiresMustBePositive     = errors.New("--expires must be positive")
+	errNoRelayURLsConfigured     = errors.New("no relay URLs configured")
+	errStdinPipeRequired         = errors.New("--exit-on-stdin-eof requires a caller-owned stdin pipe")
+	errGvxEgressRequiresGvx      = errors.New("--gvx-egress requires --gvx")
+	errGvxGuestArgsRequireGvx    = errors.New("guest command arguments after -- require --gvx")
 )
 
 func main() {
@@ -190,30 +185,29 @@ func configureLogFormat(format string) error {
 	}
 }
 
-func parseExposeCommand(args []string) (tunnel.Config, exposeFlags, *gvx.Config, error) {
+func parseExposeCommand(args []string) (tunnel.Config, exposeFlags, error) {
 	var cfg tunnel.Config
 	var flags exposeFlags
 	exposeArgs, guestArgs, hasDashDash := gvx.SplitArgs(args)
 	fs := cli.NewFlagSet("expose", printExposeUsage)
 	env := registerExposeFlags(fs, &cfg, &flags)
 	if err := cli.ParseFlagSet(fs, exposeArgs, printExposeUsage); err != nil {
-		return tunnel.Config{}, exposeFlags{}, nil, err
+		return tunnel.Config{}, exposeFlags{}, err
 	}
 	if err := env.Err(); err != nil {
-		return tunnel.Config{}, exposeFlags{}, nil, err
+		return tunnel.Config{}, exposeFlags{}, err
 	}
-	gvxCfg, err := resolveExposeGvx(fs, &cfg, flags, fs.Args(), guestArgs, hasDashDash)
+	if err := applyExposeTargetFlags(fs, &cfg, flags, fs.Args(), guestArgs, hasDashDash); err != nil {
+		return tunnel.Config{}, exposeFlags{}, err
+	}
+	cfg, err := tunnelConfigFromExposeFlags(fs, cfg, flags)
 	if err != nil {
-		return tunnel.Config{}, exposeFlags{}, nil, err
+		return tunnel.Config{}, exposeFlags{}, err
 	}
-	cfg, err = tunnelConfigFromExposeFlags(fs, cfg, flags)
-	if err != nil {
-		return tunnel.Config{}, exposeFlags{}, nil, err
-	}
-	return cfg, flags, gvxCfg, nil
+	return cfg, flags, nil
 }
 
-func resolveExposeGvx(fs *flag.FlagSet, cfg *tunnel.Config, flags exposeFlags, posArgs, guestArgs []string, hasDashDash bool) (*gvx.Config, error) {
+func applyExposeTargetFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags exposeFlags, posArgs, guestArgs []string, hasDashDash bool) error {
 	var gvxVisited, gvxEgressVisited bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
@@ -225,45 +219,34 @@ func resolveExposeGvx(fs *flag.FlagSet, cfg *tunnel.Config, flags exposeFlags, p
 	})
 	if !gvxVisited {
 		if gvxEgressVisited {
-			return nil, errGvxEgressRequiresGvx
+			return errGvxEgressRequiresGvx
 		}
 		if hasDashDash {
-			return nil, errGvxGuestArgsRequireGvx
+			return errGvxGuestArgsRequireGvx
 		}
-		var err error
-		cfg.TargetAddr, err = cli.OptionalSingleArg(posArgs, "target")
-		return nil, err
-	}
-	if strings.TrimSpace(cfg.Serve) != "" {
-		return nil, errGvxIncompatibleWithServe
-	}
-	if len(flags.httpRoutes) > 0 {
-		return nil, errGvxIncompatibleWithHTTPRoute
-	}
-	if flags.cache || flags.cacheTTL != 0 {
-		return nil, errGvxIncompatibleWithCache
-	}
-	if cfg.TCPEnabled || cfg.UDPEnabled || strings.TrimSpace(cfg.UDPAddr) != "" {
-		return nil, errGvxIncompatibleWithRaw
+		target, err := cli.OptionalSingleArg(posArgs, "target")
+		if err != nil {
+			return err
+		}
+		cfg.TargetAddr = target
+		return nil
 	}
 	rawPort, err := cli.OptionalSingleArg(posArgs, "port")
 	if err != nil {
-		return nil, err
+		return err
 	}
 	parsed, err := gvx.ParseConfig(flags.gvx, flags.gvxEgress, rawPort, gvxEgressVisited, guestArgs, hasDashDash)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	// Select HTTP gateway validation before launching rungvx; replaced with the
-	// actual loopback forward once the sandbox publishes its host port.
-	cfg.TargetAddr = "http://127.0.0.1:1"
-	return &parsed, nil
+	cfg.Gvx = &parsed
+	return nil
 }
 
 func runExposeCommand(args []string) error {
 	installer.StartUpdateCheck(types.ReleaseVersion)
 
-	cfg, flags, gvxCfg, err := parseExposeCommand(args)
+	cfg, flags, err := parseExposeCommand(args)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -295,19 +278,6 @@ func runExposeCommand(args []string) error {
 		}()
 	}
 
-	var workload *gvx.Workload
-	if gvxCfg != nil {
-		workload, err = gvx.Start(ctx, *gvxCfg)
-		if err != nil {
-			if flags.exitOnStdinEOF && ctx.Err() != nil {
-				return nil
-			}
-			return err
-		}
-		defer workload.Close()
-		cfg.TargetAddr = workload.UpstreamURL()
-	}
-
 	startRunExposeCommandMetrics(flags.metricsAddr)
 
 	runtime, err := tunnel.Start(ctx, cfg)
@@ -320,15 +290,6 @@ func runExposeCommand(args []string) error {
 	defer runtime.Close()
 	runCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
-	if workload != nil {
-		go func() {
-			select {
-			case <-runCtx.Done():
-			case <-workload.Done():
-				cancel(cmp.Or(workload.ExitErr(), errWorkloadExitedCleanly))
-			}
-		}()
-	}
 	if !flags.discovery && runtime.Exposure != nil {
 		// Without discovery the relay set never changes, so a failed relay stays
 		// failed. Exit once every relay has failed so a supervisor sees it.
@@ -336,11 +297,7 @@ func runExposeCommand(args []string) error {
 	}
 	err = runtime.Run(runCtx)
 	if ctx.Err() == nil {
-		cause := context.Cause(runCtx)
-		if errors.Is(cause, errWorkloadExitedCleanly) {
-			cause = nil
-		}
-		err = errors.Join(cause, err)
+		err = errors.Join(context.Cause(runCtx), err)
 	}
 	return err
 }
@@ -416,12 +373,13 @@ func tunnelConfigFromExposeFlags(fs *flag.FlagSet, cfg tunnel.Config, flags expo
 	if flags.cache {
 		cfg.Cache = &tunnel.CacheConfig{TTL: flags.cacheTTL}
 	}
-	oidcFlagGiven, samlFlagGiven, emailFlagGiven, proofFlagGiven := false, false, false, false
+	var oidcFlagGiven, samlFlagGiven, emailFlagGiven, proofFlagGiven, udpAddrFlagGiven bool
 	fs.Visit(func(f *flag.Flag) {
 		oidcFlagGiven = oidcFlagGiven || strings.HasPrefix(f.Name, "auth-oidc-")
 		samlFlagGiven = samlFlagGiven || strings.HasPrefix(f.Name, "auth-saml-")
 		emailFlagGiven = emailFlagGiven || strings.HasPrefix(f.Name, "auth-smtp-")
 		proofFlagGiven = proofFlagGiven || f.Name == "auth-identity-proof"
+		udpAddrFlagGiven = udpAddrFlagGiven || f.Name == "udp-addr"
 	})
 	provider := strings.ToLower(strings.TrimSpace(cfg.Provider))
 	if provider != appauth.ProviderOIDC && !oidcFlagGiven {
@@ -436,10 +394,10 @@ func tunnelConfigFromExposeFlags(fs *flag.FlagSet, cfg tunnel.Config, flags expo
 	if !cfg.IdentityHeaders && !proofFlagGiven {
 		cfg.IdentityProof = ""
 	}
-	if _, err := cfg.Resolve(); err != nil {
-		return tunnel.Config{}, err
+	if !cfg.UDPEnabled && !udpAddrFlagGiven {
+		cfg.UDPAddr = ""
 	}
-	return cfg, nil
+	return cfg.Resolve()
 }
 
 func runAuthCommand(args []string) error {

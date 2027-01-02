@@ -304,21 +304,22 @@ func TestExposeAndConnectCLIGuards(t *testing.T) {
 }
 
 func TestExposeGvxFlagValidation(t *testing.T) {
-	cfg, _, gvxCfg, err := parseExposeCommand([]string{
+	t.Setenv("UDP_ADDR", "127.0.0.1:5353")
+	cfg, _, err := parseExposeCommand([]string{
 		"80", "--gvx", "nginx:alpine", "--name", "preview",
 		"--auth", "credential", "--hide", "--strip-request-header", "X-Custom", "--inspect",
 	})
 	if err != nil {
 		t.Fatalf("valid --gvx flags rejected: %v", err)
 	}
-	if gvxCfg == nil || gvxCfg.Target != "nginx:alpine" || gvxCfg.GuestPort != 80 || gvxCfg.Egress != gvx.EgressNAT || len(gvxCfg.GuestArgs) != 0 {
-		t.Fatalf("unexpected gvx.Config: %+v", gvxCfg)
+	if cfg.Gvx == nil || cfg.Gvx.Target != "nginx:alpine" || cfg.Gvx.GuestPort != 80 || cfg.Gvx.Egress != gvx.EgressNAT || len(cfg.Gvx.GuestArgs) != 0 {
+		t.Fatalf("unexpected cfg.Gvx: %+v", cfg.Gvx)
 	}
-	if cfg.Name != "preview" || !cfg.Hide || !cfg.Inspect {
-		t.Fatalf("tunnel config did not preserve flags: %+v", cfg)
+	if cfg.TargetAddr != "" || cfg.Name != "preview" || !cfg.Hide || !cfg.Inspect {
+		t.Fatalf("tunnel config did not preserve flags cleanly: %+v", cfg)
 	}
 
-	_, _, withCmd, err := parseExposeCommand([]string{
+	withCmd, _, err := parseExposeCommand([]string{
 		"8000", "--gvx", "python:3.12-alpine", "--gvx-egress", "deny",
 		"--", "python3", "-m", "http.server", "8000",
 	})
@@ -326,8 +327,8 @@ func TestExposeGvxFlagValidation(t *testing.T) {
 		t.Fatalf("valid --gvx with guest command rejected: %v", err)
 	}
 	wantGuestArgs := []string{"python3", "-m", "http.server", "8000"}
-	if withCmd == nil || withCmd.Egress != gvx.EgressDeny || withCmd.GuestPort != 8000 || !reflect.DeepEqual(withCmd.GuestArgs, wantGuestArgs) {
-		t.Fatalf("unexpected gvx.Config with guest command: %+v", withCmd)
+	if withCmd.Gvx == nil || withCmd.Gvx.Egress != gvx.EgressDeny || withCmd.Gvx.GuestPort != 8000 || !reflect.DeepEqual(withCmd.Gvx.GuestArgs, wantGuestArgs) {
+		t.Fatalf("unexpected cfg.Gvx with guest command: %+v", withCmd.Gvx)
 	}
 
 	invalidCases := [][]string{
@@ -351,6 +352,7 @@ func TestExposeGvxFlagValidation(t *testing.T) {
 		{"80", "--gvx", "nginx:alpine", "--tcp"},
 		{"80", "--gvx", "nginx:alpine", "--udp"},
 		{"80", "--gvx", "nginx:alpine", "--udp-addr", "127.0.0.1:5353"},
+		{"3000", "--udp-addr", "127.0.0.1:5353"},
 		{"80", "--gvx", "nginx:alpine", "--gvx-egress", "allow-all"},
 		{"80", "--gvx", "nginx:alpine", "--gvx-egress", ""},
 		{"3000", "--gvx-egress", "deny"},
@@ -359,7 +361,7 @@ func TestExposeGvxFlagValidation(t *testing.T) {
 		{"80", "--gvx", "nginx:alpine", "--auth", "email"},
 	}
 	for _, args := range invalidCases {
-		if _, _, _, err := parseExposeCommand(args); err == nil {
+		if _, _, err := parseExposeCommand(args); err == nil {
 			t.Errorf("parseExposeCommand(%v) succeeded; want validation failure before starting rungvx", args)
 		}
 	}

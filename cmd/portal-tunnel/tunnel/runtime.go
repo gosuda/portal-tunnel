@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -14,6 +15,7 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gateway"
+	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gvx"
 	"github.com/gosuda/portal-tunnel/v2/portal/direct"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
@@ -24,13 +26,14 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
-// Runtime owns the assembled Portal tunnel, its low-level exposure, and any
-// parallel Direct Connect IVNP listener.
+// Runtime owns the assembled Portal tunnel, its low-level exposure, any
+// parallel Direct Connect IVNP listener, and any supervised gvx workload.
 type Runtime struct {
 	Identity     types.Identity
 	Exposure     *sdk.Exposure
 	Direct       *direct.Listener
 	InspectorURL string
+	workload     *gvx.Workload
 	gateway      *gateway.HTTPGateway
 	handler      http.Handler
 	target       string
@@ -43,33 +46,37 @@ type Runtime struct {
 
 type authProviderCheck struct{ err error }
 
+var errWorkloadExitedCleanly = errors.New("gvx workload exited")
+
 func buildExposedRoutes(resolved Config) ([]gateway.ExposedHTTPRoute, error) {
-	routes := make([]gateway.ExposedHTTPRoute, 0)
 	if !resolved.usesHTTP() {
-		return routes, nil
+		return nil, nil
 	}
-	if serve := strings.TrimSpace(resolved.Serve); serve != "" {
-		root, index, err := utils.ResolveStaticSite(serve)
+	if resolved.Serve != "" {
+		root, index, err := utils.ResolveStaticSite(resolved.Serve)
 		if err != nil {
-			return nil, fmt.Errorf("resolve static site %q: %w", serve, err)
+			return nil, fmt.Errorf("resolve static site %q: %w", resolved.Serve, err)
 		}
-		routes = append(routes, gateway.ExposedHTTPRoute{Prefix: "/", StaticRoot: root, StaticIndex: index})
+		return []gateway.ExposedHTTPRoute{{Prefix: "/", StaticRoot: root, StaticIndex: index}}, nil
 	}
-	for _, route := range resolved.HTTPRoutes {
-		routes = append(routes, gateway.ExposedHTTPRoute{
-			Prefix: route.Prefix, Upstream: route.Upstream,
-			Methods: append([]string(nil), route.Methods...), Amount: route.Amount,
-		})
+	if len(resolved.HTTPRoutes) == 0 {
+		return []gateway.ExposedHTTPRoute{{Prefix: "/", Upstream: resolved.TargetAddr}}, nil
 	}
-	if len(routes) == 0 {
-		routes = append(routes, gateway.ExposedHTTPRoute{Prefix: "/", Upstream: resolved.TargetAddr})
+	routes := make([]gateway.ExposedHTTPRoute, len(resolved.HTTPRoutes))
+	for i, route := range resolved.HTTPRoutes {
+		routes[i] = gateway.ExposedHTTPRoute{
+			Prefix:   route.Prefix,
+			Upstream: route.Upstream,
+			Methods:  slices.Clone(route.Methods),
+			Amount:   route.Amount,
+		}
 	}
 	return routes, nil
 }
 
 func buildExposureOptions(resolved Config) []sdk.Option {
 	opts := []sdk.Option{
-		sdk.WithMITMProtection(resolved.BanMITM != nil && *resolved.BanMITM),
+		sdk.WithMITMProtection(resolved.BanMITMEnabled()),
 		sdk.WithTLSCertificate(resolved.TLSCert, resolved.TLSKey),
 		sdk.WithMetadata(resolved.LeaseMetadata),
 	}
@@ -102,39 +109,59 @@ func buildExposureOptions(resolved Config) []sdk.Option {
 	return opts
 }
 
-func composeTunnelHandler(resolved Config, runtime *Runtime, listenerIdentity types.Identity, routes []gateway.ExposedHTTPRoute) (http.Handler, error) {
-	var handler http.Handler
+func (runtime *Runtime) composeHTTPHandler(resolved Config, routes []gateway.ExposedHTTPRoute) (http.Handler, error) {
 	var err error
-	if runtime.gateway, err = gateway.ComposeHTTPRoutes(routes, resolved.X402Config); err == nil {
-		handler = runtime.gateway
+	runtime.gateway, err = gateway.ComposeHTTPRoutes(routes, resolved.X402Config)
+	if err != nil {
+		return nil, err
 	}
-	if err == nil && resolved.Inspect {
+	if resolved.Inspect {
 		runtime.InspectorURL, err = runtime.gateway.StartInspector(resolved.InspectBodies)
-		if err == nil {
-			log.Info().Str("inspector_url", runtime.InspectorURL).Bool("capture_bodies", resolved.InspectBodies).
-				Msg("local HTTP inspector listening; captures are in memory; bodies may contain secrets when enabled")
+		if err != nil {
+			return nil, err
 		}
+		log.Info().Str("inspector_url", runtime.InspectorURL).Bool("capture_bodies", resolved.InspectBodies).
+			Msg("local HTTP inspector listening; captures are in memory; bodies may contain secrets when enabled")
 	}
-	if err == nil && !resolved.IsZero() {
+	var handler http.Handler = runtime.gateway
+	if !resolved.IsZero() {
 		auth := resolved.AuthConfig
 		auth.PublicHosts = runtime.publicHosts
-		handler, err = appauth.New(handler, listenerIdentity, auth)
+		handler, err = appauth.New(handler, runtime.Identity, auth)
+		if err != nil {
+			return nil, err
+		}
 	}
-	if err == nil && len(resolved.StripRequestHeaders) > 0 {
+	if len(resolved.StripRequestHeaders) > 0 {
 		handler, err = gateway.NewStripRequestHeaders(handler, resolved.StripRequestHeaders)
-	}
-	if err != nil {
-		_ = runtime.Close()
-		return nil, err
+		if err != nil {
+			return nil, err
+		}
 	}
 	return handler, nil
 }
 
-// Start resolves an execution copy and owns its exposure and HTTP gateway.
-func Start(ctx context.Context, config Config) (*Runtime, error) {
-	config, err := config.Resolve()
+// Start resolves an execution copy and owns its workload, exposure, and HTTP gateway.
+func Start(ctx context.Context, config Config) (_ *Runtime, err error) {
+	config, err = config.Resolve()
 	if err != nil {
 		return nil, err
+	}
+	runtime := &Runtime{
+		metadata: config.Copy(),
+	}
+	defer func() {
+		if err != nil {
+			_ = runtime.Close()
+		}
+	}()
+
+	if config.Gvx != nil {
+		runtime.workload, err = gvx.Start(ctx, *config.Gvx)
+		if err != nil {
+			return nil, err
+		}
+		config.TargetAddr = runtime.workload.UpstreamURL()
 	}
 	routes, err := buildExposedRoutes(config)
 	if err != nil {
@@ -152,52 +179,41 @@ func Start(ctx context.Context, config Config) (*Runtime, error) {
 		!config.TLSAuto && config.TLSCert == "" && !config.UDPEnabled && !config.TCPEnabled && !config.Replica {
 		listenerIdentity.Name = namespace.RandomServiceName()
 	}
-	var (
-		directLn       *direct.Listener
-		statementToken string
-	)
 	if config.Direct {
-		directLn, statementToken, err = startDirectListener(ctx, config, listenerIdentity)
+		var statementToken string
+		runtime.Direct, statementToken, err = startDirectListener(ctx, config, listenerIdentity)
 		if err != nil {
 			return nil, fmt.Errorf("failed to start direct connect listener: %w", err)
 		}
 		config.DirectStatement = statementToken
+		runtime.metadata.DirectStatement = statementToken
 	}
-	var exposure *sdk.Exposure
 	if usesRelayExposure {
-		exposure, err = sdk.Expose(ctx, listenerIdentity, config.RelayURLs, buildExposureOptions(config)...)
+		runtime.Exposure, err = sdk.Expose(ctx, listenerIdentity, config.RelayURLs, buildExposureOptions(config)...)
 		if err != nil {
-			if directLn != nil {
-				_ = directLn.Close()
-			}
 			return nil, fmt.Errorf("failed to start relays: %w", err)
 		}
 	}
-	runtime := &Runtime{
-		Identity: listenerIdentity,
-		Exposure: exposure,
-		Direct:   directLn,
-		target:   config.TargetAddr,
-		metadata: config.Copy(),
-	}
+	runtime.Identity = listenerIdentity
+	runtime.target = config.TargetAddr
 	if config.UDPEnabled {
 		runtime.udpTarget = cmp.Or(config.UDPAddr, config.TargetAddr)
 	}
 	if !config.usesHTTP() {
 		return runtime, nil
 	}
-	if runtime.handler, err = composeTunnelHandler(config, runtime, listenerIdentity, routes); err != nil {
+	if runtime.handler, err = runtime.composeHTTPHandler(config, routes); err != nil {
 		return nil, err
 	}
 	if !config.IsZero() {
 		go func() {
-			err := appauth.Check(ctx, config.AuthConfig)
+			checkErr := appauth.Check(ctx, config.AuthConfig)
 			if ctx.Err() != nil {
 				return
 			}
-			runtime.authProvider.Store(&authProviderCheck{err: err})
-			if err != nil {
-				log.Warn().Err(err).Str("address", runtime.Identity.Address).Msg("application auth provider is not usable; visitors cannot sign in until it is")
+			runtime.authProvider.Store(&authProviderCheck{err: checkErr})
+			if checkErr != nil {
+				log.Warn().Err(checkErr).Str("address", runtime.Identity.Address).Msg("application auth provider is not usable; visitors cannot sign in until it is")
 			}
 		}()
 	}
@@ -284,22 +300,41 @@ func (runtime *Runtime) runDirect(ctx context.Context) error {
 		streamErr error
 		udpErr    error
 	)
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
+	wg.Go(func() {
 		streamErr = runStream(runCtx)
 		cancel()
-	}()
-	go func() {
-		defer wg.Done()
+	})
+	wg.Go(func() {
 		udpErr = runtime.Direct.ProxyUDP(runCtx, runtime.udpTarget)
 		cancel()
-	}()
+	})
 	wg.Wait()
 	if ctx.Err() != nil {
 		return nil
 	}
 	return errors.Join(streamErr, udpErr)
+}
+
+func (runtime *Runtime) serveDirect(ctx context.Context) error {
+	directCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var refreshWG sync.WaitGroup
+	refreshWG.Go(func() {
+		runtime.runDirectStatementRefresh(directCtx)
+	})
+	err := runtime.runDirect(directCtx)
+	cancel()
+	refreshWG.Wait()
+	if ctx.Err() != nil {
+		return nil
+	}
+	if runtime.Exposure != nil {
+		runtime.clearPublishedDirectStatement()
+		if err != nil {
+			log.Warn().Err(err).Msg("direct connect listener stopped")
+		}
+	}
+	return err
 }
 
 func (runtime *Runtime) runExposure(ctx context.Context) error {
@@ -398,70 +433,55 @@ func (runtime *Runtime) runDirectStatementRefresh(ctx context.Context) {
 }
 
 func (runtime *Runtime) Run(ctx context.Context) error {
-	switch {
-	case runtime.Direct == nil && runtime.Exposure != nil:
-		return runtime.runExposure(ctx)
-	case runtime.Direct != nil && runtime.Exposure == nil:
-		directCtx, cancelDirect := context.WithCancel(ctx)
-		defer cancelDirect()
-		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			runtime.runDirectStatementRefresh(directCtx)
-		}()
-		err := runtime.runDirect(directCtx)
-		cancelDirect()
-		wg.Wait()
-		return err
-	case runtime.Direct == nil && runtime.Exposure == nil:
+	if runtime.Direct == nil && runtime.Exposure == nil && runtime.workload == nil {
 		return nil
 	}
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	directCtx, cancelDirect := context.WithCancel(runCtx)
-	defer cancelDirect()
+	runCtx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+
+	if runtime.workload != nil {
+		go func() {
+			select {
+			case <-runCtx.Done():
+			case <-runtime.workload.Done():
+				cancel(cmp.Or(runtime.workload.ExitErr(), errWorkloadExitedCleanly))
+			}
+		}()
+	}
+
 	var (
 		wg          sync.WaitGroup
-		refreshWG   sync.WaitGroup
 		exposureErr error
 		directErr   error
 	)
-	refreshWG.Add(1)
-	go func() {
-		defer refreshWG.Done()
-		runtime.runDirectStatementRefresh(directCtx)
-	}()
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		exposureErr = runtime.runExposure(runCtx)
-		cancel()
-	}()
-	go func() {
-		defer wg.Done()
-		directErr = runtime.runDirect(directCtx)
-		cancelDirect()
-		refreshWG.Wait()
-		if ctx.Err() == nil {
-			runtime.clearPublishedDirectStatement()
-			if directErr != nil {
-				log.Warn().Err(directErr).Msg("direct connect listener stopped")
-			}
-		}
-	}()
+	if runtime.Exposure != nil {
+		wg.Go(func() {
+			exposureErr = runtime.runExposure(runCtx)
+			cancel(nil)
+		})
+	}
+	if runtime.Direct != nil {
+		wg.Go(func() {
+			directErr = runtime.serveDirect(runCtx)
+		})
+	}
 	wg.Wait()
-	cancelDirect()
-	refreshWG.Wait()
 	if ctx.Err() != nil {
 		return nil
 	}
-	return errors.Join(exposureErr, directErr)
+	cause := context.Cause(runCtx)
+	if errors.Is(cause, errWorkloadExitedCleanly) || errors.Is(cause, context.Canceled) {
+		cause = nil
+	}
+	return errors.Join(cause, exposureErr, directErr)
 }
 
-// Close stops the exposure, drains/closes any Direct Connect listener, and
-// releases the gateway's payment runtime, such as RPC connections and claim logs.
+// Close drains/closes any Direct Connect listener, unregisters the exposure,
+// releases the gateway runtime, and stops any supervised gvx workload.
 func (runtime *Runtime) Close() error {
+	if runtime == nil {
+		return nil
+	}
 	var errs []error
 	if runtime.Direct != nil {
 		drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -474,6 +494,9 @@ func (runtime *Runtime) Close() error {
 	}
 	if runtime.gateway != nil {
 		errs = append(errs, runtime.gateway.Close())
+	}
+	if runtime.workload != nil {
+		errs = append(errs, runtime.workload.Close())
 	}
 	return errors.Join(errs...)
 }

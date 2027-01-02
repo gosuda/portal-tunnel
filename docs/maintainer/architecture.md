@@ -71,8 +71,9 @@ granted friendly alias. The Local TLS canonical origin remains tunnel-owned.
 - `cmd/portal-tunnel/gvx`: owns `rungvx` workload supervision for `portal expose --gvx`:
   host isolation capability verification (`rungvx system info`), environment
   scrubbing, temporary host-NAT deny policy files, loopback port-forward parsing,
-  HTTP readiness probing, and child process-tree confinement. `cmd/portal-tunnel`
-  only parses CLI flags and feeds `Workload.UpstreamURL()` into `tunnel.Config`.
+  HTTP readiness probing, and child process-tree confinement. `cmd/portal-tunnel/tunnel`
+  validates `Config.Gvx` alongside the other tunnel modes and supervises the
+  resulting `gvx.Workload` inside `tunnel.Runtime`.
 
 - `portal/discovery`: provides blind collaborator relay selection for `sdk.Exposure`.
   Relay selection returns public relay priorities; Portal does not construct an

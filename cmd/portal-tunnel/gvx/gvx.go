@@ -3,6 +3,7 @@ package gvx
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -87,35 +88,55 @@ func SplitArgs(args []string) (before, after []string, found bool) {
 	return args, nil, false
 }
 
+// Normalize trims fields, defaults Egress to EgressNAT when unset, and clones
+// GuestArgs so callers retain ownership of their slice.
+func (c Config) Normalize() Config {
+	c.Target = strings.TrimSpace(c.Target)
+	c.Egress = cmp.Or(strings.ToLower(strings.TrimSpace(c.Egress)), EgressNAT)
+	c.GuestArgs = slices.Clone(c.GuestArgs)
+	return c
+}
+
+// Validate checks the workload target, guest port, and egress policy.
+func (c Config) Validate() error {
+	target := strings.TrimSpace(c.Target)
+	if target == "" || strings.HasPrefix(target, "-") {
+		return errTargetRequired
+	}
+	if c.GuestPort == 0 {
+		return errPortRange
+	}
+	switch cmp.Or(strings.ToLower(strings.TrimSpace(c.Egress)), EgressNAT) {
+	case EgressNAT, EgressDeny:
+		return nil
+	default:
+		return fmt.Errorf("--gvx-egress %q: supported values are %s and %s", c.Egress, EgressNAT, EgressDeny)
+	}
+}
+
 // ParseConfig validates the guest port, workload target, egress mode, and
 // optional guest command arguments for `portal expose <port> --gvx <target>`.
 func ParseConfig(rawTarget, rawEgress, rawPort string, egressExplicit bool, guestArgs []string, hasDashDash bool) (Config, error) {
-	target := strings.TrimSpace(rawTarget)
-	if target == "" || strings.HasPrefix(target, "-") {
-		return Config{}, errTargetRequired
-	}
 	if hasDashDash && len(guestArgs) == 0 {
 		return Config{}, errGuestCommandEmpty
+	}
+	if egressExplicit && strings.TrimSpace(rawEgress) == "" {
+		return Config{}, fmt.Errorf("--gvx-egress %q: supported values are %s and %s", rawEgress, EgressNAT, EgressDeny)
 	}
 	guestPort, err := parseGuestPort(rawPort)
 	if err != nil {
 		return Config{}, err
 	}
-	egress := strings.ToLower(strings.TrimSpace(rawEgress))
-	if !egressExplicit && egress == "" {
-		egress = EgressNAT
-	}
-	switch egress {
-	case EgressNAT, EgressDeny:
-	default:
-		return Config{}, fmt.Errorf("--gvx-egress %q: supported values are %s and %s", rawEgress, EgressNAT, EgressDeny)
-	}
-	return Config{
-		Target:    target,
-		Egress:    egress,
+	cfg := Config{
+		Target:    rawTarget,
+		Egress:    rawEgress,
 		GuestPort: guestPort,
-		GuestArgs: slices.Clone(guestArgs),
-	}, nil
+		GuestArgs: guestArgs,
+	}.Normalize()
+	if err := cfg.Validate(); err != nil {
+		return Config{}, err
+	}
+	return cfg, nil
 }
 
 func parseGuestPort(raw string) (uint16, error) {
