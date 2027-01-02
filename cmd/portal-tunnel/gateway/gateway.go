@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/gosuda/x402-facilitator/resource/paywall"
+	"github.com/gosuda/x402-facilitator/resource/paywall/all"
 
 	"github.com/gosuda/portal-tunnel/v2/sdk"
 	"github.com/gosuda/portal-tunnel/v2/sdk/appauth"
@@ -160,7 +161,7 @@ func ComposeHTTPRoutes(routes []ExposedHTTPRoute, contract X402Config) (*HTTPGat
 	if err != nil {
 		return nil, err
 	}
-	pw, err := paywall.New(contract.paywallConfig(), paid)
+	pw, err := paywall.New(all.Open, contract.paywallConfig(), paid)
 	if err != nil {
 		return nil, fmt.Errorf("x402 payment: %w", err)
 	}
