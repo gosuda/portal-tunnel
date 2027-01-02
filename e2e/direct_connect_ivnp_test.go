@@ -351,8 +351,7 @@ func TestDirectConnectViaPortalAddressMetadataAndIVNPNet(t *testing.T) {
 }
 
 // TestDirectConnectUDPDatagram2ViaPortalMetadata verifies end-to-end Direct Connect UDP
-// (1-RTT Datagram2 hybrid X25519+ML-KEM-1024 handshake -> Datagram3 AES-256-GCM fast path)
-// resolved via Portal relay lease metadata.
+// over IVNP session datagrams (protocol 241) resolved via Portal relay lease metadata.
 func TestDirectConnectUDPDatagram2ViaPortalMetadata(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()

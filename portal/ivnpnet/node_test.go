@@ -13,7 +13,6 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"testing"
 	"time"
 
@@ -326,7 +325,10 @@ func waitTestDestinationReady(t *testing.T, ctx context.Context, node *Node, nam
 	}
 }
 
-func TestNodeDatagram2RoundTripAndAuthenticatedSource(t *testing.T) {
+func TestNodeSessionPacketRoundTripAndAuthenticatedSource(t *testing.T) {
+	if MaxPacketSize != ivnp.MaxSendDatagramSize {
+		t.Fatalf("MaxPacketSize = %d, want %d", MaxPacketSize, ivnp.MaxSendDatagramSize)
+	}
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
@@ -406,14 +408,14 @@ func TestNodeDatagram2RoundTripAndAuthenticatedSource(t *testing.T) {
 			return
 		}
 		if srcDest != nodeB.Destination() {
-			echoErr <- errors.New("unexpected Datagram2 source: " + srcDest)
+			echoErr <- errors.New("unexpected session datagram source: " + srcDest)
 			return
 		}
 		_, err = pktA.WriteTo(buf[:n], from)
 		echoErr <- err
 	}()
 
-	payload := []byte("ivnp-datagram2-authenticated-ping")
+	payload := []byte("ivnp-session-proto241-authenticated-ping")
 	if _, err := pktB.WriteTo(payload, addrA); err != nil {
 		t.Fatalf("pktB.WriteTo(): %v", err)
 	}
@@ -432,123 +434,6 @@ func TestNodeDatagram2RoundTripAndAuthenticatedSource(t *testing.T) {
 	}
 	if err := <-echoErr; err != nil {
 		t.Fatalf("echo server error: %v", err)
-	}
-}
-
-func TestNodeDatagram3RoundTripAndDatagram2Coexistence(t *testing.T) {
-	if MaxDatagram3Size != ivnp.MaxSendDatagramSize-34 {
-		t.Fatalf("MaxDatagram3Size = %d, want %d", MaxDatagram3Size, ivnp.MaxSendDatagramSize-34)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	defer cancel()
-
-	cfgA := Config{
-		Role:              RoleRelay,
-		Listen:            "127.0.0.1:0",
-		Advertise:         "127.0.0.1:0",
-		Participation:     ParticipationContributor,
-		AllowPrivatePeers: true,
-		DisableReseed:     true,
-	}
-	cfgB := cfgA
-
-	nodeA, err := New(ctx, cfgA)
-	if err != nil {
-		t.Fatalf("New(A): %v", err)
-	}
-	defer nodeA.Close()
-
-	nodeB, err := New(ctx, cfgB)
-	if err != nil {
-		t.Fatalf("New(B): %v", err)
-	}
-	defer nodeB.Close()
-
-	riA, err := nodeA.ExportLocalRouterInfo(NetworkNameIVNP)
-	if err != nil {
-		t.Fatalf("ExportLocalRouterInfo(A): %v", err)
-	}
-	riB, err := nodeB.ExportLocalRouterInfo(NetworkNameIVNP)
-	if err != nil {
-		t.Fatalf("ExportLocalRouterInfo(B): %v", err)
-	}
-	if _, err := nodeA.ImportRouterInfo(ctx, NetworkNameIVNP, riB); err != nil {
-		t.Fatalf("A.ImportRouterInfo(B): %v", err)
-	}
-	if _, err := nodeB.ImportRouterInfo(ctx, NetworkNameIVNP, riA); err != nil {
-		t.Fatalf("B.ImportRouterInfo(A): %v", err)
-	}
-	if err := nodeA.WaitReady(ctx); err != nil {
-		t.Fatalf("WaitReady(A): %v", err)
-	}
-	if err := nodeB.WaitReady(ctx); err != nil {
-		t.Fatalf("WaitReady(B): %v", err)
-	}
-	waitTestDestinationReady(t, ctx, nodeA, "A")
-	waitTestDestinationReady(t, ctx, nodeB, "B")
-
-	// Bind BOTH Datagram2 (proto 19) and Datagram3 (proto 20) on the exact same virtual port 4020.
-	dg2A, err := nodeA.ListenPacket(ctx, "4020")
-	if err != nil {
-		t.Fatalf("nodeA.ListenPacket(4020): %v", err)
-	}
-	defer dg2A.Close()
-
-	dg3A, err := nodeA.ListenDatagram3(ctx, "4020")
-	if err != nil {
-		t.Fatalf("nodeA.ListenDatagram3(4020): %v", err)
-	}
-	defer dg3A.Close()
-	if dg3A.LocalPort() != 4020 || dg3A.MaxPayloadSize() != MaxDatagram3Size {
-		t.Fatalf("dg3A = (port=%d, max=%d), want (4020, %d)", dg3A.LocalPort(), dg3A.MaxPayloadSize(), MaxDatagram3Size)
-	}
-
-	dg3B, err := nodeB.ListenDatagram3(ctx, ":0")
-	if err != nil {
-		t.Fatalf("nodeB.ListenDatagram3(:0): %v", err)
-	}
-	defer dg3B.Close()
-	if dg3B.LocalPort() == 0 {
-		t.Fatal("expected non-zero ephemeral dg3B port")
-	}
-
-	addrA, err := ParsePacketAddr(nodeA.Destination(), "4020")
-	if err != nil {
-		t.Fatalf("ParsePacketAddr(A): %v", err)
-	}
-	addrB, err := ParsePacketAddr(nodeB.Destination(), strconv.Itoa(int(dg3B.LocalPort())))
-	if err != nil {
-		t.Fatalf("ParsePacketAddr(B): %v", err)
-	}
-
-	echoErr := make(chan error, 1)
-	go func() {
-		buf := make([]byte, 4096)
-		n, rerr := dg3A.ReadPacket(buf)
-		if rerr != nil {
-			echoErr <- rerr
-			return
-		}
-		_, rerr = dg3A.WriteTo(buf[:n], addrB)
-		echoErr <- rerr
-	}()
-
-	payload := []byte("ivnp-datagram3-proto20-ratchet-ping")
-	if _, err := dg3B.WriteTo(payload, addrA); err != nil {
-		t.Fatalf("dg3B.WriteTo(): %v", err)
-	}
-
-	reply := make([]byte, 4096)
-	_ = dg3B.SetReadDeadline(time.Now().Add(10 * time.Second))
-	rn, err := dg3B.ReadPacket(reply)
-	if err != nil {
-		t.Fatalf("dg3B.ReadPacket(): %v", err)
-	}
-	if string(reply[:rn]) != string(payload) {
-		t.Fatalf("datagram3 reply = %q, want %q", string(reply[:rn]), string(payload))
-	}
-	if err := <-echoErr; err != nil {
-		t.Fatalf("datagram3 echo server error: %v", err)
 	}
 }
 

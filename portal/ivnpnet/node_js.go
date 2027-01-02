@@ -5,20 +5,7 @@ package ivnpnet
 import (
 	"context"
 	"net"
-	"time"
 )
-
-// UnauthPacketConn is unavailable on js/wasm.
-type UnauthPacketConn struct{}
-
-func (*UnauthPacketConn) ReadPacket([]byte) (int, error)        { return 0, ErrUnsupportedPlatform }
-func (*UnauthPacketConn) WriteTo([]byte, net.Addr) (int, error) { return 0, ErrUnsupportedPlatform }
-func (*UnauthPacketConn) LocalPort() uint16                     { return 0 }
-func (*UnauthPacketConn) MaxPayloadSize() int                   { return 0 }
-func (*UnauthPacketConn) SetDeadline(time.Time) error           { return ErrUnsupportedPlatform }
-func (*UnauthPacketConn) SetReadDeadline(time.Time) error       { return ErrUnsupportedPlatform }
-func (*UnauthPacketConn) SetWriteDeadline(time.Time) error      { return ErrUnsupportedPlatform }
-func (*UnauthPacketConn) Close() error                          { return nil }
 
 // Node is unavailable on js/wasm; browser SDKs continue using HTTPS/WebSocket ReverseMux.
 type Node struct{}
@@ -44,12 +31,6 @@ func (*Node) ListenPacket(context.Context, string) (net.PacketConn, error) {
 	return nil, ErrUnsupportedPlatform
 }
 func (*Node) ListenPacketNetwork(context.Context, string, string) (net.PacketConn, error) {
-	return nil, ErrUnsupportedPlatform
-}
-func (*Node) ListenDatagram3(context.Context, string) (*UnauthPacketConn, error) {
-	return nil, ErrUnsupportedPlatform
-}
-func (*Node) ListenDatagram3Network(context.Context, string, string) (*UnauthPacketConn, error) {
 	return nil, ErrUnsupportedPlatform
 }
 func (*Node) Stats() Stats                { return Stats{} }

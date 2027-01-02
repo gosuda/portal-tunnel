@@ -51,15 +51,12 @@ const (
 	// MaxOverlayHops bounds configured overlay hops per direction.
 	MaxOverlayHops = 3
 
-	// DefaultLANPort is the default local direct LAN IVNP listen port.
-	DefaultLANPort = 4243
-
 	// MigrationDomainName joins direct-capable networks for live roaming.
 	MigrationDomainName = "portal-direct"
 
-	// MaxDatagram3Size is the maximum IVNP Datagram3 (protocol 20) send payload
-	// size in bytes (32,768 - 34 byte Datagram3 header).
-	MaxDatagram3Size = 32734
+	// MaxPacketSize is the maximum application payload carried in one IVNP
+	// session datagram (protocol 241).
+	MaxPacketSize = 32768
 
 	maxMeshConfigBytes = 2 << 20
 	maxMeshSeedBytes   = 64 << 10

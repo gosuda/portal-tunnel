@@ -5,11 +5,7 @@ package direct
 import (
 	"bytes"
 	"context"
-	"crypto/ecdh"
-	"crypto/mlkem"
-	"crypto/rand"
 	"errors"
-	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -421,41 +417,8 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 		fwdErr <- dialer.ServeUDPForward(fwdCtx, localFwdConn, target)
 	}()
 
-	// Inject forged / unauthenticated IVNP Datagram3 (protocol 20) packets directly at
-	// server port 4020 and verify they are silently dropped before reaching upstream.
-	forgedFast, err := dialer.Node().ListenDatagram3(ctx, ":0")
-	if err != nil {
-		t.Fatalf("dialer.Node().ListenDatagram3(): %v", err)
-	}
-	defer forgedFast.Close()
-	serverFastAddr, err := ivnpnet.ParsePacketAddr(serverLn.Destination(), types.DirectConnectPacketPort)
-	if err != nil {
-		t.Fatalf("ParsePacketAddr(server): %v", err)
-	}
-	for _, badFrame := range [][]byte{
-		[]byte("short"),
-		bytes.Repeat([]byte{0xde}, DirectUDPFrameOverhead+16),
-		bytes.Repeat([]byte{0x00}, DirectUDPFrameOverhead+16),
-	} {
-		if _, err := forgedFast.WriteTo(badFrame, serverFastAddr); err != nil {
-			t.Fatalf("send forged datagram3 packet: %v", err)
-		}
-	}
-
-	// Send an oversized (>4096 B) Datagram2 control packet to server port 4020 and
-	// verify it does NOT kill ProxyUDP (regression for P0 ErrMessageTruncated DoS).
-	oversizedCtrl, err := dialer.Node().ListenPacket(ctx, ":0")
-	if err != nil {
-		t.Fatalf("dialer.Node().ListenPacket(oversized): %v", err)
-	}
-	defer oversizedCtrl.Close()
-	if _, err := oversizedCtrl.WriteTo(bytes.Repeat([]byte{0xab}, 8192), serverFastAddr); err != nil {
-		t.Fatalf("send oversized datagram2 control packet: %v", err)
-	}
-
 	// Exercise two independent local UDP clients sending multiple datagrams
-	// (including a larger 8 KiB datagram) over the 1-RTT Datagram2 -> Datagram3
-	// hybrid X25519+ML-KEM-1024 / AES-256-GCM path.
+	// (including an 8 KiB datagram) over IVNP session datagrams (protocol 241).
 	expectedUpstream := int64(0)
 	largePayload := bytes.Repeat([]byte("L"), 8192)
 	for _, payloads := range [][][]byte{
@@ -489,56 +452,7 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 	}
 
 	if got := upstreamCount.Load(); got != expectedUpstream {
-		t.Fatalf("upstream received %d packets, want %d (forged Datagram3 packets must be dropped)", got, expectedUpstream)
-	}
-
-	// Verify HELLO retry idempotency: resending the exact same HELLO over Datagram2
-	// must return the identical SessionID and ServerPub without leaking sessions.
-	retryCtrl, err := dialer.Node().ListenPacket(ctx, ":0")
-	if err != nil {
-		t.Fatalf("dialer.Node().ListenPacket(retry): %v", err)
-	}
-	defer retryCtrl.Close()
-	retryPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
-	if err != nil {
-		t.Fatal(err)
-	}
-	retryDK, err := mlkem.GenerateKey1024()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var retryHello udpHello
-	retryHello.ClientRawPort = forgedFast.LocalPort()
-	if _, err := rand.Read(retryHello.ClientNonce[:]); err != nil {
-		t.Fatal(err)
-	}
-	copy(retryHello.ClientPub[:], retryPriv.PublicKey().Bytes())
-	copy(retryHello.ClientMLKEMEK[:], retryDK.EncapsulationKey().Bytes())
-	helloWire := encodeUDPHello(retryHello)
-
-	var firstAck udpHelloAck
-	ackBuf := make([]byte, 4096)
-	for attempt := range 2 {
-		if _, err := retryCtrl.WriteTo(helloWire[:], serverFastAddr); err != nil {
-			t.Fatalf("HELLO attempt %d write: %v", attempt, err)
-		}
-		_ = retryCtrl.SetReadDeadline(time.Now().Add(5 * time.Second))
-		rn, from, err := retryCtrl.ReadFrom(ackBuf)
-		if err != nil {
-			t.Fatalf("HELLO_ACK attempt %d read: %v", attempt, err)
-		}
-		if src, perr := ivnpnet.PacketSourceDestination(from); perr != nil || src != serverLn.Destination() {
-			t.Fatalf("HELLO_ACK source = (%q, %v), want %q", src, perr, serverLn.Destination())
-		}
-		ack, ok := decodeUDPHelloAck(ackBuf[:rn])
-		if !ok || ack.ClientNonce != retryHello.ClientNonce {
-			t.Fatalf("invalid HELLO_ACK attempt %d: %+v", attempt, ack)
-		}
-		if attempt == 0 {
-			firstAck = ack
-		} else if ack != firstAck {
-			t.Fatalf("idempotent HELLO retry returned different ack: got %+v, want %+v", ack, firstAck)
-		}
+		t.Fatalf("upstream received %d packets, want %d", got, expectedUpstream)
 	}
 
 	fwdCancel()
@@ -548,23 +462,5 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 	}
 	if err := <-proxyErr; err != nil {
 		t.Fatalf("ProxyUDP() error = %v", err)
-	}
-}
-
-func TestUDPHelloPeerLimiterOverflowDoesNotLockOutNewPeers(t *testing.T) {
-	t.Parallel()
-	limiter := newUDPHelloPeerLimiter()
-	for i := range maxDirectUDPHelloLimiters {
-		if !limiter.allow(fmt.Sprintf("peer-%d.b32.i2p", i)) {
-			t.Fatalf("allow(peer-%d) = false before table full", i)
-		}
-	}
-	// Once full, unseen legitimate peers must still pass via the shared overflow
-	// rate limiter rather than hitting a hard fail-closed lockout.
-	if !limiter.allow("legit-new-peer.b32.i2p") {
-		t.Fatal("new peer was hard-locked out at maxDirectUDPHelloLimiters")
-	}
-	if len(limiter.limiters) > maxDirectUDPHelloLimiters {
-		t.Fatalf("limiter map grew beyond cap: %d > %d", len(limiter.limiters), maxDirectUDPHelloLimiters)
 	}
 }
