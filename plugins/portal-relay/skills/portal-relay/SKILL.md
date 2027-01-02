@@ -6,7 +6,7 @@ license: MIT
 
 # Run a Public Portal Relay
 
-A relay is the public edge of the Portal network: for ordinary tunnels it terminates nothing, sees only ciphertext, and forwards traffic. The one exception is a publisher who opts into `portal expose --cache`, which hands the relay that site's static files and browser TLS termination. Running one is a `docker compose up` plus a DNS delegation — no accounts, no API credentials, no telemetry.
+A relay is the public edge of the Portal network: for ordinary tunnels it terminates nothing, sees only ciphertext, and forwards traffic. The one exception is a publisher who opts into `portal http --cache`, which hands the relay that site's static files and browser TLS termination. Running one is a `docker compose up` plus a DNS delegation — no accounts, no API credentials, no telemetry.
 
 ### Run a relay. Stay in control.
 
@@ -109,7 +109,7 @@ OVERLAY_LISTEN=:4242
 OVERLAY_ADVERTISE=<public IP>:4242
 ```
 
-Other settings, all optional: `CACHE_ENABLED` (default `true`), `CACHE_MAX_BYTES` (default `1073741824`, 1 GiB), and `CACHE_MAX_TTL` (default `24h`) bound the relay disk cache that `portal expose --cache` opts into. `X402_ENABLED`, `X402_TESTNET`, and `X402_PAY_TO` turn on relay-owned `/api/x402/*` endpoints. Relay x402 is Sui-only and control-plane only; it never configures tunnel paid routes.
+Other settings, all optional: `CACHE_ENABLED` (default `true`), `CACHE_MAX_BYTES` (default `1073741824`, 1 GiB), and `CACHE_MAX_TTL` (default `24h`) bound the relay disk cache that `portal http --cache` opts into. `X402_ENABLED`, `X402_TESTNET`, and `X402_PAY_TO` turn on relay-owned `/api/x402/*` endpoints. Relay x402 is Sui-only and control-plane only; it never configures tunnel paid routes.
 
 Let's Encrypt is the default. If you expect high tenant certificate volume, you can choose Google Trust Services (GTS) Public CA. GTS has its own quotas. The relay never switches CAs automatically.
 
@@ -176,13 +176,13 @@ Back up `dnssec-csk.json` with the identity directory: replacing it without re-c
 curl -fsS https://relay.example.com/api/healthz
 
 # Tunnel egress: expose something through this relay from another machine
-portal expose 3000 --relays https://relay.example.com --discovery=false
+portal http 3000 --relays https://relay.example.com --discovery=false
 
 # DNS delegation
 dig +short @<public IP> relay.example.com NS
 ```
 
-If game hosting is enabled, also verify a raw transport allocation by exposing with `--tcp` or `--udp`.
+If game hosting is enabled, also verify a raw transport allocation by running `portal tcp` or `portal udp`.
 
 ### 7. Register in the public pool
 

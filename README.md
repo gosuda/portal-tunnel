@@ -50,14 +50,14 @@ Portal is an open-source tunnel runtime and relay network for publishing service
 **macOS / Linux:**
 ```bash
 curl -fsSL https://github.com/gosuda/portal-tunnel/releases/latest/download/install.sh | bash
-portal expose 3000
+portal http 3000
 ```
 
 **Windows (PowerShell):**
 ```powershell
 $ProgressPreference = 'SilentlyContinue';
 irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 | iex;
-portal expose 3000
+portal http 3000
 ```
 
 Portal prints an HTTPS URL when the tunnel is ready. Without `--name` it is a
@@ -81,18 +81,19 @@ for URL behavior. Additional common usages:
 
 ```bash
 # Custom name and explicit relay
-portal expose 3000 --name myapp --relays https://portal.example.com --discovery=false
+portal http 3000 --name myapp --relays https://portal.example.com --discovery=false
 
 # Mount multiple local services behind one domain
-portal expose --name myapp \
-  --http-route /api=http://127.0.0.1:3001 \
-  --http-route /=http://127.0.0.1:5173
+portal http --name myapp \
+  --route /api=http://127.0.0.1:3001 \
+  --route /=http://127.0.0.1:5173
 
-# Dedicated raw TCP port (Minecraft, SSH, databases)
-portal expose localhost:25565 --name minecraft --tcp
+# Dedicated raw TCP or UDP port (Minecraft, SSH, databases, game servers)
+portal tcp localhost:25565 --name minecraft
+portal udp localhost:19132 --name game
 
 # Prefer an IVNP overlay backhaul path
-portal expose 3000 --overlay
+portal http 3000 --overlay
 ```
 
 ### 2. Use the local AI agent plugin

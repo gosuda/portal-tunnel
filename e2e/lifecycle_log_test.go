@@ -34,12 +34,12 @@ func exposeCommandPipes(t *testing.T, cmd *exec.Cmd) (io.Reader, io.Reader) {
 
 func launchJSONExpose(t *testing.T, portalBin, relayURL, identityPath, targetHost string) chan map[string]any {
 	t.Helper()
-	cmd := exec.Command(portalBin, "expose", "--log-format", "json", "--name", "lifecycle",
+	cmd := exec.Command(portalBin, "http", "--log-format", "json", "--name", "lifecycle",
 		"--relays", relayURL, "--discovery=false",
 		"--identity-path", identityPath, targetHost)
 	stdout, stderr := exposeCommandPipes(t, cmd)
 	if err := cmd.Start(); err != nil {
-		t.Fatalf("start portal expose: %v", err)
+		t.Fatalf("start portal http: %v", err)
 	}
 	records := make(chan map[string]any, 64)
 	go readLifecycleRecords(t, stdout, records)

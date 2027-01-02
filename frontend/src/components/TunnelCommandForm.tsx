@@ -160,7 +160,7 @@ export function TunnelCommandForm(): JSX.Element {
         <p className="text-xs leading-5 text-muted-foreground dark:text-zinc-500">
           This command makes your app public without Portal sign-in. Relay discovery
           is on, so other relays may also serve your app. Run{" "}
-          <code>portal expose --help</code> for access controls and relay options.
+          <code>portal http --help</code> for access controls and relay options.
         </p>
       </div>
     </div>

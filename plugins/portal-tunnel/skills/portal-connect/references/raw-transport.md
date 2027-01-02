@@ -4,7 +4,7 @@ Last checked against `gosuda/portal-tunnel` release `v2.7.3` (commit `e10679a5`)
 
 ## Where the address comes from
 
-A publisher who ran `portal expose <target> --tcp` or `--udp` received an allocated relay port. The address appears in two places:
+A publisher who ran `portal tcp <target>` or `portal udp <target>` received an allocated relay port. The address appears in two places:
 
 - the lease in `GET <relay>/api/state` as `tcp_addr` or `udp_addr`, formatted `<hostname>:<port>`
 - the publisher's own log line `raw transport endpoints allocated tcp_addr=... udp_addr=...`, which they may have pasted to the user

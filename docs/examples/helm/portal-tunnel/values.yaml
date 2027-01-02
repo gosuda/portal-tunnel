@@ -8,9 +8,12 @@ imagePullSecrets: []
 nameOverride: ""
 fullnameOverride: ""
 
+# Tunnel protocol command: http, tcp, or udp.
+protocol: http
+
 # Address to expose, usually an in-cluster Service such as
 # my-app.default.svc.cluster.local:8080. Required unless args select another
-# mode, such as --http-route.
+# mode under protocol=http, such as --route.
 target: ""
 
 # Service name for a short URL such as https://my-app.<relay domain>/ (--name).
@@ -21,10 +24,10 @@ name: ""
 # Relay URLs (--relays). Add --discovery=false to args to use only these.
 relays: []
 
-# Extra `portal expose` flags, for example --discovery=false, --tcp or --auth.
+# Extra `portal http|tcp|udp` flags, for example --discovery=false or --auth.
 args: []
 
-# Plain environment variables read by `portal expose`, such as UDP_ENABLED.
+# Plain environment variables read by the tunnel command, such as OVERLAY_ENABLED.
 env: {}
 
 # Secret environment variables such as AUTH_OIDC_CLIENT_SECRET or

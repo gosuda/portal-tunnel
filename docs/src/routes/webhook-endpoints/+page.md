@@ -7,14 +7,14 @@ description: Expose a local webhook, Discord Interactions endpoint, or Discord A
 
 > **Maintainer note**: the steps and checks on this page are mirrored in the agent skill reference at `plugins/portal-tunnel/skills/portal-expose/references/webhook-endpoints.md`. When either changes, update both files. This page is the human-facing source; the reference is the agent-facing copy.
 
-Services such as Discord, Stripe, GitHub, and Slack call a URL that you register once. Portal can give a locally running app that URL with the existing `portal expose` command. Portal only carries the requests; signature checks and response deadlines are handled by your app.
+Services such as Discord, Stripe, GitHub, and Slack call a URL that you register once. Portal can give a locally running app that URL with the existing `portal http` command. Portal only carries the requests; signature checks and response deadlines are handled by your app.
 
 ## Keep the URL stable
 
 Use the same name, identity file, and relay every time, so the registered URL does not change:
 
 ```sh
-portal expose 3000 --name discord-bot \
+portal http 3000 --name discord-bot \
   --identity-path /absolute/path/outside/repo/discord-bot.json \
   --relays https://portal.example.com --discovery=false
 ```

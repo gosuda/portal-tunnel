@@ -99,8 +99,8 @@ describe("Portal commands", () => {
     const unix = buildCommand(opts, { platform: "linux", arch: "x64" });
     const windows = buildCommand(opts, { platform: "win32", arch: "x64" });
 
-    assert.ok(unix.includes("\"$PORTAL_BIN\" expose --name my-app -- 'http://[::1]:8080/'"), unix);
-    assert.ok(windows.includes("& $InstallPath expose --name my-app -- 'http://[::1]:8080/'"), windows);
+    assert.ok(unix.includes("\"$PORTAL_BIN\" http --name my-app -- 'http://[::1]:8080/'"), unix);
+    assert.ok(windows.includes("& $InstallPath http --name my-app -- 'http://[::1]:8080/'"), windows);
   });
 
   it("resolveTunnelInstallerURL maps supported platforms to release installers", () => {
@@ -130,7 +130,7 @@ describe("Portal commands", () => {
     assert.match(command, /curl -fsSL https:\/\/github\.com\/gosuda\/portal-tunnel\/releases\/latest\/download\/install\.sh -o "\$PORTAL_INSTALLER"/);
     assert.match(command, /sh "\$PORTAL_INSTALLER"/);
     assert.match(command, /PORTAL_BIN="\$\(command -v portal 2>\/dev\/null \|\| true\)"/);
-    assert.match(command, /"\$PORTAL_BIN" expose --relays https:\/\/relay\.example\.com -- localhost:3000/);
+    assert.match(command, /"\$PORTAL_BIN" http --relays https:\/\/relay\.example\.com -- localhost:3000/);
     assert.doesNotMatch(command, /--name/);
   });
 
@@ -147,7 +147,7 @@ describe("Portal commands", () => {
 
     assert.doesNotMatch(command, /--relays/);
     assert.doesNotMatch(command, /--name/);
-    assert.match(command, /"\$PORTAL_BIN" expose -- localhost:3000/);
+    assert.match(command, /"\$PORTAL_BIN" http -- localhost:3000/);
   });
 
   it("buildCommand runs the PowerShell release installer on windows", () => {
@@ -162,7 +162,7 @@ describe("Portal commands", () => {
     });
 
     assert.match(command, /irm https:\/\/github\.com\/gosuda\/portal-tunnel\/releases\/latest\/download\/install\.ps1 \| iex/);
-    assert.match(command, /& \$InstallPath expose --name my-app --relays https:\/\/relay\.example\.com --thumbnail https:\/\/example\.com\/thumb\.png -- localhost:3000/);
+    assert.match(command, /& \$InstallPath http --name my-app --relays https:\/\/relay\.example\.com --thumbnail https:\/\/example\.com\/thumb\.png -- localhost:3000/);
   });
 
   it("launches the Windows installer's chosen PATH binary even with a stale default copy", async (t) => {
@@ -175,7 +175,7 @@ describe("Portal commands", () => {
     const fallback = join(dir, "portal", "bin");
     await mkdir(tools);
     await copyFile(process.execPath, installed);
-    await writeFile(join(dir, "expose"), "process.stdout.write(JSON.stringify([process.execPath, ...process.argv.slice(2)]));");
+    await writeFile(join(dir, "http"), "process.stdout.write(JSON.stringify([process.execPath, ...process.argv.slice(2)]));");
     await writeFile(join(dir, "install.ps1"), "$InstallPath = (Get-Command portal.exe -CommandType Application -ErrorAction Stop).Source");
 
     const command = buildCommand(
@@ -256,7 +256,7 @@ describe("Portal commands", () => {
     });
 
     assert.ok(
-      command.includes("expose --name my-app --relays 'https://relay-a.example.com,https://relay-b.example.com' -- localhost:3000"),
+      command.includes("http --name my-app --relays 'https://relay-a.example.com,https://relay-b.example.com' -- localhost:3000"),
       command
     );
   });

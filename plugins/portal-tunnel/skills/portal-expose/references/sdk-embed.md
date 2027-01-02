@@ -97,7 +97,7 @@ Native callers opt into automatic certificates with `sdk.WithAutomaticTLS(stateD
 
 ## Sign-in for visitors
 
-Use `github.com/gosuda/portal-tunnel/v2/sdk/appauth` when only chosen people should open the app. It is the gate of `portal expose --auth`, as an `http.Handler`, and takes the same providers: `credential`, `siwe`, `oidc`, `saml`, and `email`. Read `application-auth.md` to choose a provider and to set up the provider side; only the wiring differs.
+Use `github.com/gosuda/portal-tunnel/v2/sdk/appauth` when only chosen people should open the app. It is the gate of `portal http --auth`, as an `http.Handler`, and takes the same providers: `credential`, `siwe`, `oidc`, `saml`, and `email`. Read `application-auth.md` to choose a provider and to set up the provider side; only the wiring differs.
 
 ```go
 cfg := appauth.Config{

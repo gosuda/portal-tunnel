@@ -1,6 +1,6 @@
 # Protect an app with visitor sign-in
 
-Use this when only chosen people should open the public URL ("only me", "my team", "private", "add a login", "restrict access"). The check runs inside the `portal` process on the user's machine, not at the relay, and covers the whole HTTP gateway: the proxied target, `--serve` files, every `--http-route`, and paid routes. Without it, anyone who learns the hostname can open the app. Add sign-in only when the user asks for it; do not enable it on your own (the workflow in `SKILL.md` says when to offer it).
+Use this when only chosen people should open the public URL ("only me", "my team", "private", "add a login", "restrict access"). The check runs inside the `portal` process on the user's machine, not at the relay, and covers the whole HTTP gateway: the proxied target, `--serve` files, every `--route`, and paid routes. Without it, anyone who learns the hostname can open the app. Add sign-in only when the user asks for it; do not enable it on your own (the workflow in `SKILL.md` says when to offer it).
 
 > **Sync notice**: the method table, allowlist forms, session lifetime, secret handling, identity proof, and verification steps in this file mirror `docs/src/routes/siwe-authentication/+page.md`. When sign-in behavior changes, update both files together. The docs page is the human-facing source; this reference is the agent-facing copy.
 
@@ -21,7 +21,7 @@ Two keys hold the list of who may sign in. `--auth-allow` (`auth_allowed_wallets
 ## credential
 
 ```sh
-portal expose 3000 --name my-app --identity-path /absolute/path/to/identity.json --auth credential
+portal http 3000 --name my-app --identity-path /absolute/path/to/identity.json --auth credential
 portal auth issue <host> --subject alice --expires 720h --identity-path /absolute/path/to/identity.json
 ```
 
@@ -43,7 +43,7 @@ Use a fresh preview-specific identity and tunnel where practical. Keep the ident
 For example, after approval for `127.0.0.1:3000`, reviewer `alice-review`, and a one-hour review, run this in a tracked foreground session. Choose a new, absolute identity path outside the repository; reuse it for issuance:
 
 ```sh
-portal expose 127.0.0.1:3000 --name review-3f9k2a \
+portal http 127.0.0.1:3000 --name review-3f9k2a \
   --relays https://<selected-relay> --discovery=false --ban-mitm \
   --identity-path /absolute/path/outside-project/private-review.json \
   --auth credential --auth-allow alice-review --hide
@@ -91,7 +91,7 @@ At review end or cancellation, stop the owned foreground tunnel using its tracke
 ## siwe
 
 ```sh
-portal expose 3000 --name my-app --auth siwe --auth-allow 0xAbc...
+portal http 3000 --name my-app --auth siwe --auth-allow 0xAbc...
 ```
 
 - `--auth-allow` takes Ethereum addresses and is repeatable. Without it, any wallet can sign in, which proves only that the visitor controls some address. Confirm with the user before leaving it empty. Removing the last address later leaves the list empty and lets any wallet in; stop the tunnel instead.
@@ -109,7 +109,7 @@ Do these in order. Stop and ask the user for the missing value instead of guessi
    - `@example.com`: any verified email on exactly that domain, not its subdomains.
    - `sub:<id>`: the provider's own subject identifier, for providers that do not verify email. Compared exactly, including case.
    - Email and domain matching ignores case but needs ASCII; write an internationalized domain in punycode.
-5. The client secret reaches Portal only as `AUTH_OIDC_CLIENT_SECRET` in the environment of the shell that runs `portal expose`, never on the command line, where `ps` would show it. Your shell cannot see a variable the user sets at their own prompt, and you must not learn the secret, so when there is a client secret the user starts the tunnel, not you: give them the full commands below to run in their own terminal, then only verify (see Verify), asking them to paste the `service ready at` line, which holds no secret. Do not ask for the secret, type it, print it, or write it to a file. The prompt does not echo the secret or save it in shell history; if the user presses Ctrl-C at the Linux and macOS prompt, `stty echo` makes typing visible again. When the provider issued no secret, run the command yourself.
+5. The client secret reaches Portal only as `AUTH_OIDC_CLIENT_SECRET` in the environment of the shell that runs `portal http`, never on the command line, where `ps` would show it. Your shell cannot see a variable the user sets at their own prompt, and you must not learn the secret, so when there is a client secret the user starts the tunnel, not you: give them the full commands below to run in their own terminal, then only verify (see Verify), asking them to paste the `service ready at` line, which holds no secret. Do not ask for the secret, type it, print it, or write it to a file. The prompt does not echo the secret or save it in shell history; if the user presses Ctrl-C at the Linux and macOS prompt, `stty echo` makes typing visible again. When the provider issued no secret, run the command yourself.
 
 The user first reads the secret at a prompt. Linux and macOS (bash, zsh):
 
@@ -126,12 +126,12 @@ $secret = Read-Host 'OIDC client secret' -AsSecureString; $env:AUTH_OIDC_CLIENT_
 Then, in that same shell, the user starts the tunnel (on PowerShell, on one line):
 
 ```sh
-portal expose 3000 --name my-app --identity-path /absolute/path/to/identity.json \
+portal http 3000 --name my-app --identity-path /absolute/path/to/identity.json \
   --auth oidc --auth-oidc-issuer https://accounts.google.com --auth-oidc-client-id <client-id> \
   --auth-email-list alice@example.com --auth-email-list @example.com
 ```
 
-- `AUTH_OIDC_ISSUER`, `AUTH_OIDC_CLIENT_ID` and `AUTH_OIDC_CLIENT_SECRET` stand in for the three flags, and are used only together with `--auth oidc`; exporting them for one app does not change other `portal expose` runs. An `--auth-oidc-*` flag without `--auth oidc` is refused.
+- `AUTH_OIDC_ISSUER`, `AUTH_OIDC_CLIENT_ID` and `AUTH_OIDC_CLIENT_SECRET` stand in for the three flags, and are used only together with `--auth oidc`; exporting them for one app does not change other `portal http` runs. An `--auth-oidc-*` flag without `--auth oidc` is refused.
 - At start Portal fetches the provider's discovery document and keys once and logs `application auth provider is not usable` when that fails. The tunnel keeps running; visitors cannot sign in until the provider is reachable.
 - A session follows the provider's token lifetime, between 15 minutes and 24 hours. Sessions are re-checked against `--auth-email-list` on every request. Changing the list takes effect when the tunnel restarts.
 
@@ -148,7 +148,7 @@ Do these in order. Stop and ask the user for the missing value instead of guessi
    - `sub:<id>`: the subject exactly, including case. Use it for a persistent `NameID`. A transient `NameID` changes at every login and never matches.
 
 ```sh
-portal expose 3000 --name my-app --identity-path /absolute/path/to/identity.json \
+portal http 3000 --name my-app --identity-path /absolute/path/to/identity.json \
   --auth saml --auth-saml-metadata-url https://<idp-host>/realms/<realm>/protocol/saml/descriptor \
   --auth-email-list @example.com
 ```
@@ -164,7 +164,7 @@ portal expose 3000 --name my-app --identity-path /absolute/path/to/identity.json
 Do these in order. Stop and ask the user for the missing value instead of guessing it.
 
 1. Get the SMTP server as `host:port`, for example `smtp.gmail.com:587`. Port 465 uses TLS from the start. On any other port the server must offer STARTTLS. Only a server at `localhost`, `127.0.0.1` or `::1` can receive plaintext.
-2. Get the SMTP username, when the server requires a login. The password reaches Portal only as `AUTH_SMTP_PASSWORD` in the environment of the shell that runs `portal expose`, never on the command line. Handle it as step 5 of the oidc section handles the client secret: the user reads it at a prompt and starts the tunnel in their own terminal, and you do not ask for it, type it, print it, or write it to a file. Username and password are set together or not at all.
+2. Get the SMTP username, when the server requires a login. The password reaches Portal only as `AUTH_SMTP_PASSWORD` in the environment of the shell that runs `portal http`, never on the command line. Handle it as step 5 of the oidc section handles the client secret: the user reads it at a prompt and starts the tunnel in their own terminal, and you do not ask for it, type it, print it, or write it to a file. Username and password are set together or not at all.
 3. Get the sender for `--auth-smtp-from`: one address that the SMTP account can send from, with an optional display name such as `"Portal <login@example.com>"`. Every mail comes from it, and no visitor input can change it.
 4. Decide who may sign in. `--auth-email-list` is required with `email`; without at least one entry Portal refuses to start, because anyone could make the tunnel mail any address.
    - `alice@example.com`: that address.
@@ -188,7 +188,7 @@ $secret = Read-Host 'SMTP password' -AsSecureString; $env:AUTH_SMTP_PASSWORD = [
 Then, in that same shell, the user starts the tunnel (on PowerShell, on one line):
 
 ```sh
-portal expose 3000 --name my-app --identity-path /absolute/path/to/identity.json \
+portal http 3000 --name my-app --identity-path /absolute/path/to/identity.json \
   --auth email --auth-smtp-addr smtp.gmail.com:587 \
   --auth-smtp-username you@gmail.com --auth-smtp-from you@gmail.com \
   --auth-email-list alice@example.com --auth-email-list @example.com
@@ -213,18 +213,18 @@ portal expose 3000 --name my-app --identity-path /absolute/path/to/identity.json
 
   ```sh
   (umask 077 && mkdir -p ~/.config/portal && openssl rand -hex 32 > ~/.config/portal/my-app.proof)
-  AUTH_IDENTITY_PROOF="$(cat ~/.config/portal/my-app.proof)" portal expose 3000 --name my-app --auth credential --auth-identity-headers
+  AUTH_IDENTITY_PROOF="$(cat ~/.config/portal/my-app.proof)" portal http 3000 --name my-app --auth credential --auth-identity-headers
   ```
 
   The app reads the same file. Never print the file or the header value, and tell the user that the app must not log `X-Portal-Proof`. Use one secret per tunnel: it reaches every upstream of the tunnel, in cleartext over a plain `http` upstream. A persistent agent tunnel cannot send the proof.
 - A session works from the app's own origin. When a request carries the session cookie and an `Origin` of another origin, Portal answers `403` to an upgrade such as a WebSocket and to any method other than `GET`, `HEAD`, or `OPTIONS`. A request without `Origin`, a request with `X-Portal-Access-Credential`, and a form post with `Origin: null` that a browser marks with `Sec-Fetch-Site: same-origin` (a page with `Referrer-Policy: no-referrer` sends one) are not affected.
 - A session works only on a host the tunnel holds now, and any other `Host` gets `421`. A default tunnel has only the short URL. A session there lasts as long as the relay keeps the tunnel's lease on the name: a short network drop does not end it, but visitors sign in again after the tunnel or the relay restarts, or after the two-minute lease expires, such as in a long outage or a laptop sleep. A sign-in that began before then does not finish. A Local TLS tunnel (`--tls-auto`) also has an address-bound URL. Sessions on it survive all of these, so give that URL to anyone who should not have to sign in again. A credential outlives a restart on either host.
-- Sign-in cannot be combined with `--tcp`, `--udp` or `--cache`; the tunnel refuses to start. Portal answers ten exact paths itself and never forwards them to the app: `/_portal/auth/login`, `/_portal/auth/challenge`, `/_portal/auth/verify`, `/_portal/auth/redeem`, `/_portal/auth/callback`, `/_portal/auth/saml/acs`, `/_portal/auth/saml/metadata`, `/_portal/auth/email/request`, `/_portal/auth/email/redeem` and `/_portal/auth/logout`. The app must not need those paths; other paths under `/_portal/auth/` reach it behind the sign-in check.
+- Sign-in cannot be combined with `--cache`; the tunnel refuses to start. Portal answers ten exact paths itself and never forwards them to the app: `/_portal/auth/login`, `/_portal/auth/challenge`, `/_portal/auth/verify`, `/_portal/auth/redeem`, `/_portal/auth/callback`, `/_portal/auth/saml/acs`, `/_portal/auth/saml/metadata`, `/_portal/auth/email/request`, `/_portal/auth/email/redeem` and `/_portal/auth/logout`. The app must not need those paths; other paths under `/_portal/auth/` reach it behind the sign-in check.
 - Sessions use a `Secure`, `HttpOnly` cookie that Portal removes before forwarding the request to the app.
 
 ## Persistent agent
 
-The same settings are fields of a `[[tunnels]]` entry, except `--auth-identity-proof`, which has no key: an agent tunnel cannot send the identity proof, and the agent does not read `AUTH_IDENTITY_PROOF`. The agent does not read the `AUTH_OIDC_*` variables and has no way to refer to a secret, so a client secret can only be stored in the TOML file as plain text. Tell the user so, and store it only after they explicitly accept that risk (the rule is in `references/safety-and-verification.md`). If they do not, the user runs the tunnel with `portal expose` from their own terminal, as step 5 of the oidc section describes.
+The same settings are fields of a `[[tunnels]]` entry, except `--auth-identity-proof`, which has no key: an agent tunnel cannot send the identity proof, and the agent does not read `AUTH_IDENTITY_PROOF`. The agent does not read the `AUTH_OIDC_*` variables and has no way to refer to a secret, so a client secret can only be stored in the TOML file as plain text. Tell the user so, and store it only after they explicitly accept that risk (the rule is in `references/safety-and-verification.md`). If they do not, the user runs the tunnel with `portal http` from their own terminal, as step 5 of the oidc section describes.
 
 When they accept, first make the config file private, before any secret exists: `chmod 600 <config>`, and check that its folder is not open to other users. A new file takes the user's umask, often `0644`. A recent agent clears the group and other permissions itself before it stores a secret (on Windows it checks the file's ACL), but an older one writes the file with the mode it already has, so a `0644` file would hold the secret readable by everyone from the moment it is saved, and a file you write by hand is never tightened. Do it first either way. Then, without learning or writing the secret yourself, leave `auth_oidc_client_secret` out of the entry, and once the agent runs ask the user to type it in the dashboard. In `portal agent dashboard` they select the tunnel and open the Access screen (`F4`), type the secret in the Client secret row (hidden as typed; `F3` shows it so they can check it), and apply with `F2`. The agent writes it to the config file and restarts that tunnel only. Until then visitors cannot finish signing in with a provider that issues a secret. Writing it into the TOML file yourself is the fallback only when the user insists on it, after the same explicit acceptance and the same `0600` first, and then you handle the secret: never print it or paste it into logs or the final answer.
 
@@ -287,7 +287,7 @@ Without signing in as the user:
 | `unsupported application auth provider ""` | `--auth-allow`, `--auth-email-list`, `--auth-identity-headers`, `--auth-identity-proof`, or an `--auth-oidc-*`, `--auth-saml-*` or `--auth-smtp-*` flag was given without `--auth`. |
 | `identity proof (--auth-identity-proof / AUTH_IDENTITY_PROOF) requires --auth-identity-headers` | Add `--auth-identity-headers`, or drop the proof. |
 | `identity proof (--auth-identity-proof / AUTH_IDENTITY_PROOF) must be at least 16 characters of visible ASCII without spaces` | Generate the value with `openssl rand -hex 32` as above. |
-| `HTTP tunnel cannot be combined with TCP or UDP` | Remove `--tcp` / `--udp`, or drop sign-in. |
+| `HTTP tunnel cannot be combined with TCP or UDP` | Remove `tcp` / `udp` in `config.toml`, or drop sign-in. |
 | `application auth cannot be combined with relay cache` | Remove `--cache`, or drop sign-in. |
 | `request host is not a public address of this tunnel` (`421`) | The request named a host the tunnel does not hold now: a mistyped `Host`, an alias the tunnel lost, or a lease being refreshed. Check the addresses in the tunnel's `service ready at` line. During a lease refresh, retry once the tunnel is back. |
 | `request origin is not allowed` (`403`) from a signed-in page | A page on another origin called this app with the session cookie. Serve that page from this app's origin. A credential header does not help in a browser: it forces a preflight, and the gate answers that with `401`. |

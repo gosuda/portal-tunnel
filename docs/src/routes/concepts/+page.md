@@ -33,10 +33,10 @@ TLS; see [the cache trust boundary](/security-model#opt-in-static-cache).
 
 ## Default Stream Path
 
-The standard exposure command is:
+The standard HTTP exposure command is:
 
 ```bash
-portal expose 3000
+portal http 3000
 ```
 
 The resulting public URL is standard HTTPS, but the relay **does not** terminate tenant TLS.
@@ -89,7 +89,7 @@ multiple internal routers opaque to Portal. Portal does not construct a relay ch
 or store IVNP topology in discovery or leases.
 
 ```bash
-portal expose 3000 --overlay
+portal http 3000 --overlay
 ```
 
 `--overlay` prefers an available overlay gateway. Direct reverse transport remains
@@ -104,9 +104,9 @@ See [the architecture and protocol flow](/architecture#ivnp-backed-overlay-netwo
 Routed HTTP mode mounts multiple local HTTP upstreams behind one public URL:
 
 ```bash
-portal expose --name myapp \
-  --http-route /api=http://127.0.0.1:3001 \
-  --http-route /=http://127.0.0.1:5173
+portal http --name myapp \
+  --route /api=http://127.0.0.1:3001 \
+  --route /=http://127.0.0.1:5173
 ```
 
 The relay still acts strictly as a transport pipe; the local tunnel process
@@ -124,9 +124,9 @@ Routed HTTP mode also integrates native micropayments. By attaching pricing to a
 HTTP route and providing `--x402-pay-to`:
 
 ```bash
-portal expose --name paid-app \
-  --http-route "/paid=http://127.0.0.1:3001 GET:0.01" \
-  --http-route /=http://127.0.0.1:5173 \
+portal http --name paid-app \
+  --route "/paid=http://127.0.0.1:3001 GET:0.01" \
+  --route /=http://127.0.0.1:5173 \
   --x402-pay-to 0x...
 ```
 
@@ -142,7 +142,7 @@ clients consume `/x402/prepare` directly and supply `X-PAYMENT`.
 For services that require a dedicated public TCP port rather than an HTTPS hostname:
 
 ```bash
-portal expose localhost:25565 --name minecraft --tcp
+portal tcp localhost:25565 --name minecraft
 ```
 
 The relay allocates a port from its configured range (`MIN_PORT`-`MAX_PORT`) and
@@ -156,11 +156,11 @@ applications should supply their own protocol-level security.
 For real-time datagram protocols:
 
 ```bash
-portal expose localhost:8080 --udp --udp-addr localhost:19132
+portal udp localhost:19132
 ```
 
 The relay allocates a public UDP port and multiplexes incoming datagrams over a
-QUIC tunnel backhaul to the local UDP target specified by `--udp-addr`.
+QUIC tunnel backhaul to the local UDP target.
 
 ---
 

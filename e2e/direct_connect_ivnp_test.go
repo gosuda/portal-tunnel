@@ -197,7 +197,7 @@ func TestDirectConnectViaPortalAddressMetadataAndIVNPNet(t *testing.T) {
 	t.Cleanup(func() { stopRelay(t, relay) })
 
 	// 2. Start parallel IVNP Direct Connect listener and publish its signed
-	// DirectStatement inside the Portal lease metadata (same flow as `portal expose --direct`).
+	// DirectStatement inside the Portal lease metadata (same flow as `portal http --direct`).
 	serviceID, err := identity.Generate("meta-app")
 	if err != nil {
 		t.Fatalf("identity.Generate(): %v", err)

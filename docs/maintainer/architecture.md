@@ -39,8 +39,9 @@ granted friendly alias. The Local TLS canonical origin remains tunnel-owned.
   and wallet challenge code it shares with the agent.
 
 - `cmd/portal-tunnel/tunnel`: owns the tunnel configuration of the CLI and the
-  agent. `tunnel.Config` holds what the user set through `portal expose` flags, a
-  `[[tunnels]]` entry of the agent config, or an Agent API request.
+  agent. `tunnel.Config` holds what the user set through `portal http`,
+  `portal tcp`, or `portal udp` flags, a `[[tunnels]]` entry of the agent
+  config, or an Agent API request.
   `Config.Resolve` prepares an execution copy of the same type: it
   normalizes the values, fills in the defaults, and validates the result. A
   component with settings of its own keeps its type and its keys with its owner:
@@ -62,11 +63,12 @@ granted friendly alias. The Local TLS canonical origin remains tunnel-owned.
   endpoints; reading status does not retain a second relay snapshot.
 
 - `cmd/portal-tunnel/agent/dashboard`: owns the terminal UI of the agent:
-  panes, input handling, and rendering. It reads tunnel state through the
-  control client (`agent.Status`, status types) and applies changes
-  through the same control API any client uses. `dashboard.RunDashboard` is
-  the only entry; the agent package owns tunnel lifecycle and never imports
-  the dashboard.
+  panes, input handling, rendering, and foreground TUI lifecycle
+  (`dashboard.RunDashboard` and `dashboard.RunForeground`). It reads tunnel
+  state through the control client (`agent.Status`, status types) and applies
+  changes through the same control API any client uses. The `agent` package owns
+  tunnel and OS service lifecycle (`agent.StartService`, `agent.StopService`,
+  `agent.RestartService`, `agent.RunService`) and never imports the dashboard.
 
 - `portal/discovery`: provides blind collaborator relay selection for `sdk.Exposure`.
   Relay selection returns public relay priorities; Portal does not construct an

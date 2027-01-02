@@ -53,7 +53,7 @@ not provide the live tunnel's native channel-binding guarantees. Reassigning
 an alias keeps the same browser origin: relay invalidation does not clear
 cookies, storage, service workers, or browser caches.
 
-`portal expose --serve ./dist --cache` explicitly permits selected relays to
+`portal http --serve ./dist --cache` explicitly permits selected relays to
 store the site's files and terminate browser TLS. Cached connections therefore
 expose HTTP headers and content to the serving relay. If that connection falls
 back to the live origin, it still trusts the relay; browser-to-origin end-to-end
@@ -73,7 +73,7 @@ See [cache configuration](/configuration#static-relay-cache) for expiry and limi
 
 ## Application Access Authentication
 
-`portal expose 3000 --auth siwe` places a SIWE login gate at the local tunnel
+`portal http 3000 --auth siwe` places a SIWE login gate at the local tunnel
 HTTP endpoint. `--auth credential` uses Portal-native credentials instead. Those
 credentials are signed by a distinct
 key derived from the tunnel identity and bind the subject, tunnel identity,

@@ -10,17 +10,17 @@ Install the Portal CLI and expose a local HTTP service through only this relay:
 
 ~~~bash
 curl -fsSL %s/api/install.sh | bash
-portal expose 3000 --relays %s --discovery=false
+portal http 3000 --relays %s --discovery=false
 ~~~
 
 On Windows PowerShell:
 
 ~~~powershell
 $ProgressPreference = 'SilentlyContinue'; irm %s/api/install.ps1 | iex;
-portal expose 3000 --relays %s --discovery=false
+portal http 3000 --relays %s --discovery=false
 ~~~
 
-The expose command prints the public tunnel URL after registration. Replace 3000 with a local port or address such as localhost:8080.
+The tunnel command prints the public tunnel URL after registration. Replace 3000 with a local port or address such as localhost:8080.
 
 ## Relay Selection
 
@@ -32,13 +32,13 @@ The expose command prints the public tunnel URL after registration. Replace 3000
 Expose a named local service:
 
 ~~~bash
-portal expose localhost:8080 --name my-app --relays %s --discovery=false
+portal http localhost:8080 --name my-app --relays %s --discovery=false
 ~~~
 
 Serve a local directory directly:
 
 ~~~bash
-portal expose --serve ./dist --name my-site --relays %s --discovery=false
+portal http --serve ./dist --name my-site --relays %s --discovery=false
 ~~~
 
 ## Documentation

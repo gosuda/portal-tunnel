@@ -6,8 +6,8 @@ description: Complete reference for Portal CLI commands, flags, and usage exampl
 # CLI Reference
 
 The `portal` CLI exposes local services through Portal relay servers. The relay
-provides transport and routing. The tunnel process decides whether a connection
-is handled as the default HTTPS stream, routed HTTP, raw TCP, or UDP.
+provides transport and routing, while explicit protocol subcommands (`portal http`,
+`portal tcp`, and `portal udp`) select the tunnel runtime mode.
 
 ## Install
 
@@ -39,7 +39,9 @@ not create a config file.
 
 | Command | Purpose |
 |---------|---------|
-| `portal expose` | Expose one local service or one routed HTTP bundle |
+| `portal http` | Expose a local HTTP/WebSocket target, static site (`--serve`), or routed HTTP bundle (`--route`) |
+| `portal tcp` | Allocate a dedicated raw TCP port on the relay and bridge it to a local TCP target |
+| `portal udp` | Allocate a dedicated raw UDP port on the relay and bridge datagrams to a local UDP target |
 | `portal connect` | Forward a local TCP and/or UDP port to an IVNP Direct Connect service |
 | `portal auth issue` | Issue a Portal-native application access credential |
 | `portal list` | Print relay URLs resolved for this invocation |
@@ -47,95 +49,97 @@ not create a config file.
 | `portal update` | Replace the CLI with the latest release |
 | `portal version` | Print the current version |
 
-## `portal expose`
+## `portal http`, `portal tcp`, and `portal udp`
 
 Common workflows:
 
 ```bash
-portal expose 3000
-portal expose 3000 --auth siwe
-portal expose --serve ./dist
-portal expose localhost:25565 --tcp
+portal http 3000
+portal http 3000 --auth siwe
+portal http --serve ./dist
+portal tcp localhost:25565
+portal udp localhost:19132
 ```
 
-Expose a local service with optional flags:
+Expose a local HTTP/WebSocket service with optional flags:
 
 ```bash
-portal expose [flags] <target>
+portal http [flags] <target>
 ```
 
 Or run routed HTTP mode:
 
 ```bash
-portal expose [flags] --http-route "PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT]" [...]
+portal http [flags] --route "PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT]" [...]
 ```
 
-The payment suffix is optional; omit it for free routes.
+Or expose a dedicated raw TCP or UDP service:
+
+```bash
+portal tcp [flags] <port | host:port>
+portal udp [flags] <port | host:port>
+```
+
+The payment suffix on `--route` is optional; omit it for free routes.
 
 ### Target Formats
 
 | Format | Example | Resolves to |
 |--------|---------|-------------|
-| Bare port | `3000` | `127.0.0.1:3000` |
-| Host and port | `localhost:8080` | `localhost:8080` |
-| URL host | `http://127.0.0.1:3000` | `127.0.0.1:3000` |
+| Bare port | `3000` | `http://127.0.0.1:3000` (`portal http`) or `127.0.0.1:3000` (`portal tcp`/`udp`) |
+| Host and port | `localhost:8080` | `http://localhost:8080` (`portal http`) or `localhost:8080` (`portal tcp`/`udp`) |
+| HTTP(S) URL (`portal http`) | `http://127.0.0.1:3000/api` | `http://127.0.0.1:3000/api` (preserves base path and query) |
 
 A port is a number from 1 to 65535. A host without a port, such as `abc`,
 resolves to port 80.
-
-URL inputs are accepted for address parsing. Paths, queries, and fragments are
-not supported. An HTTP tunnel, for example with `--inspect` or application
-auth, is different: its target is an HTTP upstream, and a target URL keeps its
-base path and query.
 
 ### Mode Selection
 
 | Mode | Example | Notes |
 |------|---------|-------|
-| Default HTTPS stream | `portal expose 3000` | Relay routes by SNI; tunnel process terminates tenant TLS |
-| Static site | `portal expose --serve ./dist` | Serves a directory or an HTML file with SPA fallback |
-| Routed HTTP | `portal expose --http-route /api=3001 --http-route /=5173` | Tunnel process runs the HTTP reverse proxy |
-| Dedicated raw TCP | `portal expose localhost:25565 --tcp` | Relay allocates a public TCP port |
-| UDP relay | `portal expose 8080 --udp --udp-addr 19132` | Relay allocates a public UDP port |
+| HTTP / WebSocket service | `portal http 3000` | Relay routes by SNI; tunnel terminates tenant TLS and runs the HTTP gateway |
+| Static site | `portal http --serve ./dist` | Serves a directory or an HTML file with SPA fallback |
+| Routed HTTP | `portal http --route /api=3001 --route /=5173` | Mounts multiple local HTTP services behind one public URL |
+| Dedicated raw TCP | `portal tcp localhost:25565` | Relay allocates a public TCP port |
+| Dedicated raw UDP | `portal udp localhost:19132` | Relay allocates a public UDP port |
 
 ### Flags
 
-`portal expose --help` (or `portal help expose`) lists common flags first, then
-advanced flags for metadata, provider settings, and operations. Both groups are
-accepted in the same command; advanced flags do not require a configuration file.
+`portal http --help` (or `portal help http`) lists common flags first, then
+advanced flags for metadata, provider settings, and operations. `portal tcp --help`
+and `portal udp --help` register only shared relay, identity, Direct Connect,
+liveness, and process-lifetime flags (`--overlay-require` is excluded on `portal udp`).
 
 #### Common Flags
 
-| Flag | Type | Default | Description |
-|------|------|---------|-------------|
-| `--name` | string | | Select this service under the signing identity and request its friendly alias; one normalized DNS label, at most 63 ASCII characters. Overrides a legacy saved name without rewriting the identity file |
-| `--relays` | string | registry | Additional relay API URLs, comma-separated |
-| `--discovery` | bool | `true` | Include registry relays, relay discovery expansion and public Direct Connect networks |
-| `--overlay` | bool | `false` | Prefer an [IVNP overlay path](/concepts#ivnp-backed-overlay-networking) for reverse streams when available; retains direct fallback and suppresses `ReportedIP` self-reporting; when combined with `--udp`, UDP uses the relay's QUIC backhaul |
-| `--overlay-require` | bool | `false` | Require an IVNP overlay gateway and fail closed if unavailable; suppresses `ReportedIP` self-reporting (env: `OVERLAY_REQUIRE`); cannot be combined with `--udp` because the UDP backhaul connects directly to the relay |
-| `--direct` | bool | `false` | Enable the parallel IVNP Direct Connect listener alongside the untouched HTTPS relay path and publish a signed `direct_statement` in lease metadata (env: `DIRECT_ENABLED`); cannot be combined with `--cache`; with `--discovery=false` and no `--relays`, the tunnel has no HTTPS URL |
-| `--http-route` | string | | HTTP route mapping in `PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT]` form; repeatable; route amounts require `--x402-pay-to` |
-| `--serve` | string | | Serve a local directory or HTML file; unknown paths fall back to the entry HTML |
-| `--tcp` | bool | `false` | Request a dedicated raw TCP port on the relay |
-| `--replica` | bool | `false` | Join HTTP replicas sharing one service identity key and URL; requires a supporting relay; excludes dedicated TCP/UDP ports, relay cache, overlay, email/SAML authentication, and Nano payments; Keyless HTTP replicas need `--name` or a legacy saved name |
-| `--udp` | bool | `false` | Enable public UDP relay in addition to the default stream path |
-| `--auth` | string | | Protect HTTP application access with `siwe`, `credential`, `oidc`, `saml`, or `email`; cannot be combined with `--cache` |
-| `--auth-allow` | string | | Principal allowed to sign in with `siwe` (Ethereum wallet) or `credential` (subject); repeat for multiple principals (empty allows any valid principal); `oidc` and `saml` also read it, as `--auth-email-list`; requires `--auth` |
-| `--auth-email-list` | string | | Who may sign in with `oidc` or `saml` (verified email, `@example.com` domain, or `sub:<subject>`) or `email` (email or `@example.com` domain); repeat for multiple entries (at least one entry is required); requires `--auth` |
-| `--auth-oidc-issuer` | string | | OIDC issuer URL for `--auth oidc` (env: `AUTH_OIDC_ISSUER`) |
-| `--auth-oidc-client-id` | string | | OIDC client ID for `--auth oidc` (env: `AUTH_OIDC_CLIENT_ID`) |
-| `--auth-oidc-client-secret` | string | | Optional OIDC client secret for `--auth oidc` (env: `AUTH_OIDC_CLIENT_SECRET`) |
-| `--auth-saml-metadata-url` | string | | SAML identity provider metadata URL for `--auth saml` (env: `AUTH_SAML_METADATA_URL`) |
-| `--auth-saml-metadata-file` | string | | SAML identity provider metadata file, instead of the URL, for `--auth saml` (env: `AUTH_SAML_METADATA_FILE`) |
-| `--auth-saml-entity-id` | string | `https://<host>/_portal/auth/saml/metadata` | SAML service provider entity ID for `--auth saml` (env: `AUTH_SAML_ENTITY_ID`) |
-| `--auth-saml-subject-attribute` | string | NameID | SAML attribute that names the visitor for `--auth saml`, such as `email` (env: `AUTH_SAML_SUBJECT_ATTRIBUTE`) |
-| `--auth-smtp-addr` | string | | SMTP server `host:port` that sends the login links for `--auth email`; port 465 uses TLS from the start, any other port must offer STARTTLS, and only `localhost`, `127.0.0.1` or `::1` may use plaintext (env: `AUTH_SMTP_ADDR`) |
-| `--auth-smtp-username` | string | | SMTP username for `--auth email`; set it together with the password, or leave both empty for a server that needs no login (env: `AUTH_SMTP_USERNAME`) |
-| `--auth-smtp-password` | string | | SMTP password for `--auth email`, with spaces around it dropped; pass it by environment variable, because process lists show arguments (env: `AUTH_SMTP_PASSWORD`) |
-| `--auth-smtp-from` | string | | The one sender address of every login link for `--auth email`, with an optional display name (env: `AUTH_SMTP_FROM`) |
-| `--x402-pay-to` | string | | Payment recipient address for this tunnel |
-| `--ban-mitm` | bool | `false` | Ban relay when the MITM self-probe detects TLS termination |
-| `--identity-path` | string | `identity.json` | Identity JSON file path; created automatically when missing |
+| Flag | Commands | Type | Default | Description |
+|------|----------|------|---------|-------------|
+| `--name` | `http`, `tcp`, `udp` | string | | Select this service under the signing identity and request its friendly alias; one normalized DNS label, at most 63 ASCII characters. Overrides a legacy saved name without rewriting the identity file |
+| `--relays` | `http`, `tcp`, `udp` | string | registry | Additional relay API URLs, comma-separated |
+| `--discovery` | `http`, `tcp`, `udp` | bool | `true` | Include registry relays, relay discovery expansion and public Direct Connect networks |
+| `--overlay` | `http`, `tcp`, `udp` | bool | `false` | Prefer an [IVNP overlay path](/concepts#ivnp-backed-overlay-networking) for reverse streams when available; retains direct fallback and suppresses `ReportedIP` self-reporting; on `portal udp`, UDP uses the relay's QUIC backhaul |
+| `--overlay-require` | `http`, `tcp` | bool | `false` | Require an IVNP overlay gateway and fail closed if unavailable; suppresses `ReportedIP` self-reporting (env: `OVERLAY_REQUIRE`); unavailable on `portal udp` because UDP backhauls connect directly to the relay |
+| `--direct` | `http`, `tcp`, `udp` | bool | `false` | Enable the parallel IVNP Direct Connect listener alongside the untouched HTTPS/raw relay path and publish a signed `direct_statement` in lease metadata (env: `DIRECT_ENABLED`); cannot be combined with `--cache`; with `--discovery=false` and no `--relays`, the tunnel has no public relay endpoint |
+| `--route` | `http` | string | | HTTP route mapping in `PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT]` form; repeatable; route amounts require `--x402-pay-to` |
+| `--serve` | `http` | string | | Serve a local directory or HTML file; unknown paths fall back to the entry HTML |
+| `--replica` | `http` | bool | `false` | Join HTTP replicas sharing one service identity key and URL; requires a supporting relay; excludes relay cache, overlay, email/SAML authentication, and Nano payments; Keyless HTTP replicas need `--name` or a legacy saved name |
+| `--auth` | `http` | string | | Protect HTTP application access with `siwe`, `credential`, `oidc`, `saml`, or `email`; cannot be combined with `--cache` |
+| `--auth-allow` | `http` | string | | Principal allowed to sign in with `siwe` (Ethereum wallet) or `credential` (subject); repeat for multiple principals (empty allows any valid principal); `oidc` and `saml` also read it, as `--auth-email-list`; requires `--auth` |
+| `--auth-email-list` | `http` | string | | Who may sign in with `oidc` or `saml` (verified email, `@example.com` domain, or `sub:<subject>`) or `email` (email or `@example.com` domain); repeat for multiple entries (at least one entry is required); requires `--auth` |
+| `--auth-oidc-issuer` | `http` | string | | OIDC issuer URL for `--auth oidc` (env: `AUTH_OIDC_ISSUER`) |
+| `--auth-oidc-client-id` | `http` | string | | OIDC client ID for `--auth oidc` (env: `AUTH_OIDC_CLIENT_ID`) |
+| `--auth-oidc-client-secret` | `http` | string | | Optional OIDC client secret for `--auth oidc` (env: `AUTH_OIDC_CLIENT_SECRET`) |
+| `--auth-saml-metadata-url` | `http` | string | | SAML identity provider metadata URL for `--auth saml` (env: `AUTH_SAML_METADATA_URL`) |
+| `--auth-saml-metadata-file` | `http` | string | | SAML identity provider metadata file, instead of the URL, for `--auth saml` (env: `AUTH_SAML_METADATA_FILE`) |
+| `--auth-saml-entity-id` | `http` | string | `https://<host>/_portal/auth/saml/metadata` | SAML service provider entity ID for `--auth saml` (env: `AUTH_SAML_ENTITY_ID`) |
+| `--auth-saml-subject-attribute` | `http` | string | NameID | SAML attribute that names the visitor for `--auth saml`, such as `email` (env: `AUTH_SAML_SUBJECT_ATTRIBUTE`) |
+| `--auth-smtp-addr` | `http` | string | | SMTP server `host:port` that sends the login links for `--auth email`; port 465 uses TLS from the start, any other port must offer STARTTLS, and only `localhost`, `127.0.0.1` or `::1` may use plaintext (env: `AUTH_SMTP_ADDR`) |
+| `--auth-smtp-username` | `http` | string | | SMTP username for `--auth email`; set it together with the password, or leave both empty for a server that needs no login (env: `AUTH_SMTP_USERNAME`) |
+| `--auth-smtp-password` | `http` | string | | SMTP password for `--auth email`, with spaces around it dropped; pass it by environment variable, because process lists show arguments (env: `AUTH_SMTP_PASSWORD`) |
+| `--auth-smtp-from` | `http` | string | | The one sender address of every login link for `--auth email`, with an optional display name (env: `AUTH_SMTP_FROM`) |
+| `--x402-pay-to` | `http` | string | | Payment recipient address for this tunnel |
+| `--ban-mitm` | `http`, `tcp`, `udp` | bool | `false` | Ban relay when the MITM self-probe detects TLS termination |
+| `--identity-path` | `http`, `tcp`, `udp` | string | `identity.json` | Identity JSON file path; created automatically when missing |
 
 #### Advanced Flags
 
@@ -164,14 +168,13 @@ accepted in the same command; advanced flags do not require a configuration file
 | `--x402-endpoint` | string | | Optional Sui RPC, Casper facilitator, or Nano RPC endpoint; repeatable |
 | `--x402-facilitator-token` | string | `CSPR_CLOUD_API_KEY` | Casper facilitator authorization token; prefer the environment variable so the secret is not exposed in the process arguments |
 | `--x402-option` | string | | Network-specific option in `KEY=VALUE` form passed to the x402-facilitator paywall, such as `nano_claims_file=/var/lib/portal/claims.jsonl` or `nano_require_binding=true`; repeatable; an unsupported option is an error |
-| `--strip-request-header` | string | | Client request header removed before proxied HTTP forwards it upstream; repeatable; case-insensitive; applies to HTTP and WebSocket upgrades; `Host` and `X-Forwarded-Proto` are rejected; the tunnel always replaces or removes `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Prefix` itself; requires a positional HTTP target or `--http-route`; incompatible with `--serve` |
-| `--cache` | bool | `false` | Opt in to relay storage and browser TLS termination for `--serve` |
-| `--cache-ttl` | duration | `0` | Requested offline cache lifetime; `0` uses relay policy; requires `--cache` |
+| `--strip-request-header` | string | | Client request header removed before proxied HTTP forwards it upstream (`portal http`); repeatable; case-insensitive; applies to HTTP and WebSocket upgrades; `Host` and `X-Forwarded-Proto` are rejected; the tunnel always replaces or removes `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Prefix` itself; requires a positional HTTP target or `--route`; incompatible with `--serve` |
+| `--cache` | bool | `false` | Opt in to relay storage and browser TLS termination for `--serve` (`portal http`) |
+| `--cache-ttl` | duration | `0` | Requested offline cache lifetime (`portal http`); `0` uses relay policy; requires `--cache` |
 | `--log-format` | string | `text` | Log output format; `json` sends application log records as one structured JSON record per line on stdout for machine integration; top-level command errors stay on stderr (see [Machine-Readable Relay Lifecycle](#machine-readable-relay-lifecycle)) |
 | `--exit-on-stdin-eof` | bool | `false` | Bind the tunnel lifetime to a caller-owned stdin pipe or socket; closing its last writer requests normal shutdown |
-| `--udp-addr` | string | | Local UDP target; defaults to the primary target when `--udp` is enabled |
 | `--health-addr` | string | | Optional `host:port` for `GET /healthz`. Returns 200 while the process is live, even when waiting for relay approval. |
-| `--inspect` | bool | `false` | Enable the local HTTP traffic inspector on an ephemeral `127.0.0.1` port; no body capture by default; excludes TCP, UDP, and relay cache |
+| `--inspect` | bool | `false` | Enable the local HTTP traffic inspector on an ephemeral `127.0.0.1` port (`portal http`); no body capture by default; excludes relay cache |
 | `--inspect-bodies` | bool | `false` | Capture request/response body previews up to 8 KiB each; may expose secrets; requires `--inspect` |
 | `--direct-relayed-only` | bool | `false` | Disable 0-hop direct and LAN shortcuts on Direct Connect; forces relayed IVNP hops (implies `--direct`, env: `DIRECT_RELAYED_ONLY`) |
 | `--direct-lan` | bool | discovery setting | Enable 0-hop local LAN direct discovery for Direct Connect (ignored with `--direct-relayed-only`, env: `DIRECT_LAN`) |
@@ -183,11 +186,11 @@ accepted in the same command; advanced flags do not require a configuration file
 ### Local HTTP traffic inspector
 
 ```bash
-portal expose 3000 --inspect
+portal http 3000 --inspect
 # The log's inspector_url points to http://127.0.0.1:<assigned-port>.
 
 # Explicitly opt in to body previews when needed:
-portal expose 3000 --inspect --inspect-bodies
+portal http 3000 --inspect --inspect-bodies
 ```
 
 Open the logged `inspector_url` locally. The bundled UI refreshes every second
@@ -236,9 +239,9 @@ reverse-proxy it, or publish captures containing private data.
 ### IVNP-backed overlay networking
 
 ```bash
-portal expose 3000 --overlay
+portal http 3000 --overlay
 # Fail closed if no overlay gateway is available:
-portal expose 3000 --overlay-require
+portal http 3000 --overlay-require
 ```
 
 This asks the relay to prefer an available overlay gateway for reverse streams.
@@ -264,7 +267,7 @@ connections (including a service's signed restriction) are outbound-only.
 Outbound-only connections reject transit participation and `--lan`, except
 that relayed-only connections ignore `--lan`.
 
-For private Direct Connect, set `--discovery=false` on `expose` and
+For private Direct Connect, set `--discovery=false` on `portal http`, `tcp`, or `udp` and
 `--default-relays=false` on `connect`. Each side independently excludes public
 IVNP and I2P, including when connecting by URL or signed statement. Configure
 an exclusive mesh (`--direct-mesh-config` / `--mesh-config`) or explicitly
@@ -274,7 +277,7 @@ is rejected. This does not hide the service from an explicitly selected relay
 or change how that relay routes its own traffic.
 
 Forward a local TCP and/or UDP port directly to a service exposed with
-`portal expose --direct`:
+`--direct`:
 
 ```bash
 portal connect https://my-app.gosunuts.xyz --listen 127.0.0.1:8080
@@ -323,9 +326,9 @@ For example, repeat `--name blog` when restarting a service with a newly created
 identity file:
 
 ```bash
-portal expose 3000 --identity-path ./identity.json --name blog
+portal http 3000 --identity-path ./identity.json --name blog
 # On later runs, keep --name blog to select the same service.
-portal expose 3000 --identity-path ./identity.json --name blog
+portal http 3000 --identity-path ./identity.json --name blog
 ```
 
 Omitting `--name` on a later Keyless HTTP run chooses a new random service name
@@ -355,7 +358,7 @@ the removed URLs must upgrade; alias-capable older clients retain live aliases.
 ### Tunnel-owned Local TLS
 
 ```bash
-portal expose 3000 --name blog --identity-path identity.json \
+portal http 3000 --name blog --identity-path identity.json \
   --tls-auto --tls-require-local
 ```
 
@@ -397,21 +400,19 @@ exporter verification; see the [security model](/security-model#local-tls-servic
 - Certificate monitoring requires `--tls-monitor-state-dir`; its baseline and
   resolver options alone are invalid. Monitoring cannot be used with raw TCP,
   relay static cache, or browser/WASM exposures.
-- Choose one of `<target>`, `--serve`, or `--http-route`.
-- `--serve` cannot be combined with `--tcp` or `--udp`.
+- On `portal http`, choose one of `<target>`, `--serve`, or `--route`.
 - `--cache` requires `--serve` and cannot be combined with `--ban-mitm`.
 - `--cache-ttl` requires `--cache`; a nonzero value must be between `1s` and
   `8760h` and is clamped by the relay.
-- `--http-route` cannot be combined with `--tcp` or `--udp`.
-- `--strip-request-header` requires a positional HTTP target or `--http-route`; it applies to
+- `--strip-request-header` requires a positional HTTP target or `--route`; it applies to
   every proxied HTTP upstream, including WebSocket upgrades. `Host` and
   `X-Forwarded-Proto` are rejected. The tunnel always sets `X-Forwarded-For` and
   `X-Forwarded-Host` for the upstream, and `X-Forwarded-Prefix` on a route with a
   prefix, so a visitor's copy of these never arrives, listed or not. Any other
   header can be removed, including one such as `X-Forwarded-Custom`. Static sites
   do not proxy request headers, so `--serve` cannot be combined with this option.
-- `--tcp` and `--udp` require matching transport support on the relay.
-- Route payment amounts are part of `--http-route` and require a tunnel-owned
+- `portal tcp` and `portal udp` require matching transport support on the relay.
+- Route payment amounts are part of `--route` and require a tunnel-owned
   `--x402-pay-to`.
 - Tunnel paid routes use Sui mainnet by default. Casper requires an explicit
   `--x402-network casper:...` and `--x402-asset`; it uses the hosted facilitator
@@ -429,7 +430,7 @@ Applications launching Portal as a subprocess can own its lifetime through a
 stdin pipe:
 
 ```bash
-portal expose --http-route /=7317 --identity-path ./portal-identity.json \
+portal http --route /=7317 --identity-path ./portal-identity.json \
   --exit-on-stdin-eof --log-format json
 ```
 
@@ -466,11 +467,11 @@ owns the tunnel's lifetime; it adds no daemon or control API.
 
 ### Machine-Readable Relay Lifecycle
 
-Integrations that launch `portal expose` as a subprocess can track relay
+Integrations that launch `portal http`, `portal tcp`, or `portal udp` as a subprocess can track relay
 readiness without parsing human-facing messages:
 
 ```bash
-portal expose 3000 --log-format json
+portal http 3000 --log-format json
 ```
 
 | Guarantee | Behavior |
@@ -527,22 +528,22 @@ stream opens, so the line also means that the relay accepts the lease.
 Expose a local web app:
 
 ```bash
-portal expose 3000
+portal http 3000
 ```
 
 Protect the app with tunnel-local SIWE login:
 
 ```bash
-portal expose 3000 --auth siwe
+portal http 3000 --auth siwe
 # Restrict login and pass the verified identity to the upstream.
-portal expose 3000 --auth siwe --auth-allow 0x1234... --auth-identity-headers
+portal http 3000 --auth siwe --auth-allow 0x1234... --auth-identity-headers
 ```
 
 Protect it without requiring a browser wallet, then issue a host-scoped
 credential from the tunnel identity:
 
 ```bash
-portal expose 3000 --name myapp --auth credential
+portal http 3000 --name myapp --auth credential
 portal auth issue myapp.example.com --subject alice --expires 720h
 ```
 
@@ -550,7 +551,7 @@ Protect it with a standard OpenID Connect provider (see
 [OpenID Connect](/siwe-authentication#openid-connect-oidc)):
 
 ```bash
-portal expose 3000 --auth oidc \
+portal http 3000 --auth oidc \
   --auth-oidc-issuer https://accounts.google.com \
   --auth-oidc-client-id <client-id> \
   --auth-email-list alice@example.com
@@ -558,14 +559,14 @@ portal expose 3000 --auth oidc \
 
 `--auth-email-list` is required with `--auth oidc`. The `AUTH_OIDC_*` variables
 are read only with `--auth oidc`, so exporting them for one service does not affect
-another `portal expose`. An `--auth-oidc-*` flag given on the command line
+another `portal http`. An `--auth-oidc-*` flag given on the command line
 without `--auth oidc` is rejected.
 
 Protect it with a SAML 2.0 identity provider (see
 [SAML 2.0](/siwe-authentication#saml-20)):
 
 ```bash
-portal expose 3000 --auth saml \
+portal http 3000 --auth saml \
   --auth-saml-metadata-url https://idp.example.com/realms/main/protocol/saml/descriptor \
   --auth-email-list @example.com
 ```
@@ -579,7 +580,7 @@ account (see [Email links](/siwe-authentication#email-links)):
 
 ```bash
 # AUTH_SMTP_PASSWORD is set in this shell first, at a prompt
-portal expose 3000 --auth email \
+portal http 3000 --auth email \
   --auth-smtp-addr smtp.gmail.com:587 \
   --auth-smtp-username you@gmail.com \
   --auth-smtp-from you@gmail.com \
@@ -603,7 +604,7 @@ combined with relay cache mode or raw TCP/UDP exposure.
 Use a custom name and relay:
 
 ```bash
-portal expose localhost:8080 \
+portal http localhost:8080 \
   --name myapp \
   --relays https://portal.example.com \
   --discovery=false
@@ -612,9 +613,9 @@ portal expose localhost:8080 \
 Run routed HTTP mode:
 
 ```bash
-portal expose --name myapp \
-  --http-route /api=http://127.0.0.1:3001 \
-  --http-route /=http://127.0.0.1:5173
+portal http --name myapp \
+  --route /api=http://127.0.0.1:3001 \
+  --route /=http://127.0.0.1:5173
 ```
 
 Route matching is longest-prefix-first. `/api` matches `/api/*` and strips the
@@ -623,27 +624,27 @@ Route matching is longest-prefix-first. `/api` matches `/api/*` and strips the
 Expose a Minecraft server:
 
 ```bash
-portal expose localhost:25565 --name minecraft --tcp
+portal tcp localhost:25565 --name minecraft
 ```
 
-Enable UDP alongside the default stream target:
+Expose a UDP game or datagram service:
 
 ```bash
-portal expose localhost:8080 --udp --udp-addr localhost:19132 --name game
+portal udp localhost:19132 --name game
 ```
 
 Ban relays on MITM probe detection:
 
 ```bash
-portal expose 3000 --ban-mitm
+portal http 3000 --ban-mitm
 ```
 
 Publish a paid HTTP route:
 
 ```bash
-portal expose --name paid-app \
-  --http-route "/paid=http://127.0.0.1:3001 GET:0.01" \
-  --http-route /=http://127.0.0.1:5173 \
+portal http --name paid-app \
+  --route "/paid=http://127.0.0.1:3001 GET:0.01" \
+  --route /=http://127.0.0.1:5173 \
   --x402-pay-to 0x...
 ```
 
@@ -707,21 +708,21 @@ header still receive x402 payment-required responses from the tunnel.
 ### Serve A Static Site
 
 ```bash
-portal expose --serve ./dist
+portal http --serve ./dist
 # An HTML file serves its containing folder with that file as the SPA entry.
-portal expose --serve ./site/index.html
+portal http --serve ./site/index.html
 ```
 
 Unknown paths fall back to the entry HTML file. Keep private files outside the
 served directory. Path traversal (`..`) is refused, and a symlink whose target is
 outside the folder answers `404`; a symlink inside the folder is followed. Static serving
-is available in both `expose` and agent TOML; the agent format supports `serve` but
+is available in both `portal http` and agent TOML; the agent format supports `serve` but
 not relay cache options (`cache` or `cache_ttl`).
 
 To opt in to storage and TLS termination at one selected relay:
 
 ```bash
-portal expose --serve ./dist --cache --cache-ttl 1h \
+portal http --serve ./dist --cache --cache-ttl 1h \
   --relays https://gosunuts.xyz --discovery=false
 ```
 
@@ -753,7 +754,7 @@ portal auth issue myapp.example.com --subject alice --expires 720h
 The command prints a bearer credential and an HTTPS redeem URL. `<host>` is the
 published hostname, or an `https://` URL of it; the default port `:443` is
 ignored, and a relay on another port must include it (`myapp.example.com:8443`).
-Use it with a tunnel started via `portal expose ... --auth credential`. API
+Use it with a tunnel started via `portal http ... --auth credential`. API
 clients can send the credential in `X-Portal-Access-Credential`; Portal
 validates and removes that header before forwarding the request upstream.
 
@@ -834,36 +835,37 @@ Prints the installed version string and exits.
 
 ## Behavior Notes
 
-- `portal expose` and `portal list` check the latest published GitHub Release in
-  the background. A `main` merge or branch artifact is not offered to installed
-  clients until the release is created with matching binary and checksum assets.
-- `portal expose` loads or creates a signing identity at `identity.json` or
+- `portal http`, `portal tcp`, `portal udp`, and `portal list` check the latest
+  published GitHub Release in the background. A `main` merge or branch artifact
+  is not offered to installed clients until the release is created with matching
+  binary and checksum assets.
+- Tunnel commands load or create a signing identity at `identity.json` or
   `--identity-path`.
 - Multiple relay URLs are registered independently. A failed relay does not stop
   healthy relays from serving.
-- With `--discovery=false`, nothing replaces a failed relay, so `portal expose`
-  logs each relay's error and exits with a nonzero status once every relay has
-  failed, for example when each relay rejects the registration. With discovery
-  enabled, it keeps running while discovery selects other relays.
+- With `--discovery=false`, nothing replaces a failed relay, so the tunnel
+  command logs each relay's error and exits with a nonzero status once every
+  relay has failed, for example when each relay rejects the registration. With
+  discovery enabled, it keeps running while discovery selects other relays.
 - With discovery enabled, the tunnel consumes relay `/discovery` results and
   reconciles its relay pool.
 - MITM self-probing logs suspected termination by default; relay banning requires `--ban-mitm`.
-- When the local stream target is unreachable, the tunnel returns an HTTP 503
-  page to browser-style clients.
-- Routed HTTP mode is HTTP-only and runs inside the tunnel process.
-- Routed HTTP mode keeps the browser's `Host` for every upstream and sends
+- When the local HTTP target is unreachable, `portal http` returns an HTTP 502/503
+  response to browser-style clients.
+- `portal http` keeps the browser's `Host` for every upstream and sends
   `X-Forwarded-Proto: https`; a local dev server that checks `Host` (such as
   Vite's `server.allowedHosts`) must allow the public hostname.
-- `--tcp` requires relay TCP port transport, a valid `MIN_PORT`/`MAX_PORT`
+- `portal tcp` requires relay TCP port transport, a valid `MIN_PORT`/`MAX_PORT`
   range, and TCP port transport enabled in the admin panel.
-- `--udp` requires relay UDP transport, a valid `MIN_PORT`/`MAX_PORT` range, UDP
+- `portal udp` requires relay UDP transport, a valid `MIN_PORT`/`MAX_PORT` range, UDP
   enabled in the admin panel, and the public `PORTAL_URL` port reachable over
   UDP for the QUIC backhaul.
-- Bare `portal [flags]` is not accepted; use `portal expose` explicitly.
+- Bare `portal [flags]` is not accepted; use `portal http`, `portal tcp`, or
+  `portal udp` explicitly.
 - Runtime `APP_*`, `RELAYS`, and `DEFAULT_RELAYS` environment variable fallbacks
   are not used.
 - An invalid boolean or integer in an environment variable that the command reads,
-  such as `UDP_ENABLED=yes` for `portal expose` or `DIRECT_LAN=yes` for
+  such as `OVERLAY_ENABLED=yes` for `portal http` or `DIRECT_LAN=yes` for
   `portal connect`, stops it with `invalid environment values`, even when
   the flag is also given.
 

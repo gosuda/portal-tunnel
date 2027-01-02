@@ -5,14 +5,14 @@ description: Run durable multi-tunnel Portal services from a local config file.
 
 # Portal Agent
 
-`portal agent` is the long-lived version of `portal expose`. It runs one local
-agent process, reads a TOML config file, and keeps every declared tunnel
-registered with the selected relays.
+`portal agent` is the long-lived multi-tunnel companion to `portal http`,
+`portal tcp`, and `portal udp`. It runs one local agent process, reads a TOML
+config file, and keeps every declared tunnel registered with the selected relays.
 
 Use the agent when tunnels should survive terminal closes, login sessions, or
-manual restarts. Use `portal expose` for one-off development sessions.
-Applications that own a subprocess tunnel's lifetime can use
-[`portal expose --exit-on-stdin-eof`](/cli-reference#application-owned-tunnel-lifetime)
+manual restarts. Use `portal http`, `portal tcp`, or `portal udp` for one-off
+development sessions. Applications that own a subprocess tunnel's lifetime can use
+[`portal http --exit-on-stdin-eof`](/cli-reference#application-owned-tunnel-lifetime)
 to stop it when their stdin pipe closes, including after an application crash.
 The agent instead runs independently of the calling application.
 
@@ -77,7 +77,7 @@ serve = "./dist"
 `serve` accepts a directory containing `index.html` or an HTML file such as
 `./dist/main.html`. Relative paths resolve from the directory containing
 `config.toml`. The file's parent directory is served when a file is selected;
-unknown request paths fall back to the entry file, as with `portal expose --serve`.
+unknown request paths fall back to the entry file, as with `portal http --serve`.
 The entry file must exist when the tunnel starts. Edit `serve` in TOML and
 restart the tunnel or agent to change the site path.
 
@@ -92,7 +92,7 @@ email address and `email` for email links, as
 first. An agent tunnel cannot send the `X-Portal-Proof` identity proof yet: the
 tunnel config has no key for it, and the agent does not read the CLI's
 `AUTH_IDENTITY_PROOF` variable. When the application needs to verify the
-identity headers, run the tunnel with `portal expose` and `AUTH_IDENTITY_PROOF`
+identity headers, run the tunnel with `portal http` and `AUTH_IDENTITY_PROOF`
 instead ([details](/siwe-authentication#verifying-the-identity-headers)).
 
 `oidc` also needs `auth_oidc_issuer` and `auth_oidc_client_id`, and accepts an optional `auth_oidc_client_secret`. The agent takes them from the tunnel config, not from the CLI's `AUTH_OIDC_*` variables:
@@ -229,7 +229,7 @@ the default state directory or an explicit `--state-dir`.
 ### Docker Compose
 
 The [bundled Compose setup](https://github.com/gosuda/portal-tunnel/blob/main/cmd/portal-tunnel/README.md#docker-compose)
-runs `portal expose`, not the agent. Its instructions cover the persistent identity
+runs `portal http`, not the agent. Its instructions cover the persistent identity
 and host directory permissions.
 
 ## Remote Access to a Home Service
@@ -470,7 +470,7 @@ Common fields:
 |-------|-------------|
 | `id` | Stable local tunnel ID used by the dashboard and control API |
 | `name` | Selects this service under the signing key; overrides a legacy saved name without rewriting the identity file |
-| `target` | Local TCP target, equivalent to `portal expose <target>` |
+| `target` | Local target, equivalent to `portal http|tcp|udp <target>` |
 | `http_routes` | Routed HTTP mappings; cannot be combined with `target`, `serve`, `tcp`, or `udp` |
 | `serve` | Static site directory or HTML file; relative to the config file's directory |
 | `inspect` | Opt-in [local HTTP traffic inspector](/cli-reference#local-http-traffic-inspector), disabled by default; each tunnel gets its own ephemeral loopback listener |

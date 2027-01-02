@@ -70,8 +70,7 @@ Run the Minecraft server locally on its default TCP port, `25565`, then start
 the tunnel:
 
 ```bash
-portal expose localhost:25565 \
-  --tcp \
+portal tcp localhost:25565 \
   --name minecraft \
   --relays https://relay.example.com \
   --discovery=false
@@ -98,8 +97,7 @@ Terraria's dedicated server uses TCP port `7777` by default. Start the server,
 then expose it with raw TCP:
 
 ```bash
-portal expose localhost:7777 \
-  --tcp \
+portal tcp localhost:7777 \
   --name terraria \
   --relays https://relay.example.com \
   --discovery=false
@@ -115,9 +113,7 @@ Palworld's default game port is UDP `8211`. Start the dedicated server locally,
 then expose its UDP listener:
 
 ```bash
-portal expose localhost:8211 \
-  --udp \
-  --udp-addr localhost:8211 \
+portal udp localhost:8211 \
   --name palworld \
   --relays https://relay.example.com \
   --discovery=false

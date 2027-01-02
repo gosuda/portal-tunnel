@@ -270,7 +270,7 @@ func (r *benchRelay) start(b *testing.B) {
 	r.server = server
 }
 
-// expose runs a tunnel the way portal expose does and waits for its URL.
+// expose runs a tunnel the way portal http/tcp/udp does and waits for its URL.
 func (r *benchRelay) expose(b *testing.B, config tunnel.Config) (sdk.RelayStatus, types.Identity) {
 	b.Helper()
 	if len(config.RelayURLs) == 0 {

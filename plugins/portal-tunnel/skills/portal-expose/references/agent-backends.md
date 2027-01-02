@@ -8,7 +8,7 @@ These services give whoever reaches them a shell as the user, so treat every one
 
 - **The app keeps its own gate.** Portal's `--auth` sign-in (see `application-auth.md`) can stand in front of browser web UIs, but it does not replace the app's pairing or token, and native WebSocket clients (such as Orca Mobile or Orca Desktop) cannot follow Portal's `303` browser login redirect. Confirm the app enforces its own token or pairing through the public URL before handing the URL off.
 - **Bind to loopback.** The app listens on `127.0.0.1` only; Portal connects to it there. Never change or widen the app to `0.0.0.0` to make Portal work.
-- **Routed HTTP, not the plain target.** Use `--http-route /=<port>`. It sets `X-Forwarded-For` and `X-Forwarded-Proto: https`, which web apps use to tell a remote visitor from the local user and to accept their own same-origin requests, and it carries WebSocket upgrades.
+- **Use `portal http`.** `portal http <port>` (or `--route /=<port>`) sets `X-Forwarded-For` and `X-Forwarded-Proto: https`, which web apps use to tell a remote visitor from the local user and to accept their own same-origin requests, and it carries WebSocket upgrades.
 - **Strip trust headers the app believes.** When the app trusts a header from a local proxy (a Tailscale login, a forwarded user), add `--strip-request-header <name>` so a visitor cannot send their own copy.
 - **Keep the address private and stable.**
   - Use `--hide` so the lease stays off the relay's public listing.
@@ -26,7 +26,7 @@ These services give whoever reaches them a shell as the user, so treat every one
 - **Command:** choose the random part of the name once, for example with `openssl rand -hex 8`, and reuse the same name and identity file on every run so paired devices keep the same endpoint:
 
   ```sh
-  portal expose --http-route /=6768 \
+  portal http 6768 \
     --name orca-<random-hex> \
     --identity-path /absolute/path/outside/repo/orca.json \
     --relays <relay> --discovery=false --hide
@@ -50,12 +50,12 @@ These services give whoever reaches them a shell as the user, so treat every one
 [Ovis](https://github.com/ovis-sh/ovis) is a browser and phone client for [herdr](https://github.com/herdrdev/herdr) and `herdr-core` panes running Claude Code, Codex, OpenCode, and other agents. Facts below follow the Ovis user guide's "Behind a reverse proxy" section; check the installed version's guide when they disagree.
 
 - **Defaults:** `HOST=127.0.0.1`, `PORT=7317`.
-- **Requirements:** Portal v2.6.1 or later on the client and the relay (for `--http-route` with `--strip-request-header`), and `OVIS_TOKEN` set before exposing. With a public address and no token, anyone who reaches it gets in until the first device pairs. Plain `portal expose 7317` sends no `X-Forwarded-Proto`, and the app refuses its own requests with `invalid_origin`.
+- **Requirements:** `OVIS_TOKEN` set before exposing. With a public address and no token, anyone who reaches it gets in until the first device pairs. `portal http` automatically sends `X-Forwarded-Proto: https`, which Ovis requires for same-origin requests.
 - **Never** set `OVIS_TAILSCALE_SERVE_ONLY=1` while Portal reaches the port.
 - **Command:** choose the random part of the name once, for example with `openssl rand -hex 8`, and reuse the same name on every run.
 
   ```sh
-  portal expose --http-route /=7317 \
+  portal http 7317 \
     --strip-request-header Tailscale-User-Login \
     --name ovis-<random-hex> \
     --identity-path /absolute/path/outside/repo/ovis.json \

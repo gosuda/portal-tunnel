@@ -75,7 +75,7 @@ const (
 // credential to any credential issued from the gate's identity.
 //
 // IdentityProof is a secret, like OIDCClientSecret and SMTPPassword: it is sent
-// upstream with the identity headers and must not be logged. Only portal expose
+// upstream with the identity headers and must not be logged. Only portal http
 // sets it; the agent config and the Agent API have no key for it.
 //
 // PublicHosts lists the hosts the application holds now, and the email provider

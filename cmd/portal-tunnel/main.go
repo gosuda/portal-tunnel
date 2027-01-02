@@ -34,6 +34,7 @@ import (
 )
 
 var (
+	errExposeRemoved             = errors.New("\"expose\" was removed; use \"portal http\", \"portal tcp\", or \"portal udp\"")
 	errCacheTTLRequiresCache     = errors.New("--cache-ttl requires --cache")
 	errAuthSubcommandMustBeIssue = errors.New("auth subcommand must be issue")
 	errTunnelIsRequired          = errors.New("tunnel is required")
@@ -46,52 +47,68 @@ var (
 func main() {
 	zerolog.SetGlobalLevel(zerolog.InfoLevel)
 	log.Logger = log.Output(zerolog.NewConsoleWriter())
-	if err := cli.RunCommands(os.Args[1:], os.Stdout, os.Stderr, printRootUsage, map[string]cli.CommandFunc{
-		"expose":  runExposeCommand,
-		"connect": runConnectCommand,
-		"agent":   runAgentCommand,
-		"auth":    runAuthCommand,
-		"list":    runListCommand,
-		"update":  runUpdateCommand,
-		"version": func(args []string) error {
-			fmt.Fprintln(os.Stdout, types.ReleaseVersion)
-			return nil
-		},
-		"help": cli.MakeHelpCommand(printRootUsage, []cli.HelpTopic{
-			{Name: "expose", Usage: printExposeUsage},
-			{Name: "connect", Usage: printConnectUsage},
-			{Name: "agent", Usage: printAgentUsage},
-			{Name: "auth", Usage: printAuthUsage},
-			{Name: "list", Usage: printListUsage},
-			{Name: "update", Usage: printUpdateUsage},
-		}),
-	}); err != nil {
+	if err := runRootCommand(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		logger := log.Output(zerolog.ConsoleWriter{Out: os.Stderr})
 		logger.Error().Err(err).Msg("portal tunnel exited with error")
 		os.Exit(1)
 	}
 }
 
-type exposeFlags struct {
+func runRootCommand(args []string, stdout, stderr io.Writer) error {
+	return cli.RunCommands(args, stdout, stderr, printRootUsage, map[string]cli.CommandFunc{
+		"http":    runHTTPCommand,
+		"tcp":     runTCPCommand,
+		"udp":     runUDPCommand,
+		"expose":  func([]string) error { return errExposeRemoved },
+		"connect": runConnectCommand,
+		"agent":   runAgentCommand,
+		"auth":    runAuthCommand,
+		"list":    runListCommand,
+		"update":  runUpdateCommand,
+		"version": func([]string) error {
+			fmt.Fprintln(stdout, types.ReleaseVersion)
+			return nil
+		},
+		"help": cli.MakeHelpCommand(printRootUsage, []cli.HelpTopic{
+			{Name: "http", Usage: printHTTPUsage},
+			{Name: "tcp", Usage: printTCPUsage},
+			{Name: "udp", Usage: printUDPUsage},
+			{Name: "connect", Usage: printConnectUsage},
+			{Name: "agent", Usage: printAgentUsage},
+			{Name: "auth", Usage: printAuthUsage},
+			{Name: "list", Usage: printListUsage},
+			{Name: "update", Usage: printUpdateUsage},
+		}),
+	})
+}
+
+type sharedTunnelFlags struct {
 	relayCSV       string
 	tags           string
-	httpRoutes     []string
-	x402Options    []string
 	discovery      bool
 	directLAN      bool
 	banMITM        bool
-	cache          bool
-	cacheTTL       time.Duration
 	healthAddr     string
 	logFormat      string
 	exitOnStdinEOF bool
 }
 
-func registerIdentityAuthFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *exposeFlags, env *cli.Env) {
+type httpFlags struct {
+	sharedTunnelFlags
+	routes      []string
+	x402Options []string
+	cache       bool
+	cacheTTL    time.Duration
+}
+
+func registerSharedTunnelFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *sharedTunnelFlags, env *cli.Env, allowOverlayRequire bool) {
 	fs.StringVar(&flags.relayCSV, "relays", "", "Additional Portal relay server API URLs (comma-separated; scheme omitted defaults to https)")
 	fs.BoolVar(&flags.discovery, "discovery", true, "Include bootstrap relays, relay discovery and public Direct Connect networks")
+	env.Int(fs, &cfg.MaxActiveRelays, "max-active-relays", discovery.DefaultMaxActiveRelays, nil, "Maximum auto-selected public relays to keep connected", "MAX_ACTIVE_RELAYS")
 	env.Bool(fs, &cfg.Overlay, "overlay", false, "Prefer IVNP overlay transport when available", "OVERLAY_ENABLED")
-	env.Bool(fs, &cfg.OverlayRequire, "overlay-require", false, "Require IVNP overlay transport (fail closed; never fall back to direct reverse transport)", "OVERLAY_REQUIRE")
+	if allowOverlayRequire {
+		env.Bool(fs, &cfg.OverlayRequire, "overlay-require", false, "Require IVNP overlay transport (fail closed; never fall back to direct reverse transport)", "OVERLAY_REQUIRE")
+	}
 	env.Bool(fs, &cfg.Direct, "direct", false, "Enable parallel IVNP Direct Connect listener alongside the tunnel (does not alter the HTTPS relay path)", "DIRECT_ENABLED")
 	env.Bool(fs, &cfg.DirectRelayedOnly, "direct-relayed-only", false, "Restrict Direct Connect to relayed IVNP paths (disables 0-hop and LAN shortcuts)", "DIRECT_RELAYED_ONLY")
 	env.Bool(fs, &flags.directLAN, "direct-lan", true, "Allow 0-hop local LAN direct discovery for Direct Connect (ignored with --direct-relayed-only)", "DIRECT_LAN")
@@ -108,6 +125,25 @@ func registerIdentityAuthFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *expo
 	fs.StringVar(&cfg.Owner, "owner", "", "Service owner metadata")
 	fs.StringVar(&cfg.Thumbnail, "thumbnail", "", "Service thumbnail URL metadata")
 	fs.BoolVar(&cfg.Hide, "hide", false, "Hide service from relay listing screens")
+	fs.StringVar(&flags.healthAddr, "health-addr", "", "Optional address (host:port) for GET /healthz (process liveness, not relay readiness)")
+	fs.StringVar(&flags.logFormat, "log-format", "text", "Log output format: text (default human-readable console) or json (one structured JSON log record per line on stdout; integrations filter relay lifecycle records by event=relay_status)")
+	fs.BoolVar(&flags.exitOnStdinEOF, "exit-on-stdin-eof", false, "Stop when the caller-owned stdin pipe closes; requires a pipe or socket, ignores bytes, and uses normal tunnel shutdown")
+}
+
+func registerHTTPFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *httpFlags) *cli.Env {
+	env := cli.NewEnv(os.Environ())
+	registerSharedTunnelFlags(fs, cfg, &flags.sharedTunnelFlags, env, true)
+
+	fs.BoolVar(&cfg.Replica, "replica", false, "Join HTTP replicas sharing this service identity key; requires a supporting relay; excludes relay cache, overlay, email/SAML authentication, and Nano payments")
+	fs.BoolVar(&cfg.TLSAuto, "tls-auto", false, "Obtain and renew exact service.address certificates; canonical TLS never falls back to Keyless")
+	fs.StringVar(&cfg.TLSStateDir, "tls-state-dir", "", "Persistent certificate/key directory for --tls-auto (default identity path plus .tls; required with --identity-json)")
+	fs.BoolVar(&cfg.TLSRequireLocal, "tls-require-local", false, "Require relay support for the Local TLS namespace; reject legacy-only relays")
+	fs.StringVar(&cfg.TLSCert, "tls-cert", "", "Tenant certificate chain PEM file; requires --tls-key and never falls back to relay signing")
+	fs.StringVar(&cfg.TLSKey, "tls-key", "", "Tenant private key PEM file; requires --tls-cert")
+	fs.StringVar(&cfg.TLSMonitorStateDir, "tls-monitor-state-dir", "", "Enable evaluation-only certificate monitoring and persist evidence here; sends hostname queries to public DNS and CertSpotter")
+	fs.StringVar(&cfg.TLSMonitorBaseline, "tls-monitor-baseline", "", "Operator-managed CAA/SPKI baseline JSON file; requires --tls-monitor-state-dir")
+	fs.StringVar(&cfg.TLSMonitorDNSResolver, "tls-monitor-dns-resolver", "", "Independent DNS resolver IP:port (default 1.1.1.1:53); requires --tls-monitor-state-dir")
+
 	fs.StringVar(&cfg.Provider, "auth", "", "Protect HTTP application access with siwe, credential, oidc, saml, or email authentication")
 	cli.RepeatedStringFlag(fs, &cfg.Allow, "auth-allow", "Principal allowed to sign in with siwe (Ethereum wallet) or credential (subject); repeat to allow multiple principals (empty allows any valid principal). oidc and saml also read it, as --auth-email-list")
 	cli.RepeatedStringFlag(fs, &cfg.EmailList, "auth-email-list", "Who may sign in with oidc, saml, or email: an email address, an @domain, or, for oidc and saml, sub:<subject>; repeat to allow multiple entries (at least one is required)")
@@ -124,9 +160,7 @@ func registerIdentityAuthFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *expo
 	env.String(fs, &cfg.SMTPUsername, "auth-smtp-username", "", "Optional SMTP username for --auth email; requires --auth-smtp-password", "AUTH_SMTP_USERNAME")
 	env.String(fs, &cfg.SMTPPassword, "auth-smtp-password", "", "SMTP password for --auth email. Pass it by environment variable, not on the command line, because process lists show arguments", "AUTH_SMTP_PASSWORD")
 	env.String(fs, &cfg.SMTPFrom, "auth-smtp-from", "", "Fixed sender address of the login links of --auth email, such as \"Portal <login@example.com>\"", "AUTH_SMTP_FROM")
-}
 
-func registerPaymentTransportFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *exposeFlags, env *cli.Env) {
 	fs.StringVar(&cfg.PayTo, "x402-pay-to", "", "Payment recipient address for this tunnel")
 	fs.BoolVar(&cfg.Testnet, "x402-testnet", false, "Use the testnet for x402 payments when --x402-network is omitted; default is Sui mainnet")
 	fs.StringVar(&cfg.Network, "x402-network", "", "x402 CAIP-2 network supported by the x402-facilitator paywall, such as sui:mainnet, sui:testnet, casper:casper, casper:casper-test, or nano:mainnet; default is Sui")
@@ -134,36 +168,30 @@ func registerPaymentTransportFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *
 	cli.RepeatedStringFlag(fs, &cfg.Endpoints, "x402-endpoint", "x402 chain RPC or hosted facilitator endpoint; repeat for Sui RPC fallback, while Casper uses the first facilitator endpoint and Nano verifies each payment on every listed RPC node (at least two)")
 	env.String(fs, &cfg.FacilitatorToken, "x402-facilitator-token", "", "Casper facilitator authorization token", "CSPR_CLOUD_API_KEY")
 	cli.RepeatedStringFlag(fs, &flags.x402Options, "x402-option", "Network-specific x402 option in KEY=VALUE form, passed to the facilitator unchanged, such as nano_claims_file=/var/lib/portal/claims.jsonl or nano_require_binding=true; repeatable; an option the network does not support is an error")
-	cli.RepeatedStringFlag(fs, &flags.httpRoutes, "http-route", "HTTP route mapping in PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT] form; repeat to aggregate multiple local HTTP services behind one public URL")
-	cli.RepeatedStringFlag(fs, &cfg.StripRequestHeaders, "strip-request-header", "Client request header removed before proxied HTTP forwards it upstream; repeat for multiple headers; case-insensitive; applies to HTTP and WebSocket upgrades; Host and X-Forwarded-Proto are rejected; the tunnel always replaces or removes X-Forwarded-For, X-Forwarded-Host, and X-Forwarded-Prefix itself; requires a positional HTTP target or --http-route; incompatible with --serve")
+
+	cli.RepeatedStringFlag(fs, &flags.routes, "route", "HTTP route mapping in PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT] form; repeat to aggregate multiple local HTTP services behind one public URL")
+	cli.RepeatedStringFlag(fs, &cfg.StripRequestHeaders, "strip-request-header", "Client request header removed before proxied HTTP forwards it upstream; repeat for multiple headers; case-insensitive; applies to HTTP and WebSocket upgrades; Host and X-Forwarded-Proto are rejected; the tunnel always replaces or removes X-Forwarded-For, X-Forwarded-Host, and X-Forwarded-Prefix itself; requires a positional HTTP target or --route; incompatible with --serve")
 	fs.StringVar(&cfg.Serve, "serve", "", "Serve a local static site: pass a directory (served with index.html) or an HTML file (its folder is served with that file as the SPA/CSR entry). Unknown paths fall back to the entry file")
 	fs.BoolVar(&flags.cache, "cache", false, "Allow selected relays to store --serve content and terminate browser TLS; cached responses lose end-to-end TLS to this client")
 	fs.DurationVar(&flags.cacheTTL, "cache-ttl", 0, "Requested offline cache lifetime, clamped by the relay; 0 uses relay policy (requires --cache)")
-	env.Bool(fs, &cfg.UDPEnabled, "udp", false, "Enable public UDP relay in addition to the default TCP relay", "UDP_ENABLED")
-	env.String(fs, &cfg.UDPAddr, "udp-addr", "", "Local UDP target address for relayed datagrams (host:port or port only); defaults to the target when --udp is enabled", "UDP_ADDR")
-	env.Bool(fs, &cfg.TCPEnabled, "tcp", false, "Request a dedicated TCP port on the relay for raw TCP services (no TLS; e.g., Minecraft, game servers)", "TCP_ENABLED")
-	env.Int(fs, &cfg.MaxActiveRelays, "max-active-relays", discovery.DefaultMaxActiveRelays, nil, "Maximum auto-selected public relays to keep connected", "MAX_ACTIVE_RELAYS")
-	fs.StringVar(&flags.healthAddr, "health-addr", "", "Optional address (host:port) for GET /healthz (process liveness, not relay readiness)")
 	fs.BoolVar(&cfg.Inspect, "inspect", false, "Inspect HTTP traffic using an ephemeral localhost-only UI; selected headers only, no bodies by default")
 	fs.BoolVar(&cfg.InspectBodies, "inspect-bodies", false, "Capture up to 8 KiB of each HTTP request/response body in memory; bodies may contain secrets (requires --inspect)")
-	fs.StringVar(&flags.logFormat, "log-format", "text", "Log output format: text (default human-readable console) or json (one structured JSON log record per line on stdout; integrations filter relay lifecycle records by event=relay_status)")
-	fs.BoolVar(&flags.exitOnStdinEOF, "exit-on-stdin-eof", false, "Stop when the caller-owned stdin pipe closes; requires a pipe or socket, ignores bytes, and uses normal tunnel shutdown")
+	return env
 }
 
-func registerExposeFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *exposeFlags) *cli.Env {
-	fs.BoolVar(&cfg.Replica, "replica", false, "Join HTTP replicas sharing this service identity key; requires a supporting relay; excludes dedicated TCP/UDP ports, relay cache, overlay, email/SAML authentication, and Nano payments")
-	fs.BoolVar(&cfg.TLSAuto, "tls-auto", false, "Obtain and renew exact service.address certificates; canonical TLS never falls back to Keyless")
-	fs.StringVar(&cfg.TLSStateDir, "tls-state-dir", "", "Persistent certificate/key directory for --tls-auto (default identity path plus .tls; required with --identity-json)")
-	fs.BoolVar(&cfg.TLSRequireLocal, "tls-require-local", false, "Require relay support for the Local TLS namespace; reject legacy-only relays")
-	fs.StringVar(&cfg.TLSCert, "tls-cert", "", "Tenant certificate chain PEM file; requires --tls-key and never falls back to relay signing")
-	fs.StringVar(&cfg.TLSKey, "tls-key", "", "Tenant private key PEM file; requires --tls-cert")
-	fs.StringVar(&cfg.TLSMonitorStateDir, "tls-monitor-state-dir", "", "Enable evaluation-only certificate monitoring and persist evidence here; sends hostname queries to public DNS and CertSpotter")
-	fs.StringVar(&cfg.TLSMonitorBaseline, "tls-monitor-baseline", "", "Operator-managed CAA/SPKI baseline JSON file; requires --tls-monitor-state-dir")
-	fs.StringVar(&cfg.TLSMonitorDNSResolver, "tls-monitor-dns-resolver", "", "Independent DNS resolver IP:port (default 1.1.1.1:53); requires --tls-monitor-state-dir")
-	env := cli.NewEnv(os.Environ())
-	registerIdentityAuthFlags(fs, cfg, flags, env)
-	registerPaymentTransportFlags(fs, cfg, flags, env)
-	return env
+func applySharedTunnelFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *sharedTunnelFlags) {
+	cfg.RelayURLs = utils.SplitCSV(flags.relayCSV)
+	cfg.Tags = utils.SplitCSV(flags.tags)
+	cfg.Discovery = &flags.discovery
+	if strings.TrimSpace(os.Getenv("DIRECT_LAN")) != "" {
+		cfg.DirectLAN = &flags.directLAN
+	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "direct-lan" {
+			cfg.DirectLAN = &flags.directLAN
+		}
+	})
+	cfg.BanMITM = &flags.banMITM
 }
 
 func configureLogFormat(format string) error {
@@ -178,37 +206,170 @@ func configureLogFormat(format string) error {
 	}
 }
 
-func runExposeCommand(args []string) error {
-	installer.StartUpdateCheck(types.ReleaseVersion)
-
+func parseHTTPCommand(args []string, usage func(io.Writer)) (tunnel.Config, sharedTunnelFlags, error) {
 	var cfg tunnel.Config
-	var flags exposeFlags
-	fs := cli.NewFlagSet("expose", printExposeUsage)
-	env := registerExposeFlags(fs, &cfg, &flags)
-	if err := cli.ParseFlagSet(fs, args, printExposeUsage); err != nil {
+	var flags httpFlags
+	fs := cli.NewFlagSet("http", usage)
+	env := registerHTTPFlags(fs, &cfg, &flags)
+	if err := cli.ParseFlagSet(fs, args, usage); err != nil {
+		return tunnel.Config{}, sharedTunnelFlags{}, err
+	}
+	if err := env.Err(); err != nil {
+		return tunnel.Config{}, sharedTunnelFlags{}, err
+	}
+	rawTarget, err := cli.OptionalSingleArg(fs.Args(), "target")
+	if err != nil {
+		if usage != nil {
+			usage(os.Stderr)
+		}
+		return tunnel.Config{}, sharedTunnelFlags{}, err
+	}
+	cfg, err = tunnelConfigFromHTTPFlags(fs, cfg, flags, rawTarget)
+	if err != nil {
+		if usage != nil {
+			usage(os.Stderr)
+		}
+		return tunnel.Config{}, sharedTunnelFlags{}, err
+	}
+	return cfg, flags.sharedTunnelFlags, nil
+}
+
+func tunnelConfigFromHTTPFlags(fs *flag.FlagSet, cfg tunnel.Config, flags httpFlags, rawTarget string) (tunnel.Config, error) {
+	if !flags.cache && flags.cacheTTL != 0 {
+		return tunnel.Config{}, errCacheTTLRequiresCache
+	}
+	for _, raw := range flags.routes {
+		route, err := tunnel.ParseHTTPRoute(raw)
+		if err != nil {
+			return tunnel.Config{}, fmt.Errorf("--route %q: %w", raw, err)
+		}
+		cfg.HTTPRoutes = append(cfg.HTTPRoutes, route)
+	}
+	for _, raw := range flags.x402Options {
+		key, value, err := gateway.ParseX402Option(raw)
+		if err != nil {
+			return tunnel.Config{}, fmt.Errorf("--x402-option: %w", err)
+		}
+		if cfg.Options == nil {
+			cfg.Options = make(map[string]string)
+		}
+		cfg.Options[key] = value
+	}
+	if rawTarget = strings.TrimSpace(rawTarget); rawTarget != "" {
+		upstream, err := utils.NormalizeHTTPUpstream(rawTarget)
+		if err != nil {
+			return tunnel.Config{}, fmt.Errorf("target: %w", err)
+		}
+		cfg.TargetAddr = upstream.String()
+	} else if strings.TrimSpace(cfg.Serve) == "" && len(cfg.HTTPRoutes) == 0 {
+		return tunnel.Config{}, errors.New("HTTP tunnel requires a target, --route, or --serve")
+	}
+
+	applySharedTunnelFlags(fs, &cfg, &flags.sharedTunnelFlags)
+	if flags.cache {
+		cfg.Cache = &tunnel.CacheConfig{TTL: flags.cacheTTL}
+	}
+
+	oidcFlagGiven, samlFlagGiven, emailFlagGiven, proofFlagGiven := false, false, false, false
+	fs.Visit(func(f *flag.Flag) {
+		oidcFlagGiven = oidcFlagGiven || strings.HasPrefix(f.Name, "auth-oidc-")
+		samlFlagGiven = samlFlagGiven || strings.HasPrefix(f.Name, "auth-saml-")
+		emailFlagGiven = emailFlagGiven || strings.HasPrefix(f.Name, "auth-smtp-")
+		proofFlagGiven = proofFlagGiven || f.Name == "auth-identity-proof"
+	})
+	provider := strings.ToLower(strings.TrimSpace(cfg.Provider))
+	if provider != appauth.ProviderOIDC && !oidcFlagGiven {
+		cfg.OIDCConfig = appauth.OIDCConfig{}
+	}
+	if provider != appauth.ProviderSAML && !samlFlagGiven {
+		cfg.SAMLConfig = appauth.SAMLConfig{}
+	}
+	if provider != appauth.ProviderEmail && !emailFlagGiven {
+		cfg.EmailConfig = appauth.EmailConfig{}
+	}
+	if !cfg.IdentityHeaders && !proofFlagGiven {
+		cfg.IdentityProof = ""
+	}
+	if _, err := cfg.Resolve(); err != nil {
+		return tunnel.Config{}, err
+	}
+	return cfg, nil
+}
+
+func parseRawTunnelCommand(name string, allowOverlayRequire bool, args []string, usage func(io.Writer)) (tunnel.Config, sharedTunnelFlags, error) {
+	var cfg tunnel.Config
+	var flags sharedTunnelFlags
+	fs := cli.NewFlagSet(name, usage)
+	env := cli.NewEnv(os.Environ())
+	registerSharedTunnelFlags(fs, &cfg, &flags, env, allowOverlayRequire)
+	if err := cli.ParseFlagSet(fs, args, usage); err != nil {
+		return tunnel.Config{}, sharedTunnelFlags{}, err
+	}
+	if err := env.Err(); err != nil {
+		return tunnel.Config{}, sharedTunnelFlags{}, err
+	}
+	if fs.NArg() != 1 {
+		if usage != nil {
+			usage(os.Stderr)
+		}
+		return tunnel.Config{}, sharedTunnelFlags{}, fmt.Errorf("%s requires exactly one target (<port | host:port>)", name)
+	}
+	cfg.TargetAddr = strings.TrimSpace(fs.Arg(0))
+	if name == "tcp" {
+		cfg.TCPEnabled = true
+	} else {
+		cfg.UDPEnabled = true
+	}
+	applySharedTunnelFlags(fs, &cfg, &flags)
+	if _, err := cfg.Resolve(); err != nil {
+		if usage != nil {
+			usage(os.Stderr)
+		}
+		return tunnel.Config{}, sharedTunnelFlags{}, err
+	}
+	return cfg, flags, nil
+}
+
+func runHTTPCommand(args []string) error {
+	installer.StartUpdateCheck(types.ReleaseVersion)
+	cfg, flags, err := parseHTTPCommand(args, printHTTPUsage)
+	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
 		return err
 	}
-	if err := env.Err(); err != nil {
+	return executeTunnelCommand(cfg, flags)
+}
+
+func runTCPCommand(args []string) error {
+	installer.StartUpdateCheck(types.ReleaseVersion)
+	cfg, flags, err := parseRawTunnelCommand("tcp", true, args, printTCPUsage)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		return err
 	}
+	return executeTunnelCommand(cfg, flags)
+}
+
+func runUDPCommand(args []string) error {
+	installer.StartUpdateCheck(types.ReleaseVersion)
+	cfg, flags, err := parseRawTunnelCommand("udp", false, args, printUDPUsage)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
+		return err
+	}
+	return executeTunnelCommand(cfg, flags)
+}
+
+func executeTunnelCommand(cfg tunnel.Config, flags sharedTunnelFlags) error {
 	if err := configureLogFormat(flags.logFormat); err != nil {
 		return err
 	}
-	var err error
-	cfg.TargetAddr, err = cli.OptionalSingleArg(fs.Args(), "target")
-	if err != nil {
-		printExposeUsage(os.Stderr)
-		return err
-	}
-	cfg, err = tunnelConfigFromExposeFlags(fs, cfg, flags)
-	if err != nil {
-		printExposeUsage(os.Stderr)
-		return err
-	}
-
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT)
 	defer stop()
 	if flags.exitOnStdinEOF {
@@ -300,66 +461,6 @@ func startHealthServer(ctx context.Context, addr string) (*http.Server, error) {
 		}
 	}()
 	return srv, nil
-}
-
-func tunnelConfigFromExposeFlags(fs *flag.FlagSet, cfg tunnel.Config, flags exposeFlags) (tunnel.Config, error) {
-	if !flags.cache && flags.cacheTTL != 0 {
-		return tunnel.Config{}, errCacheTTLRequiresCache
-	}
-	for _, raw := range flags.httpRoutes {
-		route, err := tunnel.ParseHTTPRoute(raw)
-		if err != nil {
-			return tunnel.Config{}, fmt.Errorf("--http-route %q: %w", raw, err)
-		}
-		cfg.HTTPRoutes = append(cfg.HTTPRoutes, route)
-	}
-	for _, raw := range flags.x402Options {
-		key, value, err := gateway.ParseX402Option(raw)
-		if err != nil {
-			return tunnel.Config{}, fmt.Errorf("--x402-option: %w", err)
-		}
-		if cfg.Options == nil {
-			cfg.Options = make(map[string]string)
-		}
-		cfg.Options[key] = value
-	}
-	cfg.RelayURLs = utils.SplitCSV(flags.relayCSV)
-	cfg.Tags = utils.SplitCSV(flags.tags)
-	cfg.Discovery = &flags.discovery
-	if strings.TrimSpace(os.Getenv("DIRECT_LAN")) != "" {
-		cfg.DirectLAN = &flags.directLAN
-	}
-	cfg.BanMITM = &flags.banMITM
-	if flags.cache {
-		cfg.Cache = &tunnel.CacheConfig{TTL: flags.cacheTTL}
-	}
-	oidcFlagGiven, samlFlagGiven, emailFlagGiven, proofFlagGiven := false, false, false, false
-	fs.Visit(func(f *flag.Flag) {
-		if f.Name == "direct-lan" {
-			cfg.DirectLAN = &flags.directLAN
-		}
-		oidcFlagGiven = oidcFlagGiven || strings.HasPrefix(f.Name, "auth-oidc-")
-		samlFlagGiven = samlFlagGiven || strings.HasPrefix(f.Name, "auth-saml-")
-		emailFlagGiven = emailFlagGiven || strings.HasPrefix(f.Name, "auth-smtp-")
-		proofFlagGiven = proofFlagGiven || f.Name == "auth-identity-proof"
-	})
-	provider := strings.ToLower(strings.TrimSpace(cfg.Provider))
-	if provider != appauth.ProviderOIDC && !oidcFlagGiven {
-		cfg.OIDCConfig = appauth.OIDCConfig{}
-	}
-	if provider != appauth.ProviderSAML && !samlFlagGiven {
-		cfg.SAMLConfig = appauth.SAMLConfig{}
-	}
-	if provider != appauth.ProviderEmail && !emailFlagGiven {
-		cfg.EmailConfig = appauth.EmailConfig{}
-	}
-	if !cfg.IdentityHeaders && !proofFlagGiven {
-		cfg.IdentityProof = ""
-	}
-	if _, err := cfg.Resolve(); err != nil {
-		return tunnel.Config{}, err
-	}
-	return cfg, nil
 }
 
 func runAuthCommand(args []string) error {
@@ -494,20 +595,17 @@ func runListCommand(args []string) error {
 
 	versions := make([]string, len(relayURLs))
 	var wg sync.WaitGroup
-	wg.Add(len(relayURLs))
 	for i, u := range relayURLs {
-		go func(idx int, url string) {
-			defer wg.Done()
-			versions[idx] = fetchRelayVersion(ctx, url)
-		}(i, u)
+		wg.Go(func() {
+			versions[i] = fetchRelayVersion(ctx, u)
+		})
 	}
 	wg.Wait()
 
 	table := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(table, "RELAY\tVERSION")
 	for i, relayURL := range relayURLs {
-		ver := versions[i]
-		ver = cmp.Or(ver, "unknown")
+		ver := cmp.Or(versions[i], "unknown")
 		fmt.Fprintf(table, "%s\t%s\n", relayURL, ver)
 	}
 	return table.Flush()
@@ -530,75 +628,71 @@ func fetchRelayVersion(ctx context.Context, relayURL string) string {
 func printRootUsage(w io.Writer) {
 	cli.WriteCommandUsage(w,
 		[]string{
-			"portal expose [flags] <target>",
-			"portal expose [flags] --http-route \"PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT]\" [...]",
+			"portal http [flags] <target>",
+			"portal http [flags] --serve <dir|file.html>",
+			"portal http [flags] --route \"PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT]\" [...]",
+			"portal tcp [flags] <target>",
+			"portal udp [flags] <target>",
 			"portal connect [flags] <portal-url | name:0xaddr | 0xaddr | direct-statement | b32.i2p[:port]>",
-			"portal agent run [flags]",
+			"portal agent {run|dashboard|stop|restart} [flags]",
 			"portal auth issue [flags] <host>",
-			"portal agent dashboard [flags]",
-			"portal agent stop [flags]",
-			"portal agent restart [flags]",
 			"portal list [flags]",
 			"portal update [flags]",
 			"portal version",
 		},
 		[]string{
-			"portal expose 3000",
+			"portal http 3000",
+			"portal http localhost:8080 --name my-app",
+			"portal http --serve ./dist",
+			"portal http 3000 --auth siwe",
+			"portal http 3000 --auth credential",
+			"portal http 3000 --auth oidc --auth-oidc-issuer https://accounts.google.com --auth-oidc-client-id <id> --auth-email-list alice@example.com",
+			"portal http 3000 --auth saml --auth-saml-metadata-url https://idp.example/realms/main/protocol/saml/descriptor --auth-email-list @example.com",
+			"portal http 3000 --auth email --auth-smtp-addr smtp.gmail.com:587 --auth-smtp-username me@gmail.com --auth-smtp-from me@gmail.com --auth-email-list alice@example.com   # with AUTH_SMTP_PASSWORD in the environment",
+			"portal http --route /api=http://127.0.0.1:3001 --route /=http://127.0.0.1:5173 --name my-app",
+			"portal http --route \"/paid=http://127.0.0.1:3001 GET:0.01\" --route /=http://127.0.0.1:5173 --x402-pay-to 0x...",
+			"portal tcp 25565",
+			"portal udp 19132",
 			"portal connect https://my-app.gosunuts.xyz --listen 127.0.0.1:8080",
-			"portal expose 3000 --auth siwe",
-			"portal expose 3000 --auth credential",
-			"portal expose 3000 --auth oidc --auth-oidc-issuer https://accounts.google.com --auth-oidc-client-id <id> --auth-email-list alice@example.com",
-			"portal expose 3000 --auth saml --auth-saml-metadata-url https://idp.example/realms/main/protocol/saml/descriptor --auth-email-list @example.com",
-			"portal expose 3000 --auth email --auth-smtp-addr smtp.gmail.com:587 --auth-smtp-username me@gmail.com --auth-smtp-from me@gmail.com --auth-email-list alice@example.com   # with AUTH_SMTP_PASSWORD in the environment",
 			"portal auth issue gentle-puffin-jam.gosunuts.xyz --subject alice --expires 720h",
-			"portal expose localhost:8080 --name my-app",
-			"portal expose --http-route /api=http://127.0.0.1:3001 --http-route /=http://127.0.0.1:5173 --name my-app",
-			"portal expose --http-route \"/paid=http://127.0.0.1:3001 GET:0.01\" --http-route /=http://127.0.0.1:5173 --x402-pay-to 0x...",
-			"portal expose --http-route \"/paid=http://127.0.0.1:3001 GET:0.01\" --x402-network casper:casper-test --x402-asset hash-... --x402-pay-to account-hash-...",
 			"portal agent run",
-			"portal agent dashboard",
-			"portal agent stop",
-			"portal agent restart",
-			"portal expose 3000 --udp --udp-addr 127.0.0.1:5353",
 			"portal list",
 			"portal update",
-			"portal update --version v2.1.7",
 			"portal version",
 		},
 	)
 }
 
-func printExposeUsage(w io.Writer) {
+func printHTTPUsage(w io.Writer) {
 	if w == nil {
 		return
 	}
 	cli.WriteCommandUsage(w,
 		[]string{
-			"portal expose [flags] <target>",
-			"portal expose [flags] --serve <dir|file.html>",
-			"portal expose [flags] --http-route \"PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT]\" [...]",
+			"portal http [flags] <target>",
+			"portal http [flags] --serve <dir|file.html>",
+			"portal http [flags] --route \"PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT]\" [...]",
 		},
 		[]string{
-			"portal expose 3000",
-			"portal expose 3000 --auth siwe",
-			"portal expose localhost:8080 --name my-app",
-			"portal expose --serve ./dist",
-			"portal expose --http-route /api=3001 --http-route /=5173",
-			"portal expose localhost:25565 --tcp",
-			"portal expose 3000 --overlay",
-			"portal expose 3000 --direct",
-			"portal connect https://my-app.gosunuts.xyz --listen 127.0.0.1:8080",
+			"portal http 3000",
+			"portal http 3000 --auth siwe",
+			"portal http localhost:8080 --name my-app",
+			"portal http --serve ./dist",
+			"portal http --route /api=3001 --route /=5173",
+			"portal http 3000 --tls-auto",
+			"portal http 3000 --overlay",
+			"portal http 3000 --direct",
 		},
 	)
-	fs := cli.NewFlagSet("expose", nil)
-	registerExposeFlags(fs, &tunnel.Config{}, &exposeFlags{})
+	fs := cli.NewFlagSet("http", nil)
+	registerHTTPFlags(fs, &tunnel.Config{}, &httpFlags{})
 	common := flag.NewFlagSet("Common flags", flag.ContinueOnError)
 	advanced := flag.NewFlagSet("Advanced flags", flag.ContinueOnError)
 	fs.VisitAll(func(f *flag.Flag) {
 		group := advanced
 		switch f.Name {
-		case "name", "relays", "discovery", "overlay", "overlay-require", "direct", "direct-relayed-only", "http-route", "serve", "tcp", "udp",
-			"auth", "auth-allow", "auth-email-list", "x402-pay-to", "ban-mitm", "identity-path":
+		case "name", "relays", "discovery", "overlay", "overlay-require", "direct", "direct-relayed-only", "route", "serve", "tls-auto",
+			"auth", "auth-allow", "auth-email-list", "x402-pay-to", "inspect", "ban-mitm", "identity-path":
 			group = common
 		}
 		group.Var(f.Value, f.Name, f.Usage)
@@ -610,13 +704,51 @@ func printExposeUsage(w io.Writer) {
 		group.PrintDefaults()
 	}
 	cli.WriteHelpSection(w, "Loopback", []string{
-		"portal expose 127.0.0.1:8080 --identity-path /absolute/path/outside/repo/identity.json --relays https://127.0.0.1:8443 --discovery=false",
+		"portal http 127.0.0.1:8080 --identity-path /absolute/path/outside/repo/identity.json --relays https://127.0.0.1:8443 --discovery=false",
 		"the local relay must advertise the same origin clients dial: PORTAL_URL=https://127.0.0.1:8443",
 	})
 	cli.WriteHelpSection(w, "Ready", []string{
 		"On success the process logs a line starting with: service ready at",
 		"Integrations: --log-format json emits structured relay_status log records on stdout",
 	})
+}
+
+func printTCPUsage(w io.Writer) {
+	if w == nil {
+		return
+	}
+	cli.WriteCommandUsage(w,
+		[]string{
+			"portal tcp [flags] <port | host:port>",
+		},
+		[]string{
+			"portal tcp 25565",
+			"portal tcp 127.0.0.1:5432 --relays https://relay.example.com --discovery=false",
+			"portal tcp 25565 --direct",
+		},
+	)
+	fs := cli.NewFlagSet("tcp", nil)
+	registerSharedTunnelFlags(fs, &tunnel.Config{}, &sharedTunnelFlags{}, cli.NewEnv(nil), true)
+	cli.WriteFlagDefaults(w, fs)
+}
+
+func printUDPUsage(w io.Writer) {
+	if w == nil {
+		return
+	}
+	cli.WriteCommandUsage(w,
+		[]string{
+			"portal udp [flags] <port | host:port>",
+		},
+		[]string{
+			"portal udp 19132",
+			"portal udp 127.0.0.1:5353 --relays https://relay.example.com --discovery=false",
+			"portal udp 19132 --direct",
+		},
+	)
+	fs := cli.NewFlagSet("udp", nil)
+	registerSharedTunnelFlags(fs, &tunnel.Config{}, &sharedTunnelFlags{}, cli.NewEnv(nil), false)
+	cli.WriteFlagDefaults(w, fs)
 }
 
 func printAuthUsage(w io.Writer) {

@@ -34,7 +34,7 @@ spec:
         - name: tunnel
           image: ghcr.io/gosuda/portal-tunnel:2
           args:
-            - expose
+            - http
             - --name
             - my-app
             - --relays

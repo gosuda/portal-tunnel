@@ -241,7 +241,7 @@ observation unknown rather than declaring the hostname safe. Invalid initial
 configuration can reject startup; runtime observations remain warning-only.
 
 ```sh
-portal expose 3000 --tls-monitor-state-dir evidence \
+portal http 3000 --tls-monitor-state-dir evidence \
   --tls-monitor-baseline baseline.json --tls-monitor-dns-resolver 1.1.1.1:53
 ```
 

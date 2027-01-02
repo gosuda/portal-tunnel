@@ -13,7 +13,7 @@ Agent runtimes and web UIs let you drive Claude Code, Codex, and other coding ag
 
 - **Keep the app's own login or pairing on.** Set the app's pairing or token before you expose it. Portal's [application authentication](/siwe-authentication) can add a browser sign-in in front of web UIs, but it does not replace the app's own gate, and native WebSocket clients (such as Orca Mobile or Orca Desktop) cannot follow an interactive browser login redirect.
 - **Keep the app on loopback.** Bind it to `127.0.0.1`; Portal connects to it there.
-- **Use routed HTTP.** `--http-route /=<port>` sends `X-Forwarded-For` and `X-Forwarded-Proto: https` and carries WebSocket upgrades, which these apps need.
+- **Use `portal http`.** `portal http <port>` (or `--route /=<port>`) sends `X-Forwarded-For` and `X-Forwarded-Proto: https` and carries WebSocket upgrades, which these apps need.
 - **Hide and pin the address.** Use `--hide`, a hard-to-guess `--name`, one identity file outside your repository, and one relay you trust with `--relays <relay> --discovery=false`.
 - **Know who can hold the URL.** `service ready at` prints the short `<name>.<relay>` URL, which another identity can claim while your tunnel is stopped. For an address-bound URL that only your identity can hold, add `--tls-auto` on a relay that issues [Local TLS](/cli-reference#tunnel-owned-local-tls) certificates for your service.
 - **Keep secrets out of the command line.** Tokens, pairing links, and client secrets stay out of shell arguments and version control.
@@ -32,7 +32,7 @@ Agent runtimes and web UIs let you drive Claude Code, Codex, and other coding ag
 2. Start Portal. Choose the random part of the name once, for example with `openssl rand -hex 8`, and reuse the same name on every run so paired devices keep the same endpoint:
 
    ```sh
-   portal expose --http-route /=6768 \
+   portal http 6768 \
      --name orca-<random-hex> \
      --identity-path ~/.config/portal/orca.json \
      --relays <relay> --discovery=false --hide
@@ -57,10 +57,10 @@ Agent runtimes and web UIs let you drive Claude Code, Codex, and other coding ag
 [Ovis](https://github.com/ovis-sh/ovis) is a browser and phone client for [herdr](https://github.com/herdrdev/herdr) and `herdr-core`. It listens on `127.0.0.1:7317` by default.
 
 1. Set `OVIS_TOKEN` to a long random value (for example `openssl rand -hex 32`) where Ovis reads its settings, and restart it. Do not set `OVIS_TAILSCALE_SERVE_ONLY=1` while Portal runs.
-2. Start Portal with routed HTTP (plain `portal expose 7317` sends no `X-Forwarded-Proto`, which Ovis refuses with `invalid_origin`) and strip `Tailscale-User-Login` so visitors cannot spoof a local Tailscale login:
+2. Start Portal with `portal http` (which sets `X-Forwarded-Proto: https` so Ovis accepts the origin) and strip `Tailscale-User-Login` so visitors cannot spoof a local Tailscale login:
 
    ```sh
-   portal expose --http-route /=7317 \
+   portal http 7317 \
      --strip-request-header Tailscale-User-Login \
      --name ovis-<random-hex> \
      --identity-path ~/.config/portal/ovis.json \

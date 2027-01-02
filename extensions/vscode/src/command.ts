@@ -67,7 +67,7 @@ export function validateRelayUrl(value: string): string | undefined {
   try {
     normalizeRelayURL(trimmed);
   } catch {
-    return "Enter a valid relay URL accepted by portal expose";
+    return "Enter a valid relay URL accepted by portal http";
   }
   return undefined;
 }
@@ -133,7 +133,7 @@ export function buildCommand(
     exposeArgs.push(`--thumbnail ${formatToken(thumbnail.trim(), target)}`);
   }
 
-  const exposeCommand = `expose ${[...exposeArgs, "--", formatToken(host.trim(), target)].join(" ")}`;
+  const exposeCommand = `http ${[...exposeArgs, "--", formatToken(host.trim(), target)].join(" ")}`;
 
   if (target === "windows") {
     return [

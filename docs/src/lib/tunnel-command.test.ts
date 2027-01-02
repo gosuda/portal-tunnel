@@ -31,11 +31,11 @@ describe('docs tunnel command helpers', () => {
 
 	it('guards option-like targets behind --', () => {
 		const cmd = buildTunnelCommand(classifyShareInput('--serve=.'), 'my-app', 'unix');
-		expect(cmd.run).toBe('portal expose --name my-app -- --serve=.');
+		expect(cmd.run).toBe('portal http --name my-app -- --serve=.');
 	});
 
 	it('quotes an option-like serve path as one shell token', () => {
 		const cmd = buildTunnelCommand({ kind: 'file', target: '', path: '-my site' }, 'my-app', 'unix');
-		expect(cmd.run).toBe("portal expose '--serve=-my site' --name my-app");
+		expect(cmd.run).toBe("portal http '--serve=-my site' --name my-app");
 	});
 });

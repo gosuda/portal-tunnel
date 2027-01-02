@@ -564,7 +564,7 @@ func buildRouterAndDestination(cfg Config, ident *ivnp.Identity) (ivnp.RouterCon
 
 	// 1. Optional local direct LAN network.
 	// Bind to an ephemeral port by default so multiple local nodes (e.g.
-	// portal expose --direct + portal connect --lan, or multi-tunnel agents)
+	// portal http --direct + portal connect --lan, or multi-tunnel agents)
 	// never collide on a hardcoded port.
 	if cfg.LAN {
 		lanBind := netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
