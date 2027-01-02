@@ -459,3 +459,101 @@ func TestReversePoolKeepaliveReparksHealthyAndEvictsBroken(t *testing.T) {
 	}
 	_ = acquired.Close()
 }
+
+func TestReversePoolQUICStreamAcquirePauseAndFallback(t *testing.T) {
+	t.Parallel()
+	pool := NewReversePool(0, 8)
+	t.Cleanup(pool.Close)
+
+	server, client := newAuthTestConnections(t, quicBackhaulClientConfig(true))
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	// Waiter parked before QUIC attaches must wake immediately on AttachQUIC.
+	waiterDone := make(chan net.Conn, 1)
+	go func() {
+		conn, err := pool.Acquire(ctx)
+		if err == nil {
+			waiterDone <- conn
+		}
+	}()
+	time.Sleep(10 * time.Millisecond)
+
+	if err := pool.AttachQUIC(server); err != nil {
+		t.Fatalf("AttachQUIC: %v", err)
+	}
+	if pool.ReadyCount() == 0 {
+		t.Fatal("ReadyCount() = 0 with active QUIC connection")
+	}
+
+	var first net.Conn
+	select {
+	case first = <-waiterDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("parked Acquire waiter did not wake on AttachQUIC")
+	}
+	if err := WriteRawStart(first); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open 20 concurrent streams (> readyLimit 8) via Acquire and TryAcquire
+	// with zero pre-offered TCP sockets.
+	const burst = 20
+	opened := make([]net.Conn, 0, burst+1)
+	opened = append(opened, first)
+	for i := range burst {
+		var conn net.Conn
+		var err error
+		if i%2 == 0 {
+			conn, err = pool.TryAcquire(ctx)
+		} else {
+			conn, err = pool.Acquire(ctx)
+		}
+		if err != nil || conn == nil {
+			t.Fatalf("stream %d acquire = %v, %v", i, conn, err)
+		}
+		if err := WriteRawStart(conn); err != nil {
+			t.Fatal(err)
+		}
+		opened = append(opened, conn)
+	}
+
+	for i := range burst + 1 {
+		stream, err := client.AcceptStream(ctx)
+		if err != nil {
+			t.Fatalf("AcceptStream %d: %v", i, err)
+		}
+		peer := WrapQUICStream(client, stream)
+		binding, err := ReadStart(ctx, peer, time.Second)
+		if err != nil || binding != nil {
+			t.Fatalf("ReadStart %d = %v, %v", i, binding, err)
+		}
+		_ = peer.Close()
+		_ = opened[i].Close()
+	}
+
+	// Pause detaches and closes the QUIC connection and drops ReadyCount to 0.
+	closeIdle := pool.Pause()
+	if closeIdle == nil || pool.ReadyCount() != 0 {
+		t.Fatalf("Pause() closeIdle=%v ReadyCount=%d, want non-nil and 0", closeIdle != nil, pool.ReadyCount())
+	}
+	closeIdle()
+	select {
+	case <-client.Context().Done():
+	case <-time.After(2 * time.Second):
+		t.Fatal("Pause closeIdle did not close attached QUIC connection")
+	}
+
+	// Resume allows fallback to standard TCP Offer/Acquire.
+	pool.Resume()
+	tcpServer, tcpClient := net.Pipe()
+	t.Cleanup(func() { _ = tcpClient.Close() })
+	if err := pool.Offer(tcpServer); err != nil {
+		t.Fatalf("Offer after Resume: %v", err)
+	}
+	fallbackConn, err := pool.Acquire(ctx)
+	if err != nil || fallbackConn != tcpServer {
+		t.Fatalf("Acquire fallback = %v, %v; want tcpServer", fallbackConn, err)
+	}
+	_ = fallbackConn.Close()
+}

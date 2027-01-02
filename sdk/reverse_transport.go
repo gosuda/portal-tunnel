@@ -18,6 +18,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/quic-go/quic-go"
 	"github.com/rs/zerolog/log"
 
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
@@ -39,7 +40,12 @@ var (
 	errOverlayReverseEndpointDoesNotMatch         = errors.New("overlay reverse endpoint does not match the signed gateway URL")
 	errReverseCapabilityIsNotAvailable            = errors.New("reverse capability is not available")
 	errReverseEndpointHostnameIsUnavailable       = errors.New("reverse endpoint hostname is unavailable")
+	errRelayTLSConfigIsUnavailable                = errors.New("relay tls config is unavailable")
+	errAccessTokenIsNotAvailable                  = errors.New("access token is not available")
+	errRelayAuthorityIsUnavailable                = errors.New("relay authority is unavailable")
 )
+
+const quicStreamHeadStart = 200 * time.Millisecond
 
 type bufferedConn struct {
 	net.Conn
@@ -264,10 +270,367 @@ func (l *listener) refreshReverseEndpointAfterFailure(ctx context.Context, faile
 }
 
 type leaseReverseTransport struct {
-	listener *listener
+	listener   *listener
+	tenantTLS  tenantTLSClient
+	probeReady chan<- struct{}
+	admitWG    *sync.WaitGroup
+	errCh      chan error
 
-	mu  sync.Mutex
-	mux *transport.ReverseMux
+	workers sync.WaitGroup
+
+	mu         sync.Mutex
+	leaseCtx   context.Context
+	timer      *time.Timer
+	tcpCancel  context.CancelFunc
+	quicActive bool
+	closed     bool
+
+	muxMu sync.Mutex
+	mux   *transport.ReverseMux
+}
+
+func newLeaseReverseTransport(l *listener, tenantTLS tenantTLSClient, probeReady chan<- struct{}, admitWG *sync.WaitGroup, errCh chan error) *leaseReverseTransport {
+	return &leaseReverseTransport{
+		listener:   l,
+		tenantTLS:  tenantTLS,
+		probeReady: probeReady,
+		admitWG:    admitWG,
+		errCh:      errCh,
+	}
+}
+
+func (t *leaseReverseTransport) start(leaseCtx context.Context) {
+	wantQUICStreams := runtime.GOOS != "js" && !t.listener.overlay
+	t.mu.Lock()
+	t.leaseCtx = leaseCtx
+	if wantQUICStreams || t.listener.datagram != nil {
+		t.workers.Go(func() { t.runQUICBackhaulLoop(leaseCtx, wantQUICStreams) })
+	}
+	if wantQUICStreams {
+		t.timer = time.AfterFunc(quicStreamHeadStart, t.enableTCPFallback)
+	} else {
+		t.enableTCPFallbackLocked()
+	}
+	t.mu.Unlock()
+}
+
+func (t *leaseReverseTransport) reportError(err error) {
+	t.listener.runLeaseReportError(t.leaseCtx, t.errCh, err)
+}
+
+func (t *leaseReverseTransport) stop() {
+	t.mu.Lock()
+	t.closed = true
+	if t.timer != nil {
+		t.timer.Stop()
+		t.timer = nil
+	}
+	tcpCancel := t.tcpCancel
+	t.tcpCancel = nil
+	t.mu.Unlock()
+
+	if tcpCancel != nil {
+		tcpCancel()
+	}
+	_ = t.Close()
+	t.workers.Wait()
+}
+
+func (t *leaseReverseTransport) enableTCPFallback() {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.enableTCPFallbackLocked()
+}
+
+func (t *leaseReverseTransport) enableTCPFallbackLocked() {
+	if t.closed || t.quicActive || t.tcpCancel != nil {
+		return
+	}
+	if t.timer != nil {
+		t.timer.Stop()
+		t.timer = nil
+	}
+	tcpCtx, tcpCancel := context.WithCancel(t.leaseCtx)
+	t.tcpCancel = tcpCancel
+	for sessionSlot := range defaultReadyTarget {
+		slot := sessionSlot + 1
+		t.workers.Go(func() { t.runReverseSessionLoop(tcpCtx, slot) })
+	}
+}
+
+func (t *leaseReverseTransport) setQUICStreamsActive(active bool) {
+	var tcpCancel context.CancelFunc
+	t.mu.Lock()
+	if t.closed || t.quicActive == active {
+		t.mu.Unlock()
+		return
+	}
+	t.quicActive = active
+	if active {
+		if t.timer != nil {
+			t.timer.Stop()
+			t.timer = nil
+		}
+		tcpCancel = t.tcpCancel
+		t.tcpCancel = nil
+	} else if t.tcpCancel == nil && t.timer == nil {
+		t.timer = time.AfterFunc(quicStreamHeadStart, t.enableTCPFallback)
+	}
+	t.mu.Unlock()
+
+	if tcpCancel != nil {
+		tcpCancel()
+	}
+}
+
+func (t *leaseReverseTransport) markStreamReady() {
+	t.listener.reportStreamReady()
+	select {
+	case t.probeReady <- struct{}{}:
+	default:
+	}
+}
+
+func (t *leaseReverseTransport) runReverseSessionLoop(waitCtx context.Context, sessionSlot int) {
+	l := t.listener
+	var retries int
+	for {
+		if waitCtx.Err() != nil {
+			return
+		}
+		lease, _ := l.leaseSnapshot()
+		operation := "reverse endpoint connect"
+		conn, err := t.Open(waitCtx)
+		if err == nil {
+			t.markStreamReady()
+			err = l.claimReverseSession(waitCtx, t.leaseCtx, conn, t.tenantTLS, t.admitWG)
+			if err == nil {
+				retries = 0
+				continue
+			}
+			operation = "reverse endpoint session"
+		}
+		// A disconnected WebSocket can report net.ErrClosed to every
+		// stream. Canceling waitCtx retires idle fallback workers cleanly.
+		if waitCtx.Err() != nil {
+			return
+		}
+		if conn == nil {
+			if staleLeaseError(err) {
+				t.reportError(errLeaseRefreshRequired)
+				return
+			}
+			l.reportRefusal(err)
+		}
+		if l.isAlternateReverseEndpoint(lease.reverse.URL) {
+			if refreshErr := l.refreshReverseEndpointAfterFailure(t.leaseCtx, lease.reverse.Capability); refreshErr != nil {
+				t.reportError(refreshErr)
+				return
+			}
+			if !l.waitRetry(waitCtx, operation, err, 1, sessionSlot) {
+				return
+			}
+			continue
+		}
+		retries++
+		if !l.waitRetry(waitCtx, "reverse session connect", err, retries, sessionSlot) {
+			return
+		}
+	}
+}
+
+func (t *leaseReverseTransport) runQUICBackhaulLoop(ctx context.Context, wantStreams bool) {
+	l := t.listener
+	if !wantStreams && l.datagram == nil {
+		return
+	}
+
+	for {
+		if ctx.Err() != nil {
+			if l.datagram != nil {
+				l.datagram.Clear("lease stopped")
+			}
+			return
+		}
+
+		conn, streamsAccepted, err := t.openQUICBackhaulSession(ctx, wantStreams)
+		if err != nil {
+			if staleLeaseError(err) {
+				if l.datagram != nil {
+					l.datagram.Clear("lease refresh required")
+				}
+				t.reportError(errLeaseRefreshRequired)
+				return
+			}
+			l.reportRefusal(err)
+			t.enableTCPFallback()
+			if !l.udpEnabled && errors.Is(err, &types.APIRequestError{Code: types.APIErrorCodeTransportMismatch}) {
+				return
+			}
+			log.Debug().
+				Err(err).
+				Str("component", "sdk-quic-backhaul").
+				Str("address", l.identity.Address).
+				Msg("quic backhaul unavailable; retrying")
+			if !utils.SleepOrDone(ctx, 2*time.Second) {
+				if l.datagram != nil {
+					l.datagram.Clear("lease stopped")
+				}
+				return
+			}
+			continue
+		}
+
+		if !streamsAccepted && !l.udpEnabled {
+			_ = conn.CloseWithError(0, "streams unsupported")
+			t.enableTCPFallback()
+			return
+		}
+
+		var recvDone <-chan error
+		if l.datagram != nil {
+			var bindErr error
+			recvDone, bindErr = l.datagram.Bind(conn)
+			if bindErr != nil {
+				t.enableTCPFallback()
+				if ctx.Err() != nil {
+					return
+				}
+				log.Info().
+					Err(bindErr).
+					Str("component", "sdk-quic-backhaul").
+					Str("address", l.identity.Address).
+					Msg("quic backhaul did not bind cleanly; retrying")
+				if !utils.SleepOrDone(ctx, time.Second) {
+					return
+				}
+				continue
+			}
+		}
+
+		log.Info().
+			Str("component", "sdk-quic-backhaul").
+			Str("address", l.identity.Address).
+			Str("remote_addr", conn.RemoteAddr().String()).
+			Bool("streams", streamsAccepted).
+			Msg("quic backhaul connected")
+
+		if !streamsAccepted {
+			t.enableTCPFallback()
+			l.reportAvailable()
+			select {
+			case <-ctx.Done():
+				l.datagram.Clear("lease stopped")
+				return
+			case recvErr := <-recvDone:
+				if recvErr != nil {
+					log.Info().
+						Err(recvErr).
+						Str("component", "sdk-quic-backhaul").
+						Str("address", l.identity.Address).
+						Msg("quic backhaul disconnected; waiting to reconnect")
+					l.reportAvailable()
+				}
+			}
+			if !utils.SleepOrDone(ctx, time.Second) {
+				return
+			}
+			continue
+		}
+
+		t.serveQUICStreams(ctx, conn, recvDone)
+		if ctx.Err() != nil {
+			return
+		}
+	}
+}
+
+func (t *leaseReverseTransport) serveQUICStreams(ctx context.Context, conn *quic.Conn, recvDone <-chan error) {
+	l := t.listener
+	stopConn := context.AfterFunc(ctx, func() {
+		if l.datagram != nil {
+			l.datagram.Clear("lease stopped")
+		} else {
+			_ = conn.CloseWithError(0, "lease stopped")
+		}
+	})
+	defer stopConn()
+
+	t.markStreamReady()
+	t.setQUICStreamsActive(true)
+
+	err := t.acceptQUICStreams(ctx, conn)
+	_ = conn.CloseWithError(0, "backhaul closed")
+	if recvDone != nil {
+		if recvErr := <-recvDone; recvErr != nil && err == nil {
+			err = recvErr
+		}
+	}
+	t.setQUICStreamsActive(false)
+	l.reportStreamClosed()
+	if ctx.Err() == nil && err != nil {
+		log.Info().
+			Err(err).
+			Str("component", "sdk-quic-backhaul").
+			Str("address", l.identity.Address).
+			Msg("quic backhaul disconnected; reconnecting")
+	}
+}
+
+func (t *leaseReverseTransport) acceptQUICStreams(ctx context.Context, conn *quic.Conn) error {
+	l := t.listener
+	for {
+		stream, err := conn.AcceptStream(ctx)
+		if err != nil {
+			return err
+		}
+		streamConn := transport.WrapQUICStream(conn, stream)
+		select {
+		case <-ctx.Done():
+			transport.AbortReverseStream(streamConn)
+			return ctx.Err()
+		case <-conn.Context().Done():
+			transport.AbortReverseStream(streamConn)
+			return context.Cause(conn.Context())
+		case l.admitting <- struct{}{}:
+		}
+		t.admitWG.Go(func() {
+			binding, err := transport.ReadStart(ctx, streamConn, defaultHandshakeTimeout)
+			if err != nil {
+				<-l.admitting
+				return
+			}
+			l.admit(ctx, streamConn, t.tenantTLS, binding)
+		})
+	}
+}
+
+func (t *leaseReverseTransport) openQUICBackhaulSession(ctx context.Context, wantStreams bool) (*quic.Conn, bool, error) {
+	l := t.listener
+	lease, ok := l.leaseSnapshot()
+	if !ok || lease.accessToken == "" {
+		return nil, false, errAccessTokenIsNotAvailable
+	}
+	reverseCapability := ""
+	if wantStreams {
+		if err := l.validateReverseEndpointTransport(lease.reverse); err != nil {
+			return nil, false, err
+		}
+		if !lease.reverse.Overlay {
+			reverseCapability = lease.reverse.Capability
+		}
+	}
+	tlsCfg := l.api.tlsConfigClone()
+	if tlsCfg == nil {
+		return nil, false, errRelayTLSConfigIsUnavailable
+	}
+	dialAddr := relayAuthority(l.api.relayURL, "")
+	if dialAddr == "" {
+		return nil, false, errRelayAuthorityIsUnavailable
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, defaultDialTimeout)
+	defer cancel()
+	return transport.DialQUICBackhaul(dialCtx, dialAddr, tlsCfg, lease.accessToken, reverseCapability)
 }
 
 func (t *leaseReverseTransport) Open(ctx context.Context) (net.Conn, error) {
@@ -281,8 +644,8 @@ func (t *leaseReverseTransport) Close() error {
 	if runtime.GOOS != "js" {
 		return nil
 	}
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	t.muxMu.Lock()
+	defer t.muxMu.Unlock()
 	if t.mux == nil {
 		return nil
 	}
@@ -312,8 +675,8 @@ func (t *leaseReverseTransport) openMux(ctx context.Context) (net.Conn, error) {
 // Serialize session creation, not stream opens: Close must be able to
 // interrupt an open waiting on the peer.
 func (t *leaseReverseTransport) session(ctx context.Context) (*transport.ReverseMux, string, error) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
+	t.muxMu.Lock()
+	defer t.muxMu.Unlock()
 	if err := ctx.Err(); err != nil {
 		return nil, "", err
 	}
