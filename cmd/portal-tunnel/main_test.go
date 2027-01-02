@@ -1,9 +1,11 @@
 package main
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/internal/cli"
+	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gvx"
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
 	"github.com/gosuda/portal-tunnel/v2/sdk/appauth"
 )
@@ -298,5 +300,67 @@ func TestExposeAndConnectCLIGuards(t *testing.T) {
 	registerConnectFlags(badFS, &badCF, badEnv)
 	if err := badEnv.Err(); err == nil {
 		t.Fatal("env.Err() accepted malformed DIRECT_LAN=notabool")
+	}
+}
+
+func TestExposeGvxFlagValidation(t *testing.T) {
+	cfg, _, gvxCfg, err := parseExposeCommand([]string{
+		"80", "--gvx", "nginx:alpine", "--name", "preview",
+		"--auth", "credential", "--hide", "--strip-request-header", "X-Custom", "--inspect",
+	})
+	if err != nil {
+		t.Fatalf("valid --gvx flags rejected: %v", err)
+	}
+	if gvxCfg == nil || gvxCfg.Target != "nginx:alpine" || gvxCfg.GuestPort != 80 || gvxCfg.Egress != gvx.EgressNAT || len(gvxCfg.GuestArgs) != 0 {
+		t.Fatalf("unexpected gvx.Config: %+v", gvxCfg)
+	}
+	if cfg.Name != "preview" || !cfg.Hide || !cfg.Inspect {
+		t.Fatalf("tunnel config did not preserve flags: %+v", cfg)
+	}
+
+	_, _, withCmd, err := parseExposeCommand([]string{
+		"8000", "--gvx", "python:3.12-alpine", "--gvx-egress", "deny",
+		"--", "python3", "-m", "http.server", "8000",
+	})
+	if err != nil {
+		t.Fatalf("valid --gvx with guest command rejected: %v", err)
+	}
+	wantGuestArgs := []string{"python3", "-m", "http.server", "8000"}
+	if withCmd == nil || withCmd.Egress != gvx.EgressDeny || withCmd.GuestPort != 8000 || !reflect.DeepEqual(withCmd.GuestArgs, wantGuestArgs) {
+		t.Fatalf("unexpected gvx.Config with guest command: %+v", withCmd)
+	}
+
+	invalidCases := [][]string{
+		{"--gvx", "nginx:alpine"},
+		{"0", "--gvx", "nginx:alpine"},
+		{"65536", "--gvx", "nginx:alpine"},
+		{"-80", "--gvx", "nginx:alpine"},
+		{"+80", "--gvx", "nginx:alpine"},
+		{"localhost:80", "--gvx", "nginx:alpine"},
+		{"127.0.0.1:80", "--gvx", "nginx:alpine"},
+		{"http://127.0.0.1:80", "--gvx", "nginx:alpine"},
+		{"80", "81", "--gvx", "nginx:alpine"},
+		{"80", "--gvx", ""},
+		{"80", "--gvx", "   "},
+		{"80", "--gvx", "-lockdown=false"},
+		{"80", "--gvx", "--privileged"},
+		{"80", "--gvx", "nginx:alpine", "--serve", "."},
+		{"80", "--gvx", "nginx:alpine", "--http-route", "/=3000"},
+		{"80", "--gvx", "nginx:alpine", "--cache"},
+		{"80", "--gvx", "nginx:alpine", "--cache-ttl", "1m"},
+		{"80", "--gvx", "nginx:alpine", "--tcp"},
+		{"80", "--gvx", "nginx:alpine", "--udp"},
+		{"80", "--gvx", "nginx:alpine", "--udp-addr", "127.0.0.1:5353"},
+		{"80", "--gvx", "nginx:alpine", "--gvx-egress", "allow-all"},
+		{"80", "--gvx", "nginx:alpine", "--gvx-egress", ""},
+		{"3000", "--gvx-egress", "deny"},
+		{"3000", "--", "echo", "hi"},
+		{"80", "--gvx", "nginx:alpine", "--"},
+		{"80", "--gvx", "nginx:alpine", "--auth", "email"},
+	}
+	for _, args := range invalidCases {
+		if _, _, _, err := parseExposeCommand(args); err == nil {
+			t.Errorf("parseExposeCommand(%v) succeeded; want validation failure before starting rungvx", args)
+		}
 	}
 }

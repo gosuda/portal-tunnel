@@ -23,6 +23,7 @@ import (
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/internal/cli"
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gateway"
+	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gvx"
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/installer"
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
@@ -34,13 +35,20 @@ import (
 )
 
 var (
-	errCacheTTLRequiresCache     = errors.New("--cache-ttl requires --cache")
-	errAuthSubcommandMustBeIssue = errors.New("auth subcommand must be issue")
-	errTunnelIsRequired          = errors.New("tunnel is required")
-	errSubjectIsRequired         = errors.New("--subject is required")
-	errExpiresMustBePositive     = errors.New("--expires must be positive")
-	errNoRelayURLsConfigured     = errors.New("no relay URLs configured")
-	errStdinPipeRequired         = errors.New("--exit-on-stdin-eof requires a caller-owned stdin pipe")
+	errCacheTTLRequiresCache        = errors.New("--cache-ttl requires --cache")
+	errAuthSubcommandMustBeIssue    = errors.New("auth subcommand must be issue")
+	errTunnelIsRequired             = errors.New("tunnel is required")
+	errSubjectIsRequired            = errors.New("--subject is required")
+	errExpiresMustBePositive        = errors.New("--expires must be positive")
+	errNoRelayURLsConfigured        = errors.New("no relay URLs configured")
+	errStdinPipeRequired            = errors.New("--exit-on-stdin-eof requires a caller-owned stdin pipe")
+	errGvxEgressRequiresGvx         = errors.New("--gvx-egress requires --gvx")
+	errGvxGuestArgsRequireGvx       = errors.New("guest command arguments after -- require --gvx")
+	errGvxIncompatibleWithServe     = errors.New("--gvx cannot be combined with --serve")
+	errGvxIncompatibleWithHTTPRoute = errors.New("--gvx cannot be combined with --http-route")
+	errGvxIncompatibleWithCache     = errors.New("--gvx cannot be combined with --cache")
+	errGvxIncompatibleWithRaw       = errors.New("--gvx cannot be combined with --tcp, --udp, or --udp-addr")
+	errWorkloadExitedCleanly        = errors.New("gvx workload exited")
 )
 
 func main() {
@@ -140,7 +148,7 @@ func registerPaymentTransportFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *
 	cli.RepeatedStringFlag(fs, &cfg.StripRequestHeaders, "strip-request-header", "Client request header removed before proxied HTTP forwards it upstream; repeat for multiple headers; case-insensitive; applies to HTTP and WebSocket upgrades; Host and X-Forwarded-Proto are rejected; the tunnel always replaces or removes X-Forwarded-For, X-Forwarded-Host, and X-Forwarded-Prefix itself; requires a proxied HTTP target (<target>, --gvx, or --http-route); incompatible with --serve")
 	fs.StringVar(&cfg.Serve, "serve", "", "Serve a local static site: pass a directory (served with index.html) or an HTML file (its folder is served with that file as the SPA/CSR entry). Unknown paths fall back to the entry file")
 	fs.StringVar(&flags.gvx, "gvx", "", "Run an isolated OCI image or Linux ELF64 binary via rungvx and expose its guest HTTP <port> on host loopback; public and listed by default unless --auth or --hide is set; incompatible with --serve, --http-route, --cache, --tcp, --udp, and non-port targets")
-	fs.StringVar(&flags.gvxEgress, "gvx-egress", gvxEgressNAT, "Guest outbound network policy for --gvx: nat (default, LAN-isolated NAT allowing public internet egress and DNS) or deny (deny all guest outbound traffic and DNS while preserving the loopback forward)")
+	fs.StringVar(&flags.gvxEgress, "gvx-egress", gvx.EgressNAT, "Guest outbound network policy for --gvx: nat (default, LAN-isolated NAT allowing public internet egress and DNS) or deny (deny all guest outbound traffic and DNS while preserving the loopback forward)")
 	fs.BoolVar(&flags.cache, "cache", false, "Allow selected relays to store --serve content and terminate browser TLS; cached responses lose end-to-end TLS to this client")
 	fs.DurationVar(&flags.cacheTTL, "cache-ttl", 0, "Requested offline cache lifetime, clamped by the relay; 0 uses relay policy (requires --cache)")
 	env.Bool(fs, &cfg.UDPEnabled, "udp", false, "Enable public UDP relay in addition to the default TCP relay", "UDP_ENABLED")
@@ -182,10 +190,10 @@ func configureLogFormat(format string) error {
 	}
 }
 
-func parseExposeCommand(args []string) (tunnel.Config, exposeFlags, *gvxConfig, error) {
+func parseExposeCommand(args []string) (tunnel.Config, exposeFlags, *gvx.Config, error) {
 	var cfg tunnel.Config
 	var flags exposeFlags
-	exposeArgs, guestArgs, hasDashDash := splitArgsAtDashDash(args)
+	exposeArgs, guestArgs, hasDashDash := gvx.SplitArgs(args)
 	fs := cli.NewFlagSet("expose", printExposeUsage)
 	env := registerExposeFlags(fs, &cfg, &flags)
 	if err := cli.ParseFlagSet(fs, exposeArgs, printExposeUsage); err != nil {
@@ -203,6 +211,53 @@ func parseExposeCommand(args []string) (tunnel.Config, exposeFlags, *gvxConfig, 
 		return tunnel.Config{}, exposeFlags{}, nil, err
 	}
 	return cfg, flags, gvxCfg, nil
+}
+
+func resolveExposeGvx(fs *flag.FlagSet, cfg *tunnel.Config, flags exposeFlags, posArgs, guestArgs []string, hasDashDash bool) (*gvx.Config, error) {
+	var gvxVisited, gvxEgressVisited bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "gvx":
+			gvxVisited = true
+		case "gvx-egress":
+			gvxEgressVisited = true
+		}
+	})
+	if !gvxVisited {
+		if gvxEgressVisited {
+			return nil, errGvxEgressRequiresGvx
+		}
+		if hasDashDash {
+			return nil, errGvxGuestArgsRequireGvx
+		}
+		var err error
+		cfg.TargetAddr, err = cli.OptionalSingleArg(posArgs, "target")
+		return nil, err
+	}
+	if strings.TrimSpace(cfg.Serve) != "" {
+		return nil, errGvxIncompatibleWithServe
+	}
+	if len(flags.httpRoutes) > 0 {
+		return nil, errGvxIncompatibleWithHTTPRoute
+	}
+	if flags.cache || flags.cacheTTL != 0 {
+		return nil, errGvxIncompatibleWithCache
+	}
+	if cfg.TCPEnabled || cfg.UDPEnabled || strings.TrimSpace(cfg.UDPAddr) != "" {
+		return nil, errGvxIncompatibleWithRaw
+	}
+	rawPort, err := cli.OptionalSingleArg(posArgs, "port")
+	if err != nil {
+		return nil, err
+	}
+	parsed, err := gvx.ParseConfig(flags.gvx, flags.gvxEgress, rawPort, gvxEgressVisited, guestArgs, hasDashDash)
+	if err != nil {
+		return nil, err
+	}
+	// Select HTTP gateway validation before launching rungvx; replaced with the
+	// actual loopback forward once the sandbox publishes its host port.
+	cfg.TargetAddr = "http://127.0.0.1:1"
+	return &parsed, nil
 }
 
 func runExposeCommand(args []string) error {
@@ -240,9 +295,9 @@ func runExposeCommand(args []string) error {
 		}()
 	}
 
-	var workload *gvxWorkload
+	var workload *gvx.Workload
 	if gvxCfg != nil {
-		workload, err = startGvxWorkload(ctx, *gvxCfg)
+		workload, err = gvx.Start(ctx, *gvxCfg)
 		if err != nil {
 			if flags.exitOnStdinEOF && ctx.Err() != nil {
 				return nil
@@ -250,7 +305,7 @@ func runExposeCommand(args []string) error {
 			return err
 		}
 		defer workload.Close()
-		cfg.TargetAddr = "http://" + workload.hostAddr
+		cfg.TargetAddr = workload.UpstreamURL()
 	}
 
 	startRunExposeCommandMetrics(flags.metricsAddr)
@@ -270,7 +325,7 @@ func runExposeCommand(args []string) error {
 			select {
 			case <-runCtx.Done():
 			case <-workload.Done():
-				cancel(workload.exitCause())
+				cancel(cmp.Or(workload.ExitErr(), errWorkloadExitedCleanly))
 			}
 		}()
 	}
@@ -282,7 +337,7 @@ func runExposeCommand(args []string) error {
 	err = runtime.Run(runCtx)
 	if ctx.Err() == nil {
 		cause := context.Cause(runCtx)
-		if errors.Is(cause, errGvxWorkloadExitedCleanly) {
+		if errors.Is(cause, errWorkloadExitedCleanly) {
 			cause = nil
 		}
 		err = errors.Join(cause, err)

@@ -1,6 +1,6 @@
 //go:build unix
 
-package main
+package gvx
 
 import (
 	"errors"
@@ -8,22 +8,22 @@ import (
 	"syscall"
 )
 
-type gvxProcessTree struct {
+type processTree struct {
 	pid int
 }
 
-func gvxSysProcAttr() *syscall.SysProcAttr {
+func sysProcAttr() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{Setpgid: true}
 }
 
-func newGvxProcessTree(cmd *exec.Cmd) (*gvxProcessTree, error) {
+func newProcessTree(cmd *exec.Cmd) (*processTree, error) {
 	if cmd == nil || cmd.Process == nil {
-		return &gvxProcessTree{}, nil
+		return &processTree{}, nil
 	}
-	return &gvxProcessTree{pid: cmd.Process.Pid}, nil
+	return &processTree{pid: cmd.Process.Pid}, nil
 }
 
-func (t *gvxProcessTree) interrupt() error {
+func (t *processTree) interrupt() error {
 	if t == nil || t.pid <= 0 {
 		return nil
 	}
@@ -35,7 +35,7 @@ func (t *gvxProcessTree) interrupt() error {
 	return nil
 }
 
-func (t *gvxProcessTree) kill() error {
+func (t *processTree) kill() error {
 	if t == nil || t.pid <= 0 {
 		return nil
 	}
@@ -47,6 +47,6 @@ func (t *gvxProcessTree) kill() error {
 	return nil
 }
 
-func (t *gvxProcessTree) close() error {
+func (t *processTree) close() error {
 	return nil
 }

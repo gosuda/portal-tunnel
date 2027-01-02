@@ -1,4 +1,4 @@
-package main
+package gvx
 
 import (
 	"bufio"
@@ -6,7 +6,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"flag"
 	"fmt"
 	"io"
 	"net"
@@ -21,45 +20,38 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gosuda/portal-tunnel/v2/cmd/internal/cli"
-	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 const (
-	gvxRuntimeBin          = "rungvx"
-	gvxEgressNAT           = "nat"
-	gvxEgressDeny          = "deny"
-	gvxInfoTimeout         = 15 * time.Second
-	gvxStartupReadyTimeout = 30 * time.Second
-	gvxProbeRequestTimeout = 2 * time.Second
-	gvxProbeInterval       = 100 * time.Millisecond
-	gvxShutdownGrace       = 3 * time.Second
-	gvxMaxStderrTailLines  = 16
-	gvxMaxStderrLineBytes  = 512
+	EgressNAT  = "nat"
+	EgressDeny = "deny"
+
+	runtimeBin          = "rungvx"
+	infoTimeout         = 15 * time.Second
+	startupReadyTimeout = 30 * time.Second
+	probeRequestTimeout = 2 * time.Second
+	probeInterval       = 100 * time.Millisecond
+	shutdownGrace       = 3 * time.Second
+	maxStderrTailLines  = 16
+	maxStderrLineBytes  = 512
 )
 
 var (
-	errGvxEgressRequiresGvx         = errors.New("--gvx-egress requires --gvx")
-	errGvxGuestArgsRequireGvx       = errors.New("guest command arguments after -- require --gvx")
-	errGvxGuestCommandEmpty         = errors.New("expected a guest command after --")
-	errGvxTargetRequired            = errors.New("--gvx requires an image reference or Linux ELF64 path")
-	errGvxIncompatibleWithServe     = errors.New("--gvx cannot be combined with --serve")
-	errGvxIncompatibleWithHTTPRoute = errors.New("--gvx cannot be combined with --http-route")
-	errGvxIncompatibleWithCache     = errors.New("--gvx cannot be combined with --cache")
-	errGvxIncompatibleWithRaw       = errors.New("--gvx cannot be combined with --tcp, --udp, or --udp-addr")
-	errGvxPortRange                 = errors.New("--gvx requires a guest port between 1 and 65535 (for example: portal expose 80 --gvx nginx:alpine)")
-	errGvxWorkloadExitedCleanly     = errors.New("gvx workload exited")
+	errGuestCommandEmpty = errors.New("expected a guest command after --")
+	errTargetRequired    = errors.New("--gvx requires an image reference or Linux ELF64 path")
+	errPortRange         = errors.New("--gvx requires a guest port between 1 and 65535 (for example: portal expose 80 --gvx nginx:alpine)")
 )
 
-type gvxConfig struct {
-	target    string
-	egress    string
-	guestPort uint16
-	guestArgs []string
+// Config describes one isolated workload supervised through rungvx.
+type Config struct {
+	Target    string
+	Egress    string
+	GuestPort uint16
+	GuestArgs []string
 }
 
-type gvxSystemInfo struct {
+type systemInfo struct {
 	OS                string            `json:"OS"`
 	DefaultBackend    string            `json:"DefaultBackend"`
 	AvailableBackends []string          `json:"AvailableBackends"`
@@ -68,24 +60,25 @@ type gvxSystemInfo struct {
 	BackendDetails    map[string]string `json:"BackendDetails"`
 }
 
-type gvxNATPolicy struct {
-	Egress  gvxNATPolicyDirection `json:"egress"`
-	Ingress gvxNATPolicyDirection `json:"ingress"`
+type natPolicy struct {
+	Egress  natPolicyDirection `json:"egress"`
+	Ingress natPolicyDirection `json:"ingress"`
 }
 
-type gvxNATPolicyDirection struct {
-	Default string             `json:"default"`
-	Rules   []gvxNATPolicyRule `json:"rules,omitempty"`
+type natPolicyDirection struct {
+	Default string          `json:"default"`
+	Rules   []natPolicyRule `json:"rules,omitempty"`
 }
 
-type gvxNATPolicyRule struct {
+type natPolicyRule struct {
 	Action   string `json:"action"`
 	CIDR     string `json:"cidr,omitempty"`
 	Protocol string `json:"protocol,omitempty"`
 	Ports    string `json:"ports,omitempty"`
 }
 
-func splitArgsAtDashDash(args []string) (before, after []string, found bool) {
+// SplitArgs splits CLI arguments around the first "--" guest command separator.
+func SplitArgs(args []string) (before, after []string, found bool) {
 	for i, arg := range args {
 		if arg == "--" {
 			return args[:i], args[i+1:], true
@@ -94,104 +87,63 @@ func splitArgsAtDashDash(args []string) (before, after []string, found bool) {
 	return args, nil, false
 }
 
-func parseGvxGuestPort(raw string) (uint16, error) {
+// ParseConfig validates the guest port, workload target, egress mode, and
+// optional guest command arguments for `portal expose <port> --gvx <target>`.
+func ParseConfig(rawTarget, rawEgress, rawPort string, egressExplicit bool, guestArgs []string, hasDashDash bool) (Config, error) {
+	target := strings.TrimSpace(rawTarget)
+	if target == "" || strings.HasPrefix(target, "-") {
+		return Config{}, errTargetRequired
+	}
+	if hasDashDash && len(guestArgs) == 0 {
+		return Config{}, errGuestCommandEmpty
+	}
+	guestPort, err := parseGuestPort(rawPort)
+	if err != nil {
+		return Config{}, err
+	}
+	egress := strings.ToLower(strings.TrimSpace(rawEgress))
+	if !egressExplicit && egress == "" {
+		egress = EgressNAT
+	}
+	switch egress {
+	case EgressNAT, EgressDeny:
+	default:
+		return Config{}, fmt.Errorf("--gvx-egress %q: supported values are %s and %s", rawEgress, EgressNAT, EgressDeny)
+	}
+	return Config{
+		Target:    target,
+		Egress:    egress,
+		GuestPort: guestPort,
+		GuestArgs: slices.Clone(guestArgs),
+	}, nil
+}
+
+func parseGuestPort(raw string) (uint16, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
-		return 0, errGvxPortRange
+		return 0, errPortRange
 	}
 	for i := range len(raw) {
 		if raw[i] < '0' || raw[i] > '9' {
-			return 0, errGvxPortRange
+			return 0, errPortRange
 		}
 	}
 	port, err := strconv.ParseUint(raw, 10, 16)
 	if err != nil || port == 0 {
-		return 0, errGvxPortRange
+		return 0, errPortRange
 	}
 	return uint16(port), nil
 }
 
-func resolveExposeGvx(fs *flag.FlagSet, cfg *tunnel.Config, flags exposeFlags, posArgs, guestArgs []string, hasDashDash bool) (*gvxConfig, error) {
-	var gvxVisited, gvxEgressVisited bool
-	fs.Visit(func(f *flag.Flag) {
-		switch f.Name {
-		case "gvx":
-			gvxVisited = true
-		case "gvx-egress":
-			gvxEgressVisited = true
-		}
-	})
-	if !gvxVisited {
-		if gvxEgressVisited {
-			return nil, errGvxEgressRequiresGvx
-		}
-		if hasDashDash {
-			return nil, errGvxGuestArgsRequireGvx
-		}
-		var err error
-		cfg.TargetAddr, err = cli.OptionalSingleArg(posArgs, "target")
-		return nil, err
-	}
-
-	target := strings.TrimSpace(flags.gvx)
-	if target == "" || strings.HasPrefix(target, "-") {
-		return nil, errGvxTargetRequired
-	}
-	if hasDashDash && len(guestArgs) == 0 {
-		return nil, errGvxGuestCommandEmpty
-	}
-	if strings.TrimSpace(cfg.Serve) != "" {
-		return nil, errGvxIncompatibleWithServe
-	}
-	if len(flags.httpRoutes) > 0 {
-		return nil, errGvxIncompatibleWithHTTPRoute
-	}
-	if flags.cache || flags.cacheTTL != 0 {
-		return nil, errGvxIncompatibleWithCache
-	}
-	if cfg.TCPEnabled || cfg.UDPEnabled || strings.TrimSpace(cfg.UDPAddr) != "" {
-		return nil, errGvxIncompatibleWithRaw
-	}
-
-	rawPort, err := cli.OptionalSingleArg(posArgs, "port")
-	if err != nil {
-		return nil, err
-	}
-	guestPort, err := parseGvxGuestPort(rawPort)
-	if err != nil {
-		return nil, err
-	}
-
-	egress := strings.ToLower(strings.TrimSpace(flags.gvxEgress))
-	if !gvxEgressVisited && egress == "" {
-		egress = gvxEgressNAT
-	}
-	switch egress {
-	case gvxEgressNAT, gvxEgressDeny:
-	default:
-		return nil, fmt.Errorf("--gvx-egress %q: supported values are %s and %s", flags.gvxEgress, gvxEgressNAT, gvxEgressDeny)
-	}
-
-	// Select HTTP gateway validation before launching rungvx; replaced with the
-	// actual loopback forward once the sandbox publishes its host port.
-	cfg.TargetAddr = "http://127.0.0.1:1"
-	return &gvxConfig{
-		target:    target,
-		egress:    egress,
-		guestPort: guestPort,
-		guestArgs: slices.Clone(guestArgs),
-	}, nil
-}
-
-// scrubGvxEnviron keeps only host OS, TLS/proxy, registry auth, and gvx cache
+// scrubEnviron keeps only host OS, TLS/proxy, registry auth, and gvx cache
 // variables so Portal identity keys, visitor-auth secrets, payment tokens, and
 // isolation-weakening overrides (such as GVX_ALLOW_NO_HYPERVISOR) never enter
 // the rungvx process environment.
-func scrubGvxEnviron(environ []string) []string {
+func scrubEnviron(environ []string) []string {
 	out := make([]string, 0, len(environ))
 	for _, entry := range environ {
 		key, _, ok := strings.Cut(entry, "=")
-		if !ok || !allowGvxEnvKey(key) {
+		if !ok || !allowEnvKey(key) {
 			continue
 		}
 		out = append(out, entry)
@@ -199,7 +151,7 @@ func scrubGvxEnviron(environ []string) []string {
 	return out
 }
 
-func allowGvxEnvKey(key string) bool {
+func allowEnvKey(key string) bool {
 	switch strings.ToUpper(strings.TrimSpace(key)) {
 	case "PATH", "PATHEXT", "SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC",
 		"TEMP", "TMP", "TMPDIR",
@@ -220,16 +172,16 @@ func allowGvxEnvKey(key string) bool {
 	}
 }
 
-func lookupGvxBinary() (string, error) {
-	binPath, err := exec.LookPath(gvxRuntimeBin)
+func lookupBinary() (string, error) {
+	binPath, err := exec.LookPath(runtimeBin)
 	if err != nil {
-		return "", fmt.Errorf("%s not found in PATH; install gvx (https://github.com/gfire-sigs/gvx) to use --gvx: %w", gvxRuntimeBin, err)
+		return "", fmt.Errorf("%s not found in PATH; install gvx (https://github.com/gfire-sigs/gvx) to use --gvx: %w", runtimeBin, err)
 	}
 	return binPath, nil
 }
 
-func verifyGvxRuntime(ctx context.Context, binPath string, env []string) error {
-	infoCtx, cancel := context.WithTimeout(ctx, gvxInfoTimeout)
+func verifyRuntime(ctx context.Context, binPath string, env []string) error {
+	infoCtx, cancel := context.WithTimeout(ctx, infoTimeout)
 	defer cancel()
 
 	cmd := exec.CommandContext(infoCtx, binPath, "system", "info", "--format", "json")
@@ -240,19 +192,19 @@ func verifyGvxRuntime(ctx context.Context, binPath string, env []string) error {
 	if err := cmd.Run(); err != nil {
 		detail := strings.TrimSpace(stderr.String())
 		if detail != "" {
-			return fmt.Errorf("probe gvx runtime (%s system info): %w: %s", gvxRuntimeBin, err, detail)
+			return fmt.Errorf("probe gvx runtime (%s system info): %w: %s", runtimeBin, err, detail)
 		}
-		return fmt.Errorf("probe gvx runtime (%s system info): %w", gvxRuntimeBin, err)
+		return fmt.Errorf("probe gvx runtime (%s system info): %w", runtimeBin, err)
 	}
 
-	var info gvxSystemInfo
+	var info systemInfo
 	if err := json.Unmarshal(stdout.Bytes(), &info); err != nil {
-		return fmt.Errorf("decode %s system info JSON: %w", gvxRuntimeBin, err)
+		return fmt.Errorf("decode %s system info JSON: %w", runtimeBin, err)
 	}
-	return validateGvxSystemInfo(runtime.GOOS, info)
+	return validateSystemInfo(runtime.GOOS, info)
 }
 
-func validateGvxSystemInfo(hostOS string, info gvxSystemInfo) error {
+func validateSystemInfo(hostOS string, info systemInfo) error {
 	defaultBackend := strings.ToLower(strings.TrimSpace(info.DefaultBackend))
 	if defaultBackend == "" || defaultBackend == "unavailable" || len(info.AvailableBackends) == 0 {
 		if warnings := strings.TrimSpace(strings.Join(info.BackendWarnings, "; ")); warnings != "" {
@@ -272,7 +224,7 @@ func validateGvxSystemInfo(hostOS string, info gvxSystemInfo) error {
 	}
 	switch effectiveOS {
 	case "windows":
-		if defaultBackend != "whpx" || !hasGvxBackend(info.AvailableBackends, "whpx") {
+		if defaultBackend != "whpx" || !hasBackend(info.AvailableBackends, "whpx") {
 			detail := strings.TrimSpace(strings.Join(info.BackendWarnings, "; "))
 			if detail == "" && info.BackendDetails != nil {
 				detail = strings.TrimSpace(info.BackendDetails["whpx"])
@@ -283,11 +235,11 @@ func validateGvxSystemInfo(hostOS string, info gvxSystemInfo) error {
 			return errors.New("gvx on Windows requires the whpx hypervisor backend for isolated workloads (refusing unconfined systrap fallback)")
 		}
 	case "darwin":
-		if !hasGvxBackend(info.AvailableBackends, "hvf") {
+		if !hasBackend(info.AvailableBackends, "hvf") {
 			return errors.New("gvx on macOS requires the Hypervisor.framework (hvf) backend")
 		}
 	case "linux":
-		if !hasGvxBackend(info.AvailableBackends, "systrap") && !hasGvxBackend(info.AvailableBackends, "kvm") {
+		if !hasBackend(info.AvailableBackends, "systrap") && !hasBackend(info.AvailableBackends, "kvm") {
 			return fmt.Errorf("gvx on Linux requires systrap or kvm backend, got %v", info.AvailableBackends)
 		}
 		if !strings.Contains(lockdown, "seccomp") {
@@ -297,7 +249,7 @@ func validateGvxSystemInfo(hostOS string, info gvxSystemInfo) error {
 	return nil
 }
 
-func hasGvxBackend(backends []string, want string) bool {
+func hasBackend(backends []string, want string) bool {
 	for _, b := range backends {
 		if strings.EqualFold(strings.TrimSpace(b), want) {
 			return true
@@ -306,7 +258,7 @@ func hasGvxBackend(backends []string, want string) bool {
 	return false
 }
 
-func writeGvxDenyPolicy(guestPort uint16) (tempDir, policyPath string, err error) {
+func writeDenyPolicy(guestPort uint16) (tempDir, policyPath string, err error) {
 	tempDir, err = os.MkdirTemp("", "portal-gvx-*")
 	if err != nil {
 		return "", "", fmt.Errorf("create gvx policy directory: %w", err)
@@ -321,13 +273,13 @@ func writeGvxDenyPolicy(guestPort uint16) (tempDir, policyPath string, err error
 		cleanup()
 		return "", "", fmt.Errorf("temporary policy path %q contains ',', which rungvx -net cannot parse", policyPath)
 	}
-	policy := gvxNATPolicy{
-		Egress: gvxNATPolicyDirection{
+	policy := natPolicy{
+		Egress: natPolicyDirection{
 			Default: "deny",
 		},
-		Ingress: gvxNATPolicyDirection{
+		Ingress: natPolicyDirection{
 			Default: "deny",
-			Rules: []gvxNATPolicyRule{
+			Rules: []natPolicyRule{
 				{
 					Action:   "allow",
 					CIDR:     "127.0.0.1/32",
@@ -344,33 +296,33 @@ func writeGvxDenyPolicy(guestPort uint16) (tempDir, policyPath string, err error
 	return tempDir, policyPath, nil
 }
 
-func buildGvxRunArgs(cfg gvxConfig, policyPath string) ([]string, error) {
+func buildRunArgs(cfg Config, policyPath string) ([]string, error) {
 	netSpec := "nat,isolate-lan"
-	switch cfg.egress {
-	case gvxEgressNAT:
-	case gvxEgressDeny:
+	switch cfg.Egress {
+	case EgressNAT:
+	case EgressDeny:
 		if strings.TrimSpace(policyPath) == "" {
 			return nil, errors.New("gvx deny egress policy requires a NAT policy file")
 		}
 		netSpec += ",policy=" + policyPath
 	default:
-		return nil, fmt.Errorf("unsupported gvx egress mode %q", cfg.egress)
+		return nil, fmt.Errorf("unsupported gvx egress mode %q", cfg.Egress)
 	}
-	args := make([]string, 0, 7+len(cfg.guestArgs))
+	args := make([]string, 0, 7+len(cfg.GuestArgs))
 	args = append(args,
 		"run",
 		"--backend=auto",
 		"--privileged=false",
 		"-net="+netSpec,
-		fmt.Sprintf("-p=127.0.0.1:0:%d/tcp", cfg.guestPort),
+		fmt.Sprintf("-p=127.0.0.1:0:%d/tcp", cfg.GuestPort),
 		"--",
-		cfg.target,
+		cfg.Target,
 	)
-	args = append(args, cfg.guestArgs...)
+	args = append(args, cfg.GuestArgs...)
 	return args, nil
 }
 
-func parseGvxPublishedAddr(line string, guestPort uint16) (hostAddr string, matched bool, err error) {
+func parsePublishedAddr(line string, guestPort uint16) (hostAddr string, matched bool, err error) {
 	const prefix = "rungvx: publishing "
 	trimmed := strings.TrimSpace(line)
 	if !strings.HasPrefix(trimmed, prefix) {
@@ -392,33 +344,33 @@ func parseGvxPublishedAddr(line string, guestPort uint16) (hostAddr string, matc
 	if host != "127.0.0.1" {
 		return "", true, fmt.Errorf("rungvx published non-loopback host %q; refusing exposure", host)
 	}
-	if _, err := parseGvxGuestPort(portStr); err != nil {
+	if _, err := parseGuestPort(portStr); err != nil {
 		return "", true, fmt.Errorf("invalid rungvx published host port %q", portStr)
 	}
 	return net.JoinHostPort("127.0.0.1", portStr), true, nil
 }
 
-type gvxPublishResult struct {
+type publishResult struct {
 	hostAddr string
 	err      error
 }
 
-type gvxStderrTail struct {
+type stderrTail struct {
 	mu    sync.Mutex
 	lines []string
 }
 
-func (t *gvxStderrTail) add(line string) {
+func (t *stderrTail) add(line string) {
 	trimmed := strings.TrimSpace(line)
 	if trimmed == "" {
 		return
 	}
-	if len(trimmed) > gvxMaxStderrLineBytes {
-		trimmed = trimmed[:gvxMaxStderrLineBytes] + "..."
+	if len(trimmed) > maxStderrLineBytes {
+		trimmed = trimmed[:maxStderrLineBytes] + "..."
 	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	if len(t.lines) == gvxMaxStderrTailLines {
+	if len(t.lines) == maxStderrTailLines {
 		copy(t.lines, t.lines[1:])
 		t.lines[len(t.lines)-1] = trimmed
 		return
@@ -426,43 +378,47 @@ func (t *gvxStderrTail) add(line string) {
 	t.lines = append(t.lines, trimmed)
 }
 
-func (t *gvxStderrTail) summary() string {
+func (t *stderrTail) summary() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return strings.Join(t.lines, " | ")
 }
 
-type gvxWorkload struct {
+// Workload owns one running rungvx child process tree, its loopback forward,
+// and any temporary host-NAT firewall policy file.
+type Workload struct {
 	hostAddr   string
 	tempDir    string
 	cmd        *exec.Cmd
 	procCancel context.CancelFunc
-	tree       *gvxProcessTree
-	tail       *gvxStderrTail
+	tree       *processTree
+	tail       *stderrTail
 	done       chan struct{}
 	waitErr    error
 	closeOnce  sync.Once
 	closeErr   error
 }
 
-func startGvxWorkload(ctx context.Context, cfg gvxConfig) (*gvxWorkload, error) {
-	binPath, err := lookupGvxBinary()
+// Start verifies rungvx isolation capabilities, boots the confined workload,
+// and returns once its host loopback HTTP forward answers requests.
+func Start(ctx context.Context, cfg Config) (*Workload, error) {
+	binPath, err := lookupBinary()
 	if err != nil {
 		return nil, err
 	}
-	env := scrubGvxEnviron(os.Environ())
-	if err := verifyGvxRuntime(ctx, binPath, env); err != nil {
+	env := scrubEnviron(os.Environ())
+	if err := verifyRuntime(ctx, binPath, env); err != nil {
 		return nil, err
 	}
 
 	var tempDir, policyPath string
-	if cfg.egress == gvxEgressDeny {
-		tempDir, policyPath, err = writeGvxDenyPolicy(cfg.guestPort)
+	if cfg.Egress == EgressDeny {
+		tempDir, policyPath, err = writeDenyPolicy(cfg.GuestPort)
 		if err != nil {
 			return nil, err
 		}
 	}
-	runArgs, err := buildGvxRunArgs(cfg, policyPath)
+	runArgs, err := buildRunArgs(cfg, policyPath)
 	if err != nil {
 		if tempDir != "" {
 			_ = os.RemoveAll(tempDir)
@@ -477,7 +433,7 @@ func startGvxWorkload(ctx context.Context, cfg gvxConfig) (*gvxWorkload, error) 
 	cmd.Env = env
 	// Keep stdout untouched so `--log-format json` emits only structured records on stdout.
 	cmd.Stdout = os.Stderr
-	cmd.SysProcAttr = gvxSysProcAttr()
+	cmd.SysProcAttr = sysProcAttr()
 	stderrPipe, err := cmd.StderrPipe()
 	if err != nil {
 		procCancel()
@@ -495,7 +451,7 @@ func startGvxWorkload(ctx context.Context, cfg gvxConfig) (*gvxWorkload, error) 
 		return nil, fmt.Errorf("start rungvx: %w", err)
 	}
 
-	tree, err := newGvxProcessTree(cmd)
+	tree, err := newProcessTree(cmd)
 	if err != nil {
 		procCancel()
 		_ = cmd.Process.Kill()
@@ -506,19 +462,19 @@ func startGvxWorkload(ctx context.Context, cfg gvxConfig) (*gvxWorkload, error) 
 		return nil, fmt.Errorf("confine rungvx process tree: %w", err)
 	}
 
-	workload := &gvxWorkload{
+	workload := &Workload{
 		tempDir:    tempDir,
 		cmd:        cmd,
 		procCancel: procCancel,
 		tree:       tree,
-		tail:       &gvxStderrTail{},
+		tail:       &stderrTail{},
 		done:       make(chan struct{}),
 	}
 
-	publishCh := make(chan gvxPublishResult, 1)
+	publishCh := make(chan publishResult, 1)
 	var pipeWG sync.WaitGroup
 	pipeWG.Go(func() {
-		consumeGvxStderr(stderrPipe, os.Stderr, cfg.guestPort, workload.tail, publishCh)
+		consumeStderr(stderrPipe, os.Stderr, cfg.GuestPort, workload.tail, publishCh)
 	})
 	go func() {
 		pipeWG.Wait()
@@ -533,14 +489,14 @@ func startGvxWorkload(ctx context.Context, cfg gvxConfig) (*gvxWorkload, error) 
 	}
 	workload.hostAddr = hostAddr
 
-	if err := workload.waitHTTPReady(ctx, gvxStartupReadyTimeout); err != nil {
+	if err := workload.waitHTTPReady(ctx, startupReadyTimeout); err != nil {
 		_ = workload.Close()
 		return nil, err
 	}
 	return workload, nil
 }
 
-func consumeGvxStderr(r io.Reader, forward io.Writer, guestPort uint16, tail *gvxStderrTail, publishCh chan<- gvxPublishResult) {
+func consumeStderr(r io.Reader, forward io.Writer, guestPort uint16, tail *stderrTail, publishCh chan<- publishResult) {
 	reader := bufio.NewReader(r)
 	sentPublish := false
 	for {
@@ -551,9 +507,9 @@ func consumeGvxStderr(r io.Reader, forward io.Writer, guestPort uint16, tail *gv
 			}
 			tail.add(line)
 			if !sentPublish {
-				if hostAddr, matched, parseErr := parseGvxPublishedAddr(line, guestPort); matched {
+				if hostAddr, matched, parseErr := parsePublishedAddr(line, guestPort); matched {
 					sentPublish = true
-					publishCh <- gvxPublishResult{hostAddr: hostAddr, err: parseErr}
+					publishCh <- publishResult{hostAddr: hostAddr, err: parseErr}
 				}
 			}
 		}
@@ -563,7 +519,7 @@ func consumeGvxStderr(r io.Reader, forward io.Writer, guestPort uint16, tail *gv
 	}
 }
 
-func (w *gvxWorkload) awaitPublishedAddr(ctx context.Context, publishCh <-chan gvxPublishResult) (string, error) {
+func (w *Workload) awaitPublishedAddr(ctx context.Context, publishCh <-chan publishResult) (string, error) {
 	select {
 	case res := <-publishCh:
 		return res.hostAddr, res.err
@@ -581,7 +537,7 @@ func (w *gvxWorkload) awaitPublishedAddr(ctx context.Context, publishCh <-chan g
 	}
 }
 
-func (w *gvxWorkload) waitHTTPReady(ctx context.Context, timeout time.Duration) error {
+func (w *Workload) waitHTTPReady(ctx context.Context, timeout time.Duration) error {
 	readyCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
@@ -595,12 +551,12 @@ func (w *gvxWorkload) waitHTTPReady(ctx context.Context, timeout time.Duration) 
 		},
 	}
 	targetURL := "http://" + w.hostAddr + "/"
-	timer := time.NewTimer(gvxProbeInterval)
+	timer := time.NewTimer(probeInterval)
 	defer timer.Stop()
 
 	var lastProbeErr error
 	for {
-		probeCtx, probeCancel := context.WithTimeout(readyCtx, gvxProbeRequestTimeout)
+		probeCtx, probeCancel := context.WithTimeout(readyCtx, probeRequestTimeout)
 		req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, targetURL, nil)
 		if err != nil {
 			probeCancel()
@@ -634,7 +590,7 @@ func (w *gvxWorkload) waitHTTPReady(ctx context.Context, timeout time.Duration) 
 			default:
 			}
 		}
-		timer.Reset(gvxProbeInterval)
+		timer.Reset(probeInterval)
 		select {
 		case <-w.done:
 			return w.startupExitError("exited before guest HTTP service became reachable")
@@ -647,7 +603,7 @@ func (w *gvxWorkload) waitHTTPReady(ctx context.Context, timeout time.Duration) 
 	}
 }
 
-func (w *gvxWorkload) startupExitError(reason string) error {
+func (w *Workload) startupExitError(reason string) error {
 	summary := w.tail.summary()
 	if w.waitErr != nil {
 		if summary != "" {
@@ -661,14 +617,22 @@ func (w *gvxWorkload) startupExitError(reason string) error {
 	return fmt.Errorf("gvx workload %s", reason)
 }
 
-func (w *gvxWorkload) Done() <-chan struct{} {
+// UpstreamURL returns the host loopback HTTP URL forwarded to the guest service.
+func (w *Workload) UpstreamURL() string {
+	return "http://" + w.hostAddr
+}
+
+// Done closes when the rungvx process exits.
+func (w *Workload) Done() <-chan struct{} {
 	return w.done
 }
 
-func (w *gvxWorkload) exitCause() error {
+// ExitErr returns nil after a clean guest exit (status 0) or a descriptive error
+// when the workload exited with a nonzero status.
+func (w *Workload) ExitErr() error {
 	<-w.done
 	if w.waitErr == nil {
-		return errGvxWorkloadExitedCleanly
+		return nil
 	}
 	if summary := w.tail.summary(); summary != "" {
 		return fmt.Errorf("gvx workload exited (%w): %s", w.waitErr, summary)
@@ -676,7 +640,8 @@ func (w *gvxWorkload) exitCause() error {
 	return fmt.Errorf("gvx workload exited: %w", w.waitErr)
 }
 
-func (w *gvxWorkload) Close() error {
+// Close stops the rungvx process tree and deletes any temporary policy files.
+func (w *Workload) Close() error {
 	if w == nil {
 		return nil
 	}
@@ -698,7 +663,7 @@ func (w *gvxWorkload) Close() error {
 		}
 
 		_ = w.tree.interrupt()
-		grace := time.NewTimer(gvxShutdownGrace)
+		grace := time.NewTimer(shutdownGrace)
 		select {
 		case <-w.done:
 			grace.Stop()

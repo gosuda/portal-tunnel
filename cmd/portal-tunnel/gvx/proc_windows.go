@@ -1,6 +1,6 @@
 //go:build windows
 
-package main
+package gvx
 
 import (
 	"fmt"
@@ -11,18 +11,18 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-type gvxProcessTree struct {
+type processTree struct {
 	pid uint32
 	job windows.Handle
 }
 
-func gvxSysProcAttr() *syscall.SysProcAttr {
+func sysProcAttr() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{CreationFlags: syscall.CREATE_NEW_PROCESS_GROUP}
 }
 
-func newGvxProcessTree(cmd *exec.Cmd) (*gvxProcessTree, error) {
+func newProcessTree(cmd *exec.Cmd) (*processTree, error) {
 	if cmd == nil || cmd.Process == nil {
-		return &gvxProcessTree{}, nil
+		return &processTree{}, nil
 	}
 	pid := uint32(cmd.Process.Pid)
 	job, err := windows.CreateJobObject(nil, nil)
@@ -51,21 +51,21 @@ func newGvxProcessTree(cmd *exec.Cmd) (*gvxProcessTree, error) {
 		_ = windows.CloseHandle(job)
 		return nil, fmt.Errorf("AssignProcessToJobObject: %w", assignErr)
 	}
-	return &gvxProcessTree{pid: pid, job: job}, nil
+	return &processTree{pid: pid, job: job}, nil
 }
 
-func (t *gvxProcessTree) interrupt() error {
+func (t *processTree) interrupt() error {
 	if t == nil || t.pid == 0 {
 		return nil
 	}
 	return windows.GenerateConsoleCtrlEvent(windows.CTRL_BREAK_EVENT, t.pid)
 }
 
-func (t *gvxProcessTree) kill() error {
+func (t *processTree) kill() error {
 	return t.close()
 }
 
-func (t *gvxProcessTree) close() error {
+func (t *processTree) close() error {
 	if t == nil || t.job == 0 {
 		return nil
 	}
