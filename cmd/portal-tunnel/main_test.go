@@ -264,6 +264,29 @@ func TestExposeCertificateMonitoring(t *testing.T) {
 	}
 }
 
+func TestPrivateExposeRequiresExplicitLAN(t *testing.T) {
+	for _, tc := range []struct {
+		env  string
+		args []string
+		want bool
+	}{
+		{"", nil, false},
+		{"", []string{"--direct-lan"}, true},
+		{"true", nil, true},
+		{"true", []string{"--direct-lan=false"}, false},
+	} {
+		t.Setenv("DIRECT_LAN", tc.env)
+		args := append([]string{"--direct", "--discovery=false"}, tc.args...)
+		cfg, err := exposeConfig(t, append(args, "3000")...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.DirectLANEnabled() != tc.want {
+			t.Fatalf("DIRECT_LAN=%q %v: want LAN %v", tc.env, args, tc.want)
+		}
+	}
+}
+
 func TestExposeAndConnectCLIGuards(t *testing.T) {
 	// 1. DIRECT_PARTICIPATION=client in env must not break plain `portal expose`.
 	t.Setenv("DIRECT_PARTICIPATION", "client")

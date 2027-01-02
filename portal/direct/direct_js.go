@@ -20,6 +20,7 @@ type ListenerConfig struct {
 	Advertise         string
 	DisableAutoNAT    bool
 	Participation     ivnpnet.Participation
+	PrivateOnly       bool
 	LAN               *bool
 	RelayedOnly       bool
 	I2PFallback       bool
@@ -70,6 +71,7 @@ type DialerConfig struct {
 	Participation       ivnpnet.Participation
 	LAN                 bool
 	RelayedOnly         bool
+	PrivateOnly         bool
 	EnableInboundDirect bool
 	I2PFallback         bool
 	Hops                int

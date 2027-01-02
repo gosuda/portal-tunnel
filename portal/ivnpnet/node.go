@@ -562,11 +562,11 @@ func buildRouterAndDestination(cfg Config, ident *ivnp.Identity) (ivnp.RouterCon
 	var dialLegs []ivnp.DialLeg
 	var roamNets []string
 
-	// 1. Optional local direct LAN network (RoleAgent only).
+	// 1. Optional local direct LAN network.
 	// Bind to an ephemeral port by default so multiple local nodes (e.g.
 	// portal expose --direct + portal connect --lan, or multi-tunnel agents)
 	// never collide on a hardcoded port.
-	if cfg.Role == RoleAgent && cfg.LAN {
+	if cfg.LAN {
 		lanBind := netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
 		if cfg.Listen != "" {
 			lanBind = bindAddr
@@ -576,7 +576,7 @@ func buildRouterAndDestination(cfg Config, ident *ivnp.Identity) (ivnp.RouterCon
 			ivnp.WithVQUIC(ivnp.VeilTransportConfig{Enabled: true, DisableAutoPin: true}),
 			ivnp.WithListen(lanBind),
 			ivnp.WithDisableReseed(),
-			ivnp.WithParticipation(ivnp.ParticipationContributor),
+			ivnp.WithParticipation(dedicatedParticipation(cfg)),
 		}
 		if cfg.Listen == "" {
 			lanOpts = append(lanOpts, ivnp.WithSharedPort())
@@ -607,7 +607,7 @@ func buildRouterAndDestination(cfg Config, ident *ivnp.Identity) (ivnp.RouterCon
 		}
 	}
 
-	includePublic := cfg.Mesh == nil || !cfg.Mesh.ExclusiveEffective()
+	includePublic := !cfg.PrivateOnly && (cfg.Mesh == nil || !cfg.Mesh.ExclusiveEffective())
 
 	// 3. Official IVNP dedicated overlay (ivnp_net, netId=105).
 	if includePublic {
@@ -654,7 +654,7 @@ func buildRouterAndDestination(cfg Config, ident *ivnp.Identity) (ivnp.RouterCon
 		ivnp.WithReadyMode(ivnp.ReadyAsync),
 		ivnp.WithDialSchedule(ivnp.DialAdvanceFastFail, dialLegs...),
 	}
-	if cfg.Role == RoleAgent && cfg.LAN {
+	if cfg.LAN {
 		destOpts = append(destOpts, ivnp.WithTunnelsOn(NetworkNameLAN, ivnp.TunnelPoolConfig{
 			Inbound:  ivnp.TunnelDirectionConfig{ZeroHop: true, Count: 1, Backup: 2},
 			Outbound: ivnp.TunnelDirectionConfig{ZeroHop: true, Count: 1, Backup: 2},
@@ -797,6 +797,14 @@ func buildI2PFallbackNetwork(cfg Config, bindAddr, advAddr netip.AddrPort) ivnp.
 	return netCfg
 }
 
+// Long-lived nodes bootstrap dedicated networks. Dialers only contribute when requested.
+func dedicatedParticipation(cfg Config) ivnp.Participation {
+	if cfg.Role == RoleEphemeralCLI {
+		return mapParticipation(cfg.Participation)
+	}
+	return ivnp.ParticipationContributor
+}
+
 func buildMeshNetwork(cfg Config, mesh *MeshConfig, bindAddr, advAddr netip.AddrPort) (ivnp.NetworkConfig, error) {
 	opts := []ivnp.NetworkOption{
 		ivnp.WithNetDBConfig(ivnp.NetDBConfig{MinRouters: 1, RouterInfoFloodfillK: 1, LeaseSetFloodfillK: 1}),
@@ -818,8 +826,7 @@ func buildMeshNetwork(cfg Config, mesh *MeshConfig, bindAddr, advAddr netip.Addr
 			ivnp.WithOutboundOnly(),
 		)
 	} else {
-		// Every non-ephemeral node in a closed mesh contributes floodfill + transit.
-		opts = append(opts, ivnp.WithParticipation(ivnp.ParticipationContributor))
+		opts = append(opts, ivnp.WithParticipation(dedicatedParticipation(cfg)))
 		opts = append(opts, overlayListenOptions(cfg, bindAddr)...)
 		meshAdv := advAddr
 		if strings.TrimSpace(mesh.Advertise) != "" {

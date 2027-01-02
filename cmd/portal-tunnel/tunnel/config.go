@@ -354,5 +354,11 @@ func (c Config) validate() error {
 func (c Config) DiscoveryEnabled() bool { return c.Discovery == nil || *c.Discovery }
 func (c Config) RelayLimit() int        { return cmp.Or(c.MaxActiveRelays, discovery.DefaultMaxActiveRelays) }
 func (c Config) DirectLANEnabled() bool {
-	return !c.DirectRelayedOnly && (c.DirectLAN == nil || *c.DirectLAN)
+	if c.DirectRelayedOnly {
+		return false
+	}
+	if c.DirectLAN == nil {
+		return c.DiscoveryEnabled()
+	}
+	return *c.DirectLAN
 }
