@@ -607,7 +607,7 @@ func buildRouterAndDestination(cfg Config, ident *ivnp.Identity) (ivnp.RouterCon
 		}
 	}
 
-	includePublic := cfg.Mesh == nil || !cfg.Mesh.ExclusiveEffective()
+	includePublic := !cfg.PrivateOnly && (cfg.Mesh == nil || !cfg.Mesh.ExclusiveEffective())
 
 	// 3. Official IVNP dedicated overlay (ivnp_net, netId=105).
 	if includePublic {

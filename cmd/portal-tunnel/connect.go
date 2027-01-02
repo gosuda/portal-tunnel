@@ -46,14 +46,14 @@ func registerConnectFlags(fs *flag.FlagSet, flags *connectFlags, env *cli.Env) {
 	fs.BoolVar(&flags.udp, "udp", false, "Forward UDP datagrams over IVNP Direct Connect UDP on --listen instead of TCP")
 	fs.StringVar(&flags.udpListenAddr, "udp-listen", "", "Optional local UDP listen address to forward over IVNP Direct Connect UDP in parallel with TCP --listen (cannot be combined with --udp)")
 	fs.StringVar(&flags.relayCSV, "relays", "", "Additional Portal relay API URLs (comma-separated) for resolving Portal addresses/names")
-	fs.BoolVar(&flags.defaultRelays, "default-relays", true, "Include default Portal bootstrap relays when resolving 0x... / name:0x... targets")
+	fs.BoolVar(&flags.defaultRelays, "default-relays", true, "Include bootstrap relays for identity lookup and allow public IVNP networks")
 	fs.StringVar(&flags.expectedAddress, "expected-address", "", "Pin expected Portal 0x... service identity address and verify it against the DirectStatement signature")
 	env.Bool(fs, &flags.relayedOnly, "relayed-only", false, "Disable 0-hop direct and LAN shortcuts; use relayed IVNP hops only", "DIRECT_RELAYED_ONLY")
 	env.Bool(fs, &flags.lan, "lan", false, "Enable 0-hop local LAN direct discovery (ignored with --relayed-only)", "DIRECT_LAN")
-	fs.BoolVar(&flags.inboundDirect, "enable-inbound-direct", false, "Open an inbound IVNP listener/AutoNAT for hole-punching instead of outbound-only client mode")
+	fs.BoolVar(&flags.inboundDirect, "enable-inbound-direct", true, "Open an IVNP listener with AutoNAT for hole punching unless relayed-only or participation=client")
 	env.String(fs, &flags.ivnpListen, "ivnp-listen", "", "Optional IVNP transport bind address (host:port)", "DIRECT_LISTEN")
 	env.String(fs, &flags.stateDir, "state-dir", "", "Optional persistent IVNP state directory (NetDB cache and key)", "DIRECT_STATE_DIR")
-	env.String(fs, &flags.participation, "participation", "", "IVNP participation mode: client (default outbound-only), off, light, warm, or contributor", "DIRECT_PARTICIPATION")
+	env.String(fs, &flags.participation, "participation", "", "IVNP participation mode: client (outbound-only), off (inbound default), light, warm, or contributor", "DIRECT_PARTICIPATION")
 	fs.IntVar(&flags.hops, "hops", ivnpnet.DefaultOverlayHops, "IVNP hops per direction (1-3)")
 	fs.BoolVar(&flags.i2pFallback, "i2p-fallback", false, "Enable public I2P (netId=2) as a non-contributing staggered fallback network")
 	env.String(fs, &flags.meshConfig, "mesh-config", "", "Optional dedicated IVNP mesh JSON configuration file", "DIRECT_MESH_CONFIG")
@@ -118,7 +118,8 @@ func runConnectCommand(args []string) error {
 		Participation:       part,
 		LAN:                 flags.lan && !relayedOnly,
 		RelayedOnly:         relayedOnly,
-		EnableInboundDirect: flags.inboundDirect,
+		PrivateOnly:         !flags.defaultRelays,
+		EnableInboundDirect: flags.inboundDirect && !relayedOnly && part != ivnpnet.ParticipationClient,
 		I2PFallback:         flags.i2pFallback,
 		Hops:                flags.hops,
 		MeshConfigPath:      flags.meshConfig,

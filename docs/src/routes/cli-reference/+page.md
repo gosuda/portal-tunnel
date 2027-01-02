@@ -110,7 +110,7 @@ accepted in the same command; advanced flags do not require a configuration file
 |------|------|---------|-------------|
 | `--name` | string | | Select this service under the signing identity and request its friendly alias; one normalized DNS label, at most 63 ASCII characters. Overrides a legacy saved name without rewriting the identity file |
 | `--relays` | string | registry | Additional relay API URLs, comma-separated |
-| `--discovery` | bool | `true` | Include registry relays and relay discovery expansion |
+| `--discovery` | bool | `true` | Include registry relays, relay discovery expansion and public Direct Connect networks |
 | `--overlay` | bool | `false` | Prefer an [IVNP overlay path](/concepts#ivnp-backed-overlay-networking) for reverse streams when available; retains direct fallback and suppresses `ReportedIP` self-reporting; when combined with `--udp`, UDP uses the relay's QUIC backhaul |
 | `--overlay-require` | bool | `false` | Require an IVNP overlay gateway and fail closed if unavailable; suppresses `ReportedIP` self-reporting (env: `OVERLAY_REQUIRE`); cannot be combined with `--udp` because the UDP backhaul connects directly to the relay |
 | `--direct` | bool | `false` | Enable the parallel IVNP Direct Connect listener alongside the untouched HTTPS relay path and publish a signed `direct_statement` in lease metadata (env: `DIRECT_ENABLED`); cannot be combined with `--cache`; with `--discovery=false` and no `--relays`, the tunnel has no HTTPS URL |
@@ -174,7 +174,7 @@ accepted in the same command; advanced flags do not require a configuration file
 | `--inspect` | bool | `false` | Enable the local HTTP traffic inspector on an ephemeral `127.0.0.1` port; no body capture by default; excludes TCP, UDP, and relay cache |
 | `--inspect-bodies` | bool | `false` | Capture request/response body previews up to 8 KiB each; may expose secrets; requires `--inspect` |
 | `--direct-relayed-only` | bool | `false` | Disable 0-hop direct and LAN shortcuts on Direct Connect; forces relayed IVNP hops (implies `--direct`, env: `DIRECT_RELAYED_ONLY`) |
-| `--direct-lan` | bool | `true` | Enable 0-hop local LAN direct discovery for Direct Connect (ignored with `--direct-relayed-only`, env: `DIRECT_LAN`) |
+| `--direct-lan` | bool | discovery setting | Enable 0-hop local LAN direct discovery for Direct Connect (ignored with `--direct-relayed-only`, env: `DIRECT_LAN`) |
 | `--direct-listen` | string | | Optional IVNP transport bind address (`IP:port` or `:port`, not a host name) for Direct Connect (env: `DIRECT_LISTEN`) |
 | `--direct-state-dir` | path | | Persistent state directory for Direct Connect IVNP identity and NetDB (env: `DIRECT_STATE_DIR`) |
 | `--direct-participation` | string | `off` | Direct Connect IVNP transit participation: `off`, `light`, `warm`, or `contributor` (env: `DIRECT_PARTICIPATION`) |
@@ -253,6 +253,20 @@ for why endpoint policy and network routing are separate, and
 
 ## `portal connect`
 
+`portal connect` now opens an inbound IVNP listener by default and may request
+router port mappings for hole punching. For outbound-only use, pass
+`--enable-inbound-direct=false` without LAN or transit participation.
+`--relayed-only` also disables the default inbound shortcut.
+
+For private Direct Connect, set `--discovery=false` on `expose` and
+`--default-relays=false` on `connect`. Each side independently excludes public
+IVNP and I2P, including when connecting by URL or signed statement. Configure
+an exclusive mesh (`--direct-mesh-config` / `--mesh-config`) or explicitly
+enable LAN (`--direct-lan` / `--lan`). Without either, Direct Connect fails
+instead of joining a public network. A nonexclusive mesh or public I2P fallback
+is rejected. This does not hide the service from an explicitly selected relay
+or change how that relay routes its own traffic.
+
 Forward a local TCP and/or UDP port directly to a service exposed with
 `portal expose --direct`:
 
@@ -276,14 +290,14 @@ tunnel runs.
 | `--udp` | bool | `false` | Forward UDP datagrams over Direct Connect UDP on `--listen` instead of TCP |
 | `--udp-listen` | string | | Optional local UDP listen address in parallel with TCP `--listen` (cannot be combined with `--udp`) |
 | `--relays` | string | | Additional Portal relay API URLs (comma-separated) for resolving Portal identities; ignored for a short URL target without `--expected-address` |
-| `--default-relays` | bool | `true` | Include default Portal bootstrap relays when resolving `0x...` / `name:0x...` targets |
+| `--default-relays` | bool | `true` | Include default Portal bootstrap relays for identity lookups and allow public Direct Connect networks for all targets |
 | `--expected-address` | string | | Pin expected Portal `0x...` service identity address and verify against the signed `direct_statement` |
 | `--relayed-only` | bool | `false` | Disable 0-hop direct and LAN shortcuts; use relayed IVNP hops only (env: `DIRECT_RELAYED_ONLY`) |
 | `--lan` | bool | `false` | Enable 0-hop local LAN direct discovery (ignored with `--relayed-only`, env: `DIRECT_LAN`) |
-| `--enable-inbound-direct` | bool | `false` | Open an inbound IVNP listener/AutoNAT instead of outbound-only client mode |
+| `--enable-inbound-direct` | bool | `true` | Open an inbound IVNP listener with AutoNAT unless relayed-only or using `--participation=client` |
 | `--ivnp-listen` | string | | Optional IVNP transport bind address (`IP:port` or `:port`, not a host name; env: `DIRECT_LISTEN`) |
 | `--state-dir` | path | | Optional persistent IVNP state directory (env: `DIRECT_STATE_DIR`) |
-| `--participation` | string | `client` | IVNP participation mode: `client` (default outbound-only), `off`, `light`, `warm`, or `contributor` (env: `DIRECT_PARTICIPATION`); the default is `off` with `--lan` or `--enable-inbound-direct` |
+| `--participation` | string | `off` | IVNP participation: `client` (outbound-only default when inbound and LAN are disabled), `off`, `light`, `warm`, or `contributor` (env: `DIRECT_PARTICIPATION`). Inbound dedicated mesh nodes contribute transit within the mesh. |
 | `--hops` | int | `1` | IVNP hops per direction (`1..3`) |
 | `--i2p-fallback` | bool | `false` | Enable public I2P (`netId=2`) as a non-contributing staggered fallback network |
 | `--mesh-config` | path | | Optional dedicated IVNP mesh JSON configuration file (env: `DIRECT_MESH_CONFIG`) |

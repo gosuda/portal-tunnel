@@ -89,7 +89,7 @@ type exposeFlags struct {
 
 func registerIdentityAuthFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *exposeFlags, env *cli.Env) {
 	fs.StringVar(&flags.relayCSV, "relays", "", "Additional Portal relay server API URLs (comma-separated; scheme omitted defaults to https)")
-	fs.BoolVar(&flags.discovery, "discovery", true, "Include bootstrap relays and discover additional relays")
+	fs.BoolVar(&flags.discovery, "discovery", true, "Include bootstrap relays, relay discovery and public Direct Connect networks")
 	env.Bool(fs, &cfg.Overlay, "overlay", false, "Prefer IVNP overlay transport when available", "OVERLAY_ENABLED")
 	env.Bool(fs, &cfg.OverlayRequire, "overlay-require", false, "Require IVNP overlay transport (fail closed; never fall back to direct reverse transport)", "OVERLAY_REQUIRE")
 	env.Bool(fs, &cfg.Direct, "direct", false, "Enable parallel IVNP Direct Connect listener alongside the tunnel (does not alter the HTTPS relay path)", "DIRECT_ENABLED")
@@ -319,13 +319,18 @@ func tunnelConfigFromExposeFlags(fs *flag.FlagSet, cfg tunnel.Config, flags expo
 	cfg.RelayURLs = utils.SplitCSV(flags.relayCSV)
 	cfg.Tags = utils.SplitCSV(flags.tags)
 	cfg.Discovery = &flags.discovery
-	cfg.DirectLAN = &flags.directLAN
+	if strings.TrimSpace(os.Getenv("DIRECT_LAN")) != "" {
+		cfg.DirectLAN = &flags.directLAN
+	}
 	cfg.BanMITM = &flags.banMITM
 	if flags.cache {
 		cfg.Cache = &tunnel.CacheConfig{TTL: flags.cacheTTL}
 	}
 	oidcFlagGiven, samlFlagGiven, emailFlagGiven, proofFlagGiven := false, false, false, false
 	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "direct-lan" {
+			cfg.DirectLAN = &flags.directLAN
+		}
 		oidcFlagGiven = oidcFlagGiven || strings.HasPrefix(f.Name, "auth-oidc-")
 		samlFlagGiven = samlFlagGiven || strings.HasPrefix(f.Name, "auth-saml-")
 		emailFlagGiven = emailFlagGiven || strings.HasPrefix(f.Name, "auth-smtp-")

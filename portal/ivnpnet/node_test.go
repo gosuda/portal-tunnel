@@ -20,6 +20,54 @@ import (
 	"gosuda.org/ivnp"
 )
 
+func TestPrivateDirectNetworks(t *testing.T) {
+	ident, err := ivnp.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ident.ReleaseSensitive()
+
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+		want []string
+	}{
+		{"no network", Config{}, nil},
+		{"relayed LAN", Config{LAN: true, RelayedOnly: true}, nil},
+		{"public fallback", Config{LAN: true, I2PFallback: true}, nil},
+		{"mixed mesh", Config{Mesh: &MeshConfig{NetID: 42, Exclusive: new(false)}}, nil},
+		{"LAN only", Config{LAN: true}, []string{NetworkNameLAN}},
+		{"mesh only", Config{Mesh: &MeshConfig{NetID: 42}}, []string{"mesh_42"}},
+		{"both", Config{LAN: true, Mesh: &MeshConfig{NetID: 42}}, []string{NetworkNameLAN, "mesh_42"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.cfg.Role = RoleAgent
+			tc.cfg.PrivateOnly = true
+			cfg, err := tc.cfg.Normalize()
+			if tc.want == nil {
+				if err == nil {
+					t.Fatal("accepted forbidden private network configuration")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			router, _, err := buildRouterAndDestination(cfg, ident)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, network := range router.Networks {
+				got = append(got, network.Name)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("networks = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestBuildRouterEnforcesPublicPeerPolicyAndI2POnDemand(t *testing.T) {
 	t.Parallel()
 

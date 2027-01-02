@@ -154,6 +154,8 @@ type Config struct {
 	Advertise string
 	// DisableAutoNAT disables NAT-PMP/UPnP port mapping when Advertise is unset.
 	DisableAutoNAT bool
+	// PrivateOnly restricts Direct Connect to explicit LAN and dedicated mesh networks.
+	PrivateOnly bool
 	// Participation sets ivnp_net contribution policy. Empty selects the role default:
 	// RoleRelay -> contributor (with DefaultRelayMaxTransitTunnels / DefaultRelayMaxTransitBPS),
 	// RoleAgent -> off, RoleEphemeralCLI -> client.
@@ -476,6 +478,17 @@ func (c Config) Normalize() (Config, error) {
 			return Config{}, err
 		}
 		c.Mesh = mesh
+	}
+	if c.PrivateOnly {
+		if c.I2PFallback {
+			return Config{}, errors.New("ivnpnet: private Direct Connect cannot use public I2P fallback")
+		}
+		if c.Mesh != nil && !c.Mesh.ExclusiveEffective() {
+			return Config{}, errors.New("ivnpnet: private Direct Connect requires an exclusive mesh")
+		}
+		if c.Mesh == nil && (c.Role != RoleAgent || !c.LAN || c.RelayedOnly) {
+			return Config{}, errors.New("ivnpnet: private Direct Connect requires an explicit LAN or exclusive mesh")
+		}
 	}
 
 	return c, nil
