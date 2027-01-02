@@ -127,7 +127,7 @@ func TestHTTPRouteReusesConnectionsAndDropsThemBeforeTheAppDoes(t *testing.T) {
 			t.Fatal(err)
 		}
 		proxy := routes.routes[0].handler.(*httputil.ReverseProxy)
-		proxy.Transport.(*http.Transport).DialContext = app.Client().Transport.(*http.Transport).DialContext
+		proxy.Transport.(*upstreamTransport).standard.DialContext = app.Client().Transport.(*http.Transport).DialContext
 
 		for range 3 {
 			var round sync.WaitGroup
@@ -419,5 +419,155 @@ func TestHTTPRouteRewriteKeepsEscapedRawPath(t *testing.T) {
 	}
 	if got := pr.Out.URL.EscapedPath(); got != "/%41" {
 		t.Fatalf("outbound EscapedPath = %q, want %q", got, "/%41")
+	}
+}
+
+func TestHTTPRoutesForwardCleartextGRPCAndKeepHTTP1Siblings(t *testing.T) {
+	t.Parallel()
+
+	// Single cleartext port multiplexing h2c gRPC alongside HTTP/1.1 endpoints.
+	upstream := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/polycentric.v2.FeedsService/Stream":
+			if r.ProtoMajor != 2 {
+				http.Error(w, "expected h2c", http.StatusHTTPVersionNotSupported)
+				return
+			}
+			if r.Header.Get("Te") != "trailers" {
+				http.Error(w, "missing TE: trailers", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/grpc")
+			w.WriteHeader(http.StatusOK)
+			rc := http.NewResponseController(w)
+			_ = rc.Flush()
+
+			buf := make([]byte, 4)
+			for range 2 {
+				if _, err := io.ReadFull(r.Body, buf); err != nil {
+					t.Errorf("upstream ReadFull() error = %v", err)
+					return
+				}
+				if _, err := w.Write([]byte("ack:" + string(buf))); err != nil {
+					t.Errorf("upstream Write() error = %v", err)
+					return
+				}
+				_ = rc.Flush()
+			}
+			w.Header().Set(http.TrailerPrefix+"Grpc-Status", "0")
+			w.Header().Set(http.TrailerPrefix+"Grpc-Message", "ok")
+		default:
+			if r.ProtoMajor != 1 {
+				http.Error(w, "expected HTTP/1.1", http.StatusHTTPVersionNotSupported)
+				return
+			}
+			_, _ = io.WriteString(w, "http1:"+r.URL.Path)
+		}
+	}))
+	upstream.Config.Protocols = new(http.Protocols)
+	upstream.Config.Protocols.SetHTTP1(true)
+	upstream.Config.Protocols.SetUnencryptedHTTP2(true)
+	upstream.Start()
+	defer upstream.Close()
+
+	routes, err := NewHTTPRoutes([]HTTPRouteConfig{{Prefix: "/", Upstream: upstream.URL}})
+	if err != nil {
+		t.Fatalf("NewHTTPRoutes() error = %v", err)
+	}
+
+	edge := httptest.NewUnstartedServer(routes)
+	edge.EnableHTTP2 = true
+	edge.StartTLS()
+	defer edge.Close()
+
+	client := edge.Client()
+
+	// The origin flushes its headers before the client sends any body bytes.
+	// Bound both sides of the exchange if a proxy starts buffering again.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, edge.URL+"/polycentric.v2.FeedsService/Stream", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/grpc+proto; charset=utf-8")
+	req.Header.Set("Te", "trailers")
+
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatalf("gRPC Do() error = %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.ProtoMajor != 2 {
+		t.Fatalf("gRPC status=%d proto=%s, want 200 HTTP/2", resp.StatusCode, resp.Proto)
+	}
+
+	reply := make([]byte, 8)
+	for _, msg := range []string{"ping", "pong"} {
+		if _, err := pw.Write([]byte(msg)); err != nil {
+			t.Fatalf("client stream Write(%q) error = %v", msg, err)
+		}
+		if _, err := io.ReadFull(resp.Body, reply); err != nil {
+			t.Fatalf("client stream ReadFull(%q) error = %v", msg, err)
+		}
+		if got := string(reply); got != "ack:"+msg {
+			t.Fatalf("stream chunk = %q, want %q", got, "ack:"+msg)
+		}
+	}
+	_ = pw.Close()
+	if rest, err := io.ReadAll(resp.Body); err != nil || len(rest) != 0 {
+		t.Fatalf("stream EOF = %q, %v", rest, err)
+	}
+	if got := resp.Trailer.Get("Grpc-Status"); got != "0" {
+		t.Fatalf("Grpc-Status trailer = %q, want 0", got)
+	}
+	if got := resp.Trailer.Get("Grpc-Message"); got != "ok" {
+		t.Fatalf("Grpc-Message trailer = %q, want ok", got)
+	}
+
+	// A gRPC media type alone must not switch non-POST requests to h2c.
+	for _, tc := range []struct {
+		method, path, ct string
+	}{
+		{http.MethodPost, "/grpc-web", "application/grpc-web+proto"},
+		{http.MethodPost, "/grpc-web-text", "application/grpc-web-text"},
+		{http.MethodPost, "/empty-codec", "application/grpc+"},
+		{http.MethodGet, "/status", ""},
+		{http.MethodGet, "/get", "application/grpc"},
+		{http.MethodHead, "/head", "application/grpc+proto"},
+		{http.MethodOptions, "/options", "application/grpc"},
+	} {
+		sibReq, err := http.NewRequestWithContext(ctx, tc.method, edge.URL+tc.path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if tc.ct != "" {
+			sibReq.Header.Set("Content-Type", tc.ct)
+		}
+		sibResp, err := client.Do(sibReq)
+		if err != nil {
+			t.Fatalf("%s Do() error = %v", tc.path, err)
+		}
+		body, err := io.ReadAll(sibResp.Body)
+		_ = sibResp.Body.Close()
+		want := "http1:" + tc.path
+		if tc.method == http.MethodHead {
+			want = ""
+		}
+		if err != nil || sibResp.StatusCode != http.StatusOK || sibResp.ProtoMajor != 2 || string(body) != want {
+			t.Fatalf("%s: status=%d proto=%s body=%q err=%v", tc.path, sibResp.StatusCode, sibResp.Proto, body, err)
+		}
+	}
+
+	// An HTTP/1.1 POST with the same content type is not native gRPC either.
+	h1 := httptest.NewRequestWithContext(ctx, http.MethodPost, "/legacy", nil)
+	h1.Header.Set("Content-Type", "application/grpc")
+	rec := httptest.NewRecorder()
+	routes.ServeHTTP(rec, h1)
+	if rec.Code != http.StatusOK || rec.Body.String() != "http1:/legacy" {
+		t.Fatalf("HTTP/1.1 POST: status=%d body=%q", rec.Code, rec.Body.String())
 	}
 }

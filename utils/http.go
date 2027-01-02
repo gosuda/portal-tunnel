@@ -26,6 +26,17 @@ import (
 
 type HTTPClientOption func(*http.Client)
 
+// IsNativeGRPCRequest distinguishes HTTP/2 gRPC calls from gRPC-Web and
+// ordinary HTTP requests that happen to carry a gRPC media type.
+func IsNativeGRPCRequest(r *http.Request) bool {
+	if r.Method != http.MethodPost || r.ProtoMajor != 2 {
+		return false
+	}
+	ct, _, _ := strings.Cut(r.Header.Get("Content-Type"), ";")
+	mediaType, codec, hasCodec := strings.Cut(strings.TrimSpace(ct), "+")
+	return strings.EqualFold(mediaType, "application/grpc") && (!hasCodec || codec != "")
+}
+
 // DelHeaderSpellings removes the named headers from h in every spelling a
 // gateway may read as the same header: any letter case, and underscores in
 // place of hyphens.

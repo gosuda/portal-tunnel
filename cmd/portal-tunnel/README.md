@@ -232,10 +232,14 @@ the service name; old files remain readable and their stored name is used only
 when no explicit name is supplied. The pair of service name and signing address
 identifies the lease; sharing a key does not merge targets or leases.
 
-The CLI HTTP handler path supports HTTP/2 on Local TLS canonical connections and
-proxies requests to ordinary HTTP/1.1 backends. HTTP/1.1 stays supported. Raw SDK
-byte-stream proxy users must not advertise h2 unless their HTTP consumer handles
-it; changing ALPN alone does not translate protocols. Friendly Keyless
+Local TLS canonical URLs support HTTP/1.1 and HTTP/2. For an `http://` upstream,
+native gRPC POSTs over HTTP/2 (`application/grpc` or `application/grpc+…`) use
+cleartext HTTP/2 (h2c) directly, without an HTTP/1.1 upgrade. The upstream must
+accept h2c on that port. gRPC-Web and ordinary HTTP requests still use HTTP/1.1.
+HTTPS upstream negotiation is unchanged.
+
+Raw SDK byte-stream proxy users must not advertise h2 unless their HTTP consumer
+handles it; changing ALPN alone does not translate protocols. Friendly Keyless
 connections retain HTTP/1.1. Relay control-plane and cache ALPN are unchanged.
 
 Local TLS canonical URLs never use relay static cache, retained offline responses,
