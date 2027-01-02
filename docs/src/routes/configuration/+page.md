@@ -561,7 +561,7 @@ fields. See [static serving](/cli-reference#serve-a-static-site).
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--metrics-addr` | string | empty | Optional `host:port` serving Prometheus `/metrics`; no environment fallback |
+| `--health-addr` | string | empty | Optional `host:port` serving `/healthz` for process liveness; no environment fallback |
 
 ### Transport
 

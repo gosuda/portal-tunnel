@@ -170,7 +170,7 @@ accepted in the same command; advanced flags do not require a configuration file
 | `--log-format` | string | `text` | Log output format; `json` sends application log records as one structured JSON record per line on stdout for machine integration; top-level command errors stay on stderr (see [Machine-Readable Relay Lifecycle](#machine-readable-relay-lifecycle)) |
 | `--exit-on-stdin-eof` | bool | `false` | Bind the tunnel lifetime to a caller-owned stdin pipe or socket; closing its last writer requests normal shutdown |
 | `--udp-addr` | string | | Local UDP target; defaults to the primary target when `--udp` is enabled |
-| `--metrics-addr` | string | | Optional `host:port` for Prometheus `/metrics` |
+| `--health-addr` | string | | Optional `host:port` for `GET /healthz`. Returns 200 while the process is live, even when waiting for relay approval. |
 | `--inspect` | bool | `false` | Enable the local HTTP traffic inspector on an ephemeral `127.0.0.1` port; no body capture by default; excludes TCP, UDP, and relay cache |
 | `--inspect-bodies` | bool | `false` | Capture request/response body previews up to 8 KiB each; may expose secrets; requires `--inspect` |
 | `--direct-relayed-only` | bool | `false` | Disable 0-hop direct and LAN shortcuts on Direct Connect; forces relayed IVNP hops (implies `--direct`, env: `DIRECT_RELAYED_ONLY`) |
@@ -195,7 +195,7 @@ and shows the latest 100 completed requests: time, method, path/query, selected
 headers, response status, duration, and optional body previews. Capture runs at
 the local HTTP gateway after Portal's sign-in/payment gates; denied requests do
 not reach this capture point. No relay protocol or TLS-decryption change is
-needed. Inspection is independent of `--metrics-addr` and disabled by default.
+needed. Inspection is independent of `--health-addr` and disabled by default.
 
 Captures stay in memory and disappear when the tunnel stops or restarts. Header
 values are retained only for `Accept`, `Accept-Encoding`, `Accept-Language`,
