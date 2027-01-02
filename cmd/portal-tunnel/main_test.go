@@ -303,6 +303,28 @@ func TestExposeAndConnectCLIGuards(t *testing.T) {
 	}
 }
 
+func TestExposeCohotFS(t *testing.T) {
+	cfg, _, err := parseExposeCommand([]string{"3000", "--cohotfs", "api", "--auth", "credential", "--hide"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.Gvx == nil || !cfg.Gvx.CohotFS || cfg.Gvx.Target != "api" || cfg.Gvx.GuestPort != 3000 || !cfg.Hide {
+		t.Fatal("expected a hidden forward into api:3000")
+	}
+	for _, args := range [][]string{
+		{"--cohotfs", "api"}, {"0", "--cohotfs", "api"}, {"65536", "--cohotfs", "api"},
+		{"localhost:80", "--cohotfs", "api"}, {"80", "--cohotfs="}, {"80", "--cohotfs=--help"},
+		{"80", "--cohotfs", "api", "--gvx", "nginx"}, {"80", "--cohotfs", "api", "--gvx-egress", "deny"},
+		{"80", "--cohotfs", "api", "--", "sh"}, {"80", "--cohotfs", "api", "--tcp"},
+		{"80", "--cohotfs", "api", "--udp"}, {"80", "--cohotfs", "api", "--cache"},
+		{"80", "--cohotfs", "api", "--serve", "."}, {"80", "--cohotfs", "api", "--http-route", "/=3000"},
+	} {
+		if _, _, err := parseExposeCommand(args); err == nil {
+			t.Errorf("accepted %v", args)
+		}
+	}
+}
+
 func TestExposeGvxFlagValidation(t *testing.T) {
 	t.Setenv("UDP_ADDR", "127.0.0.1:5353")
 	cfg, _, err := parseExposeCommand([]string{

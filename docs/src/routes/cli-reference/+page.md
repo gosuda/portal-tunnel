@@ -54,6 +54,7 @@ Common workflows:
 ```bash
 portal expose 3000
 portal expose 80 --gvx nginx:alpine --name my-app
+portal expose 3000 --cohotfs api --auth credential --auth-allow alice --hide
 portal expose 3000 --auth siwe
 portal expose --serve ./dist
 portal expose localhost:25565 --tcp
@@ -125,6 +126,7 @@ accepted in the same command; advanced flags do not require a configuration file
 | `--http-route` | string | | HTTP route mapping in `PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT]` form; repeatable; route amounts require `--x402-pay-to` |
 | `--serve` | string | | Serve a local directory or HTML file; unknown paths fall back to the entry HTML |
 | `--gvx` | string | | Run an OCI container image or Linux ELF64 binary in externally installed `rungvx` and expose guest HTTP `<port>` (`1..65535`) via a `127.0.0.1` loopback forward; optional guest command arguments follow `--`; `portal expose` only (not `portal agent`) |
+| `--cohotfs` | string | | Forward a running local or SSH-backed CohotFS workspace's HTTP port through host loopback. Requires `cohotfs` on PATH with [JSON port forwarding](https://github.com/gosuda/cohotfs/pull/2) on both ends. Stopping Portal releases the forward, not the workspace. |
 | `--tcp` | bool | `false` | Request a dedicated raw TCP port on the relay |
 | `--replica` | bool | `false` | Join HTTP replicas sharing one service identity key and URL; requires a supporting relay; excludes dedicated TCP/UDP ports, relay cache, overlay, email/SAML authentication, and Nano payments; Keyless HTTP replicas need `--name` or a legacy saved name |
 | `--udp` | bool | `false` | Enable public UDP relay in addition to the default stream path |
@@ -387,7 +389,8 @@ exporter verification; see the [security model](/security-model#local-tls-servic
 - Certificate monitoring requires `--tls-monitor-state-dir`; its baseline and
   resolver options alone are invalid. Monitoring cannot be used with raw TCP,
   relay static cache, or browser/WASM exposures.
-- Choose one of `<target>`, `<port> --gvx <image-or-elf>`, `--serve`, or `--http-route`.
+- Choose one of `<target>`, `<port> --gvx <image-or-elf>`, `<port> --cohotfs <workspace>`, `--serve`, or `--http-route`.
+- `--cohotfs` shares one HTTP service, not a workspace login. Portal waits for an HTTP response before publishing and stops when the forward exits. The service is public by default: use `--auth` to restrict visitors; `--hide` alone only removes directory listing. The existing workspace controls its own isolation and egress.
 - `--gvx` requires a bare decimal guest `<port>` (`1..65535`) and an externally installed `rungvx` binary with host self-lockdown and supported platform isolation (`whpx` on Windows, `hvf` on macOS, `systrap` or `kvm` with `seccomp` on Linux); it cannot be combined with `host:port` or URL targets, `--serve`, `--http-route`, `--cache`, `--tcp`, `--udp`, or `--udp-addr`, and has no `portal agent` `config.toml` equivalent.
 - `--gvx-egress` and trailing guest command arguments after `--` require `--gvx`; unknown `--gvx-egress` values fail closed.
 - `--serve` cannot be combined with `--tcp` or `--udp`.

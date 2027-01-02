@@ -81,6 +81,7 @@ type exposeFlags struct {
 	httpRoutes     []string
 	x402Options    []string
 	gvx            string
+	cohotfs        string
 	gvxEgress      string
 	discovery      bool
 	directLAN      bool
@@ -143,6 +144,7 @@ func registerPaymentTransportFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *
 	cli.RepeatedStringFlag(fs, &cfg.StripRequestHeaders, "strip-request-header", "Client request header removed before proxied HTTP forwards it upstream; repeat for multiple headers; case-insensitive; applies to HTTP and WebSocket upgrades; Host and X-Forwarded-Proto are rejected; the tunnel always replaces or removes X-Forwarded-For, X-Forwarded-Host, and X-Forwarded-Prefix itself; requires a proxied HTTP target (<target>, --gvx, or --http-route); incompatible with --serve")
 	fs.StringVar(&cfg.Serve, "serve", "", "Serve a local static site: pass a directory (served with index.html) or an HTML file (its folder is served with that file as the SPA/CSR entry). Unknown paths fall back to the entry file")
 	fs.StringVar(&flags.gvx, "gvx", "", "Run an isolated OCI image or Linux ELF64 binary via rungvx and expose its guest HTTP <port> on host loopback; public and listed by default unless --auth or --hide is set; incompatible with --serve, --http-route, --cache, --tcp, --udp, and non-port targets")
+	fs.StringVar(&flags.cohotfs, "cohotfs", "", "Expose HTTP <port> of a running CohotFS workspace; public by default, use --auth to restrict visitors; stopping Portal leaves the workspace running")
 	fs.StringVar(&flags.gvxEgress, "gvx-egress", gvx.EgressNAT, "Guest outbound network policy for --gvx: nat (default, LAN-isolated NAT allowing public internet egress and DNS) or deny (deny all guest outbound traffic and DNS while preserving the loopback forward)")
 	fs.BoolVar(&flags.cache, "cache", false, "Allow selected relays to store --serve content and terminate browser TLS; cached responses lose end-to-end TLS to this client")
 	fs.DurationVar(&flags.cacheTTL, "cache-ttl", 0, "Requested offline cache lifetime, clamped by the relay; 0 uses relay policy (requires --cache)")
@@ -208,15 +210,20 @@ func parseExposeCommand(args []string) (tunnel.Config, exposeFlags, error) {
 }
 
 func applyExposeTargetFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags exposeFlags, posArgs, guestArgs []string, hasDashDash bool) error {
-	var gvxVisited, gvxEgressVisited bool
+	var gvxVisited, gvxEgressVisited, cohotfsVisited bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
 		case "gvx":
 			gvxVisited = true
+		case "cohotfs":
+			cohotfsVisited = true
 		case "gvx-egress":
 			gvxEgressVisited = true
 		}
 	})
+	if cohotfsVisited && gvxVisited {
+		return errors.New("--cohotfs and --gvx are mutually exclusive")
+	}
 	if !gvxVisited {
 		if gvxEgressVisited {
 			return errGvxEgressRequiresGvx
@@ -227,6 +234,14 @@ func applyExposeTargetFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags exposeFl
 		target, err := cli.OptionalSingleArg(posArgs, "target")
 		if err != nil {
 			return err
+		}
+		if cohotfsVisited {
+			workspace, err := gvx.ParseWorkspace(flags.cohotfs, target)
+			if err != nil {
+				return err
+			}
+			cfg.Gvx = &workspace
+			return nil
 		}
 		cfg.TargetAddr = target
 		return nil
@@ -584,6 +599,7 @@ func printRootUsage(w io.Writer) {
 		[]string{
 			"portal expose 3000",
 			"portal expose 80 --gvx nginx:alpine --name my-app",
+			"portal expose 3000 --cohotfs api --auth credential --hide",
 			"portal connect https://my-app.gosunuts.xyz --listen 127.0.0.1:8080",
 			"portal expose 3000 --auth siwe",
 			"portal expose 3000 --auth credential",
@@ -622,6 +638,7 @@ func printExposeUsage(w io.Writer) {
 		[]string{
 			"portal expose 3000",
 			"portal expose 80 --gvx nginx:alpine --name my-app",
+			"portal expose 3000 --cohotfs api --auth credential --hide",
 			"portal expose 80 --gvx nginx:alpine --gvx-egress deny --auth credential --hide",
 			"portal expose 3000 --auth siwe",
 			"portal expose localhost:8080 --name my-app",
@@ -640,7 +657,7 @@ func printExposeUsage(w io.Writer) {
 	fs.VisitAll(func(f *flag.Flag) {
 		group := advanced
 		switch f.Name {
-		case "name", "relays", "discovery", "overlay", "overlay-require", "direct", "direct-relayed-only", "http-route", "serve", "gvx", "tcp", "udp",
+		case "name", "relays", "discovery", "overlay", "overlay-require", "direct", "direct-relayed-only", "http-route", "serve", "gvx", "cohotfs", "tcp", "udp",
 			"auth", "auth-allow", "auth-email-list", "x402-pay-to", "ban-mitm", "identity-path":
 			group = common
 		}

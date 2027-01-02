@@ -12,6 +12,21 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
+func TestWorkspaceRejectsUnexpectedBindings(t *testing.T) {
+	for _, line := range []string{
+		`{"host":"0.0.0.0","port":1234,"guest_port":80}`,
+		`{"host":"127.0.0.1","port":1234,"guest_port":81}`,
+		`{"host":"127.0.0.1","port":0,"guest_port":80}`,
+		`{"host":"127.0.0.1","port":65536,"guest_port":80}`,
+		`Forwarding 127.0.0.1:1234 -> 80`,
+		strings.Repeat(" ", 4096),
+	} {
+		if _, err := readWorkspaceAddr(strings.NewReader(line+"\n"), 80); err == nil {
+			t.Errorf("accepted unexpected binding %q", line)
+		}
+	}
+}
+
 func TestParseConfigAndSplitArgs(t *testing.T) {
 	before, after, found := SplitArgs([]string{"8000", "--gvx", "python:3.12-alpine", "--", "python3", "-m", "http.server", "8000"})
 	if !found || !reflect.DeepEqual(before, []string{"8000", "--gvx", "python:3.12-alpine"}) || !reflect.DeepEqual(after, []string{"python3", "-m", "http.server", "8000"}) {

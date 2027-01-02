@@ -41,11 +41,12 @@ const (
 var (
 	errGuestCommandEmpty = errors.New("expected a guest command after --")
 	errTargetRequired    = errors.New("--gvx requires an image reference or Linux ELF64 path")
-	errPortRange         = errors.New("--gvx requires a guest port between 1 and 65535 (for example: portal expose 80 --gvx nginx:alpine)")
+	errPortRange         = errors.New("expected a decimal guest port between 1 and 65535")
 )
 
-// Config describes one isolated workload supervised through rungvx.
+// Config selects a new rungvx workload or a forward into a running CohotFS workspace.
 type Config struct {
+	CohotFS   bool
 	Target    string
 	Egress    string
 	GuestPort uint16
@@ -92,7 +93,9 @@ func SplitArgs(args []string) (before, after []string, found bool) {
 // GuestArgs so callers retain ownership of their slice.
 func (c Config) Normalize() Config {
 	c.Target = strings.TrimSpace(c.Target)
-	c.Egress = cmp.Or(strings.ToLower(strings.TrimSpace(c.Egress)), EgressNAT)
+	if !c.CohotFS {
+		c.Egress = cmp.Or(strings.ToLower(strings.TrimSpace(c.Egress)), EgressNAT)
+	}
 	c.GuestArgs = slices.Clone(c.GuestArgs)
 	return c
 }
@@ -100,11 +103,20 @@ func (c Config) Normalize() Config {
 // Validate checks the workload target, guest port, and egress policy.
 func (c Config) Validate() error {
 	target := strings.TrimSpace(c.Target)
-	if target == "" || strings.HasPrefix(target, "-") {
-		return errTargetRequired
-	}
 	if c.GuestPort == 0 {
 		return errPortRange
+	}
+	if c.CohotFS {
+		if target == "" || strings.HasPrefix(target, "-") {
+			return errors.New("--cohotfs requires a workspace name")
+		}
+		if c.Egress != "" || len(c.GuestArgs) != 0 {
+			return errors.New("--cohotfs cannot configure an existing workspace's command or egress")
+		}
+		return nil
+	}
+	if target == "" || strings.HasPrefix(target, "-") {
+		return errTargetRequired
 	}
 	switch cmp.Or(strings.ToLower(strings.TrimSpace(c.Egress)), EgressNAT) {
 	case EgressNAT, EgressDeny:
@@ -137,6 +149,35 @@ func ParseConfig(rawTarget, rawEgress, rawPort string, egressExplicit bool, gues
 		return Config{}, err
 	}
 	return cfg, nil
+}
+
+// ParseWorkspace selects a forward without requesting any guest changes.
+func ParseWorkspace(name, rawPort string) (Config, error) {
+	port, err := parseGuestPort(rawPort)
+	if err != nil {
+		return Config{}, err
+	}
+	cfg := Config{CohotFS: true, Target: strings.TrimSpace(name), GuestPort: port}
+	return cfg, cfg.Validate()
+}
+
+func readWorkspaceAddr(r io.Reader, guestPort uint16) (string, error) {
+	var endpoint struct {
+		Host      string `json:"host"`
+		Port      uint16 `json:"port"`
+		GuestPort uint16 `json:"guest_port"`
+	}
+	line, err := bufio.NewReader(r).ReadSlice('\n')
+	if err != nil {
+		return "", fmt.Errorf("read cohotfs port-forward readiness (requires --json support): %w", err)
+	}
+	if err := json.Unmarshal(line, &endpoint); err != nil {
+		return "", fmt.Errorf("decode cohotfs port-forward readiness: %w", err)
+	}
+	if endpoint.Host != "127.0.0.1" || endpoint.Port == 0 || endpoint.GuestPort != guestPort {
+		return "", errors.New("cohotfs returned an unexpected loopback binding or guest port")
+	}
+	return net.JoinHostPort(endpoint.Host, strconv.Itoa(int(endpoint.Port))), nil
 }
 
 func parseGuestPort(raw string) (uint16, error) {
@@ -420,14 +461,20 @@ type Workload struct {
 	closeErr   error
 }
 
-// Start verifies rungvx isolation capabilities, boots the confined workload,
-// and returns once its host loopback HTTP forward answers requests.
+// Start owns only the forward for an existing workspace, never its worker.
 func Start(ctx context.Context, cfg Config) (*Workload, error) {
+	env := scrubEnviron(os.Environ())
+	if cfg.CohotFS {
+		if sock := os.Getenv("SSH_AUTH_SOCK"); sock != "" {
+			env = append(env, "SSH_AUTH_SOCK="+sock)
+		}
+		args := []string{"port-forward", cfg.Target, fmt.Sprintf("127.0.0.1:0:%d", cfg.GuestPort), "--json"}
+		return supervise(ctx, cfg, "cohotfs", args, env, "")
+	}
 	binPath, err := lookupBinary()
 	if err != nil {
 		return nil, err
 	}
-	env := scrubEnviron(os.Environ())
 	if err := verifyRuntime(ctx, binPath, env); err != nil {
 		return nil, err
 	}
@@ -447,21 +494,32 @@ func Start(ctx context.Context, cfg Config) (*Workload, error) {
 		return nil, err
 	}
 
+	return supervise(ctx, cfg, binPath, runArgs, env, tempDir)
+}
+
+func supervise(ctx context.Context, cfg Config, binPath string, runArgs, env []string, tempDir string) (*Workload, error) {
 	// Workload shutdown runs through Close() after tunnel lease unregistration,
 	// so bind CommandContext to an independent cancelable context rather than ctx.
 	procCtx, procCancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(procCtx, binPath, runArgs...)
 	cmd.Env = env
 	// Keep stdout untouched so `--log-format json` emits only structured records on stdout.
-	cmd.Stdout = os.Stderr
 	cmd.SysProcAttr = sysProcAttr()
-	stderrPipe, err := cmd.StderrPipe()
+	var pipe io.ReadCloser
+	var err error
+	if cfg.CohotFS {
+		cmd.Stderr = os.Stderr
+		pipe, err = cmd.StdoutPipe()
+	} else {
+		cmd.Stdout = os.Stderr
+		pipe, err = cmd.StderrPipe()
+	}
 	if err != nil {
 		procCancel()
 		if tempDir != "" {
 			_ = os.RemoveAll(tempDir)
 		}
-		return nil, fmt.Errorf("open rungvx stderr pipe: %w", err)
+		return nil, fmt.Errorf("open %s readiness pipe: %w", cmd.Path, err)
 	}
 
 	if err := cmd.Start(); err != nil {
@@ -469,7 +527,7 @@ func Start(ctx context.Context, cfg Config) (*Workload, error) {
 		if tempDir != "" {
 			_ = os.RemoveAll(tempDir)
 		}
-		return nil, fmt.Errorf("start rungvx: %w", err)
+		return nil, fmt.Errorf("start %s: %w", cmd.Path, err)
 	}
 
 	tree, err := newProcessTree(cmd)
@@ -480,7 +538,7 @@ func Start(ctx context.Context, cfg Config) (*Workload, error) {
 		if tempDir != "" {
 			_ = os.RemoveAll(tempDir)
 		}
-		return nil, fmt.Errorf("confine rungvx process tree: %w", err)
+		return nil, fmt.Errorf("confine %s process tree: %w", cmd.Path, err)
 	}
 
 	workload := &Workload{
@@ -495,7 +553,13 @@ func Start(ctx context.Context, cfg Config) (*Workload, error) {
 	publishCh := make(chan publishResult, 1)
 	var pipeWG sync.WaitGroup
 	pipeWG.Go(func() {
-		consumeStderr(stderrPipe, os.Stderr, cfg.GuestPort, workload.tail, publishCh)
+		if cfg.CohotFS {
+			addr, err := readWorkspaceAddr(pipe, cfg.GuestPort)
+			publishCh <- publishResult{hostAddr: addr, err: err}
+			_, _ = io.Copy(io.Discard, pipe)
+			return
+		}
+		consumeStderr(pipe, os.Stderr, cfg.GuestPort, workload.tail, publishCh)
 	})
 	go func() {
 		pipeWG.Wait()
@@ -503,6 +567,11 @@ func Start(ctx context.Context, cfg Config) (*Workload, error) {
 		close(workload.done)
 	}()
 
+	if cfg.CohotFS {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, startupReadyTimeout)
+		defer cancel()
+	}
 	hostAddr, err := workload.awaitPublishedAddr(ctx, publishCh)
 	if err != nil {
 		_ = workload.Close()
