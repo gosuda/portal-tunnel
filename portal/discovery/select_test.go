@@ -125,7 +125,7 @@ func TestSelectPriorityStickinessRetainsEligibleActiveRelay(t *testing.T) {
 	}
 }
 
-func TestRankRelayPoolRendezvousMinimalDisruptionAndFallbackTier(t *testing.T) {
+func TestRankRelayPoolRendezvousMinimalDisruptionAndFallbackDemotion(t *testing.T) {
 	now := time.Now().UTC()
 	pool := make([]relayState, 6)
 	for i := range pool {
@@ -138,45 +138,18 @@ func TestRankRelayPoolRendezvousMinimalDisruptionAndFallbackTier(t *testing.T) {
 	fallback.DiscoveryRTTAt = now
 
 	key := []byte("client-secret-key")
-	full := rankRelayPool(append(slices.Clone(pool), fallback), "0xabc", key)
+	full := rankRelayPool(append(slices.Clone(pool), fallback), key)
 	if len(full) != 7 || full[len(full)-1] != fallback.Descriptor.APIHTTPSAddr {
 		t.Fatalf("rankRelayPool() = %v, want fallback relay ranked last", full)
 	}
 
 	// Removing one healthy relay must preserve the relative rendezvous order of all survivors.
 	withoutThird := append(slices.Clone(pool[:2]), pool[3:]...)
-	shrunk := rankRelayPool(withoutThird, "0xabc", key)
+	shrunk := rankRelayPool(withoutThird, key)
 	expectedOrder := slices.DeleteFunc(slices.Clone(full[:6]), func(u string) bool {
 		return u == pool[2].Descriptor.APIHTTPSAddr
 	})
 	if !slices.Equal(shrunk, expectedOrder) {
 		t.Fatalf("shrunk rendezvous order = %v, want %v", shrunk, expectedOrder)
-	}
-}
-
-func TestRankRelayPoolPressureSwapsTopRelayOnly(t *testing.T) {
-	pool := []relayState{
-		verifiedRelayState(t, "https://relay-a.example"),
-		verifiedRelayState(t, "https://relay-b.example"),
-	}
-	base := rankRelayPool(pool, "client-a", nil)
-	if len(base) != 2 {
-		t.Fatalf("len(rankRelayPool()) = %d, want 2", len(base))
-	}
-	for i := range pool {
-		for range 8 {
-			pool[i].RTTTracker.add(100 * time.Millisecond)
-		}
-		tail := 100 * time.Millisecond
-		if pool[i].Descriptor.APIHTTPSAddr == base[0] {
-			tail = 200 * time.Millisecond
-		}
-		for range 4 {
-			pool[i].RTTTracker.add(tail)
-		}
-	}
-	got := rankRelayPool(pool, "client-a", nil)
-	if got[0] != base[1] || got[1] != base[0] {
-		t.Fatalf("rankRelayPool() = %v, want adjacent swap of %v", got, base)
 	}
 }

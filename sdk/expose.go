@@ -699,7 +699,6 @@ func resolveExposeMembership(relayURLs []string, cfg options, identity types.Ide
 	controller.SetMaxActiveRelays(cfg.maxActiveRelays)
 	controller.SetTransportRequirements(cfg.UDPEnabled, cfg.TCPEnabled)
 	controller.SetOverlayRequirement(cfg.OverlayRequire)
-	controller.SetLocalAddress(identity.Address)
 	controller.SetSelectionKey(deriveSelectionKey(identity))
 	return relayURLs, controller, nil
 }
