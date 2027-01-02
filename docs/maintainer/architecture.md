@@ -346,8 +346,10 @@ deployment boundary.
 The lease registry owns expiry and routing decisions. Admission and final
 activation after a reverse wait both read these under the registry lock, then
 attach endpoints under the record lock. Activation takes endpoint ownership
-before writing the native or WebSocket start frame. The reverse pool still
-transfers acquired connections to its caller and only owns idle offers.
+before writing the native, QUIC, or WebSocket start frame. The reverse pool
+transfers acquired connections to its caller, opening bidirectional streams on
+demand when an authenticated QUIC backhaul session is attached and otherwise
+draining idle TCP/WebSocket offers.
 
 Ordinary renewal preserves existing streams. Unregister, expiry, and server
 shutdown cancel pending and active lease bridges and close both endpoints.
@@ -407,9 +409,9 @@ is absent, preserving older relays' exclusive registration behavior.
 
 Copy loops preserve half-close in both directions: an origin can respond after
 request EOF, or finish its response while continuing to read the request.
-On WebSocket and overlay carriers, a half-closed stream expires after five
+On QUIC, WebSocket, and overlay carriers, a half-closed stream expires after five
 minutes without traffic. A continuing response resets that idle timeout.
-Direct native streams have no such timeout. Relay-side revocation may
+Direct native TCP streams have no such timeout. Relay-side revocation may
 reach the SDK as a clean EOF; the SDK preserves response-after-EOF semantics and
 can retain its local origin socket until the origin closes or the SDK needs the
 place for a new connection. Explicit SDK cancellation or exposure closure closes

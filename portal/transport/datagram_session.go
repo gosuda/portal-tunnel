@@ -25,32 +25,17 @@ var errNoConnection = errors.New("no quic backhaul connection registered")
 
 type DatagramReceiveHandler func(sessionDone, connDone <-chan struct{}, frame types.DatagramFrame) (stop bool)
 
-// DatagramSession owns one active QUIC DATAGRAM connection and exposes decoded frames.
+// DatagramSession owns one active QUIC DATAGRAM connection and dispatches decoded frames.
 type DatagramSession struct {
-	incoming     chan types.DatagramFrame
-	dropIncoming bool
-	onReceive    DatagramReceiveHandler
-	done         chan struct{}
+	onReceive DatagramReceiveHandler
+	done      chan struct{}
 
 	mu        sync.Mutex
 	conn      *quic.Conn
 	leaseDone chan struct{}
 }
 
-func NewDatagramSession(bufferSize int, dropIncoming bool) *DatagramSession {
-	if bufferSize <= 0 {
-		bufferSize = 256
-	}
-
-	return &DatagramSession{
-		incoming:     make(chan types.DatagramFrame, bufferSize),
-		dropIncoming: dropIncoming,
-		done:         make(chan struct{}),
-		leaseDone:    make(chan struct{}),
-	}
-}
-
-func NewDatagramSessionWithHandler(onReceive DatagramReceiveHandler) *DatagramSession {
+func NewDatagramSession(onReceive DatagramReceiveHandler) *DatagramSession {
 	return &DatagramSession{
 		onReceive: onReceive,
 		done:      make(chan struct{}),
@@ -94,25 +79,6 @@ func (s *DatagramSession) Bind(conn *quic.Conn) (<-chan error, error) {
 
 func (s *DatagramSession) Done() <-chan struct{} {
 	return s.done
-}
-
-// Accept returns multiplexed frames until this session or its caller closes.
-func (s *DatagramSession) Accept(done <-chan struct{}) (types.DatagramFrame, error) {
-	for {
-		select {
-		case <-done:
-			return types.DatagramFrame{}, net.ErrClosed
-		case <-s.done:
-			return types.DatagramFrame{}, net.ErrClosed
-		case frame := <-s.incoming:
-			select {
-			case <-frame.LeaseDone:
-				continue
-			default:
-			}
-			return frame, nil
-		}
-	}
 }
 
 func (s *DatagramSession) Connected() bool {
@@ -225,30 +191,9 @@ func (s *DatagramSession) receiveLoop(conn *quic.Conn, leaseDone <-chan struct{}
 			continue
 		}
 		frame.LeaseDone = leaseDone
-		if s.forwardDatagramFrame(conn, frame) {
+		if s.onReceive != nil && s.onReceive(s.done, conn.Context().Done(), frame) {
 			return
 		}
-	}
-}
-
-func (s *DatagramSession) forwardDatagramFrame(conn *quic.Conn, frame types.DatagramFrame) bool {
-	if s.onReceive != nil {
-		return s.onReceive(s.done, conn.Context().Done(), frame)
-	}
-	if s.dropIncoming {
-		select {
-		case s.incoming <- frame:
-		default:
-		}
-		return false
-	}
-	select {
-	case s.incoming <- frame:
-		return false
-	case <-s.done:
-		return true
-	case <-conn.Context().Done():
-		return true
 	}
 }
 

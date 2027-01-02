@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/quic-go/quic-go"
@@ -22,21 +23,29 @@ var errQUICBackhaulAccessTokenRequired = errors.New("quic backhaul access token 
 const (
 	quicBackhaulControlTimeout   = 10 * time.Second
 	quicBackhaulControlBodyLimit = 4096
+	// Headroom above the 128-bridge per-lease limit so MAX_STREAMS credit RTTs
+	// and SDK half-closed stream eviction on the 129th stream never stall opens.
+	maxQUICReverseStreams = 512
 )
 
 type quicBackhaulControlMessage struct {
-	AccessToken string `json:"access_token"`
+	AccessToken       string `json:"access_token"`
+	ReverseCapability string `json:"reverse_capability,omitempty"`
+	Streams           bool   `json:"streams,omitempty"`
 }
 
 type quicBackhaulControlResponse struct {
-	OK    bool   `json:"ok"`
-	Error string `json:"error,omitempty"`
+	OK      bool   `json:"ok"`
+	Streams bool   `json:"streams,omitempty"`
+	Error   string `json:"error,omitempty"`
 }
 
 type QUICBackhaulControl struct {
-	AccessToken string
-	conn        *quic.Conn
-	stream      *quic.Stream
+	AccessToken       string
+	ReverseCapability string
+	Streams           bool
+	conn              *quic.Conn
+	stream            *quic.Stream
 }
 
 func ListenQUICBackhaul(addr string, getCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)) (*quic.Listener, error) {
@@ -47,39 +56,55 @@ func ListenQUICBackhaul(addr string, getCertificate func(*tls.ClientHelloInfo) (
 	return listener, nil
 }
 
-func DialQUICBackhaul(ctx context.Context, addr string, tlsConfig *tls.Config, accessToken string) (*quic.Conn, error) {
+// DialQUICBackhaul opens an authenticated QUIC backhaul session. When
+// reverseCapability is non-empty, the client also negotiates relay-initiated
+// reverse streams on the same session; the boolean reports whether the relay
+// confirmed stream support.
+func DialQUICBackhaul(ctx context.Context, addr string, tlsConfig *tls.Config, accessToken, reverseCapability string) (*quic.Conn, bool, error) {
 	accessToken = strings.TrimSpace(accessToken)
 	if accessToken == "" {
-		return nil, errQUICBackhaulAccessTokenRequired
+		return nil, false, errQUICBackhaulAccessTokenRequired
 	}
+	reverseCapability = strings.TrimSpace(reverseCapability)
 
-	conn, err := dialQUICBackhaulConnection(ctx, addr, quicBackhaulClientTLSConfig(tlsConfig))
+	conn, err := dialQUICBackhaulConnection(ctx, addr, quicBackhaulClientTLSConfig(tlsConfig), quicBackhaulClientConfig(reverseCapability != ""))
 	if err != nil {
-		return nil, fmt.Errorf("dial quic backhaul: %w", err)
+		return nil, false, fmt.Errorf("dial quic backhaul: %w", err)
 	}
-	if err := authorizeBackhaulControl(ctx, conn, accessToken); err != nil {
-		return nil, err
+	streams, err := authorizeBackhaulControl(ctx, conn, accessToken, reverseCapability)
+	if err != nil {
+		return nil, false, err
 	}
-	return conn, nil
+	return conn, streams, nil
 }
 
-func authorizeBackhaulControl(ctx context.Context, conn *quic.Conn, accessToken string) error {
+func authorizeBackhaulControl(ctx context.Context, conn *quic.Conn, accessToken, reverseCapability string) (bool, error) {
 	stream, err := conn.OpenStreamSync(ctx)
 	if err != nil {
 		_ = conn.CloseWithError(1, "control stream open failed")
-		return fmt.Errorf("open quic backhaul control stream: %w", err)
+		return false, fmt.Errorf("open quic backhaul control stream: %w", err)
 	}
 	stop := context.AfterFunc(ctx, func() { _ = conn.CloseWithError(1, "canceled") })
 	defer stop()
 	_ = stream.SetDeadline(time.Now().Add(quicBackhaulControlTimeout))
-	if err := json.NewEncoder(stream).Encode(quicBackhaulControlMessage{AccessToken: accessToken}); err != nil {
+	msg := quicBackhaulControlMessage{
+		AccessToken:       accessToken,
+		ReverseCapability: reverseCapability,
+		Streams:           reverseCapability != "",
+	}
+	if err := json.NewEncoder(stream).Encode(msg); err != nil {
 		_ = conn.CloseWithError(1, "control write failed")
-		return fmt.Errorf("write quic backhaul control message: %w", err)
+		return false, fmt.Errorf("write quic backhaul control message: %w", err)
 	}
 	var resp quicBackhaulControlResponse
 	if err := json.NewDecoder(io.LimitReader(stream, quicBackhaulControlBodyLimit)).Decode(&resp); err != nil {
 		_ = conn.CloseWithError(1, "control response read failed")
-		return fmt.Errorf("read quic backhaul control response: %w", err)
+		if appErr, ok := errors.AsType[*quic.ApplicationError](err); ok && appErr.Remote {
+			if code := backhaulRejectionCode(strings.TrimSpace(appErr.ErrorMessage)); code != "" {
+				return false, fmt.Errorf("quic backhaul rejected: %w", &types.APIRequestError{Code: code})
+			}
+		}
+		return false, fmt.Errorf("read quic backhaul control response: %w", err)
 	}
 	_ = stream.SetDeadline(time.Time{})
 	_ = stream.Close()
@@ -88,14 +113,14 @@ func authorizeBackhaulControl(ctx context.Context, conn *quic.Conn, accessToken 
 		errText = cmp.Or(errText, "rejected")
 		_ = conn.CloseWithError(1, errText)
 		if code := backhaulRejectionCode(errText); code != "" {
-			return fmt.Errorf("quic backhaul rejected: %w", &types.APIRequestError{Code: code})
+			return false, fmt.Errorf("quic backhaul rejected: %w", &types.APIRequestError{Code: code})
 		}
-		return fmt.Errorf("quic backhaul rejected: %s", errText)
+		return false, fmt.Errorf("quic backhaul rejected: %s", errText)
 	}
-	return nil
+	return resp.Streams && reverseCapability != "", nil
 }
 
-func dialQUICBackhaulConnection(ctx context.Context, addr string, tlsConfig *tls.Config) (*quic.Conn, error) {
+func dialQUICBackhaulConnection(ctx context.Context, addr string, tlsConfig *tls.Config, quicConfig *quic.Config) (*quic.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, err
@@ -113,9 +138,9 @@ func dialQUICBackhaulConnection(ctx context.Context, addr string, tlsConfig *tls
 
 	primary, fallback := splitBackhaulAddresses(addresses)
 	if len(fallback) == 0 {
-		return dialBackhaulAddresses(ctx, primary, port, tlsConfig)
+		return dialBackhaulAddresses(ctx, primary, port, tlsConfig, quicConfig)
 	}
-	return raceBackhaulDial(ctx, primary, fallback, port, tlsConfig)
+	return raceBackhaulDial(ctx, primary, fallback, port, tlsConfig, quicConfig)
 }
 
 func splitBackhaulAddresses(addresses []net.IPAddr) (primary, fallback []net.IPAddr) {
@@ -130,7 +155,7 @@ func splitBackhaulAddresses(addresses []net.IPAddr) (primary, fallback []net.IPA
 	return primary, fallback
 }
 
-func dialBackhaulAddresses(ctx context.Context, addresses []net.IPAddr, port string, tlsConfig *tls.Config) (*quic.Conn, error) {
+func dialBackhaulAddresses(ctx context.Context, addresses []net.IPAddr, port string, tlsConfig *tls.Config, quicConfig *quic.Config) (*quic.Conn, error) {
 	var firstErr error
 	for i, address := range addresses {
 		if err := ctx.Err(); err != nil {
@@ -141,7 +166,7 @@ func dialBackhaulAddresses(ctx context.Context, addresses []net.IPAddr, port str
 		if deadline, ok := ctx.Deadline(); ok {
 			attemptCtx, cancel = context.WithTimeout(ctx, time.Until(deadline)/time.Duration(len(addresses)-i))
 		}
-		conn, err := quic.DialAddr(attemptCtx, net.JoinHostPort(address.String(), port), tlsConfig, quicBackhaulConfig())
+		conn, err := quic.DialAddr(attemptCtx, net.JoinHostPort(address.String(), port), tlsConfig, quicConfig)
 		cancel()
 		if err == nil {
 			return conn, nil
@@ -153,18 +178,18 @@ func dialBackhaulAddresses(ctx context.Context, addresses []net.IPAddr, port str
 	return nil, firstErr
 }
 
-func raceBackhaulDial(ctx context.Context, primary, fallback []net.IPAddr, port string, tlsConfig *tls.Config) (*quic.Conn, error) {
+func raceBackhaulDial(ctx context.Context, primary, fallback []net.IPAddr, port string, tlsConfig *tls.Config, quicConfig *quic.Config) (*quic.Conn, error) {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	returned := make(chan struct{})
 	defer close(returned)
 	results := make(chan backhaulRaceResult)
 	delivery := backhaulRaceDelivery{results: results, returned: returned}
-	go raceBackhaulAddresses(ctx, primary, port, tlsConfig, delivery)
+	go raceBackhaulAddresses(ctx, primary, port, tlsConfig, quicConfig, delivery)
 	timer := time.NewTimer(300 * time.Millisecond)
 	defer timer.Stop()
 	startFallback := func() {
-		go raceBackhaulAddresses(ctx, fallback, port, tlsConfig, delivery)
+		go raceBackhaulAddresses(ctx, fallback, port, tlsConfig, quicConfig, delivery)
 	}
 	return awaitBackhaulRace(ctx, timer, results, startFallback)
 }
@@ -179,8 +204,8 @@ type backhaulRaceDelivery struct {
 	returned chan struct{}
 }
 
-func raceBackhaulAddresses(ctx context.Context, addresses []net.IPAddr, port string, tlsConfig *tls.Config, delivery backhaulRaceDelivery) {
-	conn, err := dialBackhaulAddresses(ctx, addresses, port, tlsConfig)
+func raceBackhaulAddresses(ctx context.Context, addresses []net.IPAddr, port string, tlsConfig *tls.Config, quicConfig *quic.Config, delivery backhaulRaceDelivery) {
+	conn, err := dialBackhaulAddresses(ctx, addresses, port, tlsConfig, quicConfig)
 	select {
 	case delivery.results <- backhaulRaceResult{conn: conn, err: err}:
 	case <-delivery.returned:
@@ -219,12 +244,18 @@ func awaitBackhaulRace(ctx context.Context, timer *time.Timer, results <-chan ba
 
 func backhaulRejectionCode(errText string) string {
 	switch errText {
-	case types.APIErrorCodeUnauthorized,
-		types.APIErrorCodeLeaseNotFound,
-		types.APIErrorCodeLeaseRejected,
-		types.APIErrorCodeTransportMismatch,
-		types.APIErrorCodeInvalidRequest:
-		return errText
+	case types.APIErrorCodeUnauthorized:
+		return types.APIErrorCodeUnauthorized
+	case types.APIErrorCodeLeaseNotFound, "lease not found":
+		return types.APIErrorCodeLeaseNotFound
+	case types.APIErrorCodeLeaseRejected, "lease rejected":
+		return types.APIErrorCodeLeaseRejected
+	case types.APIErrorCodeLeaseDenied, "lease denied":
+		return types.APIErrorCodeLeaseDenied
+	case types.APIErrorCodeTransportMismatch, "transport mismatch":
+		return types.APIErrorCodeTransportMismatch
+	case types.APIErrorCodeInvalidRequest, "invalid control message":
+		return types.APIErrorCodeInvalidRequest
 	}
 	return ""
 }
@@ -258,30 +289,30 @@ func AcceptQUICBackhaulControl(ctx context.Context, conn *quic.Conn) (*QUICBackh
 	if accessToken == "" {
 		return nil, errQUICBackhaulAccessTokenRequired
 	}
+	reverseCapability := strings.TrimSpace(msg.ReverseCapability)
 
 	return &QUICBackhaulControl{
-		AccessToken: accessToken,
-		conn:        conn,
-		stream:      stream,
+		AccessToken:       accessToken,
+		ReverseCapability: reverseCapability,
+		Streams:           msg.Streams,
+		conn:              conn,
+		stream:            stream,
 	}, nil
 }
 
-func (c *QUICBackhaulControl) Accept() error {
+func (c *QUICBackhaulControl) Accept(streams bool) error {
 	if c == nil || c.stream == nil {
 		return nil
 	}
-	err := json.NewEncoder(c.stream).Encode(quicBackhaulControlResponse{OK: true})
+	err := json.NewEncoder(c.stream).Encode(quicBackhaulControlResponse{OK: true, Streams: streams})
 	return errors.Join(err, c.stream.Close())
 }
 
-func (c *QUICBackhaulControl) Reject(code, reason string) error {
+func (c *QUICBackhaulControl) Reject(code string) error {
 	if c == nil || c.conn == nil {
 		return nil
 	}
-	code = strings.TrimSpace(code)
-	code = cmp.Or(code, "rejected")
-	reason = strings.TrimSpace(reason)
-	reason = cmp.Or(reason, code)
+	code = cmp.Or(strings.TrimSpace(code), "rejected")
 
 	var err error
 	if c.stream != nil {
@@ -290,7 +321,7 @@ func (c *QUICBackhaulControl) Reject(code, reason string) error {
 			c.stream.Close(),
 		)
 	}
-	return errors.Join(err, c.conn.CloseWithError(1, reason))
+	return errors.Join(err, c.conn.CloseWithError(1, code))
 }
 
 func quicBackhaulServerTLSConfig(getCertificate func(*tls.ClientHelloInfo) (*tls.Certificate, error)) *tls.Config {
@@ -325,4 +356,142 @@ func quicBackhaulConfig() *quic.Config {
 		MaxIdleTimeout:     60 * time.Second,
 		MaxIncomingStreams: 16,
 	}
+}
+
+func quicBackhaulClientConfig(streams bool) *quic.Config {
+	cfg := quicBackhaulConfig()
+	if streams {
+		cfg.MaxIncomingStreams = maxQUICReverseStreams
+	}
+	return cfg
+}
+
+// WrapQUICStream adapts a bidirectional QUIC stream into a HalfCloseConn whose
+// half-close sends FIN without canceling reads, Close drains buffered writes
+// while releasing unread incoming data, and AbortReverseStream resets only
+// that stream without disturbing sibling streams on conn.
+func WrapQUICStream(conn *quic.Conn, stream *quic.Stream) HalfCloseConn {
+	if stream == nil {
+		return nil
+	}
+	return &quicStreamConn{conn: conn, Stream: stream}
+}
+
+type quicStreamConn struct {
+	conn *quic.Conn
+	*quic.Stream
+	idle halfCloseIdle
+
+	mu          sync.Mutex
+	writing     int
+	writeClosed bool
+	writeReset  bool
+}
+
+func (c *quicStreamConn) LocalAddr() net.Addr {
+	if c.conn == nil {
+		return nil
+	}
+	return c.conn.LocalAddr()
+}
+
+func (c *quicStreamConn) RemoteAddr() net.Addr {
+	if c.conn == nil {
+		return nil
+	}
+	return c.conn.RemoteAddr()
+}
+
+func (c *quicStreamConn) Read(p []byte) (int, error) {
+	n, err := c.Stream.Read(p)
+	if n > 0 {
+		c.idle.progress()
+	}
+	if errors.Is(err, io.EOF) {
+		c.idle.start(c.reset)
+	}
+	return n, err
+}
+
+func (c *quicStreamConn) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	if c.writeClosed || c.writeReset {
+		c.mu.Unlock()
+		return 0, net.ErrClosed
+	}
+	c.writing++
+	c.mu.Unlock()
+
+	n, err := c.Stream.Write(p)
+
+	c.mu.Lock()
+	c.writing--
+	if c.writing == 0 && c.writeClosed && !c.writeReset {
+		_ = c.Stream.Close()
+	}
+	c.mu.Unlock()
+
+	if n > 0 {
+		c.idle.progress()
+	}
+	return n, err
+}
+
+func (c *quicStreamConn) CloseWrite() error {
+	c.mu.Lock()
+	if c.writeReset {
+		c.mu.Unlock()
+		return net.ErrClosed
+	}
+	if c.writeClosed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.writeClosed = true
+	var err error
+	if c.writing > 0 {
+		_ = c.SetWriteDeadline(time.Now())
+	} else {
+		err = c.Stream.Close()
+	}
+	c.mu.Unlock()
+
+	c.idle.start(c.reset)
+	return err
+}
+
+func (c *quicStreamConn) Close() error {
+	c.idle.stop()
+	c.CancelRead(0)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.writeReset {
+		return nil
+	}
+	if c.writing > 0 {
+		c.writeClosed = true
+		c.writeReset = true
+		c.CancelWrite(0)
+		return nil
+	}
+	if c.writeClosed {
+		return nil
+	}
+	c.writeClosed = true
+	return c.Stream.Close()
+}
+
+func (c *quicStreamConn) abort() {
+	c.idle.stop()
+	c.reset()
+}
+
+func (c *quicStreamConn) reset() {
+	c.CancelRead(1)
+	c.mu.Lock()
+	c.writeClosed = true
+	c.writeReset = true
+	c.CancelWrite(1)
+	c.mu.Unlock()
 }

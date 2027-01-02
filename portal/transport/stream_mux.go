@@ -81,12 +81,60 @@ type ReverseMux struct {
 	session *MuxSession
 }
 
-type reverseMuxConn struct {
-	*yamux.Stream
+type halfCloseIdle struct {
 	mu     sync.Mutex
-	idle   *time.Timer
+	timer  *time.Timer
 	until  time.Time
 	closed bool
+}
+
+func (h *halfCloseIdle) start(onExpire func()) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.closed && h.timer == nil {
+		h.until = time.Now().Add(reverseHalfCloseIdleTimeout)
+		h.timer = time.AfterFunc(reverseHalfCloseIdleTimeout, func() { h.expire(onExpire) })
+	}
+}
+
+func (h *halfCloseIdle) progress() {
+	h.mu.Lock()
+	if h.timer != nil {
+		h.until = time.Now().Add(reverseHalfCloseIdleTimeout)
+	}
+	h.mu.Unlock()
+}
+
+func (h *halfCloseIdle) expire(onExpire func()) {
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		return
+	}
+	if remaining := time.Until(h.until); remaining > 0 {
+		h.timer.Reset(remaining)
+		h.mu.Unlock()
+		return
+	}
+	h.closed = true
+	h.mu.Unlock()
+	onExpire()
+}
+
+func (h *halfCloseIdle) stop() {
+	h.mu.Lock()
+	h.closed = true
+	if h.timer != nil {
+		h.timer.Stop()
+		h.timer = nil
+	}
+	h.mu.Unlock()
+}
+
+type reverseMuxConn struct {
+	*yamux.Stream
+	idle halfCloseIdle
+	mu   sync.Mutex
 	// readDeadline is the current one. go-yamux keeps an older one armed when
 	// it is moved or cleared after the peer's FIN.
 	readDeadline time.Time
@@ -111,25 +159,8 @@ func (c *reverseMuxConn) CloseWrite() error {
 	if err := c.Stream.CloseWrite(); err != nil {
 		return err
 	}
-	c.startIdle()
+	c.idle.start(func() { _ = c.Reset() })
 	return nil
-}
-
-func (c *reverseMuxConn) startIdle() {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if !c.closed && c.idle == nil {
-		c.until = time.Now().Add(reverseHalfCloseIdleTimeout)
-		c.idle = time.AfterFunc(reverseHalfCloseIdleTimeout, c.expire)
-	}
-}
-
-func (c *reverseMuxConn) progress() {
-	c.mu.Lock()
-	if c.idle != nil {
-		c.until = time.Now().Add(reverseHalfCloseIdleTimeout)
-	}
-	c.mu.Unlock()
 }
 
 func (c *reverseMuxConn) Read(p []byte) (int, error) {
@@ -138,7 +169,7 @@ func (c *reverseMuxConn) Read(p []byte) (int, error) {
 	c.mu.Unlock()
 	n, err := c.Stream.Read(p)
 	if n > 0 {
-		c.progress()
+		c.idle.progress()
 		// go-yamux returns data together with a failed window update, for example
 		// after the session closed. The rest of a finished response is still
 		// buffered, so the next Read reports how the stream ended. A passed
@@ -151,7 +182,7 @@ func (c *reverseMuxConn) Read(p []byte) (int, error) {
 	if errors.Is(err, io.EOF) {
 		// A peer that finished its response may no longer be draining
 		// our upload. A blocked writer will get no more window updates.
-		c.startIdle()
+		c.idle.start(func() { _ = c.Reset() })
 	}
 	return n, err
 }
@@ -169,39 +200,13 @@ func passed(deadline time.Time) bool {
 func (c *reverseMuxConn) Write(p []byte) (int, error) {
 	n, err := c.Stream.Write(p)
 	if n > 0 {
-		c.progress()
+		c.idle.progress()
 	}
 	return n, err
 }
 
-func (c *reverseMuxConn) expire() {
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		return
-	}
-	if remaining := time.Until(c.until); remaining > 0 {
-		c.idle.Reset(remaining)
-		c.mu.Unlock()
-		return
-	}
-	c.closed = true
-	c.mu.Unlock()
-	_ = c.Reset()
-}
-
-func (c *reverseMuxConn) stopIdle() {
-	c.mu.Lock()
-	c.closed = true
-	if c.idle != nil {
-		c.idle.Stop()
-		c.idle = nil
-	}
-	c.mu.Unlock()
-}
-
 func (c *reverseMuxConn) Close() error {
-	c.stopIdle()
+	c.idle.stop()
 	// Send FIN only. Older yamux readers discard buffered data on RST,
 	// even when the FIN arrived first.
 	return c.Stream.Close()
@@ -210,9 +215,13 @@ func (c *reverseMuxConn) Close() error {
 // AbortReverseStream interrupts both directions of an abandoned stream,
 // including a peer blocked writing beyond its remaining window.
 func AbortReverseStream(conn net.Conn) {
-	if mux, ok := conn.(*reverseMuxConn); ok {
-		mux.stopIdle()
-		_ = mux.Reset()
+	switch stream := conn.(type) {
+	case *reverseMuxConn:
+		stream.idle.stop()
+		_ = stream.Reset()
+		return
+	case *quicStreamConn:
+		stream.abort()
 		return
 	}
 	_ = conn.Close()

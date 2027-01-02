@@ -911,14 +911,15 @@ func (s *Server) buildRedirectServerStart(serverCtx context.Context, cfg ServerC
 	return redirectListener, redirectServer, nil
 }
 
-func (s *Server) buildQUICBackhaulStart(apiTLS *tls.Config) (*quic.Listener, error) {
+func (s *Server) buildQUICBackhaulStart(sniAddr net.Addr, apiTLS *tls.Config) (*quic.Listener, error) {
 	udpEnabled, _ := s.registry.udpPolicy()
-	if !udpEnabled {
-		return nil, nil
-	}
-	quicBackhaul, err := s.newQUICBackhaulListener(apiTLS)
+	quicBackhaul, err := s.newQUICBackhaulListener(sniAddr, apiTLS)
 	if err != nil {
-		return nil, fmt.Errorf("listen quic backhaul: %w", err)
+		if udpEnabled {
+			return nil, fmt.Errorf("listen quic backhaul: %w", err)
+		}
+		log.Warn().Err(err).Msg("quic backhaul listener unavailable; reverse connections will use TCP")
+		return nil, nil
 	}
 	return quicBackhaul, nil
 }
@@ -957,7 +958,7 @@ func (s *Server) fillBundleBackListeners(serverCtx context.Context, cfg ServerCo
 	}
 	bundle.redirectListener = redirectListener
 	bundle.redirectServer = redirectServer
-	quicBackhaul, err := s.buildQUICBackhaulStart(apiTLS)
+	quicBackhaul, err := s.buildQUICBackhaulStart(bundle.sniListener.Addr(), apiTLS)
 	if err != nil {
 		return err
 	}
@@ -1087,7 +1088,7 @@ func (s *Server) emitStartLog(cfg ServerConfig) {
 		Int("min_port", cfg.MinPort).
 		Int("max_port", cfg.MaxPort).
 		Bool("discovery_enabled", cfg.DiscoveryEnabled).
-		Bool("udp_enabled", s.quicBackhaul != nil).
+		Bool("udp_enabled", s.supportsUDP()).
 		Bool("tcp_enabled", s.supportsTCP())
 	if s.redirectListener != nil {
 		logEvent = logEvent.Str("http_redirect_addr", s.redirectListener.Addr().String())
@@ -1296,27 +1297,48 @@ func (s *Server) admitBackhaulLease(ctx context.Context, conn *quic.Conn) (*leas
 		_ = conn.CloseWithError(1, "control read failed")
 		return nil, false
 	}
-	lease, err := s.registry.admitLeaseByToken(control.AccessToken, true)
+	lease, err := s.registry.admitLeaseByToken(control.AccessToken, !control.Streams)
+	if err == nil && control.Streams {
+		var reverseLease *leaseRecord
+		reverseLease, err = s.registry.admitReverseCapability(control.ReverseCapability)
+		if err == nil && reverseLease != lease {
+			err = errUnauthorized
+		}
+	}
 	if err != nil {
-		code, reason := types.APIErrorCodeInvalidRequest, "invalid control message"
+		code := types.APIErrorCodeInvalidRequest
 		switch {
 		case errors.Is(err, errLeaseNotFound):
-			code, reason = types.APIErrorCodeLeaseNotFound, "lease not found"
-		case errors.Is(err, errLeaseRejected), errors.Is(err, errLeaseDenied):
-			code, reason = types.APIErrorCodeLeaseRejected, "lease rejected"
+			code = types.APIErrorCodeLeaseNotFound
+		case errors.Is(err, errLeaseDenied):
+			code = types.APIErrorCodeLeaseDenied
+		case errors.Is(err, errLeaseRejected):
+			code = types.APIErrorCodeLeaseRejected
 		case errors.Is(err, errUnauthorized):
-			code, reason = types.APIErrorCodeUnauthorized, "unauthorized"
+			code = types.APIErrorCodeUnauthorized
 		case errors.Is(err, errTransportMismatch):
-			code, reason = types.APIErrorCodeTransportMismatch, "transport mismatch"
+			code = types.APIErrorCodeTransportMismatch
 		}
-		_ = control.Reject(code, reason)
+		_ = control.Reject(code)
 		return nil, false
 	}
-	if err := lease.datagram.BindBackhaul(conn); err != nil {
-		_ = control.Reject("broker_closed", "broker closed")
-		return nil, false
+	if lease.datagram != nil {
+		if err := lease.datagram.BindBackhaul(conn); err != nil {
+			_ = control.Reject("broker_closed")
+			return nil, false
+		}
 	}
-	if err := control.Accept(); err != nil {
+	if control.Streams {
+		if err := lease.reverse.AttachQUIC(conn); err != nil {
+			code := types.APIErrorCodeLeaseNotFound
+			if !errors.Is(err, net.ErrClosed) {
+				code = types.APIErrorCodeLeaseRejected
+			}
+			_ = control.Reject(code)
+			return nil, false
+		}
+	}
+	if err := control.Accept(control.Streams); err != nil {
 		_ = conn.CloseWithError(1, "control response failed")
 		return nil, false
 	}
@@ -1729,11 +1751,22 @@ func (s *Server) runRegistryJanitor(ctx context.Context, interval time.Duration)
 	}
 }
 
-func (s *Server) newQUICBackhaulListener(apiTLS *tls.Config) (*quic.Listener, error) {
+func (s *Server) newQUICBackhaulListener(sniAddr net.Addr, apiTLS *tls.Config) (*quic.Listener, error) {
 	if apiTLS.GetCertificate == nil {
 		return nil, fmt.Errorf("quic backhaul requires api tls certificate")
 	}
-	return transport.ListenQUICBackhaul(s.config().SNIListenAddr, apiTLS.GetCertificate)
+	return transport.ListenQUICBackhaul(quicListenAddr(s.config().SNIListenAddr, sniAddr), apiTLS.GetCertificate)
+}
+
+func quicListenAddr(configured string, sniAddr net.Addr) string {
+	host, port, err := net.SplitHostPort(configured)
+	if err != nil || port != "0" {
+		return configured
+	}
+	if tcpAddr, ok := sniAddr.(*net.TCPAddr); ok && tcpAddr.Port > 0 {
+		return net.JoinHostPort(host, strconv.Itoa(tcpAddr.Port))
+	}
+	return configured
 }
 
 func (s *Server) runQUICBackhaulListener(ctx context.Context) error {

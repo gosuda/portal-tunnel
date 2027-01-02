@@ -16,6 +16,8 @@ services:
       - no-new-privileges:true
     ports:
       - "443:443"
+      # Unified QUIC tunnel backhaul (streams and UDP datagrams).
+      - "443:443/udp"
       # Embedded authoritative DNS (the default DNS provider).
       - "${EMBEDDED_DNS_PORT:-53}:${EMBEDDED_DNS_PORT:-53}/tcp"
       - "${EMBEDDED_DNS_PORT:-53}:${EMBEDDED_DNS_PORT:-53}/udp"
@@ -24,9 +26,8 @@ services:
       # - "4242:4242/tcp"
       # - "4242:4242/udp"
       # Uncomment for a small TCP/UDP lease range, and set MIN_PORT=40000 and
-      # MAX_PORT=40009 in .env to match. UDP leases also need 443/udp.
+      # MAX_PORT=40009 in .env to match.
       # Do not publish a large range: Docker writes NAT rules for each port.
-      # - "443:443/udp"
       # - "40000-40009:40000-40009/udp"
       # - "40000-40009:40000-40009"
       # Uncomment with PPROF_ENABLED=true and PPROF_ADDR=:6060 to inspect pprof from the host.

@@ -128,7 +128,7 @@ standard ones:
 
 | Key | Chart value | Published as |
 |---|---|---|
-| `SNI_PORT` | `8443` | `443/tcp`, or the port `PORTAL_URL` names |
+| `SNI_PORT` | `8443` | `443/tcp` and `443/udp`, or the port `PORTAL_URL` names |
 | `EMBEDDED_DNS_PORT` | `5353` | `53/tcp` and `53/udp` |
 | `HTTP_REDIRECT_ADDR` | `:8080` | `80/tcp` |
 | `IDENTITY_PATH` | `/portal-certs` | the persistent volume |
@@ -143,7 +143,7 @@ The Service publishes only what the relay serves, judged from `env`:
 |---|---|
 | `ACME_DNS_PROVIDER` empty or `embedded` | `53/tcp`, `53/udp` |
 | `HTTP_REDIRECT_ENABLED` | `80/tcp` |
-| `UDP_ENABLED` | the HTTPS port over UDP for the QUIC backhaul, and each UDP lease port |
+| `UDP_ENABLED` | each UDP lease port |
 | `TCP_ENABLED` | each TCP lease port |
 
 The Service does not publish an IVNP overlay port. With `DISCOVERY: "true"`, set
@@ -236,9 +236,10 @@ Prepare the node and the namespace before you install:
 - Reserve the lease range from the node's ephemeral ports with
   `net.ipv4.ip_local_reserved_ports`, and keep the entries that the list
   already has. A pod on the node network cannot set this sysctl.
-- Allow the HTTPS port over TCP, the same port over UDP (normally `443/udp`)
-  for UDP leases, `53/tcp` and `53/udp` for embedded DNS, `80/tcp` for HTTP
-  redirects if enabled, and the lease range through the node firewall.
+- Allow the HTTPS port over TCP and UDP (normally `443/tcp` and `443/udp` for
+  HTTPS and the QUIC backhaul), `53/tcp` and `53/udp` for embedded DNS,
+  `80/tcp` for HTTP redirects if enabled, and the lease range through the node
+  firewall.
 
 [TCP/UDP Tunneling](/tcp-udp-tunneling#run-the-relay-on-the-host-network) has
 the commands.

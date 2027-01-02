@@ -30,12 +30,10 @@ spec:
       port: {{ $httpsPort }}
       targetPort: https
       protocol: TCP
-    {{- if $udp }}
     - name: quic
       port: {{ $httpsPort }}
       targetPort: quic
       protocol: UDP
-    {{- end }}
     {{- if eq (include "portal-relay.embeddedDNS" .) "true" }}
     - name: dns-tcp
       port: 53

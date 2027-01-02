@@ -174,7 +174,6 @@ func mergeLocalRelayState(record, existing relayState) relayState {
 		record.DiscoveryRTT = existing.DiscoveryRTT
 		record.DiscoveryRTTAt = existing.DiscoveryRTTAt
 	}
-	record.RTTTracker.samples = append(record.RTTTracker.samples, existing.RTTTracker.samples...)
 	return record
 }
 
@@ -685,7 +684,6 @@ func (s *RelaySet) RecordDiscoveryRTT(relayURL string, rtt time.Duration, measur
 		return
 	}
 
-	state.RTTTracker.add(rtt)
 	state.DiscoveryRTT = rtt
 	state.DiscoveryRTTAt = measuredAt
 	s.relays[relayURL] = state
