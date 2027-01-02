@@ -617,6 +617,10 @@ func TestRealTwoRelayOverlayMultiplexedStreams(t *testing.T) {
 			defer wg.Done()
 			clientEnd, serverEnd := net.Pipe()
 			defer clientEnd.Close()
+			if deadline, ok := ctx.Deadline(); ok {
+				_ = clientEnd.SetDeadline(deadline)
+				_ = serverEnd.SetDeadline(deadline)
+			}
 			rec := &hijackRecorder{ResponseRecorder: httptest.NewRecorder(), conn: serverEnd}
 			req := httptest.NewRequest(http.MethodGet, "/sdk/connect", nil).WithContext(ctx)
 
@@ -626,6 +630,7 @@ func TestRealTwoRelayOverlayMultiplexedStreams(t *testing.T) {
 				c, up := gatewayRuntime.HandleConnect(rec, req, ep.Capability, netip.MustParseAddr("192.0.2.50"))
 				if c == nil || up == nil {
 					errCh <- fmt.Errorf("stream %d: HandleConnect rejected status=%d body=%s", idx, rec.Code, rec.Body.String())
+					_ = serverEnd.Close()
 					return
 				}
 				defer c.Close()

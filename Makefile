@@ -162,10 +162,11 @@ check-charts:
 	helm template example $(HELM_CHARTS_DIR)/portal-relay --is-upgrade -f $(K8S_EXAMPLES_DIR)/relay-embedded-dns.values.yaml \
 		--set hostNetwork=null,env.TCP_ENABLED=true,env.UDP_ENABLED=true,env.MIN_PORT=40000,env.MAX_PORT=40009 \
 		| grep -F 'name: udp-40009'; \
-	echo "[charts] portal-tunnel with PodMonitor"; \
+	echo "[charts] portal-tunnel with custom and disabled liveness probes"; \
 	helm template example $(HELM_CHARTS_DIR)/portal-tunnel -f $(K8S_EXAMPLES_DIR)/tunnel.values.yaml \
-		--set metrics.podMonitor.enabled=true \
-		| kubeconform -strict -summary -skip PodMonitor; \
+		--set health.port=9091 | kubeconform -strict -summary; \
+	helm template example $(HELM_CHARTS_DIR)/portal-tunnel -f $(K8S_EXAMPLES_DIR)/tunnel-replicas.values.yaml \
+		--set health.enabled=false | kubeconform -strict -summary; \
 	echo "[charts] portal-relay with an unquoted integer setting"; \
 	helm template example $(HELM_CHARTS_DIR)/portal-relay -f $(K8S_EXAMPLES_DIR)/relay-embedded-dns.values.yaml \
 		--set-json env.CACHE_MAX_BYTES=2147483648 | grep -F 'value: "2147483648"'; \

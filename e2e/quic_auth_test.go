@@ -64,55 +64,30 @@ func dialQUICFrom(t *testing.T, ctx context.Context, addr, sourceIP string) *qui
 	return peer
 }
 
-func dialPendingPeers(t *testing.T, ctx context.Context, addr string) []*quic.Conn {
+// Handshakes can complete out of dial order. With one peer over the limit,
+// any peer can be rejected, but all the others must remain pending.
+func requireOneBoundRejection(t *testing.T, peers []*quic.Conn) []*quic.Conn {
 	t.Helper()
-	var peers []*quic.Conn
-	for source := 1; source <= 16; source++ {
-		for i := 0; i < 4; i++ {
-			peers = append(peers, dialQUICFrom(t, ctx, addr, fmt.Sprintf("127.0.0.%d", source)))
-		}
-		if len(peers) == 8 {
-			stream, err := peers[1].OpenStreamSync(ctx)
-			if err != nil {
-				t.Fatal(err)
-			}
-			if _, err := stream.Write([]byte(`{"access_token":"`)); err != nil {
-				t.Fatal(err)
-			}
-		}
+	closed := make(chan int, len(peers))
+	for i, peer := range peers {
+		context.AfterFunc(peer.Context(), func() { closed <- i })
 	}
-	return peers
-}
 
-func dialExtraUntilRejected(t *testing.T, ctx context.Context, addr string) []*quic.Conn {
-	t.Helper()
-	// The relay admits connections in handshake-completion order, which can
-	// lag behind dial order while the host is busy. An extra connection
-	// dialed before the relay has observed all 64 pending peers is admitted
-	// instead of rejected. Retry with a fresh source address until a
-	// rejection is observed; each address is used once so only the global
-	// bound can close the probe.
-	var held []*quic.Conn
-	for attempt := 0; attempt < 5; attempt++ {
-		extra := dialQUICFrom(t, ctx, addr, fmt.Sprintf("127.0.0.%d", 17+attempt))
-		select {
-		case <-extra.Context().Done():
-			if isBoundRejection(extra) {
-				return held
-			}
-			// Admitted, then lost before the bound closed it (its
-			// authentication timer fired): its slot is already released,
-			// so it proves nothing. Keep probing.
-			continue
-		case <-time.After(2 * time.Second):
+	var rejected int
+	select {
+	case rejected = <-closed:
+		if !isBoundRejection(peers[rejected]) {
+			t.Fatalf("connection %d closed for another reason than the pending-auth bound: %v", rejected, context.Cause(peers[rejected].Context()))
 		}
-		// Admitted and still held: keep it open so its pending slot stays
-		// occupied. Closing it before the next probe would free a slot, and
-		// a later rejection would no longer prove the bound is exactly 64.
-		held = append(held, extra)
+	case <-time.After(2 * time.Second):
+		t.Fatalf("all %d connections remained open", len(peers))
 	}
-	t.Fatal("connection beyond pending-auth capacity remained open")
-	return nil
+	select {
+	case i := <-closed:
+		t.Fatalf("connection %d also closed after rejection of %d: %v", i, rejected, context.Cause(peers[i].Context()))
+	case <-time.After(500 * time.Millisecond):
+	}
+	return slices.Delete(peers, rejected, rejected+1)
 }
 
 // isBoundRejection reports whether the relay closed the connection for
@@ -129,27 +104,6 @@ func isBoundRejection(conn *quic.Conn) bool {
 		return false
 	}
 	return appErr.Remote && appErr.ErrorCode == 1 && strings.Contains(appErr.ErrorMessage, "busy")
-}
-
-// assertPendingBoundExact requires the relay to hold exactly the dialed
-// peers and nothing more: a rejection observed while an admitted probe was
-// already closed would also pass with the bound one slot too wide. Observe
-// liveness in one pass with no substitution: every dialed peer must still
-// be open, and no held probe may still be open. Counting peers and probes
-// into one total would let a peer that times out during the count hide
-// behind a live probe and mask a bound one slot too wide.
-func assertPendingBoundExact(t *testing.T, peers, held []*quic.Conn) {
-	t.Helper()
-	for i, conn := range peers {
-		if err := conn.Context().Err(); err != nil {
-			t.Fatalf("pending connection %d closed early: %v", i, context.Cause(conn.Context()))
-		}
-	}
-	for _, conn := range held {
-		if conn.Context().Err() == nil {
-			t.Fatalf("probe beyond pending-auth capacity stayed open: bound is wider than %d", len(peers))
-		}
-	}
 }
 
 func shutdownRelayAndAssertClosed(t *testing.T, relay *portal.Server, peers []*quic.Conn) {
@@ -177,10 +131,22 @@ func TestQUICPendingAuthenticationBoundAndShutdown(t *testing.T) {
 	defer cancel()
 	relay, addr := startQUICRelay(t, ctx)
 
-	peers := dialPendingPeers(t, ctx, addr)
-	held := dialExtraUntilRejected(t, ctx, addr)
-	assertPendingBoundExact(t, peers, held)
-	shutdownRelayAndAssertClosed(t, relay, append(peers, held...))
+	// Stay within the four-per-source cap so only the global bound can reject.
+	peers := make([]*quic.Conn, 65)
+	for i := range peers {
+		peers[i] = dialQUICFrom(t, ctx, addr, fmt.Sprintf("127.0.0.%d", 1+i/4))
+		if i == 1 {
+			stream, err := peers[i].OpenStreamSync(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := stream.Write([]byte(`{"access_token":"`)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	held := requireOneBoundRejection(t, peers)
+	shutdownRelayAndAssertClosed(t, relay, held)
 }
 
 func TestQUICPendingAuthPerSourceBoundAndTimeoutRelease(t *testing.T) {
@@ -190,24 +156,11 @@ func TestQUICPendingAuthPerSourceBoundAndTimeoutRelease(t *testing.T) {
 	defer cancel()
 	_, addr := startQUICRelay(t, ctx)
 
-	// The relay admits connections in handshake-completion order, which can
-	// differ from dial order while the host is busy, so any one of the five
-	// can be the one beyond the bound.
-	held := make([]*quic.Conn, 5)
-	closed := make(chan int, len(held))
-	for i := range held {
-		held[i] = dialQUICFrom(t, ctx, addr, "127.0.0.1")
-		context.AfterFunc(held[i].Context(), func() { closed <- i })
+	peers := make([]*quic.Conn, 5)
+	for i := range peers {
+		peers[i] = dialQUICFrom(t, ctx, addr, "127.0.0.1")
 	}
-	select {
-	case i := <-closed:
-		if !isBoundRejection(held[i]) {
-			t.Fatalf("connection %d closed for another reason than the per-source bound: %v", i, context.Cause(held[i].Context()))
-		}
-		held = slices.Delete(held, i, i+1)
-	case <-time.After(2 * time.Second):
-		t.Fatal("all five connections from one source remained open")
-	}
+	held := requireOneBoundRejection(t, peers)
 	other := dialQUICFrom(t, ctx, addr, "127.0.0.2")
 	select {
 	case <-other.Context().Done():

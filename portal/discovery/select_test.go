@@ -125,72 +125,31 @@ func TestSelectPriorityStickinessRetainsEligibleActiveRelay(t *testing.T) {
 	}
 }
 
-func TestMOLSCongestionModeExcludesFallbackRelays(t *testing.T) {
+func TestRankRelayPoolRendezvousMinimalDisruptionAndFallbackDemotion(t *testing.T) {
 	now := time.Now().UTC()
-	healthy := verifiedRelayState(t, "https://healthy.example")
-	healthy.DiscoveryRTT = 80 * time.Millisecond
-	healthy.DiscoveryRTTAt = now
-	fallback := verifiedRelayState(t, "https://fallback.example")
+	pool := make([]relayState, 6)
+	for i := range pool {
+		pool[i] = verifiedRelayState(t, fmt.Sprintf("https://relay-%d.example", i))
+		pool[i].DiscoveryRTT = 50 * time.Millisecond
+		pool[i].DiscoveryRTTAt = now
+	}
+	fallback := verifiedRelayState(t, "https://fallback-slow.example")
 	fallback.DiscoveryRTT = 5 * time.Second
 	fallback.DiscoveryRTTAt = now
 
-	if congested, _ := molsCongestionMode([]relayState{healthy, fallback}); congested {
-		t.Fatal("molsCongestionMode() = true, want false: a fallback relay's RTT must not trigger congestion")
+	key := []byte("client-secret-key")
+	full := rankRelayPool(append(slices.Clone(pool), fallback), key)
+	if len(full) != 7 || full[len(full)-1] != fallback.Descriptor.APIHTTPSAddr {
+		t.Fatalf("rankRelayPool() = %v, want fallback relay ranked last", full)
 	}
 
-	slowA := verifiedRelayState(t, "https://slow-a.example")
-	slowA.DiscoveryRTT = 600 * time.Millisecond
-	slowA.DiscoveryRTTAt = now
-	slowB := verifiedRelayState(t, "https://slow-b.example")
-	slowB.DiscoveryRTT = 700 * time.Millisecond
-	slowB.DiscoveryRTTAt = now
-	if congested, _ := molsCongestionMode([]relayState{slowA, slowB}); !congested {
-		t.Fatal("molsCongestionMode() = false, want true for a genuinely slow active pool")
+	// Removing one healthy relay must preserve the relative rendezvous order of all survivors.
+	withoutThird := append(slices.Clone(pool[:2]), pool[3:]...)
+	shrunk := rankRelayPool(withoutThird, key)
+	expectedOrder := slices.DeleteFunc(slices.Clone(full[:6]), func(u string) bool {
+		return u == pool[2].Descriptor.APIHTTPSAddr
+	})
+	if !slices.Equal(shrunk, expectedOrder) {
+		t.Fatalf("shrunk rendezvous order = %v, want %v", shrunk, expectedOrder)
 	}
-}
-
-func loadMOLSPressureTopRelaySamples(state *relayState) {
-	for j := 0; j < 8; j++ {
-		state.RTTTracker.add(100 * time.Millisecond)
-	}
-	for j := 0; j < 4; j++ {
-		state.RTTTracker.add(200 * time.Millisecond)
-	}
-}
-
-func seedBaselineLatencySamples(state *relayState) {
-	for j := 0; j < 12; j++ {
-		state.RTTTracker.add(100 * time.Millisecond)
-	}
-}
-
-func applyMOLSPressureTopRelayLoad(pool []relayState, top string) {
-	for i := range pool {
-		if pool[i].Descriptor.APIHTTPSAddr == top {
-			loadMOLSPressureTopRelaySamples(&pool[i])
-			continue
-		}
-		seedBaselineLatencySamples(&pool[i])
-	}
-}
-
-func checkMOLSPressureSwappedOrder(t *testing.T, pool []relayState, base []string) {
-	t.Helper()
-	got := rankRelayPool(pool, "client-a", nil)
-	if got[0] != base[1] || got[1] != base[0] {
-		t.Fatalf("rankRelayPool() = %v, want adjacent swap of %v", got, base)
-	}
-}
-
-func TestMOLSPressureSwapsTopRelayOnly(t *testing.T) {
-	pool := []relayState{
-		verifiedRelayState(t, "https://relay-a.example"),
-		verifiedRelayState(t, "https://relay-b.example"),
-	}
-	base := rankRelayPool(pool, "client-a", nil)
-	if len(base) != 2 {
-		t.Fatalf("len(rankRelayPool()) = %d, want 2", len(base))
-	}
-	applyMOLSPressureTopRelayLoad(pool, base[0])
-	checkMOLSPressureSwappedOrder(t, pool, base)
 }

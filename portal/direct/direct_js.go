@@ -20,6 +20,7 @@ type ListenerConfig struct {
 	Advertise         string
 	DisableAutoNAT    bool
 	Participation     ivnpnet.Participation
+	PrivateOnly       bool
 	LAN               *bool
 	RelayedOnly       bool
 	I2PFallback       bool
@@ -63,20 +64,20 @@ func (*Listener) Close() error                    { return nil }
 
 // DialerConfig configures a Portal Direct Connect client (unavailable on js/wasm).
 type DialerConfig struct {
-	StateDir            string
-	Listen              string
-	Advertise           string
-	DisableAutoNAT      bool
-	Participation       ivnpnet.Participation
-	LAN                 bool
-	RelayedOnly         bool
-	EnableInboundDirect bool
-	I2PFallback         bool
-	Hops                int
-	Mesh                *ivnpnet.MeshConfig
-	MeshConfigPath      string
-	AllowPrivatePeers   bool
-	DisableReseed       bool
+	StateDir          string
+	Listen            string
+	Advertise         string
+	DisableAutoNAT    bool
+	Participation     ivnpnet.Participation
+	LAN               bool
+	RelayedOnly       bool
+	PrivateOnly       bool
+	I2PFallback       bool
+	Hops              int
+	Mesh              *ivnpnet.MeshConfig
+	MeshConfigPath    string
+	AllowPrivatePeers bool
+	DisableReseed     bool
 }
 
 // Dialer stub for js/wasm.

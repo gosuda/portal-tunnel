@@ -13,20 +13,18 @@ import (
 
 func TestDatagramSessionMaximumPayloadAndFlowID(t *testing.T) {
 	server, client := newAuthTestConnections(t)
-	session := bindMaxPayloadSession(t, server)
-	defer session.Close("test complete")
-	frame := makeMaxPayloadFrame(t, session)
-	verifyMaxPayloadOutbound(t, session, client, frame)
-	verifyMaxPayloadInbound(t, session, client, frame)
-}
-
-func bindMaxPayloadSession(t *testing.T, server *quic.Conn) *DatagramSession {
-	t.Helper()
-	session := NewDatagramSession(4, false)
+	received := make(chan types.DatagramFrame, 1)
+	session := NewDatagramSession(func(_, _ <-chan struct{}, frame types.DatagramFrame) bool {
+		received <- frame
+		return false
+	})
 	if _, err := session.Bind(server); err != nil {
 		t.Fatal(err)
 	}
-	return session
+	defer session.Close("test complete")
+	frame := makeMaxPayloadFrame(t, session)
+	verifyMaxPayloadOutbound(t, session, client, frame)
+	verifyMaxPayloadInbound(t, received, client, frame)
 }
 
 func makeMaxPayloadFrame(t *testing.T, session *DatagramSession) types.DatagramFrame {
@@ -52,15 +50,17 @@ func verifyMaxPayloadOutbound(t *testing.T, session *DatagramSession, client *qu
 	}
 }
 
-func verifyMaxPayloadInbound(t *testing.T, session *DatagramSession, client *quic.Conn, frame types.DatagramFrame) {
+func verifyMaxPayloadInbound(t *testing.T, inbound <-chan types.DatagramFrame, client *quic.Conn, frame types.DatagramFrame) {
 	t.Helper()
-	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
-	defer cancel()
 	if err := client.SendDatagram(encodeDatagram(frame.FlowID, frame.Payload)); err != nil {
 		t.Fatal(err)
 	}
-	received, err := session.Accept(ctx.Done())
-	if err != nil || received.FlowID != frame.FlowID || !bytes.Equal(received.Payload, frame.Payload) {
-		t.Fatalf("maximum inbound payload: %+v, %v", received, err)
+	select {
+	case received := <-inbound:
+		if received.FlowID != frame.FlowID || !bytes.Equal(received.Payload, frame.Payload) {
+			t.Fatalf("maximum inbound payload: %+v", received)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for maximum inbound payload")
 	}
 }

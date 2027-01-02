@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -17,7 +18,6 @@ import (
 	"text/tabwriter"
 	"time"
 
-	"github.com/prometheus/client_golang/prometheus/promhttp"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 
@@ -82,14 +82,14 @@ type exposeFlags struct {
 	banMITM        bool
 	cache          bool
 	cacheTTL       time.Duration
-	metricsAddr    string
+	healthAddr     string
 	logFormat      string
 	exitOnStdinEOF bool
 }
 
 func registerIdentityAuthFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *exposeFlags, env *cli.Env) {
 	fs.StringVar(&flags.relayCSV, "relays", "", "Additional Portal relay server API URLs (comma-separated; scheme omitted defaults to https)")
-	fs.BoolVar(&flags.discovery, "discovery", true, "Include bootstrap relays and discover additional relays")
+	fs.BoolVar(&flags.discovery, "discovery", true, "Include bootstrap relays, relay discovery and public Direct Connect networks")
 	env.Bool(fs, &cfg.Overlay, "overlay", false, "Prefer IVNP overlay transport when available", "OVERLAY_ENABLED")
 	env.Bool(fs, &cfg.OverlayRequire, "overlay-require", false, "Require IVNP overlay transport (fail closed; never fall back to direct reverse transport)", "OVERLAY_REQUIRE")
 	env.Bool(fs, &cfg.Direct, "direct", false, "Enable parallel IVNP Direct Connect listener alongside the tunnel (does not alter the HTTPS relay path)", "DIRECT_ENABLED")
@@ -143,7 +143,7 @@ func registerPaymentTransportFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *
 	env.String(fs, &cfg.UDPAddr, "udp-addr", "", "Local UDP target address for relayed datagrams (host:port or port only); defaults to the target when --udp is enabled", "UDP_ADDR")
 	env.Bool(fs, &cfg.TCPEnabled, "tcp", false, "Request a dedicated TCP port on the relay for raw TCP services (no TLS; e.g., Minecraft, game servers)", "TCP_ENABLED")
 	env.Int(fs, &cfg.MaxActiveRelays, "max-active-relays", discovery.DefaultMaxActiveRelays, nil, "Maximum auto-selected public relays to keep connected", "MAX_ACTIVE_RELAYS")
-	fs.StringVar(&flags.metricsAddr, "metrics-addr", "", "Optional address (host:port) to serve Prometheus /metrics. Empty = disabled.")
+	fs.StringVar(&flags.healthAddr, "health-addr", "", "Optional address (host:port) for GET /healthz (process liveness, not relay readiness)")
 	fs.BoolVar(&cfg.Inspect, "inspect", false, "Inspect HTTP traffic using an ephemeral localhost-only UI; selected headers only, no bodies by default")
 	fs.BoolVar(&cfg.InspectBodies, "inspect-bodies", false, "Capture up to 8 KiB of each HTTP request/response body in memory; bodies may contain secrets (requires --inspect)")
 	fs.StringVar(&flags.logFormat, "log-format", "text", "Log output format: text (default human-readable console) or json (one structured JSON log record per line on stdout; integrations filter relay lifecycle records by event=relay_status)")
@@ -229,7 +229,13 @@ func runExposeCommand(args []string) error {
 		}()
 	}
 
-	startRunExposeCommandMetrics(flags.metricsAddr)
+	if flags.healthAddr != "" {
+		health, err := startHealthServer(ctx, flags.healthAddr)
+		if err != nil {
+			return err
+		}
+		defer health.Close()
+	}
 
 	runtime, err := tunnel.Start(ctx, cfg)
 	if err != nil {
@@ -276,23 +282,24 @@ func waitRelaysFailed(ctx context.Context, exposure *sdk.Exposure) error {
 	}
 }
 
-func startRunExposeCommandMetrics(metricsAddr string) {
-	if metricsAddr == "" {
-		return
+func startHealthServer(ctx context.Context, addr string) (*http.Server, error) {
+	var lc net.ListenConfig
+	ln, err := lc.Listen(ctx, "tcp", addr)
+	if err != nil {
+		return nil, fmt.Errorf("listen for health checks: %w", err)
 	}
 	mux := http.NewServeMux()
-	mux.Handle("/metrics", promhttp.Handler())
-	srv := &http.Server{
-		Addr:              metricsAddr,
-		Handler:           mux,
-		ReadHeaderTimeout: 5 * time.Second,
-	}
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 5 * time.Second}
+	log.Info().Str("health_addr", ln.Addr().String()).Msg("health server listening")
 	go func() {
-		log.Info().Str("metrics_addr", metricsAddr).Msg("metrics server listening")
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
-			log.Error().Err(err).Msg("metrics server error")
+		if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Error().Err(err).Msg("health server error")
 		}
 	}()
+	return srv, nil
 }
 
 func tunnelConfigFromExposeFlags(fs *flag.FlagSet, cfg tunnel.Config, flags exposeFlags) (tunnel.Config, error) {
@@ -319,13 +326,18 @@ func tunnelConfigFromExposeFlags(fs *flag.FlagSet, cfg tunnel.Config, flags expo
 	cfg.RelayURLs = utils.SplitCSV(flags.relayCSV)
 	cfg.Tags = utils.SplitCSV(flags.tags)
 	cfg.Discovery = &flags.discovery
-	cfg.DirectLAN = &flags.directLAN
+	if strings.TrimSpace(os.Getenv("DIRECT_LAN")) != "" {
+		cfg.DirectLAN = &flags.directLAN
+	}
 	cfg.BanMITM = &flags.banMITM
 	if flags.cache {
 		cfg.Cache = &tunnel.CacheConfig{TTL: flags.cacheTTL}
 	}
 	oidcFlagGiven, samlFlagGiven, emailFlagGiven, proofFlagGiven := false, false, false, false
 	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "direct-lan" {
+			cfg.DirectLAN = &flags.directLAN
+		}
 		oidcFlagGiven = oidcFlagGiven || strings.HasPrefix(f.Name, "auth-oidc-")
 		samlFlagGiven = samlFlagGiven || strings.HasPrefix(f.Name, "auth-saml-")
 		emailFlagGiven = emailFlagGiven || strings.HasPrefix(f.Name, "auth-smtp-")

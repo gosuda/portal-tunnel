@@ -100,6 +100,15 @@ verify overlay gateway descriptors against their own discovery version.
 Upgrade SDKs that use discovery or overlay gateways alongside the relays.
 Clients that name their relay or use a built-in one do not require relay discovery.
 
+Direct Connect (`portal expose --direct` and `portal connect`) keeps the
+`portal-direct-v1` signed `DirectStatement` schema so `v2.9.0` and `v2.9.1`
+relays continue accepting lease registration, renewal, and `/api/services`
+directory entries without upgrading first, and TCP Direct Connect on virtual
+port `4019` remains compatible across `v2.9.0`+. Direct Connect UDP on virtual
+port `4020` uses IVNP session datagrams (protocol `241`) after `v2.9.1` and is
+not wire-compatible with `v2.9.0`–`v2.9.1` `PDU1` (`Datagram2`/`Datagram3`) UDP
+endpoints; upgrade both Direct Connect UDP peers together.
+
 SDKs up to v2.8.0 accept RSA and ECDSA P-256 relay certificates and refuse P-384
 with `unsupported ECDSA curve: P-384`. A relay requests RSA-4096 from ACME and
 creates P-384 only for a new local development certificate.

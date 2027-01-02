@@ -64,7 +64,7 @@ func servesDescriptor(set *RelaySet, relayURL string) bool {
 
 func routesTo(t *testing.T, set *RelaySet, relayURL string) bool {
 	t.Helper()
-	routes := set.selectRelays(routeState{LocalAddress: "client"})
+	routes := set.selectRelays(routeState{})
 	for _, route := range routes {
 		if route == relayURL {
 			return true

@@ -5,9 +5,6 @@ package direct
 import (
 	"bytes"
 	"context"
-	"crypto/ecdh"
-	"crypto/mlkem"
-	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
@@ -138,13 +135,12 @@ func TestDirectConnectLoopbackHTTPAndTCPForward(t *testing.T) {
 	t.Cleanup(func() { _ = serverLn.Close() })
 
 	dialer, err := NewDialer(ctx, DialerConfig{
-		Listen:              "127.0.0.1:0",
-		Advertise:           "127.0.0.1:0",
-		DisableAutoNAT:      true,
-		Participation:       ivnpnet.ParticipationContributor,
-		EnableInboundDirect: true,
-		AllowPrivatePeers:   true,
-		DisableReseed:       true,
+		Listen:            "127.0.0.1:0",
+		Advertise:         "127.0.0.1:0",
+		DisableAutoNAT:    true,
+		Participation:     ivnpnet.ParticipationContributor,
+		AllowPrivatePeers: true,
+		DisableReseed:     true,
 	})
 	if err != nil {
 		t.Fatalf("NewDialer(): %v", err)
@@ -217,6 +213,45 @@ func TestDirectConnectLoopbackHTTPAndTCPForward(t *testing.T) {
 	}
 }
 
+func TestDialerCannotEnableLANForOutboundOnlyClients(t *testing.T) {
+	cfg := DialerConfig{
+		LAN:           true,
+		Participation: ivnpnet.ParticipationClient,
+		PrivateOnly:   true,
+		Listen:        "127.0.0.1:0",
+	}
+	if d, err := NewDialer(t.Context(), cfg); err == nil {
+		_ = d.Close()
+		t.Errorf("outbound-only dialer accepted LAN with participation %q", cfg.Participation)
+	}
+}
+
+func TestDialerMeshDoesNotPromoteClientsToContributors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  DialerConfig
+		want ivnpnet.Participation
+	}{
+		{"client outbound", DialerConfig{Participation: ivnpnet.ParticipationClient}, ivnpnet.ParticipationClient},
+		{"relayed only", DialerConfig{RelayedOnly: true, Participation: ivnpnet.ParticipationOff}, ivnpnet.ParticipationClient},
+		{"default inbound", DialerConfig{}, ivnpnet.ParticipationOff},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.cfg.Mesh = &ivnpnet.MeshConfig{NetID: 42}
+			tc.cfg.Listen = "127.0.0.1:0"
+			tc.cfg.DisableAutoNAT = true
+			d, err := NewDialer(t.Context(), tc.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Close()
+			if stats := d.Stats(); stats.Participation != tc.want || stats.Floodfill {
+				t.Fatalf("participation=%s floodfill=%v, want %s without floodfill", stats.Participation, stats.Floodfill, tc.want)
+			}
+		})
+	}
+}
+
 func TestDirectConnectRelayedOnlyPrivacyMode(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
@@ -253,11 +288,10 @@ func TestDirectConnectRelayedOnlyPrivacyMode(t *testing.T) {
 	}
 }
 
-func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
+func TestDirectConnectUDPForwardingAndPortIsolation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 
-	// Verify ResolvePacketPort policy on signed vs bare targets.
 	if _, err := ResolvePacketPort(Target{
 		Destination: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.b32.i2p",
 		Statement:   &Statement{Version: StatementVersion},
@@ -270,8 +304,6 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 		t.Fatalf("ResolvePacketPort(bare) = (%q, %v), want (%q, nil)", port, err, types.DirectConnectPacketPort)
 	}
 
-	// Start a local UDP echo upstream that counts every received datagram so we
-	// can verify both multi-client isolation and silent drop of forged Raw packets.
 	var upstreamCount atomic.Int64
 	upstreamConn, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
 	if err != nil {
@@ -286,8 +318,7 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 				return
 			}
 			upstreamCount.Add(1)
-			reply := append([]byte("udp-echo:"), buf[:n]...)
-			_, _ = upstreamConn.WriteTo(reply, from)
+			_, _ = upstreamConn.WriteTo(append([]byte("udp-echo:"), buf[:n]...), from)
 		}
 	}()
 
@@ -311,19 +342,17 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 		t.Fatalf("Listen(EnableUDP): %v", err)
 	}
 	t.Cleanup(func() { _ = serverLn.Close() })
-
 	if serverLn.PacketPort() != types.DirectConnectPacketPort {
 		t.Fatalf("serverLn.PacketPort() = %q, want %q", serverLn.PacketPort(), types.DirectConnectPacketPort)
 	}
 
 	dialer, err := NewDialer(ctx, DialerConfig{
-		Listen:              "127.0.0.1:0",
-		Advertise:           "127.0.0.1:0",
-		DisableAutoNAT:      true,
-		Participation:       ivnpnet.ParticipationContributor,
-		EnableInboundDirect: true,
-		AllowPrivatePeers:   true,
-		DisableReseed:       true,
+		Listen:            "127.0.0.1:0",
+		Advertise:         "127.0.0.1:0",
+		DisableAutoNAT:    true,
+		Participation:     ivnpnet.ParticipationContributor,
+		AllowPrivatePeers: true,
+		DisableReseed:     true,
 	})
 	if err != nil {
 		t.Fatalf("NewDialer(): %v", err)
@@ -343,25 +372,19 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 		t.Fatalf("StatementToken(): %v", err)
 	}
 	target, err := ParseTarget(token, time.Now().UTC())
-	if err != nil {
-		t.Fatalf("ParseTarget(token): %v", err)
-	}
-	if target.PacketPort != types.DirectConnectPacketPort {
-		t.Fatalf("parsed target PacketPort = %q, want %q", target.PacketPort, types.DirectConnectPacketPort)
+	if err != nil || target.PacketPort != types.DirectConnectPacketPort {
+		t.Fatalf("ParseTarget(token) = (%+v, %v), want PacketPort %q", target, err, types.DirectConnectPacketPort)
 	}
 
 	srvCtx, srvCancel := context.WithCancel(ctx)
 	defer srvCancel()
 	proxyErr := make(chan error, 1)
-	go func() {
-		proxyErr <- serverLn.ProxyUDP(srvCtx, upstreamConn.LocalAddr().String())
-	}()
+	go func() { proxyErr <- serverLn.ProxyUDP(srvCtx, upstreamConn.LocalAddr().String()) }()
 
 	localFwdConn, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatalf("listen local UDP forwarder: %v", err)
 	}
-	// An expired deadline must return to the caller, not spin on the socket.
 	if err := localFwdConn.SetReadDeadline(time.Now().Add(-time.Second)); err != nil {
 		t.Fatal(err)
 	}
@@ -377,45 +400,8 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 	fwdCtx, fwdCancel := context.WithCancel(ctx)
 	defer fwdCancel()
 	fwdErr := make(chan error, 1)
-	go func() {
-		fwdErr <- dialer.ServeUDPForward(fwdCtx, localFwdConn, target)
-	}()
+	go func() { fwdErr <- dialer.ServeUDPForward(fwdCtx, localFwdConn, target) }()
 
-	// Inject forged / unauthenticated IVNP Datagram3 (protocol 20) packets directly at
-	// server port 4020 and verify they are silently dropped before reaching upstream.
-	forgedFast, err := dialer.Node().ListenDatagram3(ctx, ":0")
-	if err != nil {
-		t.Fatalf("dialer.Node().ListenDatagram3(): %v", err)
-	}
-	defer forgedFast.Close()
-	serverFastAddr, err := ivnpnet.ParsePacketAddr(serverLn.Destination(), types.DirectConnectPacketPort)
-	if err != nil {
-		t.Fatalf("ParsePacketAddr(server): %v", err)
-	}
-	for _, badFrame := range [][]byte{
-		[]byte("short"),
-		bytes.Repeat([]byte{0xde}, DirectUDPFrameOverhead+16),
-		bytes.Repeat([]byte{0x00}, DirectUDPFrameOverhead+16),
-	} {
-		if _, err := forgedFast.WriteTo(badFrame, serverFastAddr); err != nil {
-			t.Fatalf("send forged datagram3 packet: %v", err)
-		}
-	}
-
-	// Send an oversized (>4096 B) Datagram2 control packet to server port 4020 and
-	// verify it does NOT kill ProxyUDP (regression for P0 ErrMessageTruncated DoS).
-	oversizedCtrl, err := dialer.Node().ListenPacket(ctx, ":0")
-	if err != nil {
-		t.Fatalf("dialer.Node().ListenPacket(oversized): %v", err)
-	}
-	defer oversizedCtrl.Close()
-	if _, err := oversizedCtrl.WriteTo(bytes.Repeat([]byte{0xab}, 8192), serverFastAddr); err != nil {
-		t.Fatalf("send oversized datagram2 control packet: %v", err)
-	}
-
-	// Exercise two independent local UDP clients sending multiple datagrams
-	// (including a larger 8 KiB datagram) over the 1-RTT Datagram2 -> Datagram3
-	// hybrid X25519+ML-KEM-1024 / AES-256-GCM path.
 	expectedUpstream := int64(0)
 	largePayload := bytes.Repeat([]byte("L"), 8192)
 	for _, payloads := range [][][]byte{
@@ -438,8 +424,7 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 				_ = clientConn.Close()
 				t.Fatalf("read UDP echo (len=%d): %v", len(payload), err)
 			}
-			want := append([]byte("udp-echo:"), payload...)
-			if !bytes.Equal(buf[:n], want) {
+			if want := append([]byte("udp-echo:"), payload...); !bytes.Equal(buf[:n], want) {
 				_ = clientConn.Close()
 				t.Fatalf("UDP echo len=%d mismatch, want len=%d", n, len(want))
 			}
@@ -447,84 +432,161 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 		}
 		_ = clientConn.Close()
 	}
-
 	if got := upstreamCount.Load(); got != expectedUpstream {
-		t.Fatalf("upstream received %d packets, want %d (forged Datagram3 packets must be dropped)", got, expectedUpstream)
+		t.Fatalf("upstream received %d packets, want %d", got, expectedUpstream)
 	}
 
-	// Verify HELLO retry idempotency: resending the exact same HELLO over Datagram2
-	// must return the identical SessionID and ServerPub without leaking sessions.
-	retryCtrl, err := dialer.Node().ListenPacket(ctx, ":0")
+	// Reuse the live nodes to verify reply source-port checking and per-client virtual-port isolation.
+	srv4021, err := serverLn.Node().ListenPacket(ctx, "4021")
 	if err != nil {
-		t.Fatalf("dialer.Node().ListenPacket(retry): %v", err)
+		t.Fatalf("ListenPacket(4021): %v", err)
 	}
-	defer retryCtrl.Close()
-	retryPriv, err := ecdh.X25519().GenerateKey(rand.Reader)
+	defer srv4021.Close()
+	srv4022, err := serverLn.Node().ListenPacket(ctx, "4022")
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("ListenPacket(4022): %v", err)
 	}
-	retryDK, err := mlkem.GenerateKey1024()
-	if err != nil {
-		t.Fatal(err)
-	}
-	var retryHello udpHello
-	retryHello.ClientRawPort = forgedFast.LocalPort()
-	if _, err := rand.Read(retryHello.ClientNonce[:]); err != nil {
-		t.Fatal(err)
-	}
-	copy(retryHello.ClientPub[:], retryPriv.PublicKey().Bytes())
-	copy(retryHello.ClientMLKEMEK[:], retryDK.EncapsulationKey().Bytes())
-	helloWire := encodeUDPHello(retryHello)
+	defer srv4022.Close()
 
-	var firstAck udpHelloAck
-	ackBuf := make([]byte, 4096)
-	for attempt := range 2 {
-		if _, err := retryCtrl.WriteTo(helloWire[:], serverFastAddr); err != nil {
-			t.Fatalf("HELLO attempt %d write: %v", attempt, err)
-		}
-		_ = retryCtrl.SetReadDeadline(time.Now().Add(5 * time.Second))
-		rn, from, err := retryCtrl.ReadFrom(ackBuf)
-		if err != nil {
-			t.Fatalf("HELLO_ACK attempt %d read: %v", attempt, err)
-		}
-		if src, perr := ivnpnet.PacketSourceDestination(from); perr != nil || src != serverLn.Destination() {
-			t.Fatalf("HELLO_ACK source = (%q, %v), want %q", src, perr, serverLn.Destination())
-		}
-		ack, ok := decodeUDPHelloAck(ackBuf[:rn])
-		if !ok || ack.ClientNonce != retryHello.ClientNonce {
-			t.Fatalf("invalid HELLO_ACK attempt %d: %+v", attempt, ack)
-		}
-		if attempt == 0 {
-			firstAck = ack
-		} else if ack != firstAck {
-			t.Fatalf("idempotent HELLO retry returned different ack: got %+v, want %+v", ack, firstAck)
-		}
+	isoFwdConn, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen isolation forwarder: %v", err)
+	}
+	isoCtx, isoCancel := context.WithCancel(ctx)
+	defer isoCancel()
+	isoErr := make(chan error, 1)
+	go func() {
+		isoErr <- dialer.ServeUDPForward(isoCtx, isoFwdConn, Target{
+			Destination: serverLn.Destination(),
+			PacketPort:  "4022",
+		})
+	}()
+
+	clientA, err := (&net.Dialer{}).DialContext(ctx, "udp4", isoFwdConn.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("dial clientA: %v", err)
+	}
+	defer clientA.Close()
+	clientB, err := (&net.Dialer{}).DialContext(ctx, "udp4", isoFwdConn.LocalAddr().String())
+	if err != nil {
+		t.Fatalf("dial clientB: %v", err)
+	}
+	defer clientB.Close()
+
+	if _, err := clientA.Write([]byte("hello-A")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 2048)
+	_ = srv4022.SetReadDeadline(time.Now().Add(10 * time.Second))
+	n, fromA, err := srv4022.ReadFrom(buf)
+	if err != nil || string(buf[:n]) != "hello-A" {
+		t.Fatalf("srv4022(A) = (%q, %v)", string(buf[:n]), err)
+	}
+	// Reply from sibling port 4021 on the same destination must be rejected.
+	if _, err := srv4021.WriteTo([]byte("wrong-port-4021"), fromA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv4022.WriteTo([]byte("right-port-4022"), fromA); err != nil {
+		t.Fatal(err)
+	}
+	_ = clientA.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if rn, err := clientA.Read(buf); err != nil || string(buf[:rn]) != "right-port-4022" {
+		t.Fatalf("clientA read = (%q, %v), want right-port-4022", string(buf[:rn]), err)
 	}
 
+	if _, err := clientB.Write([]byte("hello-B")); err != nil {
+		t.Fatal(err)
+	}
+	_ = srv4022.SetReadDeadline(time.Now().Add(10 * time.Second))
+	n, fromB, err := srv4022.ReadFrom(buf)
+	if err != nil || string(buf[:n]) != "hello-B" {
+		t.Fatalf("srv4022(B) = (%q, %v)", string(buf[:n]), err)
+	}
+	if ivnpnet.PacketAddrEqual(fromA, fromB) {
+		t.Fatalf("clientB reused clientA virtual port %v", fromB)
+	}
+	if _, err := srv4022.WriteTo([]byte("late-for-A"), fromA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := srv4022.WriteTo([]byte("reply-for-B"), fromB); err != nil {
+		t.Fatal(err)
+	}
+	_ = clientB.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if rn, err := clientB.Read(buf); err != nil || string(buf[:rn]) != "reply-for-B" {
+		t.Fatalf("clientB read = (%q, %v), want reply-for-B", string(buf[:rn]), err)
+	}
+
+	isoCancel()
 	fwdCancel()
 	srvCancel()
-	if err := <-fwdErr; err != nil {
-		t.Fatalf("ServeUDPForward() error = %v", err)
-	}
-	if err := <-proxyErr; err != nil {
-		t.Fatalf("ProxyUDP() error = %v", err)
+	for _, errCh := range []chan error{isoErr, fwdErr, proxyErr} {
+		if err := <-errCh; err != nil {
+			t.Fatalf("UDP shutdown error = %v", err)
+		}
 	}
 }
 
-func TestUDPHelloPeerLimiterOverflowDoesNotLockOutNewPeers(t *testing.T) {
+func TestClientUDPSessionReaperAndPortQuarantine(t *testing.T) {
 	t.Parallel()
-	limiter := newUDPHelloPeerLimiter()
-	for i := range maxDirectUDPHelloLimiters {
-		if !limiter.allow(fmt.Sprintf("peer-%d.b32.i2p", i)) {
-			t.Fatalf("allow(peer-%d) = false before table full", i)
+
+	const oneWayFlows = 10
+	ports := newUDPPortAllocator()
+	ports.cursor = 0
+	sessions := make(map[string]*directClientUDPSession, oneWayFlows)
+	t0 := time.Now()
+
+	for i := range oneWayFlows {
+		port, err := ports.reserveLocked(t0.UnixNano())
+		if err != nil || port != uint16(directUDPEphemeralPortBase+i) {
+			t.Fatalf("reserve %d = (%d, %v)", i, port, err)
+		}
+		key := fmt.Sprintf("127.0.0.1:%d", 50000+i)
+		sess := &directClientUDPSession{key: key, virtualPort: port}
+		sess.lastActive.Store(t0.UnixNano())
+		sessions[key] = sess
+	}
+
+	// Active one-way flows (zero replies) must survive past 30s without rotating ports.
+	for _, elapsed := range []time.Duration{45 * time.Second, 90 * time.Second} {
+		tick := t0.Add(elapsed)
+		for _, s := range sessions {
+			s.lastActive.Store(tick.UnixNano())
+		}
+		if stale := reapClientUDPSessionsLocked(sessions, ports, tick); len(stale) != 0 || len(sessions) != oneWayFlows {
+			t.Fatalf("reap at +%s = %d stale (%d left), want 0 (%d left)", elapsed, len(stale), len(sessions), oneWayFlows)
 		}
 	}
-	// Once full, unseen legitimate peers must still pass via the shared overflow
-	// rate limiter rather than hitting a hard fail-closed lockout.
-	if !limiter.allow("legit-new-peer.b32.i2p") {
-		t.Fatal("new peer was hard-locked out at maxDirectUDPHelloLimiters")
+
+	// Once idle past directUDPSessionIdle (2m), all 10 sessions reap into 3m quarantine.
+	lastSend := t0.Add(90 * time.Second)
+	if stale := reapClientUDPSessionsLocked(sessions, ports, lastSend.Add(directUDPSessionIdle)); len(stale) != 0 {
+		t.Fatalf("reaped %d sessions at exact idle boundary, want 0", len(stale))
 	}
-	if len(limiter.limiters) > maxDirectUDPHelloLimiters {
-		t.Fatalf("limiter map grew beyond cap: %d > %d", len(limiter.limiters), maxDirectUDPHelloLimiters)
+	reapedAt := lastSend.Add(directUDPSessionIdle + time.Nanosecond)
+	if stale := reapClientUDPSessionsLocked(sessions, ports, reapedAt); len(stale) != oneWayFlows || len(sessions) != 0 {
+		t.Fatalf("reaped %d sessions past idle expiry, want %d", len(stale), oneWayFlows)
+	}
+
+	// Wraparound during quarantine skips all 10 released ports, then reuses them after expiry.
+	ports.cursor = 0
+	pDuring, err := ports.reserveLocked(reapedAt.Add(directUDPSessionIdle).UnixNano())
+	if err != nil || pDuring != uint16(directUDPEphemeralPortBase+oneWayFlows) {
+		t.Fatalf("reserve during quarantine = (%d, %v), want %d", pDuring, err, directUDPEphemeralPortBase+oneWayFlows)
+	}
+	ports.releaseLocked(pDuring, 0)
+
+	ports.cursor = 0
+	pAfter, err := ports.reserveLocked(reapedAt.Add(directUDPPortQuarantine + time.Nanosecond).UnixNano())
+	if err != nil || pAfter != directUDPEphemeralPortBase {
+		t.Fatalf("reserve after quarantine = (%d, %v), want %d", pAfter, err, directUDPEphemeralPortBase)
+	}
+	ports.releaseLocked(pAfter, 0)
+
+	until := reapedAt.Add(time.Hour).UnixNano()
+	for i := range ports.slots {
+		ports.slots[i] = until
+	}
+	if got, err := ports.reserveLocked(reapedAt.UnixNano()); !errors.Is(err, errNoUDPVirtualPorts) {
+		t.Fatalf("reserve with full quarantine = (%d, %v), want errNoUDPVirtualPorts", got, err)
 	}
 }
