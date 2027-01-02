@@ -44,6 +44,8 @@ var (
 	errStdinPipeRequired         = errors.New("--exit-on-stdin-eof requires a caller-owned stdin pipe")
 	errGvxEgressRequiresGvx      = errors.New("--gvx-egress requires --gvx")
 	errGvxGuestArgsRequireGvx    = errors.New("guest command arguments after -- require --gvx")
+	errGvxIncompatibleWithRaw    = errors.New("--gvx cannot be combined with --tcp or --udp")
+	errWorkloadExitedCleanly     = errors.New("gvx workload exited")
 )
 
 func main() {
@@ -185,29 +187,30 @@ func configureLogFormat(format string) error {
 	}
 }
 
-func parseExposeCommand(args []string) (tunnel.Config, exposeFlags, error) {
+func parseExposeCommand(args []string) (tunnel.Config, exposeFlags, *gvx.Config, error) {
 	var cfg tunnel.Config
 	var flags exposeFlags
 	exposeArgs, guestArgs, hasDashDash := gvx.SplitArgs(args)
 	fs := cli.NewFlagSet("expose", printExposeUsage)
 	env := registerExposeFlags(fs, &cfg, &flags)
 	if err := cli.ParseFlagSet(fs, exposeArgs, printExposeUsage); err != nil {
-		return tunnel.Config{}, exposeFlags{}, err
+		return tunnel.Config{}, exposeFlags{}, nil, err
 	}
 	if err := env.Err(); err != nil {
-		return tunnel.Config{}, exposeFlags{}, err
+		return tunnel.Config{}, exposeFlags{}, nil, err
 	}
-	if err := applyExposeTargetFlags(fs, &cfg, flags, fs.Args(), guestArgs, hasDashDash); err != nil {
-		return tunnel.Config{}, exposeFlags{}, err
-	}
-	cfg, err := tunnelConfigFromExposeFlags(fs, cfg, flags)
+	gvxCfg, err := applyExposeTargetFlags(fs, &cfg, flags, fs.Args(), guestArgs, hasDashDash)
 	if err != nil {
-		return tunnel.Config{}, exposeFlags{}, err
+		return tunnel.Config{}, exposeFlags{}, nil, err
 	}
-	return cfg, flags, nil
+	cfg, err = tunnelConfigFromExposeFlags(fs, cfg, flags)
+	if err != nil {
+		return tunnel.Config{}, exposeFlags{}, nil, err
+	}
+	return cfg, flags, gvxCfg, nil
 }
 
-func applyExposeTargetFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags exposeFlags, posArgs, guestArgs []string, hasDashDash bool) error {
+func applyExposeTargetFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags exposeFlags, posArgs, guestArgs []string, hasDashDash bool) (*gvx.Config, error) {
 	var gvxVisited, gvxEgressVisited bool
 	fs.Visit(func(f *flag.Flag) {
 		switch f.Name {
@@ -219,34 +222,34 @@ func applyExposeTargetFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags exposeFl
 	})
 	if !gvxVisited {
 		if gvxEgressVisited {
-			return errGvxEgressRequiresGvx
+			return nil, errGvxEgressRequiresGvx
 		}
 		if hasDashDash {
-			return errGvxGuestArgsRequireGvx
+			return nil, errGvxGuestArgsRequireGvx
 		}
-		target, err := cli.OptionalSingleArg(posArgs, "target")
-		if err != nil {
-			return err
-		}
-		cfg.TargetAddr = target
-		return nil
+		var err error
+		cfg.TargetAddr, err = cli.OptionalSingleArg(posArgs, "target")
+		return nil, err
+	}
+	if cfg.TCPEnabled || cfg.UDPEnabled {
+		return nil, errGvxIncompatibleWithRaw
 	}
 	rawPort, err := cli.OptionalSingleArg(posArgs, "port")
 	if err != nil {
-		return err
+		return nil, err
 	}
 	parsed, err := gvx.ParseConfig(flags.gvx, flags.gvxEgress, rawPort, gvxEgressVisited, guestArgs, hasDashDash)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	cfg.Gvx = &parsed
-	return nil
+	cfg.TargetAddr = "http://127.0.0.1:1"
+	return &parsed, nil
 }
 
 func runExposeCommand(args []string) error {
 	installer.StartUpdateCheck(types.ReleaseVersion)
 
-	cfg, flags, err := parseExposeCommand(args)
+	cfg, flags, gvxCfg, err := parseExposeCommand(args)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -278,6 +281,19 @@ func runExposeCommand(args []string) error {
 		}()
 	}
 
+	var workload *gvx.Workload
+	if gvxCfg != nil {
+		workload, err = gvx.Start(ctx, *gvxCfg)
+		if err != nil {
+			if flags.exitOnStdinEOF && ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		defer workload.Close()
+		cfg.TargetAddr = workload.UpstreamURL()
+	}
+
 	startRunExposeCommandMetrics(flags.metricsAddr)
 
 	runtime, err := tunnel.Start(ctx, cfg)
@@ -290,6 +306,15 @@ func runExposeCommand(args []string) error {
 	defer runtime.Close()
 	runCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
+	if workload != nil {
+		go func() {
+			select {
+			case <-runCtx.Done():
+			case <-workload.Done():
+				cancel(cmp.Or(workload.ExitErr(), errWorkloadExitedCleanly))
+			}
+		}()
+	}
 	if !flags.discovery && runtime.Exposure != nil {
 		// Without discovery the relay set never changes, so a failed relay stays
 		// failed. Exit once every relay has failed so a supervisor sees it.
@@ -297,7 +322,11 @@ func runExposeCommand(args []string) error {
 	}
 	err = runtime.Run(runCtx)
 	if ctx.Err() == nil {
-		err = errors.Join(context.Cause(runCtx), err)
+		cause := context.Cause(runCtx)
+		if errors.Is(cause, errWorkloadExitedCleanly) {
+			cause = nil
+		}
+		err = errors.Join(cause, err)
 	}
 	return err
 }

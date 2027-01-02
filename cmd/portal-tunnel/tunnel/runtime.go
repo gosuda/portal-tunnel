@@ -15,7 +15,6 @@ import (
 	"github.com/rs/zerolog/log"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gateway"
-	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gvx"
 	"github.com/gosuda/portal-tunnel/v2/portal/direct"
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
@@ -26,14 +25,13 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
-// Runtime owns the assembled Portal tunnel, its low-level exposure, any
-// parallel Direct Connect IVNP listener, and any supervised gvx workload.
+// Runtime owns the assembled Portal tunnel, its low-level exposure, and any
+// parallel Direct Connect IVNP listener.
 type Runtime struct {
 	Identity     types.Identity
 	Exposure     *sdk.Exposure
 	Direct       *direct.Listener
 	InspectorURL string
-	workload     *gvx.Workload
 	gateway      *gateway.HTTPGateway
 	handler      http.Handler
 	target       string
@@ -45,8 +43,6 @@ type Runtime struct {
 }
 
 type authProviderCheck struct{ err error }
-
-var errWorkloadExitedCleanly = errors.New("gvx workload exited")
 
 func buildExposedRoutes(resolved Config) ([]gateway.ExposedHTTPRoute, error) {
 	if !resolved.usesHTTP() {
@@ -111,13 +107,11 @@ func buildExposureOptions(resolved Config) []sdk.Option {
 
 func (runtime *Runtime) composeHTTPHandler(resolved Config, routes []gateway.ExposedHTTPRoute) (http.Handler, error) {
 	var err error
-	runtime.gateway, err = gateway.ComposeHTTPRoutes(routes, resolved.X402Config)
-	if err != nil {
+	if runtime.gateway, err = gateway.ComposeHTTPRoutes(routes, resolved.X402Config); err != nil {
 		return nil, err
 	}
 	if resolved.Inspect {
-		runtime.InspectorURL, err = runtime.gateway.StartInspector(resolved.InspectBodies)
-		if err != nil {
+		if runtime.InspectorURL, err = runtime.gateway.StartInspector(resolved.InspectBodies); err != nil {
 			return nil, err
 		}
 		log.Info().Str("inspector_url", runtime.InspectorURL).Bool("capture_bodies", resolved.InspectBodies).
@@ -127,41 +121,21 @@ func (runtime *Runtime) composeHTTPHandler(resolved Config, routes []gateway.Exp
 	if !resolved.IsZero() {
 		auth := resolved.AuthConfig
 		auth.PublicHosts = runtime.publicHosts
-		handler, err = appauth.New(handler, runtime.Identity, auth)
-		if err != nil {
+		if handler, err = appauth.New(handler, runtime.Identity, auth); err != nil {
 			return nil, err
 		}
 	}
 	if len(resolved.StripRequestHeaders) > 0 {
-		handler, err = gateway.NewStripRequestHeaders(handler, resolved.StripRequestHeaders)
-		if err != nil {
-			return nil, err
-		}
+		return gateway.NewStripRequestHeaders(handler, resolved.StripRequestHeaders)
 	}
 	return handler, nil
 }
 
-// Start resolves an execution copy and owns its workload, exposure, and HTTP gateway.
+// Start resolves an execution copy and owns its exposure and HTTP gateway.
 func Start(ctx context.Context, config Config) (_ *Runtime, err error) {
 	config, err = config.Resolve()
 	if err != nil {
 		return nil, err
-	}
-	runtime := &Runtime{
-		metadata: config.Copy(),
-	}
-	defer func() {
-		if err != nil {
-			_ = runtime.Close()
-		}
-	}()
-
-	if config.Gvx != nil {
-		runtime.workload, err = gvx.Start(ctx, *config.Gvx)
-		if err != nil {
-			return nil, err
-		}
-		config.TargetAddr = runtime.workload.UpstreamURL()
 	}
 	routes, err := buildExposedRoutes(config)
 	if err != nil {
@@ -179,25 +153,32 @@ func Start(ctx context.Context, config Config) (_ *Runtime, err error) {
 		!config.TLSAuto && config.TLSCert == "" && !config.UDPEnabled && !config.TCPEnabled && !config.Replica {
 		listenerIdentity.Name = namespace.RandomServiceName()
 	}
+	runtime := &Runtime{
+		Identity: listenerIdentity,
+		target:   config.TargetAddr,
+		metadata: config.Copy(),
+	}
+	if config.UDPEnabled {
+		runtime.udpTarget = cmp.Or(config.UDPAddr, config.TargetAddr)
+	}
+	defer func() {
+		if err != nil {
+			_ = runtime.Close()
+		}
+	}()
+
 	if config.Direct {
 		var statementToken string
-		runtime.Direct, statementToken, err = startDirectListener(ctx, config, listenerIdentity)
-		if err != nil {
+		if runtime.Direct, statementToken, err = startDirectListener(ctx, config, listenerIdentity); err != nil {
 			return nil, fmt.Errorf("failed to start direct connect listener: %w", err)
 		}
 		config.DirectStatement = statementToken
 		runtime.metadata.DirectStatement = statementToken
 	}
 	if usesRelayExposure {
-		runtime.Exposure, err = sdk.Expose(ctx, listenerIdentity, config.RelayURLs, buildExposureOptions(config)...)
-		if err != nil {
+		if runtime.Exposure, err = sdk.Expose(ctx, listenerIdentity, config.RelayURLs, buildExposureOptions(config)...); err != nil {
 			return nil, fmt.Errorf("failed to start relays: %w", err)
 		}
-	}
-	runtime.Identity = listenerIdentity
-	runtime.target = config.TargetAddr
-	if config.UDPEnabled {
-		runtime.udpTarget = cmp.Or(config.UDPAddr, config.TargetAddr)
 	}
 	if !config.usesHTTP() {
 		return runtime, nil
@@ -394,14 +375,10 @@ func (runtime *Runtime) clearPublishedDirectStatement() {
 }
 
 func (runtime *Runtime) runDirectStatementRefresh(ctx context.Context) {
-	if runtime == nil || runtime.Direct == nil {
+	if runtime == nil || runtime.Direct == nil || direct.DefaultStatementTTL <= 0 {
 		return
 	}
-	interval := direct.DefaultStatementTTL / 2
-	if interval <= 0 {
-		return
-	}
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(direct.DefaultStatementTTL / 2)
 	defer ticker.Stop()
 	for {
 		select {
@@ -414,15 +391,12 @@ func (runtime *Runtime) runDirectStatementRefresh(ctx context.Context) {
 				continue
 			}
 			runtime.metadataMu.Lock()
-			if ctx.Err() != nil {
-				runtime.metadataMu.Unlock()
-				return
-			}
-			runtime.metadata.DirectStatement = token
-			next := runtime.metadata.Copy()
 			var pubErr error
-			if runtime.Exposure != nil {
-				pubErr = runtime.Exposure.UpdateMetadata(next)
+			if ctx.Err() == nil {
+				runtime.metadata.DirectStatement = token
+				if runtime.Exposure != nil {
+					pubErr = runtime.Exposure.UpdateMetadata(runtime.metadata.Copy())
+				}
 			}
 			runtime.metadataMu.Unlock()
 			if pubErr != nil {
@@ -433,51 +407,37 @@ func (runtime *Runtime) runDirectStatementRefresh(ctx context.Context) {
 }
 
 func (runtime *Runtime) Run(ctx context.Context) error {
-	if runtime.Direct == nil && runtime.Exposure == nil && runtime.workload == nil {
+	switch {
+	case runtime.Direct == nil && runtime.Exposure != nil:
+		return runtime.runExposure(ctx)
+	case runtime.Direct != nil && runtime.Exposure == nil:
+		return runtime.serveDirect(ctx)
+	case runtime.Direct == nil && runtime.Exposure == nil:
 		return nil
 	}
-	runCtx, cancel := context.WithCancelCause(ctx)
-	defer cancel(nil)
-
-	if runtime.workload != nil {
-		go func() {
-			select {
-			case <-runCtx.Done():
-			case <-runtime.workload.Done():
-				cancel(cmp.Or(runtime.workload.ExitErr(), errWorkloadExitedCleanly))
-			}
-		}()
-	}
-
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	var (
 		wg          sync.WaitGroup
 		exposureErr error
 		directErr   error
 	)
-	if runtime.Exposure != nil {
-		wg.Go(func() {
-			exposureErr = runtime.runExposure(runCtx)
-			cancel(nil)
-		})
-	}
-	if runtime.Direct != nil {
-		wg.Go(func() {
-			directErr = runtime.serveDirect(runCtx)
-		})
-	}
+	wg.Go(func() {
+		exposureErr = runtime.runExposure(runCtx)
+		cancel()
+	})
+	wg.Go(func() {
+		directErr = runtime.serveDirect(runCtx)
+	})
 	wg.Wait()
 	if ctx.Err() != nil {
 		return nil
 	}
-	cause := context.Cause(runCtx)
-	if errors.Is(cause, errWorkloadExitedCleanly) || errors.Is(cause, context.Canceled) {
-		cause = nil
-	}
-	return errors.Join(cause, exposureErr, directErr)
+	return errors.Join(exposureErr, directErr)
 }
 
 // Close drains/closes any Direct Connect listener, unregisters the exposure,
-// releases the gateway runtime, and stops any supervised gvx workload.
+// and releases the gateway's payment runtime.
 func (runtime *Runtime) Close() error {
 	if runtime == nil {
 		return nil
@@ -494,9 +454,6 @@ func (runtime *Runtime) Close() error {
 	}
 	if runtime.gateway != nil {
 		errs = append(errs, runtime.gateway.Close())
-	}
-	if runtime.workload != nil {
-		errs = append(errs, runtime.workload.Close())
 	}
 	return errors.Join(errs...)
 }

@@ -11,7 +11,6 @@ import (
 	nanoscheme "github.com/gosuda/x402-facilitator/scheme/nano"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gateway"
-	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gvx"
 	"github.com/gosuda/portal-tunnel/v2/portal/certmonitor"
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
 	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
@@ -48,9 +47,8 @@ type Config struct {
 	Replica             bool        `toml:"replica,omitempty"`
 	Inspect             bool        `toml:"inspect,omitempty"`
 	InspectBodies       bool        `toml:"inspect_bodies,omitempty"`
-	// Cache and Gvx come from portal expose (--cache, --gvx); the agent config has no keys for them.
+	// Cache comes from portal expose --cache; the agent config has no key for it.
 	Cache *CacheConfig `toml:"-"`
-	Gvx   *gvx.Config  `toml:"-"`
 
 	// Relays. A nil Discovery means on, a nil BanMITM means off, and a zero
 	// MaxActiveRelays means discovery.DefaultMaxActiveRelays.
@@ -149,10 +147,6 @@ func (c *Config) Normalize() error {
 	c.Owner = strings.TrimSpace(c.Owner)
 	c.Thumbnail = strings.TrimSpace(c.Thumbnail)
 	c.Tags = utils.CompactStrings(c.Tags)
-	if c.Gvx != nil {
-		normalizedGvx := c.Gvx.Normalize()
-		c.Gvx = &normalizedGvx
-	}
 	if c.AuthConfig, err = c.AuthConfig.Normalize(); err != nil {
 		return err
 	}
@@ -177,8 +171,7 @@ func (c Config) Resolve() (Config, error) {
 // Explicit TCP or UDP overrides URL inference, not HTTP-only features.
 // validate rejects those features when a raw transport is requested.
 func (c Config) usesHTTP() bool {
-	return c.Inspect || c.TLSAuto || c.TLSCert != "" || c.Replica ||
-		c.Serve != "" || len(c.HTTPRoutes) > 0 || c.Gvx != nil ||
+	return c.Inspect || c.TLSAuto || c.TLSCert != "" || c.Replica || c.Serve != "" || len(c.HTTPRoutes) > 0 ||
 		!c.IsZero() || c.Cache != nil || len(c.StripRequestHeaders) > 0 ||
 		(!c.TCPEnabled && !c.UDPEnabled && strings.Contains(c.TargetAddr, "://"))
 }
@@ -217,38 +210,54 @@ func (c Config) validate() error {
 	if c.Direct {
 		var part ivnpnet.Participation
 		if c.DirectParticipation != "" {
-			normalizedPart, err := ivnpnet.NormalizeParticipation(c.DirectParticipation)
-			if err != nil {
+			var err error
+			if part, err = ivnpnet.NormalizeParticipation(c.DirectParticipation); err != nil {
 				return err
 			}
-			if normalizedPart == ivnpnet.ParticipationClient {
-				return fmt.Errorf("direct_participation cannot be client for an inbound direct connect listener")
+			if part == ivnpnet.ParticipationClient {
+				return errors.New("direct_participation cannot be client for an inbound direct connect listener")
 			}
-			part = normalizedPart
 		}
-		if _, err := (ivnpnet.Config{
-			Role:          ivnpnet.RoleAgent,
-			Listen:        c.DirectListen,
-			Participation: part,
-		}).Normalize(); err != nil {
+		if _, err := (ivnpnet.Config{Role: ivnpnet.RoleAgent, Listen: c.DirectListen, Participation: part}).Normalize(); err != nil {
 			return err
 		}
 	}
 	if c.UDPEnabled && c.OverlayRequire {
-		return fmt.Errorf("strict relay overlay cannot be combined with UDP transport")
+		return errors.New("strict relay overlay cannot be combined with UDP transport")
 	}
 	if c.UDPAddr != "" && !c.UDPEnabled {
 		return errors.New("udp_addr requires udp")
 	}
 	if c.InspectBodies && !c.Inspect {
-		return fmt.Errorf("inspect_bodies requires inspect")
+		return errors.New("inspect_bodies requires inspect")
 	}
-	if err := c.validateTLS(); err != nil {
-		return err
+	if (c.TLSCert == "") != (c.TLSKey == "") {
+		return errors.New("tls_cert and tls_key must be configured together")
+	}
+	if c.TLSAuto {
+		if c.TLSCert != "" {
+			return errors.New("tls_auto cannot be combined with tls_cert or tls_key")
+		}
+		if c.TLSStateDir == "" {
+			return errors.New("tls_auto requires tls_state_dir when no file-backed identity is configured")
+		}
+	} else if c.TLSStateDir != "" {
+		return errors.New("tls_state_dir requires tls_auto")
+	}
+	if c.TLSRequireLocal && !c.TLSAuto && c.TLSCert == "" {
+		return errors.New("tls_require_local requires tls_auto or local certificate files")
+	}
+	if monitor := c.certificateMonitor(); monitor != nil {
+		if c.TCPEnabled || c.Cache != nil {
+			return errors.New("TLS certificate monitoring cannot be combined with relay cache or raw TCP")
+		}
+		if err := monitor.Validate(); err != nil {
+			return err
+		}
 	}
 	if !c.usesHTTP() {
 		if c.TargetAddr == "" {
-			return fmt.Errorf("tunnel target is required")
+			return errors.New("tunnel target is required")
 		}
 		if _, err := utils.NormalizeLoopbackTarget(c.TargetAddr); err != nil {
 			return fmt.Errorf("target: %w", err)
@@ -258,85 +267,43 @@ func (c Config) validate() error {
 		}
 		return nil
 	}
-	return c.validateHTTP()
-}
-
-func (c Config) validateTLS() error {
-	if (c.TLSCert == "") != (c.TLSKey == "") {
-		return fmt.Errorf("tls_cert and tls_key must be configured together")
-	}
-	if c.TLSAuto {
-		if c.TLSCert != "" {
-			return fmt.Errorf("tls_auto cannot be combined with tls_cert or tls_key")
-		}
-		if c.TLSStateDir == "" {
-			return fmt.Errorf("tls_auto requires tls_state_dir when no file-backed identity is configured")
-		}
-	} else if c.TLSStateDir != "" {
-		return fmt.Errorf("tls_state_dir requires tls_auto")
-	}
-	if c.TLSRequireLocal && !c.TLSAuto && c.TLSCert == "" {
-		return fmt.Errorf("tls_require_local requires tls_auto or local certificate files")
-	}
-	if monitor := c.certificateMonitor(); monitor != nil {
-		if c.TCPEnabled || c.Cache != nil {
-			return fmt.Errorf("TLS certificate monitoring cannot be combined with relay cache or raw TCP")
-		}
-		return monitor.Validate()
-	}
-	return nil
-}
-
-func (c Config) validateHTTP() error {
 	if c.Replica {
 		if c.Cache != nil || c.Overlay || c.OverlayRequire || c.TCPEnabled || c.UDPEnabled {
 			return errReplicaRequiresHTTP
 		}
-		if nanoscheme.IsNanoNetwork(c.Network) {
-			for _, route := range c.HTTPRoutes {
-				if route.Amount != "" {
-					return errReplicaNanoPayments
-				}
-			}
+		if nanoscheme.IsNanoNetwork(c.Network) && slices.ContainsFunc(c.HTTPRoutes, func(r HTTPRoute) bool { return r.Amount != "" }) {
+			return errReplicaNanoPayments
 		}
 		if c.Provider == appauth.ProviderEmail || c.Provider == appauth.ProviderSAML {
 			return errReplicaApplicationAuth
 		}
 	}
 	if c.TCPEnabled || c.UDPEnabled {
-		return fmt.Errorf("HTTP tunnel cannot be combined with TCP or UDP")
+		return errors.New("HTTP tunnel cannot be combined with TCP or UDP")
 	}
 	if c.Cache != nil {
 		switch {
 		case c.Serve == "":
-			return fmt.Errorf("relay cache requires a static site")
+			return errors.New("relay cache requires a static site")
 		case c.Direct:
-			return fmt.Errorf("direct connect cannot be combined with relay cache")
+			return errors.New("direct connect cannot be combined with relay cache")
 		case c.Inspect:
-			return fmt.Errorf("HTTP inspection cannot be combined with relay cache")
+			return errors.New("HTTP inspection cannot be combined with relay cache")
 		case c.BanMITMEnabled():
-			return fmt.Errorf("relay cache permits TLS termination and cannot be combined with MITM protection")
+			return errors.New("relay cache permits TLS termination and cannot be combined with MITM protection")
 		case !c.IsZero():
-			return fmt.Errorf("application auth cannot be combined with relay cache")
+			return errors.New("application auth cannot be combined with relay cache")
 		}
 	}
-
 	switch {
-	case c.Gvx != nil:
-		if c.TargetAddr != "" || c.Serve != "" || len(c.HTTPRoutes) > 0 {
-			return fmt.Errorf("gvx workload cannot be combined with a target, HTTP routes, or static serving")
-		}
-		if err := c.Gvx.Validate(); err != nil {
-			return err
-		}
 	case c.Serve != "":
 		if c.TargetAddr != "" || len(c.HTTPRoutes) > 0 {
-			return fmt.Errorf("static serving cannot be combined with a target or HTTP routes")
+			return errors.New("static serving cannot be combined with a target or HTTP routes")
 		}
 	case c.TargetAddr != "" && len(c.HTTPRoutes) > 0:
-		return fmt.Errorf("HTTP tunnel cannot combine a target and routes")
+		return errors.New("HTTP tunnel cannot combine a target and routes")
 	case c.TargetAddr == "" && len(c.HTTPRoutes) == 0:
-		return fmt.Errorf("HTTP tunnel requires a target, route, or static site")
+		return errors.New("HTTP tunnel requires a target, route, or static site")
 	}
 	if c.TargetAddr != "" {
 		if _, err := utils.NormalizeHTTPUpstream(c.TargetAddr); err != nil {
@@ -345,7 +312,7 @@ func (c Config) validateHTTP() error {
 	}
 	for _, route := range c.HTTPRoutes {
 		if route.Prefix == "" || route.Upstream == "" {
-			return fmt.Errorf("HTTP routes require a prefix and upstream")
+			return errors.New("HTTP routes require a prefix and upstream")
 		}
 		if !strings.HasPrefix(route.Prefix, "/") {
 			return fmt.Errorf("HTTP route %q prefix must start with /", route.Prefix)
@@ -359,7 +326,7 @@ func (c Config) validateHTTP() error {
 	}
 	if len(c.StripRequestHeaders) > 0 {
 		if c.Serve != "" {
-			return fmt.Errorf("strip request headers cannot be combined with static serving (--serve); static sites do not proxy request headers")
+			return errors.New("strip request headers cannot be combined with static serving (--serve); static sites do not proxy request headers")
 		}
 		if err := gateway.ValidateStripRequestHeaders(c.StripRequestHeaders); err != nil {
 			return err
