@@ -373,13 +373,28 @@ func (r *httpRoute) baseHandler() http.Handler {
 	}
 }
 
+type upstreamTransport struct {
+	http1 *http.Transport
+	h2c   *http.Transport
+}
+
 // newUpstreamTransport adapts http.DefaultTransport to a proxy in front of one
-// local app: many connections under load, and none left idle for long.
+// local app: many connections under load, none left idle for long, and prior-
+// knowledge h2c when an HTTP/2 client forwards native gRPC to a cleartext
+// upstream.
 func newUpstreamTransport() http.RoundTripper {
 	base, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
 		return http.DefaultTransport
 	}
+	http1 := cloneUpstreamTransport(base)
+	h2c := cloneUpstreamTransport(base)
+	h2c.Protocols = new(http.Protocols)
+	h2c.Protocols.SetUnencryptedHTTP2(true)
+	return &upstreamTransport{http1: http1, h2c: h2c}
+}
+
+func cloneUpstreamTransport(base *http.Transport) *http.Transport {
 	transport := base.Clone()
 	if transport.MaxIdleConnsPerHost == 0 {
 		transport.MaxIdleConnsPerHost = upstreamIdleConnections
@@ -388,6 +403,26 @@ func newUpstreamTransport() http.RoundTripper {
 		transport.IdleConnTimeout = upstreamIdleTimeout
 	}
 	return transport
+}
+
+func (t *upstreamTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if isCleartextGRPCRequest(req) {
+		return t.h2c.RoundTrip(req)
+	}
+	return t.http1.RoundTrip(req)
+}
+
+func isCleartextGRPCRequest(req *http.Request) bool {
+	if req == nil || req.ProtoMajor != 2 || req.URL == nil || !strings.EqualFold(req.URL.Scheme, "http") {
+		return false
+	}
+	ct, _, _ := strings.Cut(req.Header.Get("Content-Type"), ";")
+	ct = strings.TrimSpace(ct)
+	const prefix = "application/grpc"
+	if len(ct) < len(prefix) || !strings.EqualFold(ct[:len(prefix)], prefix) {
+		return false
+	}
+	return len(ct) == len(prefix) || ct[len(prefix)] == '+'
 }
 
 func (r *httpRoute) rewriteProxyRequest(pr *httputil.ProxyRequest) {

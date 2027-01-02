@@ -370,3 +370,126 @@ func TestUnnamedNamespaceReservesDefaultService(t *testing.T) {
 	}
 	namespaceResponse(t, h, ready.PublicURL, "unnamed", true)
 }
+
+func TestLocalTLSForwardsCleartextGRPCStreamAndTrailers(t *testing.T) {
+	h := newHarness(t)
+	h.waitForPublicURL()
+
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/status":
+			if r.ProtoMajor != 1 {
+				http.Error(w, "status expected HTTP/1.1", http.StatusHTTPVersionNotSupported)
+				return
+			}
+			_, _ = io.WriteString(w, "OK.")
+		case "/polycentric.v2.FeedsService/GetExploreFeed":
+			if r.ProtoMajor != 2 || r.Header.Get("Te") != "trailers" {
+				http.Error(w, "gRPC expected h2c with TE: trailers", http.StatusHTTPVersionNotSupported)
+				return
+			}
+			w.Header().Set("Content-Type", "application/grpc")
+			w.WriteHeader(http.StatusOK)
+			rc := http.NewResponseController(w)
+			_ = rc.Flush()
+
+			msg := make([]byte, 5)
+			if _, err := io.ReadFull(r.Body, msg); err != nil {
+				return
+			}
+			_, _ = w.Write([]byte("feed:" + string(msg)))
+			_ = rc.Flush()
+			w.Header().Set(http.TrailerPrefix+"Grpc-Status", "0")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	origin.Config.Protocols = new(http.Protocols)
+	origin.Config.Protocols.SetHTTP1(true)
+	origin.Config.Protocols.SetUnencryptedHTTP2(true)
+	origin.Start()
+	t.Cleanup(origin.Close)
+
+	routes, err := sdk.NewHTTPRoutes([]sdk.HTTPRouteConfig{{Prefix: "/", Upstream: origin.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := identity.Generate("harbor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exposure, err := sdk.Expose(t.Context(), id, []string{"https://" + h.sniAddr}, sdk.WithAutomaticTLS(t.TempDir(), true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- sdk.RunHTTP(t.Context(), exposure, routes, "") }()
+	t.Cleanup(func() {
+		_ = exposure.Close()
+		<-done
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	ready, err := exposure.WaitReady(ctx)
+	if err != nil || len(ready) != 1 {
+		t.Fatalf("WaitReady = %+v, %v", ready, err)
+	}
+	for ready[0].PublicURL == "" && ready[0].CertificateError == nil {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("canonical URL not ready: %+v", exposure.Relays())
+		case <-exposure.Updates():
+			ready = exposure.Relays()
+		}
+	}
+
+	client, transport, ok := tenantTLSClient(h.sniAddr, h.certificate)
+	if !ok {
+		t.Fatal("load tenant trust")
+	}
+	transport.ForceAttemptHTTP2 = true
+	transport.TLSClientConfig.NextProtos = []string{"h2", "http/1.1"}
+	defer transport.CloseIdleConnections()
+
+	// 1. Plain HTTP healthcheck over HTTP/2 Local TLS -> HTTP/1.1 upstream.
+	statusResp, err := client.Get(ready[0].PublicURL + "/status")
+	if err != nil {
+		t.Fatalf("GET /status: %v", err)
+	}
+	statusBody, _ := io.ReadAll(statusResp.Body)
+	statusResp.Body.Close()
+	if statusResp.StatusCode != http.StatusOK || statusResp.ProtoMajor != 2 || string(statusBody) != "OK." {
+		t.Fatalf("/status = %d %s %q", statusResp.StatusCode, statusResp.Proto, statusBody)
+	}
+
+	// 2. Native gRPC call over HTTP/2 Local TLS -> cleartext h2c upstream with trailers.
+	pr, pw := io.Pipe()
+	grpcReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, ready[0].PublicURL+"/polycentric.v2.FeedsService/GetExploreFeed", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcReq.Header.Set("Content-Type", "application/grpc")
+	grpcReq.Header.Set("Te", "trailers")
+
+	grpcResp, err := client.Do(grpcReq)
+	if err != nil {
+		t.Fatalf("gRPC Do: %v", err)
+	}
+	defer grpcResp.Body.Close()
+	if grpcResp.StatusCode != http.StatusOK || grpcResp.ProtoMajor != 2 {
+		t.Fatalf("gRPC status=%d proto=%s", grpcResp.StatusCode, grpcResp.Proto)
+	}
+
+	if _, err := pw.Write([]byte("hello")); err != nil {
+		t.Fatalf("gRPC stream write: %v", err)
+	}
+	_ = pw.Close()
+	grpcBody, err := io.ReadAll(grpcResp.Body)
+	if err != nil || string(grpcBody) != "feed:hello" {
+		t.Fatalf("gRPC body = %q, %v", grpcBody, err)
+	}
+	if got := grpcResp.Trailer.Get("Grpc-Status"); got != "0" {
+		t.Fatalf("Grpc-Status trailer = %q, want 0", got)
+	}
+}
