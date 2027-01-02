@@ -455,7 +455,7 @@ func checkValidEmailSettings(t *testing.T, valid Config) {
 	want := applicationAuthSettings{
 		provider:          ProviderEmail,
 		allowed:           []string{"alice@example.com", "@team.example"},
-		emailSMTPAddr:     "smtp.example:587",
+		emailSMTPAddr:     valid.SMTPAddr,
 		emailSMTPUsername: emailTestUsername,
 		emailSMTPPassword: emailTestPassword,
 		emailFrom:         mail.Address{Name: "Portal", Address: emailTestSender},
@@ -474,8 +474,9 @@ func checkInvalidEmailSettings(t *testing.T, name string, change func(*Config), 
 }
 func TestResolveEmailApplicationAuthConfig(t *testing.T) {
 	t.Parallel()
-	valid := emailTestConfig("smtp.example:587", "Alice@Example.com", "@team.example")
-	checkValidEmailSettings(t, valid)
+	for _, addr := range []string{"smtp.example:587", "[::1]:25", "smtp.example:65535"} {
+		checkValidEmailSettings(t, emailTestConfig(addr, "Alice@Example.com", "@team.example"))
+	}
 	for name, tc := range map[string]struct {
 		change  func(*Config)
 		wantErr error

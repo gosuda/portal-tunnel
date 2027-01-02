@@ -10,7 +10,6 @@ React + TypeScript frontend for relay server discovery and onboarding.
 - Tailwind CSS 4
 - shadcn/ui (Radix-based)
 - Lucide React
-- @ssgoi/react
 - React Compiler (`babel-plugin-react-compiler`, enabled in `vite.config.ts`)
 
 ## Core Behavior
