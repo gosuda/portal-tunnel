@@ -47,6 +47,9 @@ func ParsePacketAddr(string, string) (net.Addr, error) {
 	return nil, ErrUnsupportedPlatform
 }
 
+// PacketAddrEqual reports false on js/wasm.
+func PacketAddrEqual(net.Addr, net.Addr) bool { return false }
+
 // PacketSourceDestination returns ErrUnsupportedPlatform on js/wasm.
 func PacketSourceDestination(net.Addr) (string, error) {
 	return "", ErrUnsupportedPlatform
@@ -57,3 +60,6 @@ func StreamNetwork(net.Conn) string { return "" }
 
 // IsMessageTruncated reports false on js/wasm.
 func IsMessageTruncated(error) bool { return false }
+
+// IsAddressInUse reports false on js/wasm.
+func IsAddressInUse(error) bool { return false }

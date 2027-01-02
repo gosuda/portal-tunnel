@@ -262,9 +262,7 @@ func ParsePacketAddr(destination, port string) (net.Addr, error) {
 	return ivnp.ParseAddr(net.JoinHostPort(dest, portStr))
 }
 
-// PacketSourceDestination extracts the cryptographically authenticated sender
-// .b32.i2p address from a Datagram2 net.Addr returned by PacketConn.ReadFrom.
-func PacketSourceDestination(addr net.Addr) (string, error) {
+func packetAddrValue(addr net.Addr) (ivnp.Addr, bool) {
 	var peer ivnp.Addr
 	switch v := addr.(type) {
 	case ivnp.Addr:
@@ -274,9 +272,27 @@ func PacketSourceDestination(addr net.Addr) (string, error) {
 			peer = *v
 		}
 	default:
-		return "", ErrMissingPeerIdentity
+		return ivnp.Addr{}, false
 	}
 	if peer.Hash == (ivnp.Hash{}) || peer.Port == 0 {
+		return ivnp.Addr{}, false
+	}
+	return peer, true
+}
+
+// PacketAddrEqual reports whether a and b are valid, identical IVNP packet
+// addresses matching both authenticated destination hash and virtual port.
+func PacketAddrEqual(a, b net.Addr) bool {
+	pa, okA := packetAddrValue(a)
+	pb, okB := packetAddrValue(b)
+	return okA && okB && pa == pb
+}
+
+// PacketSourceDestination extracts the cryptographically authenticated sender
+// .b32.i2p address from an IVNP net.Addr returned by PacketConn.ReadFrom.
+func PacketSourceDestination(addr net.Addr) (string, error) {
+	peer, ok := packetAddrValue(addr)
+	if !ok {
 		return "", ErrMissingPeerIdentity
 	}
 	host, _, err := net.SplitHostPort(peer.String())
@@ -395,6 +411,12 @@ func (n *Node) Close() error {
 // exceeded the caller's read buffer and was truncated.
 func IsMessageTruncated(err error) bool {
 	return errors.Is(err, ivnp.ErrMessageTruncated)
+}
+
+// IsAddressInUse reports whether err indicates the requested IVNP virtual port
+// is already bound on the destination.
+func IsAddressInUse(err error) bool {
+	return errors.Is(err, ivnp.ErrAddressInUse)
 }
 
 // PeerDestination extracts the cryptographically authenticated peer .b32.i2p address
