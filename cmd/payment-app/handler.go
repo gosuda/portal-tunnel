@@ -173,7 +173,7 @@ func newHandler(cfg paymentHandlerConfig) (http.Handler, func() error, error) {
 	}
 	mux := http.NewServeMux()
 	mux.Handle("/static/style.css", http.StripPrefix("/static/", http.FileServer(http.FS(staticFS))))
-	mux.Handle(paywall.ClientPath, suihttp.ClientHandler())
+	mux.Handle(paywall.ClientPath, x402http.ClientHandler())
 	mux.Handle(paywall.PreparePath, prepareHandler)
 	mux.HandleFunc("/", handler.handleIndex)
 	mux.Handle(paidPhotoPath, gate.Wrap(http.HandlerFunc(handler.renderPaidPhoto)))

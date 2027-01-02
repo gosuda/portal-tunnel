@@ -217,6 +217,46 @@ func TestDirectConnectLoopbackHTTPAndTCPForward(t *testing.T) {
 	}
 }
 
+func TestDialerCannotEnableLANForOutboundOnlyClients(t *testing.T) {
+	for _, cfg := range []DialerConfig{
+		{LAN: true, EnableInboundDirect: true, Participation: ivnpnet.ParticipationClient},
+		{LAN: true, EnableInboundDirect: false},
+	} {
+		cfg.PrivateOnly = true
+		cfg.Listen = "127.0.0.1:0"
+		if d, err := NewDialer(t.Context(), cfg); err == nil {
+			_ = d.Close()
+			t.Errorf("outbound-only dialer accepted LAN with participation %q", cfg.Participation)
+		}
+	}
+}
+
+func TestDialerMeshDoesNotPromoteClientsToContributors(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		cfg  DialerConfig
+		want ivnpnet.Participation
+	}{
+		{"inbound disabled", DialerConfig{Participation: ivnpnet.ParticipationOff}, ivnpnet.ParticipationClient},
+		{"relayed only", DialerConfig{RelayedOnly: true, EnableInboundDirect: true, Participation: ivnpnet.ParticipationOff}, ivnpnet.ParticipationClient},
+		{"inbound enabled", DialerConfig{EnableInboundDirect: true}, ivnpnet.ParticipationOff},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.cfg.Mesh = &ivnpnet.MeshConfig{NetID: 42}
+			tc.cfg.Listen = "127.0.0.1:0"
+			tc.cfg.DisableAutoNAT = true
+			d, err := NewDialer(t.Context(), tc.cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer d.Close()
+			if stats := d.Stats(); stats.Participation != tc.want || stats.Floodfill {
+				t.Fatalf("participation=%s floodfill=%v, want %s without floodfill", stats.Participation, stats.Floodfill, tc.want)
+			}
+		})
+	}
+}
+
 func TestDirectConnectRelayedOnlyPrivacyMode(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()

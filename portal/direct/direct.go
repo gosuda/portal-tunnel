@@ -36,6 +36,7 @@ type ListenerConfig struct {
 	Advertise         string
 	DisableAutoNAT    bool
 	Participation     ivnpnet.Participation
+	PrivateOnly       bool
 	LAN               *bool
 	RelayedOnly       bool
 	I2PFallback       bool
@@ -88,9 +89,13 @@ func Listen(ctx context.Context, cfg ListenerConfig) (*Listener, error) {
 		authority = identity.NewLocalAuthority(cfg.Identity)
 	}
 
-	enableLAN := !cfg.RelayedOnly && (cfg.LAN == nil || *cfg.LAN)
+	enableLAN := !cfg.PrivateOnly
+	if cfg.LAN != nil {
+		enableLAN = *cfg.LAN
+	}
 	nodeCfg := ivnpnet.Config{
 		Role:              ivnpnet.RoleAgent,
+		PrivateOnly:       cfg.PrivateOnly,
 		StateDir:          cfg.StateDir,
 		Listen:            cfg.Listen,
 		Advertise:         cfg.Advertise,
@@ -98,7 +103,7 @@ func Listen(ctx context.Context, cfg ListenerConfig) (*Listener, error) {
 		Participation:     cfg.Participation,
 		Hops:              cfg.Hops,
 		I2PFallback:       cfg.I2PFallback,
-		LAN:               enableLAN,
+		LAN:               enableLAN && !cfg.RelayedOnly,
 		RelayedOnly:       cfg.RelayedOnly,
 		Mesh:              cfg.Mesh,
 		MeshConfigPath:    cfg.MeshConfigPath,
@@ -320,6 +325,7 @@ type DialerConfig struct {
 	Participation       ivnpnet.Participation
 	LAN                 bool
 	RelayedOnly         bool
+	PrivateOnly         bool
 	EnableInboundDirect bool
 	I2PFallback         bool
 	Hops                int
@@ -338,13 +344,9 @@ type Dialer struct {
 
 // NewDialer starts an embedded IVNP node configured for Direct Connect dialing.
 func NewDialer(ctx context.Context, cfg DialerConfig) (*Dialer, error) {
-	role := ivnpnet.RoleEphemeralCLI
-	enableLAN := cfg.LAN && !cfg.RelayedOnly
-	if enableLAN || cfg.EnableInboundDirect || (cfg.Participation != "" && cfg.Participation != ivnpnet.ParticipationClient) {
-		role = ivnpnet.RoleAgent
-	}
 	nodeCfg := ivnpnet.Config{
-		Role:                role,
+		Role:                ivnpnet.RoleEphemeralCLI,
+		PrivateOnly:         cfg.PrivateOnly,
 		StateDir:            cfg.StateDir,
 		Listen:              cfg.Listen,
 		Advertise:           cfg.Advertise,
@@ -352,7 +354,7 @@ func NewDialer(ctx context.Context, cfg DialerConfig) (*Dialer, error) {
 		Participation:       cfg.Participation,
 		Hops:                cfg.Hops,
 		I2PFallback:         cfg.I2PFallback,
-		LAN:                 enableLAN,
+		LAN:                 cfg.LAN,
 		RelayedOnly:         cfg.RelayedOnly,
 		EnableInboundDirect: cfg.EnableInboundDirect,
 		Mesh:                cfg.Mesh,

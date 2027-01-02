@@ -215,6 +215,7 @@ func startDirectListener(ctx context.Context, config Config, listenerIdentity ty
 		LAN:            &lanEnabled,
 		RelayedOnly:    config.DirectRelayedOnly,
 		MeshConfigPath: config.DirectMeshConfig,
+		PrivateOnly:    !config.DiscoveryEnabled(),
 		EnableUDP:      config.UDPEnabled,
 	})
 	if err != nil {

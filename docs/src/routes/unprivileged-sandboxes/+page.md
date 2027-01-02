@@ -19,6 +19,44 @@ description: Expose sandboxed services through Portal while keeping publisher id
 
 A Portal process in the same guest shares the workload's security boundary. A separate directory prevents accidental HTTP publication, but does not protect keys or signing authority from malicious code in that guest. Keep persistent identities, visitor authentication configuration and other secrets on the trusted host for untrusted workloads. Do not mount them into the guest or inject them through `IDENTITY_JSON`.
 
+## Share an app in a running CohotFS workspace
+
+If your app already runs in [CohotFS](https://github.com/gosuda/cohotfs), use its port forward instead of starting another sandbox. Run both commands on the machine where you normally use the CohotFS CLI, even for a remote workspace. This shares one HTTP service, not the workspace filesystem or shell.
+
+**Terminal 1:** Forward port 3000 in workspace `api` to an unused loopback port. Leave the command running.
+
+```bash
+cohotfs port-forward api 127.0.0.1:13000:3000
+```
+
+**Terminal 2:** Check that the response belongs to your app before publishing. If the forward failed to bind, do not publish whatever else is listening there.
+
+```bash
+curl --max-time 5 -i http://127.0.0.1:13000/
+```
+
+For a private review, set `RELAY` to your chosen HTTPS relay URL and leave `IDENTITY_JSON` unset. Keep the identity outside the repository and the guest.
+
+```bash
+umask 077
+mkdir -p "$HOME/.config/portal-tunnel/identities"
+portal expose 127.0.0.1:13000 --relays "$RELAY" --discovery=false \
+  --ban-mitm --hide --auth credential --auth-allow alice \
+  --identity-path "$HOME/.config/portal-tunnel/identities/api-review.json"
+```
+
+**Terminal 3:** Set `HOST` to the exact hostname Portal printed, without `https://` or a path. Confirm anonymous access redirects to Portal login, then issue a short-lived [reviewer link](/siwe-authentication#portal-credentials) in a private terminal.
+
+```bash
+curl --max-time 10 -I "https://$HOST/"
+portal auth issue "$HOST" --subject alice --expires 1h \
+  --identity-path "$HOME/.config/portal-tunnel/identities/api-review.json"
+```
+
+Send only the redeem URL privately to Alice. Anyone with the link can reuse it until expiry. `--hide` only removes the public listing; authentication controls access.
+
+Stop Portal first (Ctrl+C in terminal 2), then the forward (Ctrl+C in terminal 1). The workspace keeps running. If the forward exits unexpectedly, stop Portal immediately: it still targets the same local port, which another process could reuse.
+
 ## Prerequisites
 
 - `portal expose --gvx` runs the embedded gvx runtime in a separate copy of the Portal process. No `rungvx` installation is needed. Only the manual examples that call `rungvx` directly need the [standalone CLI](https://github.com/gfire-sigs/gvx#install). Follow the [gvx security model](https://github.com/gfire-sigs/gvx/blob/main/SECURITY.md) for host requirements:

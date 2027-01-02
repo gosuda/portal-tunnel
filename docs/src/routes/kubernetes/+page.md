@@ -359,7 +359,7 @@ helm install my-app-tunnel oci://ghcr.io/gosuda/charts/portal-tunnel -f tunnel.v
 | `identity.existingSecret`, `identity.key` | Secret holding the identity JSON, passed as `IDENTITY_JSON` |
 | `replicaCount` | Clients serving the URL; more than one adds `--replica` and requires both `name` and `identity.existingSecret` |
 | `persistence` | Volume for a generated identity; unused with `identity.existingSecret` |
-| `metrics` | Prometheus `/metrics` port, liveness probe and optional PodMonitor |
+| `health` | Process liveness probe at `/healthz`. `health.enabled` defaults to `true` and `health.port` to `9090`. |
 
 Several clients share one URL in HTTP replica mode (`--replica`), and the
 relay spreads new connections among them. Without it, each registration
@@ -440,8 +440,10 @@ by itself.
 
 **Metrics.** With the Prometheus Operator, `podMonitor.enabled` on the relay
 chart scrapes `/api/admin/metrics` with the admin token and the relay host as
-TLS server name. `metrics.podMonitor.enabled` on the client chart scrapes the
-client's `/metrics`. The
+TLS server name. The client no longer serves Prometheus metrics. When upgrading,
+replace `metrics.enabled` and `metrics.port` with `health.enabled` and
+`health.port`, remove `metrics.podMonitor`, and upgrade the client image and
+chart together. The
 [observability example](https://github.com/gosuda/portal-tunnel/blob/main/docs/examples/observability/README.md)
 includes a Grafana dashboard for the relay metrics.
 
@@ -474,7 +476,7 @@ Without `hostNetwork`, check that the load balancer accepted every port of the
 range. With `hostNetwork`, check that the node firewall allows the range.
 
 **The client runs but never logs `service ready at`.** The liveness probe
-checks only `/metrics`, so a client whose relays all refused it stays
+checks only `/healthz`, so a client waiting for relay approval stays
 `Running`. Look for `failed permanently` in the client log; the error before
 it names the cause, such as `hostname conflict`. An
 unnamed client with `--tls-auto` on a relay that does not issue tenant

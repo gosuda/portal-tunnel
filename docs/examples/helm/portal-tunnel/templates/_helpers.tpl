@@ -52,7 +52,7 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- if hasKey .Values.env "IDENTITY_JSON" }}
 {{- fail "pass the identity with identity.existingSecret, not env.IDENTITY_JSON" }}
 {{- end }}
-{{- if and .Values.metrics.podMonitor.enabled (not .Values.metrics.enabled) }}
-{{- fail "metrics.podMonitor needs metrics.enabled" }}
+{{- if hasKey .Values "metrics" }}
+{{- fail "replace metrics with health.enabled and health.port; tunnel PodMonitor support has been removed" }}
 {{- end }}
 {{- end }}

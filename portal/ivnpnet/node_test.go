@@ -20,6 +20,122 @@ import (
 	"gosuda.org/ivnp"
 )
 
+func TestOutboundDialerNeverListensOrMapsPorts(t *testing.T) {
+	ident, err := ivnp.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ident.ReleaseSensitive()
+
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+	}{
+		{"inbound disabled with participation off", Config{Participation: ParticipationOff}},
+		{"relayed only with participation off", Config{EnableInboundDirect: true, RelayedOnly: true, Participation: ParticipationOff, LAN: true}},
+		{"client participation", Config{EnableInboundDirect: true, Participation: ParticipationClient}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.cfg.Role = RoleEphemeralCLI
+			tc.cfg.Mesh = &MeshConfig{NetID: 42, Exclusive: new(false)}
+			tc.cfg.I2PFallback = true
+			cfg, err := tc.cfg.Normalize()
+			if err != nil {
+				t.Fatal(err)
+			}
+			router, _, err := buildRouterAndDestination(cfg, ident)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, n := range router.Networks {
+				if n.AutoNAT || n.Participation != ivnp.ParticipationClient ||
+					n.NTCP2.Enabled && !n.NTCP2.OutboundOnly || n.SSU2.Enabled && !n.SSU2.OutboundOnly ||
+					n.VTLS.Enabled && !n.VTLS.OutboundOnly || n.VQUIC.Enabled && !n.VQUIC.OutboundOnly {
+					t.Errorf("%s: outbound-only dialer enabled inbound transport, publication or AutoNAT", n.Name)
+				}
+			}
+		})
+	}
+}
+
+func TestInboundMeshDialerRequiresTransitOptIn(t *testing.T) {
+	for _, tc := range []struct {
+		part    Participation
+		want    ivnp.Participation
+		transit bool
+	}{
+		{"", ivnp.ParticipationOnDemand, false},
+		{ParticipationOff, ivnp.ParticipationOnDemand, false},
+		{ParticipationLight, ivnp.ParticipationLight, true},
+		{ParticipationWarm, ivnp.ParticipationWarm, true},
+		{ParticipationContributor, ivnp.ParticipationContributor, true},
+	} {
+		cfg, err := (Config{
+			Role: RoleEphemeralCLI, EnableInboundDirect: true, Participation: tc.part,
+			PrivateOnly: true, Mesh: &MeshConfig{NetID: 42},
+		}).Normalize()
+		if err != nil {
+			t.Fatal(err)
+		}
+		network, err := buildMeshNetwork(cfg, cfg.Mesh, netip.AddrPort{}, netip.AddrPort{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !network.AutoNAT || network.VQUIC.OutboundOnly || network.Participation != tc.want || cfg.EffectiveTransit() != tc.transit {
+			t.Errorf("participation %q: AutoNAT=%t outboundOnly=%t mode=%v transit=%t", tc.part,
+				network.AutoNAT, network.VQUIC.OutboundOnly, network.Participation, cfg.EffectiveTransit())
+		}
+	}
+}
+
+func TestPrivateDirectNetworks(t *testing.T) {
+	ident, err := ivnp.GenerateIdentity()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ident.ReleaseSensitive()
+
+	for _, tc := range []struct {
+		name string
+		cfg  Config
+		want []string
+	}{
+		{"no network", Config{}, nil},
+		{"relayed LAN", Config{LAN: true, RelayedOnly: true}, nil},
+		{"public fallback", Config{LAN: true, I2PFallback: true}, nil},
+		{"mixed mesh", Config{Mesh: &MeshConfig{NetID: 42, Exclusive: new(false)}}, nil},
+		{"LAN only", Config{LAN: true}, []string{NetworkNameLAN}},
+		{"mesh only", Config{Mesh: &MeshConfig{NetID: 42}}, []string{"mesh_42"}},
+		{"both", Config{LAN: true, Mesh: &MeshConfig{NetID: 42}}, []string{NetworkNameLAN, "mesh_42"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.cfg.Role = RoleAgent
+			tc.cfg.PrivateOnly = true
+			cfg, err := tc.cfg.Normalize()
+			if tc.want == nil {
+				if err == nil {
+					t.Fatal("accepted forbidden private network configuration")
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			router, _, err := buildRouterAndDestination(cfg, ident)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got []string
+			for _, network := range router.Networks {
+				got = append(got, network.Name)
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("networks = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestBuildRouterEnforcesPublicPeerPolicyAndI2POnDemand(t *testing.T) {
 	t.Parallel()
 
@@ -203,6 +319,13 @@ func TestNodePersistsDestinationIdentityAndStreamsOverLoopback(t *testing.T) {
 	}
 }
 
+func waitTestDestinationReady(t *testing.T, ctx context.Context, node *Node, name string) {
+	t.Helper()
+	if err := node.dest.WaitReady(ctx); err != nil {
+		t.Fatalf("destination WaitReady(%s): %v", name, err)
+	}
+}
+
 func TestNodeDatagram2RoundTripAndAuthenticatedSource(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -249,6 +372,8 @@ func TestNodeDatagram2RoundTripAndAuthenticatedSource(t *testing.T) {
 	if err := nodeB.WaitReady(ctx); err != nil {
 		t.Fatalf("WaitReady(B): %v", err)
 	}
+	waitTestDestinationReady(t, ctx, nodeA, "A")
+	waitTestDestinationReady(t, ctx, nodeB, "B")
 
 	pktA, err := nodeA.ListenPacket(ctx, "4020")
 	if err != nil {
@@ -359,6 +484,8 @@ func TestNodeDatagram3RoundTripAndDatagram2Coexistence(t *testing.T) {
 	if err := nodeB.WaitReady(ctx); err != nil {
 		t.Fatalf("WaitReady(B): %v", err)
 	}
+	waitTestDestinationReady(t, ctx, nodeA, "A")
+	waitTestDestinationReady(t, ctx, nodeB, "B")
 
 	// Bind BOTH Datagram2 (proto 19) and Datagram3 (proto 20) on the exact same virtual port 4020.
 	dg2A, err := nodeA.ListenPacket(ctx, "4020")

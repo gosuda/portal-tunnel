@@ -2,6 +2,22 @@
 
 Use this reference for services in [gvx](https://github.com/gfire-sigs/gvx), rootless containers or restricted CI runners. The human-facing source is `docs/src/routes/unprivileged-sandboxes/+page.md`; update both copies together.
 
+## Share an app in a running CohotFS workspace
+
+Use the existing CohotFS CLI on the caller's machine for local and SSH-backed workspaces. Confirm the workspace, guest HTTP port, expected app response and intended audience. Sharing an app does not authorize publishing an IDE, shell, broker or workspace control socket.
+
+1. For workspace `api` serving on guest port 3000, run `cohotfs port-forward api 127.0.0.1:13000:3000` in a tracked foreground session. Choose an unused loopback port. Confirm the forward is running and `curl --max-time 5 -i http://127.0.0.1:13000/` reaches the intended app. A response after a bind failure may belong to an unrelated service. Stop before publishing on any mismatch.
+2. For a private review, follow the main skill's private preview workflow and `application-auth.md`. With the approved HTTPS relay in `RELAY`, `IDENTITY_JSON` unset and a private identity directory outside the project and guest, run:
+
+   ```bash
+   portal expose 127.0.0.1:13000 --relays "$RELAY" --discovery=false \
+     --ban-mitm --hide --auth credential --auth-allow alice \
+     --identity-path "$HOME/.config/portal-tunnel/identities/api-review.json"
+   ```
+
+3. Verify anonymous requests are gated. Use the actual granted hostname in `HOST`, the approved reviewer and expiry, and the same identity: `portal auth issue "$HOST" --subject alice --expires 1h --identity-path "$HOME/.config/portal-tunnel/identities/api-review.json"`. Keep the reusable redeem link private.
+4. Track both sessions. Stop Portal immediately if the forward exits, since its port can be reused. On shutdown stop the owned Portal tunnel first, then the owned forward. Leave the workspace and existing app running.
+
 ## Choose the Trust Boundary First
 
 - **Untrusted or AI-generated code:** Prefer Host-Side Portal. Keep its identity, authentication configuration and secrets outside every guest mount. Do not inject persistent `IDENTITY_JSON` or expose host credential directories to the guest.
