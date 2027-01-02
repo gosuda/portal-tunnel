@@ -77,6 +77,7 @@ type exposeFlags struct {
 	tags           string
 	httpRoutes     []string
 	x402Options    []string
+	upgradeMinSize string
 	discovery      bool
 	directLAN      bool
 	banMITM        bool
@@ -137,6 +138,8 @@ func registerPaymentTransportFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *
 	cli.RepeatedStringFlag(fs, &flags.httpRoutes, "http-route", "HTTP route mapping in PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT] form; repeat to aggregate multiple local HTTP services behind one public URL")
 	cli.RepeatedStringFlag(fs, &cfg.StripRequestHeaders, "strip-request-header", "Client request header removed before proxied HTTP forwards it upstream; repeat for multiple headers; case-insensitive; applies to HTTP and WebSocket upgrades; Host and X-Forwarded-Proto are rejected; the tunnel always replaces or removes X-Forwarded-For, X-Forwarded-Host, and X-Forwarded-Prefix itself; requires a positional HTTP target or --http-route; incompatible with --serve")
 	fs.StringVar(&cfg.Serve, "serve", "", "Serve a local static site: pass a directory (served with index.html) or an HTML file (its folder is served with that file as the SPA/CSR entry). Unknown paths fall back to the entry file")
+	cli.RepeatedStringFlag(fs, &cfg.UpgradePaths, "upgrade-path", "Opt-in public URL path prefix eligible for browser download upgrade (such as /downloads/ or /media/); repeat for multiple prefixes; matches whole path segments only")
+	fs.StringVar(&flags.upgradeMinSize, "upgrade-min-size", "", "Minimum whole-representation byte size for browser download upgrade (such as 8MiB, 512KiB, or 1048576; requires --upgrade-path)")
 	fs.BoolVar(&flags.cache, "cache", false, "Allow selected relays to store --serve content and terminate browser TLS; cached responses lose end-to-end TLS to this client")
 	fs.DurationVar(&flags.cacheTTL, "cache-ttl", 0, "Requested offline cache lifetime, clamped by the relay; 0 uses relay policy (requires --cache)")
 	env.Bool(fs, &cfg.UDPEnabled, "udp", false, "Enable public UDP relay in addition to the default TCP relay", "UDP_ENABLED")
@@ -305,6 +308,13 @@ func startHealthServer(ctx context.Context, addr string) (*http.Server, error) {
 func tunnelConfigFromExposeFlags(fs *flag.FlagSet, cfg tunnel.Config, flags exposeFlags) (tunnel.Config, error) {
 	if !flags.cache && flags.cacheTTL != 0 {
 		return tunnel.Config{}, errCacheTTLRequiresCache
+	}
+	if strings.TrimSpace(flags.upgradeMinSize) != "" {
+		minSize, err := utils.ParseByteSize(flags.upgradeMinSize)
+		if err != nil {
+			return tunnel.Config{}, fmt.Errorf("--upgrade-min-size: %w", err)
+		}
+		cfg.UpgradeMinSize = minSize
 	}
 	for _, raw := range flags.httpRoutes {
 		route, err := tunnel.ParseHTTPRoute(raw)
