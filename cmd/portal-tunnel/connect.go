@@ -4,17 +4,11 @@ import (
 	"context"
 	"errors"
 	"flag"
-	"fmt"
 	"io"
-	"net"
 	"os"
 	"os/signal"
 	"strings"
-	"sync"
 	"syscall"
-	"time"
-
-	"github.com/rs/zerolog/log"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/internal/cli"
 	"github.com/gosuda/portal-tunnel/v2/portal/direct"
@@ -84,7 +78,6 @@ func runConnectCommand(args []string) error {
 		printConnectUsage(os.Stderr)
 		return errors.New("connect requires exactly one target (<portal-url | name:0xaddr | 0xaddr | direct-statement | b32.i2p[:port]>)")
 	}
-	rawTarget := fs.Arg(0)
 	part, err := ivnpnet.NormalizeParticipation(flags.participation)
 	if err != nil {
 		return err
@@ -93,123 +86,28 @@ func runConnectCommand(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT)
 	defer stop()
 
-	target, err := direct.ResolveTarget(ctx, rawTarget, direct.ResolveOptions{
-		Relays:          utils.SplitCSV(flags.relayCSV),
-		DefaultRelays:   flags.defaultRelays,
-		ExpectedAddress: flags.expectedAddress,
+	return direct.RunForward(ctx, fs.Arg(0), direct.ForwardConfig{
+		ListenAddr:    flags.listenAddr,
+		UDP:           flags.udp,
+		UDPListenAddr: flags.udpListenAddr,
+		Resolve: direct.ResolveOptions{
+			Relays:          utils.SplitCSV(flags.relayCSV),
+			DefaultRelays:   flags.defaultRelays,
+			ExpectedAddress: flags.expectedAddress,
+		},
+		Dialer: direct.DialerConfig{
+			StateDir:            flags.stateDir,
+			Listen:              flags.ivnpListen,
+			Participation:       part,
+			LAN:                 flags.lan,
+			RelayedOnly:         flags.relayedOnly,
+			PrivateOnly:         !flags.defaultRelays,
+			EnableInboundDirect: flags.inboundDirect,
+			I2PFallback:         flags.i2pFallback,
+			Hops:                flags.hops,
+			MeshConfigPath:      flags.meshConfig,
+		},
 	})
-	if err != nil {
-		return err
-	}
-
-	enableUDP := flags.udp || strings.TrimSpace(flags.udpListenAddr) != ""
-	var packetPort string
-	if enableUDP {
-		packetPort, err = direct.ResolvePacketPort(target)
-		if err != nil {
-			return err
-		}
-	}
-
-	relayedOnly := flags.relayedOnly || target.RelayedOnly
-	dialer, err := direct.NewDialer(ctx, direct.DialerConfig{
-		StateDir:            flags.stateDir,
-		Listen:              flags.ivnpListen,
-		Participation:       part,
-		LAN:                 flags.lan,
-		RelayedOnly:         relayedOnly,
-		PrivateOnly:         !flags.defaultRelays,
-		EnableInboundDirect: flags.inboundDirect,
-		I2PFallback:         flags.i2pFallback,
-		Hops:                flags.hops,
-		MeshConfigPath:      flags.meshConfig,
-	})
-	if err != nil {
-		return err
-	}
-	defer func() {
-		drainCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		_ = dialer.Drain(drainCtx)
-		cancel()
-		_ = dialer.Close()
-	}()
-
-	var (
-		tcpLn   net.Listener
-		udpConn net.PacketConn
-	)
-	if !flags.udp {
-		tcpLn, err = (&net.ListenConfig{}).Listen(ctx, "tcp", flags.listenAddr)
-		if err != nil {
-			return fmt.Errorf("listen tcp %s: %w", flags.listenAddr, err)
-		}
-		defer tcpLn.Close()
-	}
-	if enableUDP {
-		udpBind := strings.TrimSpace(flags.udpListenAddr)
-		if flags.udp {
-			udpBind = flags.listenAddr
-		}
-		udpConn, err = (&net.ListenConfig{}).ListenPacket(ctx, "udp", udpBind)
-		if err != nil {
-			return fmt.Errorf("listen udp %s: %w", udpBind, err)
-		}
-		defer udpConn.Close()
-	}
-
-	ev := log.Info().
-		Str("event", "direct_forward_ready").
-		Str("target_destination", target.Destination).
-		Bool("relayed_only", relayedOnly)
-	if tcpLn != nil {
-		ev = ev.Str("listen_addr", tcpLn.Addr().String()).
-			Str("target_stream_port", target.StreamPort)
-	}
-	if udpConn != nil {
-		ev = ev.Str("listen_udp_addr", udpConn.LocalAddr().String()).
-			Str("target_packet_port", packetPort)
-	}
-	if target.ExpectedAddress != "" {
-		ev = ev.Str("verified_service_address", target.ExpectedAddress)
-	}
-	if target.Name != "" {
-		ev = ev.Str("service_name", target.Name)
-	}
-	if target.ResolvedFromRelay != "" {
-		ev = ev.Str("resolved_via_relay", target.ResolvedFromRelay)
-	}
-	ev.Msg("direct connect forwarder listening")
-
-	switch {
-	case tcpLn != nil && udpConn == nil:
-		return dialer.ServeTCPForward(ctx, tcpLn, target)
-	case tcpLn == nil && udpConn != nil:
-		return dialer.ServeUDPForward(ctx, udpConn, target)
-	default:
-		runCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		var (
-			wg     sync.WaitGroup
-			tcpErr error
-			udpErr error
-		)
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			tcpErr = dialer.ServeTCPForward(runCtx, tcpLn, target)
-			cancel()
-		}()
-		go func() {
-			defer wg.Done()
-			udpErr = dialer.ServeUDPForward(runCtx, udpConn, target)
-			cancel()
-		}()
-		wg.Wait()
-		if ctx.Err() != nil {
-			return nil
-		}
-		return errors.Join(tcpErr, udpErr)
-	}
 }
 
 func printConnectUsage(w io.Writer) {
