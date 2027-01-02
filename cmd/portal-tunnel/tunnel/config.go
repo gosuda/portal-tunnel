@@ -184,7 +184,9 @@ func (c Config) hasHTTPOnlySettings() bool {
 	return c.Serve != "" || len(c.HTTPRoutes) > 0 || len(c.StripRequestHeaders) > 0 ||
 		c.Replica || c.Inspect || c.InspectBodies || c.Cache != nil ||
 		c.TLSAuto || c.TLSStateDir != "" || c.TLSRequireLocal || c.TLSCert != "" || c.TLSKey != "" ||
-		c.certificateMonitor() != nil || !c.IsZero() || c.PayTo != ""
+		c.certificateMonitor() != nil || !c.IsZero() ||
+		c.Testnet || c.Network != "" || c.Asset != "" || c.PayTo != "" ||
+		len(c.Endpoints) != 0 || c.FacilitatorToken != "" || len(c.Options) != 0
 }
 
 type HTTPRoute struct {

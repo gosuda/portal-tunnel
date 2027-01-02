@@ -306,7 +306,10 @@ by default. It polls agent status every two seconds and edits the same TOML
 config file that the service uses. It is laid out for a terminal of at least
 80 columns by 24 rows and uses the extra room of a larger one.
 
-For a ready tunnel, the Relays pane displays and opens the short URL
+For TCP and UDP, the Relays pane shows the assigned `tcp_addr` or `udp_addr`,
+including the port. Clicking a row selects it without opening a browser.
+
+For a ready HTTP tunnel, the Relays pane displays and opens the short URL
 without an Ethereum address when the relay granted one. Otherwise it uses
 `public_url`. In `/agent/status`, `public_url` is the short URL, or the canonical
 URL with Local TLS, and `alias_url` is set only for a ready relay with an assigned short name.
@@ -352,7 +355,7 @@ every function key has a letter or key alias:
 | `F8` / `delete` | In the Tunnels pane, delete the selected tunnel after you confirm with `y`; `n`, `esc`, `q` or `F10` keeps it |
 | `c` | Connect the selected relay in the Relays pane |
 | `d` / `delete` | Disconnect the selected relay in the Relays pane |
-| `o` | Open the selected public tunnel URL |
+| `o` | Open the selected public tunnel URL (HTTP only) |
 | `esc` | Cancel the form or a question, or return to the Tunnels pane |
 | `F10` / `q` / `ctrl+c` | Exit the dashboard. Under `portal agent run --foreground` this also stops the agent and every tunnel, so `F10` and `q` ask first (`y` stops it, `n`, `esc`, `q` or `F10` keeps it running) and `ctrl+c` stops it at once |
 
@@ -600,6 +603,9 @@ Control endpoints:
 | `DELETE` | `/agent/tunnels/{id}` | Bearer token | Delete a tunnel |
 | `POST` | `/agent/tunnels/{id}/relays` | Bearer token | Connect a relay |
 | `DELETE` | `/agent/tunnels/{id}/relays` | Bearer token | Disconnect a relay |
+
+`POST /agent/tunnels` requires `target_addr` for `protocol: "tcp"` and `protocol: "udp"`.
+Only HTTP (the default) uses `127.0.0.1:3000` when `target_addr`, `serve` and `http_routes` are all omitted.
 
 `POST /agent/tunnels` accepts the `auth`, `auth_allowed_wallets`, `auth_email_list`, `auth_identity_headers`, `auth_oidc_*`, `auth_saml_*`, `auth_smtp_*`, `x402_testnet`, `x402_network`, `x402_asset`, `x402_pay_to`, `x402_endpoints`, `x402_options`, and `x402_facilitator_token` fields, with the meaning they have in `config.toml`. `x402_facilitator_token` is write-only. It also accepts `strip_request_headers`, `overlay_require`, `direct`, and `direct_relayed_only`; set the other `direct_*` keys in `config.toml`. The agent does not write the settings that the request leaves out, such as `discovery` or `max_active_relays`, to `config.toml`. `GET /agent/status` reports their defaults. It also reports `overlay_require`, `direct`, and `direct_relayed_only` when set, and `direct_destination` and `direct_statement` while Direct Connect runs.
 

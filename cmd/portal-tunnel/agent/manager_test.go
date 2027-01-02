@@ -364,6 +364,26 @@ func checkStaticSiteWithTargetRejected(t *testing.T, siteJSON []byte, common str
 	}
 }
 
+func TestRawTunnelRequiresExplicitTarget(t *testing.T) {
+	t.Setenv("CSPR_CLOUD_API_KEY", "http-only")
+	m, _ := testManager(t)
+	startManager(t, m)
+	for _, protocol := range []string{"tcp", "udp"} {
+		body := `{"id":"` + protocol + `","protocol":"` + protocol + `","discovery":false,"relays":["` + unreachableRelay + `"]}`
+		code, response := callControl(t, m, http.MethodPost, types.PathAgentTunnels, body)
+		if code != http.StatusBadRequest || !strings.Contains(response, "target is required") {
+			t.Fatalf("%s without target: %d %s", protocol, code, response)
+		}
+		body = strings.TrimSuffix(body, "}") + `,"target_addr":"1234"}`
+		if code, response := callControl(t, m, http.MethodPost, types.PathAgentTunnels, body); code != http.StatusAccepted {
+			t.Fatalf("%s with target: %d %s", protocol, code, response)
+		}
+		if tunnelStatus(t, m, protocol).X402FacilitatorTokenSet {
+			t.Fatalf("%s inherited the HTTP payment token", protocol)
+		}
+	}
+}
+
 func TestAddTunnelSavesOnlyWhatWasSent(t *testing.T) {
 	m, path := testManager(t)
 	startManager(t, m)

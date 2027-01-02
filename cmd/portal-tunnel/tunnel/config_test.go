@@ -80,6 +80,21 @@ func TestUnresolvedConfigDoesNotPanic(t *testing.T) {
 	_ = buildExposureOptions(cfg)
 }
 
+func TestRawProtocolsRejectPaymentSettings(t *testing.T) {
+	for _, protocol := range []string{ProtocolTCP, ProtocolUDP} {
+		for _, payment := range []gateway.X402Config{
+			{Testnet: true}, {Network: "nano:mainnet"}, {Asset: "USDC"}, {PayTo: "recipient"},
+			{Endpoints: []string{"https://rpc.example"}}, {FacilitatorToken: "token"},
+			{Options: map[string]string{"nano_require_binding": "true"}},
+		} {
+			cfg := Config{Protocol: protocol, TargetAddr: "3000", X402Config: payment}
+			if _, err := cfg.Resolve(); err == nil || !strings.Contains(err.Error(), "HTTP settings") {
+				t.Errorf("%s with %+v: %v", protocol, payment, err)
+			}
+		}
+	}
+}
+
 func TestConfigResolveModes(t *testing.T) {
 	const wallet = "0x0000000000000000000000000000000000000001"
 	routes := []HTTPRoute{{Prefix: "/", Upstream: "http://localhost:3000"}}
