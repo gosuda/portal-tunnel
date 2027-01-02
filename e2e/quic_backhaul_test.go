@@ -683,19 +683,22 @@ func TestUnifiedQUICBackhaulLoadOver128Streams(t *testing.T) {
 		t.Fatalf("held[0] echo after overflow = %q, %v", two, err)
 	}
 
-	// 3. Release the 128 held streams and immediately run 160 additional streams
-	// across two waves so cumulative stream turnover (>280 streams) exercises
-	// MAX_STREAMS replenishment headroom without waiting or falling back to TCP.
+	// 3. Turn over another 160 streams in two waves to exercise MAX_STREAMS
+	// replenishment without exceeding the concurrent lease limit.
 	for i, c := range held {
 		_ = c.Close()
 		held[i] = nil
 	}
-	for waitDeadline := time.Now().Add(3 * time.Second); relay.Stats().ActiveConnections != 0; time.Sleep(5 * time.Millisecond) {
-		if time.Now().After(waitDeadline) {
-			t.Fatalf("relay ActiveConnections did not drain after closing 128 streams: %d", relay.Stats().ActiveConnections)
-		}
-	}
 	for wave := range 2 {
+		// Client Close (including the previous wave's deferred closes) can
+		// return before the relay finishes tearing down those bridges.
+		deadline := time.Now().Add(3 * time.Second)
+		for relay.Stats().ActiveConnections != 0 {
+			if time.Now().After(deadline) {
+				t.Fatalf("before wave %d: %d relay connections still active", wave, relay.Stats().ActiveConnections)
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
 		const waveSize = 80
 		var waveWG sync.WaitGroup
 		waveErrs := make(chan error, waveSize)
