@@ -10,24 +10,43 @@ Use this reference for services in [gvx](https://github.com/gfire-sigs/gvx), roo
 
 An application and Portal in the same guest share a security boundary. Different directories prevent accidental HTTP disclosure, but do not keep keys or signing authority safe from malicious guest code. Visitor authentication protects public access, not secrets from another process in the guest.
 
-Follow the main skill's installation, exposure, authentication and lifecycle rules. Use the [gvx setup guide](https://github.com/gfire-sigs/gvx#3-quickstart) and [security model](https://github.com/gfire-sigs/gvx/blob/main/SECURITY.md) for host/backend prerequisites. These shell examples use Bash. Ensure DNS and outbound HTTPS to the selected relays; image pulls and package installation also require registry/repository access.
+Follow the main skill's installation, exposure, authentication and lifecycle rules. Use the [gvx setup guide](https://github.com/gfire-sigs/gvx#install) and [security model](https://github.com/gfire-sigs/gvx/blob/main/SECURITY.md) for host/backend prerequisites (`whpx` on Windows — Windows `systrap` is rejected for `--gvx`; `hvf` on Apple Silicon macOS; `systrap` or `kvm` with `seccomp` on Linux). These shell examples use Bash. Ensure DNS and outbound HTTPS to the selected relays on the host; image pulls and package installation also require registry/repository access.
 
 ## Pattern 1: Host-Side Portal (Default for Untrusted Code)
 
-Host terminal 1, with the application in the foreground and only a loopback port published:
+Single-command supervised preview (no host mounts, Portal and identity stay on the host):
 
 ```bash
-rungv run \
-  -net=nat \
-  -isolate-lan \
-  -privileged=false \
+umask 077
+mkdir -p "$HOME/.local/state/portal/sandbox-preview"
+portal expose 80 --gvx nginx:alpine --name my-app-preview \
+  --identity-path "$HOME/.local/state/portal/sandbox-preview/identity.json"
+```
+
+With guest command arguments after `--`, visitor sign-in, unlisted discovery, and deny-by-default guest egress:
+
+```bash
+portal expose 8000 --gvx python:3.12-alpine --gvx-egress deny \
+  --name my-app-preview --auth credential --hide \
+  --identity-path "$HOME/.local/state/portal/sandbox-preview/identity.json" \
+  -- python3 -m http.server 8000
+```
+
+`portal expose <port> --gvx <image>` verifies `rungvx system info --format json` before publishing, runs `rungvx` with `--backend=auto --privileged=false`, mounts no host directories, scrubs `IDENTITY_JSON`, `IDENTITY_PATH`, `AUTH_*`, and `CSPR_CLOUD_API_KEY` from the `rungvx` environment, binds `-p 127.0.0.1:0:<port>/tcp`, waits for guest HTTP reachability before registering the tunnel, and stops the managed `rungvx` process tree when the tunnel exits or fails. `--gvx-egress nat` (default) sets `-net=nat,isolate-lan` (blocking private/LAN, loopback, link-local, multicast, and host interface addresses while allowing public internet egress and DNS); `--gvx-egress deny` adds a host-NAT firewall denying all guest outbound IPv4/IPv6 connections and virtual DNS (`10.0.2.3:53`) while allowing only `127.0.0.1/32` TCP to `<port>`. Inbound access remains unauthenticated and publicly listed on discovered relays unless `--auth`, `--hide`, or `--relays <url> --discovery=false` is set.
+
+When custom read-only mounts or manual `rungvx` flags are needed, run two terminals instead. Host terminal 1, with the application in the foreground and only a loopback port published:
+
+```bash
+rungvx run \
+  -net=nat,isolate-lan \
+  --privileged=false \
   -p 127.0.0.1:8080:80 \
   nginx:alpine
 ```
 
-`rungv run -d` is unsupported: there is no background daemon. Retain this terminal or its managed process handle. This sample mounts no host files and passes no secrets.
+`rungvx run -d` is unsupported: there is no background daemon. Retain this terminal or its managed process handle. This sample mounts no host files and passes no secrets.
 
-Keep `-privileged=false` and `-isolate-lan` in the untrusted-workload example. The former disables guest raw sockets, packet socket writes and SUID handling, not host root access. The latter restricts private-network and loopback destinations in NAT mode while allowing the explicit application port forward. It is not a complete egress allowlist: arbitrary code execution also needs a separate network policy based on the workload's required destinations. Loopback binding alone does not provide that policy.
+Keep `--privileged=false` and `-net=nat,isolate-lan` in the untrusted-workload example. The former disables guest raw sockets, packet socket writes and SUID handling, not host root access. The latter restricts private-network and loopback destinations in NAT mode while allowing the explicit application port forward. It is not a complete egress allowlist: arbitrary code execution also needs `-net=nat,isolate-lan,policy=<file>` based on the workload's required destinations. Loopback binding alone does not provide that policy.
 
 Host terminal 2, with Portal already installed on the trusted host:
 
@@ -46,7 +65,7 @@ Keep the identity outside the repository, document root and every sandbox mount.
 With guest outbound egress, run Portal beside the trusted application without a host port mapping. Use a disposable identity for CI.
 
 ```bash
-rungv run -it --rm -net=nat ubuntu:24.04 bash
+rungvx run -it --rm -net=nat ubuntu:24.04 bash
 ```
 
 Inside the guest, install dependencies explicitly. These commands use guest root, not host `sudo`; a non-root/read-only CI image must provide the dependencies beforehand.

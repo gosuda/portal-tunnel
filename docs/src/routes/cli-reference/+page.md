@@ -53,6 +53,7 @@ Common workflows:
 
 ```bash
 portal expose 3000
+portal expose 80 --gvx nginx:alpine --name my-app
 portal expose 3000 --auth siwe
 portal expose --serve ./dist
 portal expose localhost:25565 --tcp
@@ -62,6 +63,12 @@ Expose a local service with optional flags:
 
 ```bash
 portal expose [flags] <target>
+```
+
+Run an isolated OCI image or Linux ELF64 workload in `rungvx` and expose its guest HTTP `<port>`:
+
+```bash
+portal expose [flags] <port> --gvx <image-or-elf> [-- <cmd> [args...]]
 ```
 
 Or run routed HTTP mode:
@@ -93,6 +100,7 @@ base path and query.
 | Mode | Example | Notes |
 |------|---------|-------|
 | Default HTTPS stream | `portal expose 3000` | Relay routes by SNI; tunnel process terminates tenant TLS |
+| Isolated `gvx` HTTP workload | `portal expose 80 --gvx nginx:alpine` | Runs workload in `rungvx` on host loopback; Portal and identity stay on the host |
 | Static site | `portal expose --serve ./dist` | Serves a directory or an HTML file with SPA fallback |
 | Routed HTTP | `portal expose --http-route /api=3001 --http-route /=5173` | Tunnel process runs the HTTP reverse proxy |
 | Dedicated raw TCP | `portal expose localhost:25565 --tcp` | Relay allocates a public TCP port |
@@ -116,6 +124,7 @@ accepted in the same command; advanced flags do not require a configuration file
 | `--direct` | bool | `false` | Enable the parallel IVNP Direct Connect listener alongside the untouched HTTPS relay path and publish a signed `direct_statement` in lease metadata (env: `DIRECT_ENABLED`); cannot be combined with `--cache`; with `--discovery=false` and no `--relays`, the tunnel has no HTTPS URL |
 | `--http-route` | string | | HTTP route mapping in `PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT]` form; repeatable; route amounts require `--x402-pay-to` |
 | `--serve` | string | | Serve a local directory or HTML file; unknown paths fall back to the entry HTML |
+| `--gvx` | string | | Run an OCI container image or Linux ELF64 binary in externally installed `rungvx` and expose guest HTTP `<port>` (`1..65535`) via a `127.0.0.1` loopback forward; optional guest command arguments follow `--`; `portal expose` only (not `portal agent`) |
 | `--tcp` | bool | `false` | Request a dedicated raw TCP port on the relay |
 | `--replica` | bool | `false` | Join HTTP replicas sharing one service identity key and URL; requires a supporting relay; excludes dedicated TCP/UDP ports, relay cache, overlay, email/SAML authentication, and Nano payments; Keyless HTTP replicas need `--name` or a legacy saved name |
 | `--udp` | bool | `false` | Enable public UDP relay in addition to the default stream path |
@@ -164,7 +173,8 @@ accepted in the same command; advanced flags do not require a configuration file
 | `--x402-endpoint` | string | | Optional Sui RPC, Casper facilitator, or Nano RPC endpoint; repeatable |
 | `--x402-facilitator-token` | string | `CSPR_CLOUD_API_KEY` | Casper facilitator authorization token; prefer the environment variable so the secret is not exposed in the process arguments |
 | `--x402-option` | string | | Network-specific option in `KEY=VALUE` form passed to the x402-facilitator paywall, such as `nano_claims_file=/var/lib/portal/claims.jsonl` or `nano_require_binding=true`; repeatable; an unsupported option is an error |
-| `--strip-request-header` | string | | Client request header removed before proxied HTTP forwards it upstream; repeatable; case-insensitive; applies to HTTP and WebSocket upgrades; `Host` and `X-Forwarded-Proto` are rejected; the tunnel always replaces or removes `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Prefix` itself; requires a positional HTTP target or `--http-route`; incompatible with `--serve` |
+| `--gvx-egress` | string | `nat` | Guest outbound policy for `--gvx`: `nat` (`-net=nat,isolate-lan`, blocking LAN/loopback/link-local while allowing public internet egress and DNS) or `deny` (host-NAT firewall denying all guest outbound IPv4/IPv6 connections and virtual DNS while preserving the `127.0.0.1` forward) |
+| `--strip-request-header` | string | | Client request header removed before proxied HTTP forwards it upstream; repeatable; case-insensitive; applies to HTTP and WebSocket upgrades; `Host` and `X-Forwarded-Proto` are rejected; the tunnel always replaces or removes `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Prefix` itself; requires a proxied HTTP target (`<target>`, `--gvx`, or `--http-route`); incompatible with `--serve` |
 | `--cache` | bool | `false` | Opt in to relay storage and browser TLS termination for `--serve` |
 | `--cache-ttl` | duration | `0` | Requested offline cache lifetime; `0` uses relay policy; requires `--cache` |
 | `--log-format` | string | `text` | Log output format; `json` sends application log records as one structured JSON record per line on stdout for machine integration; top-level command errors stay on stderr (see [Machine-Readable Relay Lifecycle](#machine-readable-relay-lifecycle)) |
@@ -377,13 +387,15 @@ exporter verification; see the [security model](/security-model#local-tls-servic
 - Certificate monitoring requires `--tls-monitor-state-dir`; its baseline and
   resolver options alone are invalid. Monitoring cannot be used with raw TCP,
   relay static cache, or browser/WASM exposures.
-- Choose one of `<target>`, `--serve`, or `--http-route`.
+- Choose one of `<target>`, `<port> --gvx <image-or-elf>`, `--serve`, or `--http-route`.
+- `--gvx` requires a bare decimal guest `<port>` (`1..65535`) and an externally installed `rungvx` binary with host self-lockdown and supported platform isolation (`whpx` on Windows, `hvf` on macOS, `systrap` or `kvm` with `seccomp` on Linux); it cannot be combined with `host:port` or URL targets, `--serve`, `--http-route`, `--cache`, `--tcp`, `--udp`, or `--udp-addr`, and has no `portal agent` `config.toml` equivalent.
+- `--gvx-egress` and trailing guest command arguments after `--` require `--gvx`; unknown `--gvx-egress` values fail closed.
 - `--serve` cannot be combined with `--tcp` or `--udp`.
 - `--cache` requires `--serve` and cannot be combined with `--ban-mitm`.
 - `--cache-ttl` requires `--cache`; a nonzero value must be between `1s` and
   `8760h` and is clamped by the relay.
 - `--http-route` cannot be combined with `--tcp` or `--udp`.
-- `--strip-request-header` requires a positional HTTP target or `--http-route`; it applies to
+- `--strip-request-header` requires a proxied HTTP target (`<target>`, `--gvx`, or `--http-route`); it applies to
   every proxied HTTP upstream, including WebSocket upgrades. `Host` and
   `X-Forwarded-Proto` are rejected. The tunnel always sets `X-Forwarded-For` and
   `X-Forwarded-Host` for the upstream, and `X-Forwarded-Prefix` on a route with a

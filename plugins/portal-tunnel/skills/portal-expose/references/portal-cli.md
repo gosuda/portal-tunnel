@@ -50,6 +50,15 @@ portal expose --serve ./site/index.html --name my-app --identity-path /absolute/
 
 Static serving follows a symlink only when its target stays inside the selected directory; a symlink that points outside it answers `404`. Expose only a directory whose complete contents are intended to be public.
 
+Isolated `gvx` container or Linux ELF64 workload (`portal expose` only):
+
+```sh
+portal expose 80 --gvx nginx:alpine --name my-app --identity-path /absolute/path/to/identity.json
+portal expose 8000 --gvx python:3.12-alpine --gvx-egress deny --name my-app --identity-path /absolute/path/to/identity.json -- python3 -m http.server 8000
+```
+
+Requires externally installed `rungvx` with host lockdown (`whpx` on Windows, `hvf` on macOS, `systrap` or `kvm` with `seccomp` on Linux). Runs only the workload in `rungvx` (`--privileged=false`, LAN-isolated, no host mounts, Portal secrets scrubbed from child env), forwards guest HTTP `<port>` to `127.0.0.1`, and waits for guest HTTP reachability before starting relay exposure.
+
 Multiple HTTP services:
 
 ```sh
@@ -123,9 +132,11 @@ The flag is `--description`, not `--desc`. Environment variables in the third co
 | `--tls-monitor-dns-resolver` | `1.1.1.1:53` | | DNS resolver for certificate monitoring, `IP:port` |
 | `--description`, `--tags`, `--owner`, `--thumbnail` | | | Public listing metadata; `--tags` is comma-separated |
 | `--hide` | `false` | | Keep the service out of relay listings |
-| `--strip-request-header` | | | Client request header to remove before the app sees it, repeatable. HTTP only; not with `--serve`, and not for `Host` or `X-Forwarded-Proto` |
+| `--strip-request-header` | | | Client request header to remove before the app sees it, repeatable. HTTP only (`<target>`, `--gvx`, or `--http-route`); not with `--serve`, and not for `Host` or `X-Forwarded-Proto` |
 | `--http-route` | | | `PATH=UPSTREAM [METHOD[,METHOD...]:AMOUNT]`, repeatable |
 | `--serve` | | | Serve a directory, or an HTML file as the SPA entry of its folder |
+| `--gvx` | | | Run an OCI image or Linux ELF64 binary in `rungvx` and expose guest HTTP `<port>` (`1..65535`) on `127.0.0.1`; optional guest command follows `--`. Not with `host:port`/URL targets, `--serve`, `--http-route`, `--cache`, `--tcp`, `--udp`, or `portal agent` |
+| `--gvx-egress` | `nat` | | Guest outbound policy for `--gvx`: `nat` (`-net=nat,isolate-lan`, public internet egress and DNS allowed) or `deny` (host-NAT firewall denying all guest outbound traffic and virtual DNS while preserving the `127.0.0.1` forward) |
 | `--cache` | `false` | | Let selected relays store `--serve` content on the granted friendly alias `<name>.<relay-host>` and terminate browser TLS |
 | `--cache-ttl` | `0` | | Requested offline cache lifetime; `0` uses relay policy |
 | `--udp` | `false` | `UDP_ENABLED` | Add a public UDP relay |

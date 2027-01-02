@@ -221,8 +221,22 @@ jobs:
       - name: Compile browser tunnel WASM
         run: make build-wasm
 
-      # The full Linux suite includes TestPortalExposeStdinLifetime.
+      - name: Install rungvx for sandbox E2E
+        env:
+          GVX_VERSION: v0.46.10032026123100
+          GVX_LINUX_AMD64_SHA256: 67256d71bb17c8d2c6e20274c766b3cd9af03aa899933764d735e6e342fbd8a1
+        run: |
+          archive="rungvx-${GVX_VERSION}-linux-amd64.tar.gz"
+          mkdir -p "$RUNNER_TEMP/gvx"
+          curl -fsSL "https://github.com/gfire-sigs/gvx/releases/download/${GVX_VERSION}/${archive}" -o "$RUNNER_TEMP/gvx/${archive}"
+          echo "${GVX_LINUX_AMD64_SHA256}  $RUNNER_TEMP/gvx/${archive}" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/gvx/${archive}" -C "$RUNNER_TEMP/gvx"
+          echo "$RUNNER_TEMP/gvx/rungvx-${GVX_VERSION}-linux-amd64" >> "$GITHUB_PATH"
+
+      # The full Linux suite includes TestPortalExposeStdinLifetime and TestPortalExposeGvxEndToEnd.
       - name: Run E2E tests
+        env:
+          PORTAL_REQUIRE_GVX_E2E: '1'
         run: make test-e2e
 
       - name: Save Go cache

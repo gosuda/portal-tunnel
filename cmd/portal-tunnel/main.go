@@ -77,6 +77,8 @@ type exposeFlags struct {
 	tags           string
 	httpRoutes     []string
 	x402Options    []string
+	gvx            string
+	gvxEgress      string
 	discovery      bool
 	directLAN      bool
 	banMITM        bool
@@ -135,8 +137,10 @@ func registerPaymentTransportFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *
 	env.String(fs, &cfg.FacilitatorToken, "x402-facilitator-token", "", "Casper facilitator authorization token", "CSPR_CLOUD_API_KEY")
 	cli.RepeatedStringFlag(fs, &flags.x402Options, "x402-option", "Network-specific x402 option in KEY=VALUE form, passed to the facilitator unchanged, such as nano_claims_file=/var/lib/portal/claims.jsonl or nano_require_binding=true; repeatable; an option the network does not support is an error")
 	cli.RepeatedStringFlag(fs, &flags.httpRoutes, "http-route", "HTTP route mapping in PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT] form; repeat to aggregate multiple local HTTP services behind one public URL")
-	cli.RepeatedStringFlag(fs, &cfg.StripRequestHeaders, "strip-request-header", "Client request header removed before proxied HTTP forwards it upstream; repeat for multiple headers; case-insensitive; applies to HTTP and WebSocket upgrades; Host and X-Forwarded-Proto are rejected; the tunnel always replaces or removes X-Forwarded-For, X-Forwarded-Host, and X-Forwarded-Prefix itself; requires a positional HTTP target or --http-route; incompatible with --serve")
+	cli.RepeatedStringFlag(fs, &cfg.StripRequestHeaders, "strip-request-header", "Client request header removed before proxied HTTP forwards it upstream; repeat for multiple headers; case-insensitive; applies to HTTP and WebSocket upgrades; Host and X-Forwarded-Proto are rejected; the tunnel always replaces or removes X-Forwarded-For, X-Forwarded-Host, and X-Forwarded-Prefix itself; requires a proxied HTTP target (<target>, --gvx, or --http-route); incompatible with --serve")
 	fs.StringVar(&cfg.Serve, "serve", "", "Serve a local static site: pass a directory (served with index.html) or an HTML file (its folder is served with that file as the SPA/CSR entry). Unknown paths fall back to the entry file")
+	fs.StringVar(&flags.gvx, "gvx", "", "Run an isolated OCI image or Linux ELF64 binary via rungvx and expose its guest HTTP <port> on host loopback; public and listed by default unless --auth or --hide is set; incompatible with --serve, --http-route, --cache, --tcp, --udp, and non-port targets")
+	fs.StringVar(&flags.gvxEgress, "gvx-egress", gvxEgressNAT, "Guest outbound network policy for --gvx: nat (default, LAN-isolated NAT allowing public internet egress and DNS) or deny (deny all guest outbound traffic and DNS while preserving the loopback forward)")
 	fs.BoolVar(&flags.cache, "cache", false, "Allow selected relays to store --serve content and terminate browser TLS; cached responses lose end-to-end TLS to this client")
 	fs.DurationVar(&flags.cacheTTL, "cache-ttl", 0, "Requested offline cache lifetime, clamped by the relay; 0 uses relay policy (requires --cache)")
 	env.Bool(fs, &cfg.UDPEnabled, "udp", false, "Enable public UDP relay in addition to the default TCP relay", "UDP_ENABLED")
@@ -178,34 +182,41 @@ func configureLogFormat(format string) error {
 	}
 }
 
-func runExposeCommand(args []string) error {
-	installer.StartUpdateCheck(types.ReleaseVersion)
-
+func parseExposeCommand(args []string) (tunnel.Config, exposeFlags, *gvxConfig, error) {
 	var cfg tunnel.Config
 	var flags exposeFlags
+	exposeArgs, guestArgs, hasDashDash := splitArgsAtDashDash(args)
 	fs := cli.NewFlagSet("expose", printExposeUsage)
 	env := registerExposeFlags(fs, &cfg, &flags)
-	if err := cli.ParseFlagSet(fs, args, printExposeUsage); err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
-		}
-		return err
+	if err := cli.ParseFlagSet(fs, exposeArgs, printExposeUsage); err != nil {
+		return tunnel.Config{}, exposeFlags{}, nil, err
 	}
 	if err := env.Err(); err != nil {
-		return err
+		return tunnel.Config{}, exposeFlags{}, nil, err
 	}
-	if err := configureLogFormat(flags.logFormat); err != nil {
-		return err
-	}
-	var err error
-	cfg.TargetAddr, err = cli.OptionalSingleArg(fs.Args(), "target")
+	gvxCfg, err := resolveExposeGvx(fs, &cfg, flags, fs.Args(), guestArgs, hasDashDash)
 	if err != nil {
-		printExposeUsage(os.Stderr)
-		return err
+		return tunnel.Config{}, exposeFlags{}, nil, err
 	}
 	cfg, err = tunnelConfigFromExposeFlags(fs, cfg, flags)
 	if err != nil {
+		return tunnel.Config{}, exposeFlags{}, nil, err
+	}
+	return cfg, flags, gvxCfg, nil
+}
+
+func runExposeCommand(args []string) error {
+	installer.StartUpdateCheck(types.ReleaseVersion)
+
+	cfg, flags, gvxCfg, err := parseExposeCommand(args)
+	if err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return nil
+		}
 		printExposeUsage(os.Stderr)
+		return err
+	}
+	if err := configureLogFormat(flags.logFormat); err != nil {
 		return err
 	}
 
@@ -229,6 +240,19 @@ func runExposeCommand(args []string) error {
 		}()
 	}
 
+	var workload *gvxWorkload
+	if gvxCfg != nil {
+		workload, err = startGvxWorkload(ctx, *gvxCfg)
+		if err != nil {
+			if flags.exitOnStdinEOF && ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		defer workload.Close()
+		cfg.TargetAddr = "http://" + workload.hostAddr
+	}
+
 	startRunExposeCommandMetrics(flags.metricsAddr)
 
 	runtime, err := tunnel.Start(ctx, cfg)
@@ -241,6 +265,15 @@ func runExposeCommand(args []string) error {
 	defer runtime.Close()
 	runCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
+	if workload != nil {
+		go func() {
+			select {
+			case <-runCtx.Done():
+			case <-workload.Done():
+				cancel(workload.exitCause())
+			}
+		}()
+	}
 	if !flags.discovery && runtime.Exposure != nil {
 		// Without discovery the relay set never changes, so a failed relay stays
 		// failed. Exit once every relay has failed so a supervisor sees it.
@@ -248,7 +281,11 @@ func runExposeCommand(args []string) error {
 	}
 	err = runtime.Run(runCtx)
 	if ctx.Err() == nil {
-		err = errors.Join(context.Cause(runCtx), err)
+		cause := context.Cause(runCtx)
+		if errors.Is(cause, errGvxWorkloadExitedCleanly) {
+			cause = nil
+		}
+		err = errors.Join(cause, err)
 	}
 	return err
 }
@@ -519,6 +556,7 @@ func printRootUsage(w io.Writer) {
 	cli.WriteCommandUsage(w,
 		[]string{
 			"portal expose [flags] <target>",
+			"portal expose [flags] <port> --gvx <image-or-elf> [-- <cmd> [args...]]",
 			"portal expose [flags] --http-route \"PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT]\" [...]",
 			"portal connect [flags] <portal-url | name:0xaddr | 0xaddr | direct-statement | b32.i2p[:port]>",
 			"portal agent run [flags]",
@@ -532,6 +570,7 @@ func printRootUsage(w io.Writer) {
 		},
 		[]string{
 			"portal expose 3000",
+			"portal expose 80 --gvx nginx:alpine --name my-app",
 			"portal connect https://my-app.gosunuts.xyz --listen 127.0.0.1:8080",
 			"portal expose 3000 --auth siwe",
 			"portal expose 3000 --auth credential",
@@ -563,11 +602,14 @@ func printExposeUsage(w io.Writer) {
 	cli.WriteCommandUsage(w,
 		[]string{
 			"portal expose [flags] <target>",
+			"portal expose [flags] <port> --gvx <image-or-elf> [-- <cmd> [args...]]",
 			"portal expose [flags] --serve <dir|file.html>",
 			"portal expose [flags] --http-route \"PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT]\" [...]",
 		},
 		[]string{
 			"portal expose 3000",
+			"portal expose 80 --gvx nginx:alpine --name my-app",
+			"portal expose 80 --gvx nginx:alpine --gvx-egress deny --auth credential --hide",
 			"portal expose 3000 --auth siwe",
 			"portal expose localhost:8080 --name my-app",
 			"portal expose --serve ./dist",
@@ -585,7 +627,7 @@ func printExposeUsage(w io.Writer) {
 	fs.VisitAll(func(f *flag.Flag) {
 		group := advanced
 		switch f.Name {
-		case "name", "relays", "discovery", "overlay", "overlay-require", "direct", "direct-relayed-only", "http-route", "serve", "tcp", "udp",
+		case "name", "relays", "discovery", "overlay", "overlay-require", "direct", "direct-relayed-only", "http-route", "serve", "gvx", "tcp", "udp",
 			"auth", "auth-allow", "auth-email-list", "x402-pay-to", "ban-mitm", "identity-path":
 			group = common
 		}
@@ -597,6 +639,10 @@ func printExposeUsage(w io.Writer) {
 		group.SetOutput(w)
 		group.PrintDefaults()
 	}
+	cli.WriteHelpSection(w, "Sandbox (--gvx)", []string{
+		"Runs only the workload in rungvx (--privileged=false, LAN-isolated, no host mounts); Portal and identity stay on the host",
+		"Public and listed on discovered relays by default; add --auth to restrict visitors, --hide to unlist, and --gvx-egress deny to block guest internet/DNS egress",
+	})
 	cli.WriteHelpSection(w, "Loopback", []string{
 		"portal expose 127.0.0.1:8080 --identity-path /absolute/path/outside/repo/identity.json --relays https://127.0.0.1:8443 --discovery=false",
 		"the local relay must advertise the same origin clients dial: PORTAL_URL=https://127.0.0.1:8443",

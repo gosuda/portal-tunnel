@@ -21,9 +21,12 @@ A Portal process in the same guest shares the workload's security boundary. A se
 
 ## Prerequisites
 
-- Install `rungv` and meet its platform/backend requirements using the [gvx setup guide](https://github.com/gfire-sigs/gvx#3-quickstart). Rootless execution does not remove platform setup requirements; follow its [security model](https://github.com/gfire-sigs/gvx/blob/main/SECURITY.md) when choosing a backend for untrusted code.
+- Install `rungvx` and meet its platform/backend requirements using the [gvx setup guide](https://github.com/gfire-sigs/gvx#install). Rootless execution does not remove platform setup requirements; follow its [security model](https://github.com/gfire-sigs/gvx/blob/main/SECURITY.md) when choosing a backend for untrusted code:
+  - **Windows (`amd64`, `arm64`)**: Requires Windows Hypervisor Platform (`whpx`) and host self-lockdown (`restricted-token+job-object+file-broker`). Windows `systrap` lacks hardware or kernel syscall isolation and is rejected for `portal expose --gvx`.
+  - **macOS (`darwin/arm64`)**: Requires Apple Silicon `Hypervisor.framework` (`hvf`) and Seatbelt lockdown.
+  - **Linux (`amd64`, `arm64`)**: Uses `systrap` (or `kvm`) with `seccomp` (and Landlock where the host kernel provides it).
 - These examples use Bash. The host-side example assumes `portal` is installed on the host; see [Getting Started](/getting-started). The installer prints its actual destination. It may update a shell profile, but cannot update the calling shell's PATH. If it installed to a user bin directory, run `export PATH="$HOME/.local/bin:$HOME/bin:$PATH"` in the current shell.
-- Allow DNS resolution and outbound HTTPS to the selected relays from the machine running Portal. Image pulls and package installation also need access to their registries and repositories.
+- Allow DNS resolution and outbound HTTPS to the selected relays from the machine running Portal. Image pulls and package installation also need access to their registries and repositories before guest entry.
 - The examples assume `IDENTITY_JSON` is unset: it takes precedence over `--identity-path`.
 
 ## Pattern 1: Host-Side Portal for Untrusted Workloads
@@ -33,27 +36,59 @@ Run only the application in gvx. Keep Portal and its identity on the trusted hos
 ```text
 Visitor -> Relay -> established outbound tunnel -> Portal on trusted host
                                                    |
-                                          127.0.0.1:8080
+                                          127.0.0.1:<ephemeral-port>
                                                    |
-                                          rungv port forward
+                                          rungvx port forward
                                                    |
                                           sandbox application :80
 ```
 
+### Single-Command Lifecycle (`portal expose --gvx`)
+
+For AI-generated previews and disposable CI jobs that need no host directory mounts, let one `portal expose` command supervise both `rungvx` and the tunnel:
+
+```bash
+umask 077
+mkdir -p "$HOME/.local/state/portal/sandbox-preview"
+portal expose 80 --gvx nginx:alpine --name my-app-preview \
+  --identity-path "$HOME/.local/state/portal/sandbox-preview/identity.json"
+```
+
+Pass custom guest command arguments after `--`, and add `--gvx-egress deny` when the guest needs no outbound internet or DNS access after image pull:
+
+```bash
+portal expose 8000 --gvx python:3.12-alpine --gvx-egress deny \
+  --name my-app-preview \
+  --auth credential --hide \
+  --identity-path "$HOME/.local/state/portal/sandbox-preview/identity.json" \
+  -- python3 -m http.server 8000
+```
+
+`portal expose <port> --gvx <image>` enforces these boundaries:
+
+- Checks `rungvx system info --format json` before publishing and fails closed if `rungvx` is absent, host lockdown is disabled, or the platform lacks required isolation (`whpx` on Windows, `hvf` on macOS, `systrap` or `kvm` with `seccomp` on Linux).
+- Runs `rungvx` with `--backend=auto --privileged=false`, mounts no host directories or volumes, scrubs Portal identity, authentication, and payment secrets (`IDENTITY_JSON`, `IDENTITY_PATH`, `AUTH_*`, `CSPR_CLOUD_API_KEY`) from the `rungvx` environment, and binds `-p 127.0.0.1:0:<port>/tcp` on host loopback only.
+- Waits for an HTTP response from the forwarded guest service before registering the tunnel, stops publishing if the guest exits, and terminates the `rungvx` process tree on startup failure, relay failure, `SIGINT`/`SIGTERM`, or `--exit-on-stdin-eof`.
+- Keeps inbound access control separate from guest outbound policy: exposure is unauthenticated and publicly listed on discovered relays by default unless `--auth`, `--hide`, or `--relays <url> --discovery=false` is configured.
+- `--gvx-egress nat` (default) uses `-net=nat,isolate-lan`, which blocks private/LAN ranges, loopback, link-local, multicast, and host interface addresses while **still allowing public internet egress and DNS**. `--gvx-egress deny` adds a host-NAT firewall (`-net=nat,isolate-lan,policy=<file>`) that denies all guest outbound IPv4/IPv6 connections and virtual DNS (`10.0.2.3:53`) while allowing only `127.0.0.1/32` TCP to the forwarded guest `<port>` (`gvx` rejects TCP `-p` forwards under `-net=none`).
+
+### Two-Terminal Manual Lifecycle
+
+When a workload needs explicit read-only volume mounts or custom `rungvx` flags, run `rungvx` and `portal expose` separately.
+
 **Host terminal 1:** Run the application in the foreground, forwarding only to host loopback:
 
 ```bash
-rungv run \
-  -net=nat \
-  -isolate-lan \
-  -privileged=false \
+rungvx run \
+  -net=nat,isolate-lan \
+  --privileged=false \
   -p 127.0.0.1:8080:80 \
   nginx:alpine
 ```
 
-`rungv` has no background daemon and does not support `run -d`. Keep this terminal running. The sample does not mount host directories or pass host secrets to the guest.
+`rungvx` has no background daemon and does not support `run -d`. Keep this terminal running. The sample does not mount host directories or pass host secrets to the guest.
 
-`-privileged=false` disables guest raw sockets, packet socket writes and SUID handling; it does not describe host root access. `-isolate-lan` restricts private-network and loopback destinations in NAT mode, while the explicit application port forward remains available. It is not a complete egress allowlist. For arbitrary code execution, enforce a separate network policy for the destinations the workload needs; host loopback binding alone is not an egress policy.
+`--privileged=false` disables guest raw sockets, packet socket writes and SUID handling; it does not describe host root access. `isolate-lan` restricts private-network and loopback destinations in NAT mode, while the explicit application port forward remains available. It is not a complete egress allowlist. For arbitrary code execution, enforce `-net=nat,isolate-lan,policy=<file>` for the destinations the workload needs; host loopback binding alone is not an egress policy.
 
 **Host terminal 2:** Verify the local application, then start Portal with an identity outside the repository and guest mounts:
 
@@ -74,7 +109,7 @@ Use this pattern when the workload is trusted and outbound relay access is avail
 Start an Ubuntu guest:
 
 ```bash
-rungv run -it --rm -net=nat ubuntu:24.04 bash
+rungvx run -it --rm -net=nat ubuntu:24.04 bash
 ```
 
 The following commands run **inside the guest**. The Ubuntu shell uses guest root for package installation; no host `sudo` is used. A non-root or read-only CI image should provide these dependencies in its image instead.
@@ -117,4 +152,4 @@ For a persistent publisher identity, reuse its private host-side identity file. 
 
 The samples publish a plain demo page. Protect administrative interfaces, interactive shells and code execution APIs with a deliberate visitor authentication policy; see [Application Authentication](/siwe-authentication). For untrusted workloads, run Portal's authentication on the trusted host. Visitor sign-in controls public access and does not isolate co-resident guest processes from signing keys.
 
-Keep both the application and Portal processes running. Stop the foreground Portal command and the `rungv` run when the preview is finished. For CI, retain process handles and clean them up on job completion or cancellation.
+Keep both the application and Portal processes running (or let `portal expose <port> --gvx <image>` supervise both in one foreground command). Stop the foreground Portal command and any manual `rungvx` run when the preview is finished. For CI, retain process handles (or use `--exit-on-stdin-eof`) and clean them up on job completion or cancellation.
