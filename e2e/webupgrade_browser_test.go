@@ -473,7 +473,7 @@ func signTestDirectStatement(t *testing.T, id types.Identity, dest string, relay
 		Address:         id.Address,
 		Name:            id.Name,
 		IVNPDestination: dest,
-		StreamPort:      types.DirectConnectStreamPort,
+		StreamPort:      types.WebUpgradeStreamPort,
 		RelayedOnly:     relayedOnly,
 		IssuedAt:        issuedAt,
 		ExpiresAt:       expiresAt,
@@ -813,6 +813,10 @@ func TestBrowserDownloadUpgradeEndToEnd(t *testing.T) {
 		n := writeCount.Add(1)
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{"count":%d}`, n)
+	})
+	originMux.HandleFunc("GET /late-app-sw.js", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
+		_, _ = io.WriteString(w, `self.addEventListener("install", (e) => e.waitUntil(self.skipWaiting())); self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));`)
 	})
 	originMux.HandleFunc("GET /driver", func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
@@ -1536,6 +1540,7 @@ async function main() {
     ["expired", cfg.expiredResumeStmt, { expectedAddress: cfg.expectedAddress, expectedName: cfg.expectedName }],
     ["wrong signer", cfg.wrongSignerStmt, { expectedAddress: cfg.expectedAddress, expectedName: cfg.expectedName }],
     ["wrong service name", cfg.wrongNameStmt, { expectedAddress: cfg.expectedAddress, expectedName: cfg.expectedName }],
+    ["empty expectedAddress", cfg.validResumeStmt, { expectedAddress: "", expectedName: cfg.expectedName }],
     ["tampered token", cfg.validResumeStmt.slice(0, -4) + "AAAA", { expectedAddress: cfg.expectedAddress, expectedName: cfg.expectedName }],
   ]) {
     let rejected = false;
@@ -1545,6 +1550,21 @@ async function main() {
       rejected = true;
     }
     assert(rejected, "verifyDirectStatement failed to reject " + label);
+  }
+  {
+    let portMismatchRejected = false;
+    try {
+      const p = createIVNPProvider({ client: makeMockIVNPClient(cfg.resumeWS, cfg.destA) });
+      await p.connect({
+        directStatement: cfg.validResumeStmt,
+        expectedAddress: cfg.expectedAddress,
+        expectedName: cfg.expectedName,
+        streamPort: "4019",
+      });
+    } catch {
+      portMismatchRejected = true;
+    }
+    assert(portMismatchRejected, "createIVNPProvider accepted unsigned streamPort mismatch");
   }
 
   // =========================================================================
@@ -1589,8 +1609,10 @@ async function main() {
   assert(afterDownload.originHits8MB > beforeDownload.originHits8MB &&
     afterDownload.tuStreamReqs === beforeDownload.tuStreamReqs, "anchor download did not stay on native HTTPS");
 
+  assert(!("rebind" in fixtureHandle), "production handle must not expose test-only rebind seam");
   // Stop the running worker without unregistering it or closing this Window's
-  // session. The next fetch wakes a fresh worker with no in-memory bindings.
+  // session. The next fetch wakes a fresh worker with no in-memory bindings,
+  // falls back to native HTTPS immediately, and triggers automatic rebinding.
   const controller = navigator.serviceWorker.controller;
   assert(controller?.scriptURL === location.origin + "/_portal/upgrade/sw.js", "missing Portal controller");
   const beforeStop = fixtureHandle.stats().directBytes;
@@ -1604,12 +1626,18 @@ async function main() {
   assert(afterUnbound.resumableHits > afterDownload.resumableHits &&
     afterUnbound.tuStreamReqs === afterDownload.tuStreamReqs && fixtureHandle.stats().directBytes === beforeStop,
     "unbound request did not reach the origin over native HTTPS");
-  assert(await fixtureHandle.rebind() === true, "restarted worker did not acknowledge rebind");
-  const rebound = await fetch("/downloads/resumable.bin?rebound=1", { cache: "no-store" });
-  assert(rebound.status === 200 && (await sha256Hex(await rebound.arrayBuffer())) === cfg.sha1536KB,
-    "rebound worker response mismatch");
-  assert(fixtureHandle.stats().directBytes === beforeStop + 1536 * 1024,
-    "rebound worker did not resume provider delivery");
+  let autoRebound = false;
+  for (let i = 0; i < 40; i += 1) {
+    const probe = await fetch("/downloads/resumable.bin?rebound=" + i, { cache: "no-store" });
+    assert(probe.status === 200 && (await sha256Hex(await probe.arrayBuffer())) === cfg.sha1536KB,
+      "rebound worker response mismatch");
+    if (fixtureHandle.stats().directBytes === beforeStop + 1536 * 1024) {
+      autoRebound = true;
+      break;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  assert(autoRebound, "restarted worker did not automatically rebind and resume provider delivery");
 
   // Backpressure & Cancellation over pass-through stream (/downloads/stream-128mb.bin):
   // Chromium's internal Mojo DataPipe + Blink BufferingBytesConsumer prefetches up to ~64 MiB
@@ -1738,6 +1766,56 @@ async function main() {
   });
   assert(mismatchHandle.active === false && mismatchHandle.reason === "destination-mismatch", "mismatched destination peer was accepted");
   assert(mismatchClosed === true, "mismatched destination session was not closed");
+
+  // A provider omitting destination altogether when endpoint binds a destination must also fail closed.
+  let missingDestClosed = false;
+  const missingDestHandle = await startWebUpgrade({
+    provider: {
+      async connect() {
+        return {
+          route: "direct",
+          openStream: async () => { throw new Error("should not open"); },
+          close: async () => { missingDestClosed = true; },
+        };
+      },
+    },
+  });
+  assert(missingDestHandle.active === false && missingDestHandle.reason === "destination-mismatch" && missingDestClosed,
+    "undefined provider destination bypassed destination check");
+
+  // Mid-chunk silent stream stall must time out and recover cleanly via retry / HTTPS.
+  let stallStreamCalls = 0;
+  const stallHandle = await startWebUpgrade({
+    streamReadTimeoutMs: 300,
+    logicalChunkBytes: 512 * 1024,
+    maxRetries: 2,
+    provider: {
+      async connect(target) {
+        return {
+          destination: target.destination,
+          route: "direct",
+          async openStream(sig) {
+            stallStreamCalls += 1;
+            if (stallStreamCalls === 2) {
+              // Blackhole Chunk 1 forever until read timeout cancels the stream!
+              return {
+                readable: new ReadableStream({ pull: () => new Promise(() => {}) }),
+                writable: new WritableStream({ write() {}, close() {}, abort() {} }),
+                route: "direct",
+              };
+            }
+            return openWebSocketByteStream(cfg.resumeWS, "direct", sig);
+          },
+          close: async () => {},
+        };
+      },
+    },
+  });
+  assert(stallHandle.active === true, "stallHandle failed to activate");
+  const stallResp = await fetch("/downloads/resumable.bin?stalled_chunk=1");
+  assert((await sha256Hex(await stallResp.arrayBuffer())) === cfg.sha1536KB, "stalled chunk recovery SHA-256 mismatch");
+  assert(stallHandle.stats().chunkRetries >= 1, "stalled chunk did not trigger timeout retry");
+  await stallHandle.close();
 
   // Exposure revocation during negotiation (on revokeURL origin) must never publish a late session!
   const revokeRes = await runCrossOriginSubmode(
@@ -1948,10 +2026,32 @@ async function main() {
   }
   await ctrl("set-https-fault", { fault: "" });
 
-  // Clean disable / unregister check
+  // Clean disable / unregister check on Portal's worker first.
   await disableWebUpgrade();
   const remainingRegs = await navigator.serviceWorker.getRegistrations();
   assert(remainingRegs.length === 0, "disableWebUpgrade left Service Worker registered");
+
+  // Late root-scope foreign PWA registration after Portal's worker is already
+  // active must shut down Portal's session without unregistering the app's new worker.
+  let latePWAClosed = false;
+  const beforeLatePWA = await startWebUpgrade({
+    provider: makeFixtureProvider(cfg.resumeWS, {
+      onClose: () => { latePWAClosed = true; },
+    }),
+  });
+  assert(beforeLatePWA.active === true, "beforeLatePWA failed to start");
+  const lateReg = await navigator.serviceWorker.register("/late-app-sw.js", { scope: "/" });
+  await navigator.serviceWorker.ready;
+  for (let i = 0; i < 40; i += 1) {
+    if (navigator.serviceWorker.controller?.scriptURL.endsWith("/late-app-sw.js")) break;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  const lateRegs = await navigator.serviceWorker.getRegistrations();
+  const lateScripts = lateRegs.map((r) => (r.active || r.waiting || r.installing)?.scriptURL || "");
+  assert(latePWAClosed === true, "late foreign SW registration did not close Portal provider session");
+  assert(lateScripts.length === 1 && lateScripts[0].endsWith("/late-app-sw.js"),
+    "late root-scope foreign SW was unregistered or replaced: " + JSON.stringify(lateScripts));
+  await lateReg.unregister();
 
   await fetch(coord + "/report", {
     method: "POST",

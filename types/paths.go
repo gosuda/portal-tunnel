@@ -76,7 +76,6 @@ const (
 	PathWebUpgradeProviderIVNP      = PathWebUpgradePrefix + "providers/ivnp.js"
 	PathWebUpgradeDiscovery         = PathWebUpgradePrefix + "discovery"
 	PathWebUpgradeSignal            = PathWebUpgradePrefix + "signal"
-	PathWebUpgradeDisable           = PathWebUpgradePrefix + "disable"
 	PathWebUpgradePublisherManifest = "/.well-known/portal-upgrade.json"
 )
 

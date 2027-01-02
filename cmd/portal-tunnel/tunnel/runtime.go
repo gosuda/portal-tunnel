@@ -29,19 +29,21 @@ import (
 // Runtime owns the assembled Portal tunnel, its low-level exposure, and any
 // parallel Direct Connect IVNP listener.
 type Runtime struct {
-	Identity     types.Identity
-	Exposure     *sdk.Exposure
-	Direct       *direct.Listener
-	InspectorURL string
-	gateway      *gateway.HTTPGateway
-	webUpgrade   *webupgrade.Handler
-	handler      http.Handler
-	target       string
-	udpTarget    string
-	authProvider atomic.Pointer[authProviderCheck]
+	Identity         types.Identity
+	Exposure         *sdk.Exposure
+	Direct           *direct.Listener
+	InspectorURL     string
+	gateway          *gateway.HTTPGateway
+	webUpgrade       *webupgrade.Handler
+	webUpgradeStream http.Handler
+	handler          http.Handler
+	target           string
+	udpTarget        string
+	authProvider     atomic.Pointer[authProviderCheck]
 
-	metadataMu sync.RWMutex
-	metadata   types.LeaseMetadata
+	metadataMu     sync.RWMutex
+	metadata       types.LeaseMetadata
+	webUpgradeStmt string
 }
 
 type authProviderCheck struct{ err error }
@@ -134,11 +136,16 @@ func composeTunnelHandler(resolved Config, runtime *Runtime, listenerIdentity ty
 			StaticRoot:      staticRoot,
 			RoutePrefixes:   routePrefixes,
 			RelayedOnly:     resolved.DirectRelayedOnly,
-			DirectStatement: runtime.CurrentDirectStatement,
+			DirectStatement: runtime.currentWebUpgradeDirectStatement,
 			AllowedHost:     runtime.allowsPublicHost,
 		})
 		if err == nil {
 			handler = runtime.webUpgrade
+			streamHandler := runtime.webUpgrade.StreamHandler()
+			if len(resolved.StripRequestHeaders) > 0 {
+				streamHandler, err = gateway.NewStripRequestHeaders(streamHandler, resolved.StripRequestHeaders)
+			}
+			runtime.webUpgradeStream = streamHandler
 		}
 	}
 	if err == nil && !resolved.IsZero() {
@@ -181,6 +188,7 @@ func Start(ctx context.Context, config Config) (*Runtime, error) {
 	var (
 		directLn       *direct.Listener
 		statementToken string
+		webUpgradeStmt string
 	)
 	if config.Direct {
 		directLn, statementToken, err = startDirectListener(ctx, config, listenerIdentity)
@@ -188,6 +196,13 @@ func Start(ctx context.Context, config Config) (*Runtime, error) {
 			return nil, fmt.Errorf("failed to start direct connect listener: %w", err)
 		}
 		config.DirectStatement = statementToken
+		if len(config.UpgradePaths) > 0 {
+			webUpgradeStmt, err = directLn.StatementTokenForPort(types.WebUpgradeStreamPort)
+			if err != nil {
+				_ = directLn.Close()
+				return nil, fmt.Errorf("sign web upgrade direct statement: %w", err)
+			}
+		}
 	}
 	var exposure *sdk.Exposure
 	if usesRelayExposure {
@@ -200,11 +215,12 @@ func Start(ctx context.Context, config Config) (*Runtime, error) {
 		}
 	}
 	runtime := &Runtime{
-		Identity: listenerIdentity,
-		Exposure: exposure,
-		Direct:   directLn,
-		target:   config.TargetAddr,
-		metadata: config.Copy(),
+		Identity:       listenerIdentity,
+		Exposure:       exposure,
+		Direct:         directLn,
+		target:         config.TargetAddr,
+		metadata:       config.Copy(),
+		webUpgradeStmt: webUpgradeStmt,
 	}
 	if config.UDPEnabled {
 		runtime.udpTarget = cmp.Or(config.UDPAddr, config.TargetAddr)
@@ -284,12 +300,22 @@ func (runtime *Runtime) publicHosts() []appauth.PublicHost {
 }
 
 func (runtime *Runtime) allowsPublicHost(rawHost string) bool {
-	if runtime == nil || runtime.Exposure == nil {
-		return strings.TrimSpace(rawHost) != ""
-	}
-	want := canonicalAuthority(rawHost)
-	if want == "" {
+	if runtime == nil {
 		return false
+	}
+	return allowsPublicHostForRelays(runtime.Identity, runtime.Exposure.Relays(), runtime.Exposure != nil, rawHost)
+}
+
+func allowsPublicHostForRelays(id types.Identity, relays []sdk.RelayStatus, hasExposure bool, rawHost string) bool {
+	if strings.Contains(rawHost, "/") {
+		return false
+	}
+	want, err := utils.NormalizeHTTPSAuthority(rawHost)
+	if err != nil || want == "" {
+		return false
+	}
+	if !hasExposure {
+		return true
 	}
 	parsedWant, err := url.Parse("https://" + want)
 	if err != nil {
@@ -298,12 +324,12 @@ func (runtime *Runtime) allowsPublicHost(rawHost string) bool {
 	wantHost := utils.NormalizeHostname(parsedWant.Hostname())
 	wantPort := parsedWant.Port()
 
-	expectedLabel := strings.ToLower(strings.TrimSpace(runtime.Identity.Name))
+	expectedLabel := strings.ToLower(strings.TrimSpace(id.Name))
 	if expectedLabel == "" {
 		expectedLabel = types.UnnamedServiceLabel
 	}
 	var canonicalRoot string
-	if addr, addrErr := namespace.CanonicalAddress(wantHost); addrErr == nil && strings.EqualFold(addr, runtime.Identity.Address) {
+	if addr, addrErr := namespace.CanonicalAddress(wantHost); addrErr == nil && strings.EqualFold(addr, id.Address) {
 		label, rest, _ := strings.Cut(wantHost, ".")
 		_, root, _ := strings.Cut(rest, ".")
 		if strings.EqualFold(label, expectedLabel) && root != "" {
@@ -311,19 +337,20 @@ func (runtime *Runtime) allowsPublicHost(rawHost string) bool {
 		}
 	}
 
-	for _, relay := range runtime.Exposure.Relays() {
-		if !relay.Active() {
-			continue
-		}
+	for _, relay := range relays {
 		for _, candidateURL := range []string{relay.PublicURL, relay.AliasURL} {
 			if candidateURL == "" {
 				continue
 			}
-			if canonicalAuthority(candidateURL) == want {
+			candAuth, cErr := utils.NormalizeHTTPSAuthority(candidateURL)
+			if cErr != nil {
+				continue
+			}
+			if candAuth == want {
 				return true
 			}
 			if canonicalRoot != "" {
-				if u, uErr := url.Parse(candidateURL); uErr == nil && u.Port() == wantPort {
+				if u, uErr := url.Parse("https://" + candAuth); uErr == nil && u.Port() == wantPort {
 					_, candRoot, ok := strings.Cut(utils.NormalizeHostname(u.Hostname()), ".")
 					if ok && strings.EqualFold(candRoot, canonicalRoot) {
 						return true
@@ -335,27 +362,14 @@ func (runtime *Runtime) allowsPublicHost(rawHost string) bool {
 	return false
 }
 
-func canonicalAuthority(raw string) string {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	if !strings.Contains(raw, "://") {
-		raw = "https://" + raw
-	}
-	parsed, err := url.Parse(raw)
-	if err != nil || parsed.Host == "" || parsed.User != nil {
-		return ""
-	}
-	host := strings.TrimSuffix(strings.ToLower(parsed.Host), ":443")
-	return strings.TrimSuffix(host, ".")
-}
-
 // WebUpgradeStreamHandler returns the tunnel-enforced HTTP handler for upgraded
 // browser download streams, or nil when browser download upgrade is not active.
 func (runtime *Runtime) WebUpgradeStreamHandler() http.Handler {
 	if runtime == nil || runtime.webUpgrade == nil || !runtime.webUpgrade.Enabled() {
 		return nil
+	}
+	if runtime.webUpgradeStream != nil {
+		return runtime.webUpgradeStream
 	}
 	return runtime.webUpgrade.StreamHandler()
 }
@@ -455,6 +469,18 @@ func (runtime *Runtime) CurrentDirectStatement() string {
 	return runtime.metadata.DirectStatement
 }
 
+func (runtime *Runtime) currentWebUpgradeDirectStatement() string {
+	if runtime == nil {
+		return ""
+	}
+	runtime.metadataMu.RLock()
+	defer runtime.metadataMu.RUnlock()
+	if runtime.Direct != nil {
+		return runtime.webUpgradeStmt
+	}
+	return runtime.metadata.DirectStatement
+}
+
 // UpdateMetadata updates lease metadata on the running exposure while preserving
 // any active Direct Connect statement published by this runtime.
 func (runtime *Runtime) UpdateMetadata(meta types.LeaseMetadata) error {
@@ -480,6 +506,7 @@ func (runtime *Runtime) clearPublishedDirectStatement() {
 	}
 	runtime.metadataMu.Lock()
 	defer runtime.metadataMu.Unlock()
+	runtime.webUpgradeStmt = ""
 	if runtime.metadata.DirectStatement == "" {
 		return
 	}
@@ -511,12 +538,22 @@ func (runtime *Runtime) runDirectStatementRefresh(ctx context.Context) {
 				log.Warn().Err(err).Msg("failed to refresh direct connect statement")
 				continue
 			}
+			var upgradeToken string
+			if runtime.webUpgrade != nil {
+				upgradeToken, err = runtime.Direct.StatementTokenForPort(types.WebUpgradeStreamPort)
+				if err != nil {
+					log.Warn().Err(err).Msg("failed to refresh web upgrade direct statement")
+				}
+			}
 			runtime.metadataMu.Lock()
 			if ctx.Err() != nil {
 				runtime.metadataMu.Unlock()
 				return
 			}
 			runtime.metadata.DirectStatement = token
+			if upgradeToken != "" {
+				runtime.webUpgradeStmt = upgradeToken
+			}
 			next := runtime.metadata.Copy()
 			var pubErr error
 			if runtime.Exposure != nil {

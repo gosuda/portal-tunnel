@@ -402,3 +402,173 @@ func TestPublisherDiscoveryAndStreamGateEnforcePolicy(t *testing.T) {
 		t.Fatalf("Stats() = %+v", stats)
 	}
 }
+
+func TestRemovedDisableEndpointAndContentEncodingGate(t *testing.T) {
+	t.Parallel()
+
+	var sawAcceptEncoding string
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+types.PathWebUpgradePublisherManifest, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"version":"1","files":{
+			"/downloads/raw.bin":{"size":16,"etag":"\"raw\""},
+			"/downloads/Compressed.bin":{"size":16,"etag":"\"gz\"","content_encoding":"gzip"}
+		}}`))
+	})
+	mux.HandleFunc("GET /downloads/raw.bin", func(w http.ResponseWriter, r *http.Request) {
+		sawAcceptEncoding = r.Header.Get("Accept-Encoding")
+		w.Header().Set("ETag", `"raw"`)
+		w.Header().Set("Content-Length", "16")
+		_, _ = w.Write(bytes.Repeat([]byte("a"), 16))
+	})
+	mux.HandleFunc("GET /downloads/gzip.bin", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("ETag", `"gz"`)
+		w.Header().Set("Content-Encoding", "gzip")
+		w.Header().Set("Content-Length", "16")
+		_, _ = w.Write(bytes.Repeat([]byte("g"), 16))
+	})
+
+	h, err := New(mux, Config{
+		Identity:     types.Identity{Address: "0x0000000000000000000000000000000000000001", Name: "demo"},
+		UpgradePaths: []string{"/downloads/"},
+		AllowedHost:  func(host string) bool { return host == "demo.example" },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Unauthenticated POST /_portal/upgrade/disable must 404 and never disable the handler.
+	disableRec := httptest.NewRecorder()
+	h.ServeHTTP(disableRec, httptest.NewRequest(http.MethodPost, "https://demo.example/_portal/upgrade/disable", nil))
+	if disableRec.Code != http.StatusNotFound || !h.Enabled() {
+		t.Fatalf("POST /_portal/upgrade/disable status=%d enabled=%v, want 404 and enabled=true", disableRec.Code, h.Enabled())
+	}
+
+	// Manifest indexing excludes non-identity Content-Encoding entries.
+	discRec := httptest.NewRecorder()
+	h.ServeHTTP(discRec, httptest.NewRequest(http.MethodGet, "https://demo.example"+types.PathWebUpgradeDiscovery, nil))
+	var disc DiscoveryResponse
+	if err := json.Unmarshal(discRec.Body.Bytes(), &disc); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := disc.Files["/downloads/Compressed.bin"]; ok {
+		t.Fatal("manifest admitted gzip-encoded file")
+	}
+	if _, ok := disc.Files["/downloads/raw.bin"]; !ok {
+		t.Fatal("manifest dropped raw.bin")
+	}
+
+	// StreamHandler strips Accept-Encoding and rejects Content-Encoding: gzip responses.
+	rawReq := httptest.NewRequest(http.MethodGet, "https://DEMO.EXAMPLE.:443/downloads/raw.bin", nil)
+	rawReq.Header.Set("Accept-Encoding", "gzip, br")
+	rawRec := httptest.NewRecorder()
+	h.StreamHandler().ServeHTTP(rawRec, rawReq)
+	if rawRec.Code != http.StatusOK || sawAcceptEncoding != "" {
+		t.Fatalf("raw stream status=%d sawAcceptEncoding=%q", rawRec.Code, sawAcceptEncoding)
+	}
+
+	gzRec := httptest.NewRecorder()
+	h.StreamHandler().ServeHTTP(gzRec, httptest.NewRequest(http.MethodGet, "https://demo.example/downloads/gzip.bin", nil))
+	if gzRec.Code != http.StatusForbidden || gzRec.Header().Get("X-Portal-Upgrade-Ineligible") != "encoded-response" {
+		t.Fatalf("gzip stream status=%d reason=%q, want 403 encoded-response", gzRec.Code, gzRec.Header().Get("X-Portal-Upgrade-Ineligible"))
+	}
+}
+
+func TestInformational103And304ETagCommitOverSocket(t *testing.T) {
+	t.Parallel()
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /page", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Add("Link", "</app.css>; rel=preload; as=style")
+		w.WriteHeader(http.StatusEarlyHints)
+		if r.Header.Get("If-None-Match") == `"v1"` {
+			w.Header().Set("ETag", `"v1"`)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		if r.Header.Get("If-None-Match") == `W/"v2"` {
+			w.Header().Set("ETag", `W/"v2"`)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("ETag", `"v1"`)
+		_, _ = io.WriteString(w, "<html><head></head><body>ok</body></html>")
+	})
+	mux.HandleFunc("GET /redirect", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Add("Link", "</app.css>; rel=preload; as=style")
+		w.WriteHeader(http.StatusEarlyHints)
+		w.Header().Set("Location", "/dest")
+		w.WriteHeader(http.StatusFound)
+	})
+	mux.HandleFunc("GET /downloads/hint.bin", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Add("Link", "</meta>; rel=preconnect")
+		w.WriteHeader(http.StatusEarlyHints)
+		w.Header().Set("ETag", `"hint-v1"`)
+		w.Header().Set("Content-Length", "8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, "12345678")
+	})
+
+	h, err := New(mux, Config{UpgradePaths: []string{"/downloads/"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	webSrv := httptest.NewServer(h)
+	defer webSrv.Close()
+	noRedirectClient := &http.Client{
+		Timeout: 3 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+
+	// 1. 103 Early Hints before 200 HTML still injects bootstrap and suffixes ETag.
+	res200, err := noRedirectClient.Get(webSrv.URL + "/page")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body200, _ := io.ReadAll(res200.Body)
+	res200.Body.Close()
+	if res200.StatusCode != http.StatusOK || res200.Header.Get("ETag") != `"v1-pu"` || !bytes.Contains(body200, []byte(types.PathWebUpgradeBootstrap)) {
+		t.Fatalf("200 after 103: status=%d etag=%q body=%q", res200.StatusCode, res200.Header.Get("ETag"), body200)
+	}
+
+	// 2. 304 Not Modified over a real TCP socket preserves both strong and weak -pu ETags.
+	for _, wantETag := range []string{`"v1-pu"`, `W/"v2-pu"`} {
+		req, _ := http.NewRequest(http.MethodGet, webSrv.URL+"/page", nil)
+		req.Header.Set("If-None-Match", wantETag)
+		res304, reqErr := noRedirectClient.Do(req)
+		if reqErr != nil {
+			t.Fatal(reqErr)
+		}
+		res304.Body.Close()
+		if res304.StatusCode != http.StatusNotModified || res304.Header.Get("ETag") != wantETag {
+			t.Fatalf("304 for %s: status=%d etag=%q", wantETag, res304.StatusCode, res304.Header.Get("ETag"))
+		}
+	}
+
+	// 3. 103 Early Hints before 302 Found preserves 302 and Location header.
+	res302, err := noRedirectClient.Get(webSrv.URL + "/redirect")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res302.Body.Close()
+	if res302.StatusCode != http.StatusFound || res302.Header.Get("Location") != "/dest" {
+		t.Fatalf("302 after 103: status=%d location=%q", res302.StatusCode, res302.Header.Get("Location"))
+	}
+
+	// 4. 103 Early Hints before 200 download on StreamHandler passes eligibility gate.
+	streamSrv := httptest.NewServer(h.StreamHandler())
+	defer streamSrv.Close()
+	resStream, err := noRedirectClient.Get(streamSrv.URL + "/downloads/hint.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	streamBody, _ := io.ReadAll(resStream.Body)
+	resStream.Body.Close()
+	if resStream.StatusCode != http.StatusOK || string(streamBody) != "12345678" {
+		t.Fatalf("stream 200 after 103: status=%d body=%q", resStream.StatusCode, streamBody)
+	}
+}

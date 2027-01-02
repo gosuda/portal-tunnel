@@ -7,12 +7,19 @@
 import { BYPASS_HEADER, DISCOVERY_PATH, RESERVED_PORTAL_ROOT, isStrongETag, matchUpgradePath } from "./policy.js";
 const HEAD_TIMEOUT_MS = 10000;
 const CLIENT_CHECK_MS = 250;
+const DISCOVERY_RECHECK_MS = 15000;
+const REBIND_NOTIFY_COOLDOWN_MS = 2000;
+const HOP_BY_HOP_HEADERS = new Set(["connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade"]);
 
 /** @type {Map<string, {port: MessagePort, generation: string, address: string, name: string, upgradePaths: string[], upgradeMinSize: number, files: Record<string, {size: number, etag: string, content_encoding?: string}>}>} */
 const clientSessions = new Map();
+/** @type {Map<string, number>} */
+const lastRebindNotifyByClient = new Map();
 
 let lastTenantAddress = "";
+let lastTenantName = "";
 let discoveryCheckPending = false;
+let lastDiscoveryCheckMs = 0;
 
 self.addEventListener("install", (event) => {
   event.waitUntil(self.skipWaiting());
@@ -22,12 +29,13 @@ self.addEventListener("activate", (event) => {
   event.waitUntil(
     (async () => {
       await self.clients.claim();
-      void checkOriginStillEnabled();
+      void checkOriginStillEnabled(true);
     })(),
   );
 });
 
 function closeBinding(clientId) {
+  lastRebindNotifyByClient.delete(clientId);
   const existing = clientSessions.get(clientId);
   if (!existing) return;
   clientSessions.delete(clientId);
@@ -42,6 +50,16 @@ function clearAllBindings() {
   for (const clientId of [...clientSessions.keys()]) {
     closeBinding(clientId);
   }
+  lastRebindNotifyByClient.clear();
+}
+
+async function pruneDeadBindings() {
+  for (const clientId of [...clientSessions.keys()]) {
+    const live = await self.clients.get(clientId);
+    if (!live) {
+      closeBinding(clientId);
+    }
+  }
 }
 
 async function disableAndUnregister() {
@@ -53,10 +71,15 @@ async function disableAndUnregister() {
   }
 }
 
-async function checkOriginStillEnabled() {
-  if (discoveryCheckPending) return;
+async function checkOriginStillEnabled(force = false) {
+  const now = Date.now();
+  if (discoveryCheckPending || (!force && now - lastDiscoveryCheckMs < DISCOVERY_RECHECK_MS)) {
+    return;
+  }
   discoveryCheckPending = true;
+  lastDiscoveryCheckMs = now;
   try {
+    await pruneDeadBindings();
     const resp = await fetch(DISCOVERY_PATH, {
       method: "GET",
       cache: "no-store",
@@ -73,24 +96,44 @@ async function checkOriginStillEnabled() {
       await disableAndUnregister();
       return;
     }
-    if (
-      lastTenantAddress &&
-      typeof data.address === "string" &&
-      data.address &&
-      data.address.toLowerCase() !== lastTenantAddress.toLowerCase()
-    ) {
-      for (const [cid, session] of [...clientSessions.entries()]) {
-        if ((session.address || "").toLowerCase() !== data.address.toLowerCase()) {
-          closeBinding(cid);
-        }
-      }
-      lastTenantAddress = data.address;
+    const curAddr = typeof data.address === "string" ? data.address.trim().toLowerCase() : "";
+    const curName = typeof data.name === "string" ? data.name.trim().toLowerCase() : "";
+    if (!/^0x[0-9a-f]{40}$/.test(curAddr)) {
+      await disableAndUnregister();
+      return;
     }
+    for (const [cid, session] of [...clientSessions.entries()]) {
+      if (
+        (session.address || "").toLowerCase() !== curAddr ||
+        (session.name || "").toLowerCase() !== curName
+      ) {
+        closeBinding(cid);
+      }
+    }
+    lastTenantAddress = curAddr;
+    lastTenantName = curName;
   } catch {
     // Transient offline/relay blip does not force unregister while active tabs exist.
   } finally {
     discoveryCheckPending = false;
   }
+}
+
+function requestClientRebind(clientId) {
+  if (!clientId) return;
+  const now = Date.now();
+  if (now - (lastRebindNotifyByClient.get(clientId) || 0) < REBIND_NOTIFY_COOLDOWN_MS) {
+    return;
+  }
+  lastRebindNotifyByClient.set(clientId, now);
+  void (async () => {
+    try {
+      const client = await self.clients.get(clientId);
+      client?.postMessage({ type: "portal-upgrade:need-bind" });
+    } catch {
+      // Ignore client lookup races.
+    }
+  })();
 }
 
 self.addEventListener("message", (event) => {
@@ -124,7 +167,14 @@ self.addEventListener("message", (event) => {
   if (data.type === "portal-upgrade:bind") {
     const port = event.ports && event.ports[0];
     if (!port) return;
-    if (data.origin !== self.location.origin || !Array.isArray(data.upgradePaths) || data.upgradePaths.length === 0) {
+    const bindAddr = typeof data.address === "string" ? data.address.trim() : "";
+    const bindName = typeof data.name === "string" ? data.name.trim() : "";
+    if (
+      data.origin !== self.location.origin ||
+      !/^0[xX][0-9a-fA-F]{40}$/.test(bindAddr) ||
+      !Array.isArray(data.upgradePaths) ||
+      data.upgradePaths.length === 0
+    ) {
       try {
         port.close();
       } catch {
@@ -133,23 +183,20 @@ self.addEventListener("message", (event) => {
       return;
     }
     if (
-      lastTenantAddress &&
-      typeof data.address === "string" &&
-      data.address &&
-      data.address.toLowerCase() !== lastTenantAddress.toLowerCase()
+      (lastTenantAddress && bindAddr.toLowerCase() !== lastTenantAddress.toLowerCase()) ||
+      (lastTenantName && bindName.toLowerCase() !== lastTenantName.toLowerCase())
     ) {
       clearAllBindings();
     }
-    if (typeof data.address === "string" && data.address) {
-      lastTenantAddress = data.address;
-    }
+    lastTenantAddress = bindAddr.toLowerCase();
+    lastTenantName = bindName.toLowerCase();
     closeBinding(sourceId);
     port.start();
     clientSessions.set(sourceId, {
       port,
       generation: String(data.generation || ""),
-      address: String(data.address || ""),
-      name: String(data.name || ""),
+      address: bindAddr,
+      name: bindName,
       upgradePaths: data.upgradePaths.map(String),
       upgradeMinSize: Number(data.upgradeMinSize || 0),
       files: data.files && typeof data.files === "object" ? data.files : {},
@@ -216,13 +263,17 @@ self.addEventListener("fetch", (event) => {
 
   const clientId = event.clientId;
   if (!clientId) {
-    if (clientSessions.size === 0) void checkOriginStillEnabled();
+    void checkOriginStillEnabled(false);
     return;
   }
   const binding = clientSessions.get(clientId);
   if (!binding) {
-    if (clientSessions.size === 0) void checkOriginStillEnabled();
+    requestClientRebind(clientId);
+    void checkOriginStillEnabled(false);
     return;
+  }
+  if (Date.now() - lastDiscoveryCheckMs >= DISCOVERY_RECHECK_MS) {
+    void checkOriginStillEnabled(false);
   }
 
   const normPath = matchUpgradePath(binding.upgradePaths, url.pathname);
@@ -234,6 +285,10 @@ self.addEventListener("fetch", (event) => {
 
   const meta = binding.files[normPath];
   if (!meta || !Number.isSafeInteger(meta.size) || meta.size < binding.upgradeMinSize || !isStrongETag(meta.etag)) {
+    return;
+  }
+  const metaEnc = typeof meta.content_encoding === "string" ? meta.content_encoding.trim().toLowerCase() : "";
+  if (metaEnc && metaEnc !== "identity") {
     return;
   }
 
@@ -332,7 +387,11 @@ async function delegateRequestToClient(clientId, binding, req) {
     return fetch(req);
   }
 
-  const headMsg = await waitNextMessage(HEAD_TIMEOUT_MS);
+  let headMsg = await waitNextMessage(HEAD_TIMEOUT_MS);
+  while (headMsg?.type === "progress") {
+    req.signal.throwIfAborted();
+    headMsg = await waitNextMessage(HEAD_TIMEOUT_MS);
+  }
   req.signal.throwIfAborted();
   if (headMsg?.type === "error") {
     closeReqPort(null);
@@ -348,7 +407,8 @@ async function delegateRequestToClient(clientId, binding, req) {
     for (const pair of headMsg.headers) {
       if (Array.isArray(pair) && pair.length === 2) {
         const k = String(pair[0]);
-        if (!k.toLowerCase().startsWith("x-portal-")) {
+        const lower = k.toLowerCase();
+        if (!lower.startsWith("x-portal-") && !HOP_BY_HOP_HEADERS.has(lower)) {
           responseHeaders.append(k, String(pair[1]));
         }
       }

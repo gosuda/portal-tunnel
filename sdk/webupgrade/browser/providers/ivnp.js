@@ -74,8 +74,9 @@ function recoverCompactSecp256k1Address(digest32, sig65) {
   }
   // Go compact signatures use a header starting at 27; noble expects the
   // zero-based recovery ID followed by the same 64 signature bytes.
-  sig65[0] = recId;
-  const publicKey = recoverPublicKey(sig65, digest32, { prehash: false, isCompressed: false });
+  const recovered65 = sig65.slice();
+  recovered65[0] = recId;
+  const publicKey = recoverPublicKey(recovered65, digest32, { prehash: false, isCompressed: false });
   const pubHash = keccak256(publicKey.subarray(1));
   return normalizeEVMAddress("0x" + bytesToHex(pubHash.subarray(12)));
 }
@@ -307,7 +308,7 @@ export async function verifyDirectStatement(rawToken, expected = {}) {
     throw new Error("direct_statement signature does not match claimed service address");
   }
 
-  if (expected.expectedAddress) {
+  if ("expectedAddress" in expected) {
     const wantAddr = normalizeEVMAddress(expected.expectedAddress);
     if (address.toLowerCase() !== wantAddr.toLowerCase()) {
       throw new Error("direct_statement signer does not match expected service identity");
@@ -356,9 +357,12 @@ export function createIVNPProvider(options = {}) {
       if (target.destination && verified.ivnp_destination !== target.destination.toLowerCase()) {
         throw new Error("verified direct_statement destination mismatch");
       }
+      if (target.streamPort && normalizeVirtualPort(String(target.streamPort), "") !== verified.stream_port) {
+        throw new Error("verified direct_statement stream_port mismatch");
+      }
 
       const relayedOnly = Boolean(target.relayedOnly || verified.relayed_only);
-      const streamPort = String(target.streamPort || verified.stream_port || "4021");
+      const streamPort = verified.stream_port;
 
       const client =
         options.client ||
@@ -436,10 +440,15 @@ export function createIVNPProvider(options = {}) {
               await safeCloseStream(opened);
               throw new DOMException("Stream aborted", "AbortError");
             }
+            const streamRoute = opened.route || (rawSession.route === "direct" ? "direct" : "transit");
+            if (relayedOnly && streamRoute === "direct") {
+              await safeCloseStream(opened);
+              throw new Error("direct peer stream route is forbidden by relayed_only policy");
+            }
             return {
               readable: opened.readable,
               writable: opened.writable,
-              route: opened.route || (rawSession.route === "direct" ? "direct" : "transit"),
+              route: streamRoute,
             };
           } finally {
             streamSignal?.removeEventListener("abort", abortStream);

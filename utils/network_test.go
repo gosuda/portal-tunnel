@@ -543,3 +543,38 @@ func TestNormalizeHostWithoutPort(t *testing.T) {
 		}
 	}
 }
+
+func TestNormalizeHTTPSAuthority(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		in      string
+		want    string
+		wantErr bool
+	}{
+		{in: "App.Example.com", want: "app.example.com"},
+		{in: "  app.example.com.:443 ", want: "app.example.com"},
+		{in: "app.example.com:8443", want: "app.example.com:8443"},
+		{in: "[::1]:8443", want: "[::1]:8443"},
+		{in: "https://App.Example.com/", want: "app.example.com"},
+		{in: "https://app.example.com:443/", want: "app.example.com"},
+		{in: "", wantErr: true},
+		{in: "http://app.example.com", wantErr: true},
+		{in: "https://user@app.example.com", wantErr: true},
+		{in: "app.example.com/evil", wantErr: true},
+		{in: "https://app.example.com/sub", wantErr: true},
+		{in: "app.example.com?x=1", wantErr: true},
+		{in: "app.example.com#frag", wantErr: true},
+	} {
+		got, err := NormalizeHTTPSAuthority(tc.in)
+		if tc.wantErr {
+			if err == nil {
+				t.Errorf("NormalizeHTTPSAuthority(%q) = %q, nil; want error", tc.in, got)
+			}
+			continue
+		}
+		if err != nil || got != tc.want {
+			t.Errorf("NormalizeHTTPSAuthority(%q) = (%q, %v), want (%q, nil)", tc.in, got, err, tc.want)
+		}
+	}
+}

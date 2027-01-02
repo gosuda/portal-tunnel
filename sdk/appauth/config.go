@@ -394,24 +394,14 @@ func CredentialRedeemURL(host, credential string) (string, error) {
 }
 
 func normalizeHost(raw string) (string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
+	if strings.TrimSpace(raw) == "" {
 		return "", errApplicationAuthHostIsRequired
 	}
-	if !strings.Contains(raw, "://") {
-		raw = "https://" + raw
-	}
-	parsed, err := url.Parse(raw)
+	host, err := utils.NormalizeHTTPSAuthority(raw)
 	if err != nil {
 		return "", fmt.Errorf("%w: %w", errApplicationAuthHostMustHTTPSURL, err)
 	}
-	validAuthority := strings.EqualFold(parsed.Scheme, "https") && parsed.Host != "" && parsed.User == nil
-	rootPath := parsed.Path == "" || parsed.Path == "/"
-	if !validAuthority || !rootPath || parsed.RawQuery != "" || parsed.Fragment != "" {
-		return "", errApplicationAuthHostMustHTTPSURL
-	}
-	host := strings.TrimSuffix(strings.ToLower(parsed.Host), ":443")
-	return strings.TrimSuffix(host, "."), nil
+	return host, nil
 }
 
 func sameApplicationHost(a, b string) bool {

@@ -20,7 +20,6 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
-	"golang.org/x/net/html"
 
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
@@ -137,7 +136,6 @@ type Handler struct {
 	allowedHost     func(string) bool
 	signaling       http.Handler
 	enabled         bool
-	disabled        atomic.Bool
 	closed          atomic.Bool
 
 	streamRequests   atomic.Uint64
@@ -224,7 +222,7 @@ func hasReservedConflict(staticRoot string, routePrefixes []string) bool {
 
 // Enabled reports whether browser download upgrade is active on this handler.
 func (h *Handler) Enabled() bool {
-	return h != nil && h.enabled && !h.disabled.Load() && !h.closed.Load()
+	return h != nil && h.enabled && !h.closed.Load()
 }
 
 // Generation returns the unique per-exposure generation identifier.
@@ -233,14 +231,6 @@ func (h *Handler) Generation() string {
 		return ""
 	}
 	return h.generation
-}
-
-// Disable turns off browser download upgrade at runtime so subsequent discovery
-// checks and worker refreshes cleanly unregister Portal's Service Worker.
-func (h *Handler) Disable() {
-	if h != nil {
-		h.disabled.Store(true)
-	}
 }
 
 // Close marks the exposure generation closed/revoked so in-flight or late
@@ -286,33 +276,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	restoreINM := stripInjectedIfNoneMatch(r.Header)
+	hadInjectedINM := stripInjectedIfNoneMatch(r.Header)
 	bw := &htmlBootstrapWriter{
 		ResponseWriter: w,
 		reqMethod:      r.Method,
+		hadInjectedINM: hadInjectedINM,
 	}
 	h.next.ServeHTTP(bw, r)
-	if restoreINM != "" && bw.statusCode == http.StatusNotModified {
-		if etag := w.Header().Get("ETag"); strings.HasSuffix(etag, `"`) && !strings.HasSuffix(etag, injectedETagSuffix) {
-			w.Header().Set("ETag", strings.TrimSuffix(etag, `"`)+injectedETagSuffix)
-		}
-	}
 	bw.finish()
 }
 
-func stripInjectedIfNoneMatch(hdr http.Header) string {
-	inm := hdr.Get("If-None-Match")
-	if inm == "" || !strings.Contains(inm, injectedETagSuffix) {
-		return ""
-	}
-	rewritten := strings.ReplaceAll(inm, injectedETagSuffix, `"`)
-	rewritten = strings.TrimPrefix(rewritten, "W/")
-	hdr.Set("If-None-Match", rewritten)
-	return inm
-}
-
 func (h *Handler) shouldInspectForBootstrap(r *http.Request) bool {
-	if h.disabled.Load() || h.closed.Load() || r == nil || r.URL == nil {
+	if h.closed.Load() || r == nil || r.URL == nil {
 		return false
 	}
 	if r.Method != http.MethodGet {
@@ -367,17 +342,6 @@ func (h *Handler) serveReservedEndpoint(w http.ResponseWriter, r *http.Request) 
 		h.serveEmbeddedJS(w, r, "browser/sw.js", true)
 	case types.PathWebUpgradeDiscovery:
 		h.serveDiscovery(w, r)
-	case types.PathWebUpgradeDisable:
-		if r.Method != http.MethodPost && r.Method != http.MethodGet {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		if r.Method == http.MethodPost {
-			h.Disable()
-		}
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		_, _ = io.WriteString(w, `{"portal_webupgrade":true,"enabled":false,"unregister":true}`)
 	case types.PathWebUpgradeSignal:
 		if !h.Enabled() {
 			http.Error(w, "web upgrade closed", http.StatusGone)
@@ -443,7 +407,8 @@ func (h *Handler) serveDiscovery(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	if h.allowedHost != nil && !h.allowedHost(r.Host) {
+	host, hostErr := canonicalRequestAuthority(r.Host)
+	if hostErr != nil || (h.allowedHost != nil && !h.allowedHost(host)) {
 		http.Error(w, "request host is not a public address of this tunnel", http.StatusMisdirectedRequest)
 		return
 	}
@@ -464,7 +429,7 @@ func (h *Handler) serveDiscovery(w http.ResponseWriter, r *http.Request) {
 		SignalURL:        types.PathWebUpgradeSignal,
 		UpgradePaths:     slices.Clone(h.upgradePaths),
 		UpgradeMinSize:   h.upgradeMinSize,
-		Files:            h.fetchPublisherManifest(r.Context(), r.Host),
+		Files:            h.fetchPublisherManifest(r.Context(), host),
 	}
 	payload, err := json.Marshal(resp)
 	if err != nil {
@@ -510,13 +475,12 @@ func (h *Handler) fetchPublisherManifest(ctx context.Context, host string) map[s
 	out := make(map[string]FileMeta, len(manifest.Files))
 	for rawPath, meta := range manifest.Files {
 		norm, ok := MatchPath(h.upgradePaths, rawPath)
-		if !ok || meta.Size < 0 || !IsStrongETag(meta.ETag) {
+		if !ok || meta.Size < 0 || !IsStrongETag(meta.ETag) || !isIdentityEncoding(meta.ContentEncoding) {
 			continue
 		}
 		out[norm] = FileMeta{
-			Size:            meta.Size,
-			ETag:            strings.TrimSpace(meta.ETag),
-			ContentEncoding: strings.TrimSpace(meta.ContentEncoding),
+			Size: meta.Size,
+			ETag: strings.TrimSpace(meta.ETag),
 		}
 	}
 	if len(out) == 0 {
@@ -560,7 +524,7 @@ func (h *Handler) StreamHandler() http.Handler {
 			http.NotFound(w, r)
 			return
 		}
-		if h.disabled.Load() || h.closed.Load() {
+		if h.closed.Load() {
 			h.rejectedRequests.Add(1)
 			http.Error(w, "web upgrade closed", http.StatusGone)
 			return
@@ -576,7 +540,8 @@ func (h *Handler) StreamHandler() http.Handler {
 			http.Error(w, "protocol upgrade is not allowed on download stream", http.StatusForbidden)
 			return
 		}
-		if strings.TrimSpace(r.Host) == "" || (h.allowedHost != nil && !h.allowedHost(r.Host)) {
+		host, hostErr := canonicalRequestAuthority(r.Host)
+		if hostErr != nil || (h.allowedHost != nil && !h.allowedHost(host)) {
 			h.rejectedRequests.Add(1)
 			http.Error(w, "request host is not a public address of this tunnel", http.StatusMisdirectedRequest)
 			return
@@ -592,10 +557,11 @@ func (h *Handler) StreamHandler() http.Handler {
 			return
 		}
 
-		// Strip ambient credentials and untrusted forwarding headers before invoking
-		// the tunnel gateway so stream peers can never spoof identity or rely on cookies.
+		// Strip ambient credentials, content-encoding negotiation, and untrusted
+		// forwarding headers before invoking the tunnel gateway.
 		utils.DelHeaderSpellings(
 			r.Header,
+			"Accept-Encoding",
 			"Cookie",
 			"Authorization",
 			"Proxy-Authorization",
@@ -668,6 +634,9 @@ func (g *streamResponseGate) Header() http.Header {
 }
 
 func (g *streamResponseGate) WriteHeader(code int) {
+	if code >= 100 && code < 200 && code != http.StatusSwitchingProtocols {
+		return
+	}
 	if g.decided {
 		return
 	}
@@ -725,6 +694,9 @@ func (g *streamResponseGate) checkEligibility(code int) string {
 	}
 	if varyDependsOnCredentials(g.header) {
 		return "credentialed-vary"
+	}
+	if !hasIdentityContentEncoding(g.header) {
+		return "encoded-response"
 	}
 	mediaType, _, _ := mime.ParseMediaType(g.header.Get("Content-Type"))
 	if mediaType == "text/html" {
@@ -844,176 +816,23 @@ func varyDependsOnCredentials(h http.Header) bool {
 	return false
 }
 
-func hasSignedOrIntegrityHeaders(h http.Header) bool {
-	for _, name := range []string{
-		"Signature",
-		"Signature-Input",
-		"Digest",
-		"Content-Digest",
-		"Repr-Digest",
-		"Content-MD5",
-		"X-Content-Signature",
-	} {
-		if len(h.Values(name)) > 0 {
-			return true
+func canonicalRequestAuthority(rawHost string) (string, error) {
+	if strings.Contains(rawHost, "/") {
+		return "", errors.New("invalid request host")
+	}
+	return utils.NormalizeHTTPSAuthority(rawHost)
+}
+
+func isIdentityEncoding(raw string) bool {
+	s := strings.TrimSpace(raw)
+	return s == "" || strings.EqualFold(s, "identity")
+}
+
+func hasIdentityContentEncoding(h http.Header) bool {
+	for _, raw := range h.Values("Content-Encoding") {
+		if !isIdentityEncoding(raw) {
+			return false
 		}
 	}
-	return false
-}
-
-type htmlBootstrapWriter struct {
-	http.ResponseWriter
-	reqMethod   string
-	statusCode  int
-	decided     bool
-	passthrough bool
-	buf         bytes.Buffer
-}
-
-func (w *htmlBootstrapWriter) WriteHeader(code int) {
-	if w.decided {
-		return
-	}
-	w.decided = true
-	w.statusCode = code
-	if !w.eligibleResponse(code) {
-		w.passthrough = true
-		w.ResponseWriter.WriteHeader(code)
-	}
-}
-
-func (w *htmlBootstrapWriter) eligibleResponse(code int) bool {
-	if code != http.StatusOK || w.reqMethod != http.MethodGet {
-		return false
-	}
-	hdr := w.Header()
-	if strings.TrimSpace(hdr.Get("Content-Encoding")) != "" || strings.TrimSpace(hdr.Get("Content-Range")) != "" {
-		return false
-	}
-	if hasSignedOrIntegrityHeaders(hdr) {
-		return false
-	}
-	mediaType, _, err := mime.ParseMediaType(hdr.Get("Content-Type"))
-	if err != nil || !strings.EqualFold(mediaType, "text/html") {
-		return false
-	}
-	return CSPAllowsSameOriginScript(hdr.Values("Content-Security-Policy"))
-}
-
-func (w *htmlBootstrapWriter) Write(p []byte) (int, error) {
-	if !w.decided {
-		if len(w.Header().Values("Content-Type")) == 0 && len(p) > 0 {
-			w.Header().Set("Content-Type", http.DetectContentType(p))
-		}
-		w.WriteHeader(http.StatusOK)
-	}
-	if w.passthrough {
-		return w.ResponseWriter.Write(p)
-	}
-	if w.buf.Len()+len(p) > maxInspectHTMLBytes {
-		if err := w.startPassthrough(); err != nil {
-			return 0, err
-		}
-		return w.ResponseWriter.Write(p)
-	}
-	return w.buf.Write(p)
-}
-
-// A streaming response cannot be inspected as a complete HTML document.
-func (w *htmlBootstrapWriter) startPassthrough() error {
-	if !w.decided {
-		w.WriteHeader(http.StatusOK)
-	}
-	if w.passthrough {
-		return nil
-	}
-	w.passthrough = true
-	w.ResponseWriter.WriteHeader(w.statusCode)
-	if w.buf.Len() == 0 {
-		return nil
-	}
-	_, err := w.buf.WriteTo(w.ResponseWriter)
-	return err
-}
-
-func (w *htmlBootstrapWriter) FlushError() error {
-	if err := w.startPassthrough(); err != nil {
-		return err
-	}
-	return http.NewResponseController(w.ResponseWriter).Flush()
-}
-
-func (w *htmlBootstrapWriter) Flush() {
-	_ = w.FlushError()
-}
-
-func (w *htmlBootstrapWriter) finish() {
-	if !w.decided {
-		w.WriteHeader(http.StatusOK)
-	}
-	if w.passthrough {
-		return
-	}
-	raw := w.buf.Bytes()
-	offset := bootstrapOffset(raw)
-	if offset < 0 {
-		_ = w.startPassthrough()
-		return
-	}
-
-	hdr := w.Header()
-	hdr.Set("Content-Length", strconv.Itoa(len(raw)+len(bootstrapScriptTag)))
-	if etag := strings.TrimSpace(hdr.Get("ETag")); strings.HasSuffix(etag, `"`) && !strings.HasSuffix(etag, injectedETagSuffix) {
-		hdr.Set("ETag", strings.TrimSuffix(etag, `"`)+injectedETagSuffix)
-	}
-	w.ResponseWriter.WriteHeader(w.statusCode)
-	_, _ = w.ResponseWriter.Write(raw[:offset])
-	_, _ = io.WriteString(w.ResponseWriter, bootstrapScriptTag)
-	_, _ = w.ResponseWriter.Write(raw[offset:])
-}
-
-// Use byte offsets in the original document, not lowercased or reserialized
-// markup. Raw text (including script strings) and comments aren't end tags.
-func bootstrapOffset(raw []byte) int {
-	if len(raw) == 0 || bytes.Contains(raw, []byte(types.PathWebUpgradeBootstrap)) {
-		return -1
-	}
-	z := html.NewTokenizer(bytes.NewReader(raw))
-	offset, insert := 0, -1
-	for {
-		kind := z.Next()
-		start := offset
-		offset += len(z.Raw())
-		switch kind {
-		case html.ErrorToken:
-			if !errors.Is(z.Err(), io.EOF) {
-				return -1
-			}
-			return insert
-		case html.EndTagToken:
-			name, _ := z.TagName()
-			if insert < 0 && (string(name) == "head" || string(name) == "body") {
-				insert = start
-			}
-		case html.StartTagToken, html.SelfClosingTagToken:
-			name, more := z.TagName()
-			if string(name) != "meta" {
-				continue
-			}
-			var equiv, content string
-			for more {
-				var key, val []byte
-				key, val, more = z.TagAttr()
-				switch string(key) {
-				case "http-equiv":
-					equiv = string(val)
-				case "content":
-					content = string(val)
-				}
-			}
-			if strings.EqualFold(strings.TrimSpace(equiv), "content-security-policy") && !CSPAllowsSameOriginScript([]string{content}) {
-				return -1
-			}
-		}
-	}
+	return true
 }

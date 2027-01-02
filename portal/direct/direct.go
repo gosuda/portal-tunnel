@@ -194,11 +194,31 @@ func (l *Listener) PacketPort() string {
 // Statement issues a newly signed DirectStatement binding the Portal service
 // secp256k1 identity to this listener's IVNP destination.
 func (l *Listener) Statement() (Statement, error) {
+	if l == nil {
+		return Statement{}, net.ErrClosed
+	}
+	return l.StatementForPort(l.streamPort, l.packetPort)
+}
+
+// StatementForPort issues a newly signed DirectStatement for a specific virtual
+// stream and optional packet port on this listener's IVNP destination.
+func (l *Listener) StatementForPort(streamPort, packetPort string) (Statement, error) {
 	if l == nil || l.node == nil {
 		return Statement{}, net.ErrClosed
 	}
 	if l.authority == nil {
 		return Statement{}, directstatement.ErrAuthorityRequired
+	}
+	normStream, err := directstatement.NormalizePort(streamPort, l.streamPort)
+	if err != nil {
+		return Statement{}, err
+	}
+	var normPacket string
+	if strings.TrimSpace(packetPort) != "" {
+		normPacket, err = directstatement.NormalizePort(packetPort, "")
+		if err != nil {
+			return Statement{}, err
+		}
 	}
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	return SignStatement(Statement{
@@ -206,8 +226,8 @@ func (l *Listener) Statement() (Statement, error) {
 		Address:         l.authority.Identity().Address,
 		Name:            l.authority.Identity().Name,
 		IVNPDestination: l.node.Destination(),
-		StreamPort:      l.streamPort,
-		PacketPort:      l.packetPort,
+		StreamPort:      normStream,
+		PacketPort:      normPacket,
 		RelayedOnly:     l.relayedOnly,
 		IssuedAt:        now,
 		ExpiresAt:       now.Add(l.statementTTL),
@@ -217,6 +237,16 @@ func (l *Listener) Statement() (Statement, error) {
 // StatementToken returns a compact single-line signed DirectStatement token.
 func (l *Listener) StatementToken() (string, error) {
 	stmt, err := l.Statement()
+	if err != nil {
+		return "", err
+	}
+	return EncodeStatement(stmt)
+}
+
+// StatementTokenForPort returns a compact signed DirectStatement token bound to
+// streamPort (with no UDP packet port).
+func (l *Listener) StatementTokenForPort(streamPort string) (string, error) {
+	stmt, err := l.StatementForPort(streamPort, "")
 	if err != nil {
 		return "", err
 	}

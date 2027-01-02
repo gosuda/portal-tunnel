@@ -7,15 +7,19 @@
 import { BYPASS_HEADER, DISCOVERY_PATH, isStrongETag, matchUpgradePath } from "./policy.js";
 
 const WORKER_SCRIPT_PATH = "/_portal/upgrade/sw.js";
+const UNNAMED_SERVICE_LABEL = "default";
 
 const DEFAULT_LOGICAL_CHUNK_BYTES = 1024 * 1024; // 1 MiB logical validation chunk
 const EMIT_SLICE_BYTES = 64 * 1024; // 64 KiB MessageChannel transfer slice
 const MAX_HTTP_HEADER_BYTES = 32 * 1024;
 const DEFAULT_MAX_CONCURRENT = 8;
 const DEFAULT_MAX_RETRIES = 4;
+const DEFAULT_STREAM_READ_TIMEOUT_MS = 15000;
+const PROGRESS_HEARTBEAT_MS = 2000;
+const HOP_BY_HOP_HEADERS = new Set(["connection", "keep-alive", "transfer-encoding", "te", "trailer", "upgrade"]);
 
 let registerGuardInstalled = false;
-/** @type {Set<() => void>} */
+/** @type {Set<(foreignScopePath: string) => void>} */
 const foreignSWCallbacks = new Set();
 
 function installForeignServiceWorkerGuard() {
@@ -27,11 +31,13 @@ function installForeignServiceWorkerGuard() {
   const nativeRegister = proto.register;
   proto.register = function patchedRegister(scriptURL, options) {
     try {
-      const parsed = new URL(String(scriptURL), window.location.origin);
-      if (parsed.origin !== window.location.origin || parsed.pathname !== WORKER_SCRIPT_PATH) {
+      const parsed = new URL(String(scriptURL), window.location.href);
+      if (parsed.origin === window.location.origin && parsed.pathname !== WORKER_SCRIPT_PATH) {
+        const scopeURL = new URL(options?.scope ?? ".", parsed);
+        const scopePath = scopeURL.origin === window.location.origin ? scopeURL.pathname : "";
         for (const cb of [...foreignSWCallbacks]) {
           try {
-            cb();
+            cb(scopePath);
           } catch {
             // Ignore teardown errors.
           }
@@ -79,6 +85,55 @@ export async function disableWebUpgrade() {
       // Ignore.
     }
   }
+}
+
+function verifyDiscoveryHostBinding(hostname, rawAddress, rawName) {
+  if (typeof rawAddress !== "string" || !/^0[xX][0-9a-fA-F]{40}$/.test(rawAddress.trim())) {
+    return false;
+  }
+  const host = String(hostname || "").trim().toLowerCase().replace(/\.$/, "");
+  if (!host || host === "localhost" || /^[\d.]+$/.test(host) || host.startsWith("[")) {
+    return true;
+  }
+  const labels = host.split(".");
+  const normAddrHex = rawAddress.trim().slice(2).toLowerCase();
+  const normName = String(rawName || "").trim().toLowerCase();
+  if (labels.length >= 3 && /^[0-9a-f]{40}$/.test(labels[1])) {
+    if (normAddrHex !== labels[1]) {
+      return false;
+    }
+    return normName === "" ? labels[0] === UNNAMED_SERVICE_LABEL : normName === labels[0];
+  }
+  if (labels.length >= 2) {
+    return normName !== "" && normName === labels[0];
+  }
+  return true;
+}
+
+function validateProviderSession(session, endpoint) {
+  if (!session || typeof session.openStream !== "function") {
+    return "invalid-provider-session";
+  }
+  if (endpoint.destination) {
+    if (
+      typeof session.destination !== "string" ||
+      session.destination.trim().toLowerCase() !== endpoint.destination.toLowerCase()
+    ) {
+      return "destination-mismatch";
+    }
+  }
+  if (
+    endpoint.expectedAddress &&
+    session.peerAddress !== undefined &&
+    (typeof session.peerAddress !== "string" ||
+      session.peerAddress.trim().toLowerCase() !== endpoint.expectedAddress.toLowerCase())
+  ) {
+    return "address-mismatch";
+  }
+  if (endpoint.relayedOnly && session.route === "direct") {
+    return "relayed-only-violation";
+  }
+  return "";
 }
 
 async function fetchDiscovery(signal) {
@@ -247,6 +302,11 @@ function parseContentRangeHeader(raw) {
   return { start, end, total };
 }
 
+function hasNonIdentityEncoding(headers) {
+  const enc = (headers.get("content-encoding") || "").trim().toLowerCase();
+  return enc !== "" && enc !== "identity";
+}
+
 function encodeHTTP11Request(method, pathAndQuery, host, headers) {
   if (pathAndQuery.includes("\r") || pathAndQuery.includes("\n") || !pathAndQuery.startsWith("/")) {
     throw new Error("invalid HTTP request target");
@@ -307,15 +367,20 @@ function parseHTTP11Head(rawBytes) {
     const name = line.slice(0, colon).trim();
     const val = line.slice(colon + 1).trim();
     headers.append(name, val);
-    rawPairs.push([name, val]);
+    if (!HOP_BY_HOP_HEADERS.has(name.toLowerCase())) {
+      rawPairs.push([name, val]);
+    }
   }
   return { status, statusText, headers, rawPairs };
 }
 
 class StreamHTTPReader {
-  constructor(readable, signal) {
+  constructor(readable, signal, readTimeoutMs = DEFAULT_STREAM_READ_TIMEOUT_MS, onProgress = null) {
     this.reader = readable.getReader();
     this.signal = signal;
+    this.readTimeoutMs = readTimeoutMs;
+    this.onProgress = onProgress;
+    this.lastProgressMs = 0;
     this.leftover = new Uint8Array(0);
     this.onAbort = () => {
       void this.reader.cancel().catch(() => {});
@@ -323,12 +388,41 @@ class StreamHTTPReader {
     signal?.addEventListener("abort", this.onAbort, { once: true });
   }
 
+  async readRaw() {
+    if (this.signal?.aborted) throw new DOMException("Aborted", "AbortError");
+    let timer = null;
+    try {
+      const res =
+        this.readTimeoutMs > 0
+          ? await Promise.race([
+              this.reader.read(),
+              new Promise((_, reject) => {
+                timer = setTimeout(() => {
+                  void this.reader.cancel().catch(() => {});
+                  reject(new Error("provider stream read timed out"));
+                }, this.readTimeoutMs);
+              }),
+            ])
+          : await this.reader.read();
+      if (!res.done && res.value?.byteLength > 0 && this.onProgress) {
+        const now = Date.now();
+        if (now - this.lastProgressMs >= PROGRESS_HEARTBEAT_MS) {
+          this.lastProgressMs = now;
+          this.onProgress();
+        }
+      }
+      return res;
+    } finally {
+      if (timer !== null) clearTimeout(timer);
+    }
+  }
+
   async readHead() {
     let buf = new Uint8Array(4096);
     let len = 0;
     while (true) {
       if (this.signal?.aborted) throw new DOMException("Aborted", "AbortError");
-      const { value, done } = await this.reader.read();
+      const { value, done } = await this.readRaw();
       if (done) {
         throw new Error("stream closed before HTTP response headers completed");
       }
@@ -369,7 +463,7 @@ class StreamHTTPReader {
       this.leftover = new Uint8Array(0);
       return { value: chunk, done: false };
     }
-    return this.reader.read();
+    return this.readRaw();
   }
 
   async readExactBytes(expectedLength) {
@@ -437,6 +531,7 @@ export async function startWebUpgrade(options = {}) {
 
   let currentSession = null;
   let swChannelPort = null;
+  let rebindInFlight = null;
   let closed = false;
   let revoked = false;
   let activeTransfers = 0;
@@ -459,10 +554,30 @@ export async function startWebUpgrade(options = {}) {
   window.addEventListener("pagehide", onUnload, { once: true });
   window.addEventListener("beforeunload", onUnload, { once: true });
 
-  const onForeignSW = () => {
-    void shutdown(true);
+  const onForeignSW = (foreignScopePath) => {
+    // When an application registers its own worker at scope "/", nativeRegister
+    // replaces Portal's worker on that shared registration; calling unregister()
+    // would race and tear down the application's new worker.
+    void shutdown(foreignScopePath !== "/");
   };
   foreignSWCallbacks.add(onForeignSW);
+
+  const onControllerChange = () => {
+    const ctrl = navigator.serviceWorker.controller;
+    if (!ctrl) return;
+    try {
+      const u = new URL(ctrl.scriptURL);
+      if (u.origin !== window.location.origin || u.pathname !== WORKER_SCRIPT_PATH) {
+        void shutdown(false);
+      }
+    } catch {
+      void shutdown(false);
+    }
+  };
+  navigator.serviceWorker.addEventListener("controllerchange", onControllerChange);
+
+  let onWorkerMessage = null;
+
   if (options.signal?.aborted) {
     await shutdown(false);
     return { active: false, reason: "aborted", stats: snapshotStats, close: () => shutdown(false) };
@@ -500,6 +615,11 @@ export async function startWebUpgrade(options = {}) {
     options.signal?.removeEventListener("abort", onUnload);
     window.removeEventListener("pagehide", onUnload);
     window.removeEventListener("beforeunload", onUnload);
+    navigator.serviceWorker.removeEventListener("controllerchange", onControllerChange);
+    if (onWorkerMessage) {
+      navigator.serviceWorker.removeEventListener("message", onWorkerMessage);
+      onWorkerMessage = null;
+    }
     foreignSWCallbacks.delete(onForeignSW);
     await unbindFromWorker();
     const s = currentSession;
@@ -522,12 +642,16 @@ export async function startWebUpgrade(options = {}) {
     await shutdown(!discovery.enabled);
     return { active: false, reason: "disabled", stats: snapshotStats, close: () => shutdown(false) };
   }
+  if (!verifyDiscoveryHostBinding(window.location.hostname, discovery.address, discovery.name)) {
+    await shutdown(false);
+    return { active: false, reason: "invalid-service-binding", stats: snapshotStats, close: () => shutdown(false) };
+  }
 
   const endpoint = {
     origin: window.location.origin,
     generation: String(discovery.generation || ""),
-    expectedAddress: String(discovery.address || ""),
-    expectedName: String(discovery.name || ""),
+    expectedAddress: String(discovery.address || "").trim(),
+    expectedName: String(discovery.name || "").trim(),
     destination: "",
     streamPort: String(discovery.stream_port || "4021"),
     relayedOnly: Boolean(discovery.relayed_only),
@@ -547,7 +671,11 @@ export async function startWebUpgrade(options = {}) {
         expectedAddress: endpoint.expectedAddress,
         expectedName: endpoint.expectedName,
       });
+      if (discovery.stream_port && String(discovery.stream_port).trim() !== verifiedStmt.stream_port) {
+        throw new Error("discovery stream_port does not match signed direct_statement");
+      }
       endpoint.destination = verifiedStmt.ivnp_destination;
+      endpoint.streamPort = verifiedStmt.stream_port;
       provider ??= createIVNPProvider();
       endpoint.relayedOnly = Boolean(endpoint.relayedOnly || verifiedStmt.relayed_only);
     } catch {
@@ -574,27 +702,10 @@ export async function startWebUpgrade(options = {}) {
   }
   currentSession = connected;
 
-  // Enforce peer destination and service identity binding.
-  if (
-    endpoint.destination &&
-    typeof currentSession.destination === "string" &&
-    currentSession.destination.toLowerCase() !== endpoint.destination.toLowerCase()
-  ) {
+  const sessionViolation = validateProviderSession(currentSession, endpoint);
+  if (sessionViolation) {
     await shutdown(false);
-    return { active: false, reason: "destination-mismatch", stats: snapshotStats, close: () => shutdown(false) };
-  }
-  if (
-    endpoint.expectedAddress &&
-    typeof currentSession.peerAddress === "string" &&
-    currentSession.peerAddress &&
-    currentSession.peerAddress.toLowerCase() !== endpoint.expectedAddress.toLowerCase()
-  ) {
-    await shutdown(false);
-    return { active: false, reason: "address-mismatch", stats: snapshotStats, close: () => shutdown(false) };
-  }
-  if (endpoint.relayedOnly && currentSession.route === "direct") {
-    await shutdown(false);
-    return { active: false, reason: "relayed-only-violation", stats: snapshotStats, close: () => shutdown(false) };
+    return { active: false, reason: sessionViolation, stats: snapshotStats, close: () => shutdown(false) };
   }
 
   // Confirm no foreign PWA registered a worker and the exposure generation is still live.
@@ -606,8 +717,10 @@ export async function startWebUpgrade(options = {}) {
     const confirm = await fetchDiscovery(lifecycle.signal);
     if (
       !confirm.enabled ||
+      !verifyDiscoveryHostBinding(window.location.hostname, confirm.address, confirm.name) ||
       confirm.generation !== discovery.generation ||
-      (confirm.address || "").toLowerCase() !== (discovery.address || "").toLowerCase()
+      (confirm.address || "").toLowerCase() !== endpoint.expectedAddress.toLowerCase() ||
+      (confirm.name || "").trim().toLowerCase() !== endpoint.expectedName.toLowerCase()
     ) {
       await shutdown(!confirm.enabled);
       return { active: false, reason: "revoked", stats: snapshotStats, close: () => shutdown(false) };
@@ -620,6 +733,7 @@ export async function startWebUpgrade(options = {}) {
   const maxConcurrent = options.maxConcurrentTransfers ?? DEFAULT_MAX_CONCURRENT;
   const logicalChunkBytes = options.logicalChunkBytes ?? DEFAULT_LOGICAL_CHUNK_BYTES;
   const maxRetries = options.maxRetries ?? DEFAULT_MAX_RETRIES;
+  const streamReadTimeoutMs = options.streamReadTimeoutMs ?? DEFAULT_STREAM_READ_TIMEOUT_MS;
 
   function recordTransferBytes(route, byteCount) {
     if (route === "direct") {
@@ -676,13 +790,10 @@ export async function startWebUpgrade(options = {}) {
       if (currentSession && !revoked) return currentSession.openStream(reqSignal);
       throw new TerminalExposureError("exposure session closed");
     }
-    if (
-      endpoint.destination &&
-      typeof reconnected.destination === "string" &&
-      reconnected.destination.toLowerCase() !== endpoint.destination.toLowerCase()
-    ) {
+    const reconnectViolation = validateProviderSession(reconnected, endpoint);
+    if (reconnectViolation) {
       await closeSession(reconnected);
-      throw new TerminalExposureError("reconnected peer destination mismatch");
+      throw new TerminalExposureError(`reconnected session invalid: ${reconnectViolation}`);
     }
     currentSession = reconnected;
     return currentSession.openStream(reqSignal);
@@ -763,6 +874,14 @@ export async function startWebUpgrade(options = {}) {
       const reqHeaders = Array.isArray(msg.headers) ? msg.headers : [];
       const reqHdrObj = new Headers(reqHeaders);
       const fileMeta = discovery.files ? discovery.files[normPath] : null;
+      const metaEnc =
+        fileMeta && typeof fileMeta.content_encoding === "string"
+          ? fileMeta.content_encoding.trim().toLowerCase()
+          : "";
+      if (metaEnc && metaEnc !== "identity") {
+        reqPort.postMessage({ type: "fallback" });
+        return;
+      }
       const hasValidators =
         reqHdrObj.has("if-none-match") ||
         reqHdrObj.has("if-modified-since") ||
@@ -787,7 +906,6 @@ export async function startWebUpgrade(options = {}) {
               end: fileMeta.size - 1,
               total: fileMeta.size,
               etag: fileMeta.etag.trim(),
-              encoding: String(fileMeta.content_encoding || ""),
               emit206: false,
             };
           } else {
@@ -798,7 +916,6 @@ export async function startWebUpgrade(options = {}) {
                 end: bounds.end,
                 total: fileMeta.size,
                 etag: fileMeta.etag.trim(),
-                encoding: String(fileMeta.content_encoding || ""),
                 emit206: true,
               };
             }
@@ -826,10 +943,23 @@ export async function startWebUpgrade(options = {}) {
     }
   }
 
-  async function sendProviderRequest(method, parsedURL, headers, signal) {
+  async function sendProviderRequest(method, parsedURL, headers, signal, onProgress = null) {
     const stream = await openProviderStreamWithReconnect(signal);
     const route = stream.route || currentSession?.route || "direct";
-    const reader = new StreamHTTPReader(stream.readable, signal);
+    if (endpoint.relayedOnly && route === "direct") {
+      try {
+        await stream.readable?.cancel();
+      } catch {
+        // Ignore.
+      }
+      try {
+        await stream.writable?.abort();
+      } catch {
+        // Ignore.
+      }
+      throw new TerminalExposureError("direct stream route is forbidden by relayed_only policy");
+    }
+    const reader = new StreamHTTPReader(stream.readable, signal, streamReadTimeoutMs, onProgress);
     const writer = stream.writable.getWriter();
     const abortWrite = () => {
       void writer.abort(signal.reason).catch(() => {});
@@ -853,12 +983,12 @@ export async function startWebUpgrade(options = {}) {
     }
   }
 
-  async function fetchRangeChunkOverProvider(parsedURL, chunkStart, chunkEnd, lockedETag, sendIfRange, signal) {
+  async function fetchRangeChunkOverProvider(parsedURL, chunkStart, chunkEnd, lockedETag, sendIfRange, signal, onProgress) {
     const hdrs = [["Range", `bytes=${chunkStart}-${chunkEnd}`]];
     if (sendIfRange && lockedETag) {
       hdrs.push(["If-Range", lockedETag]);
     }
-    const { reader, route } = await sendProviderRequest("GET", parsedURL, hdrs, signal);
+    const { reader, route } = await sendProviderRequest("GET", parsedURL, hdrs, signal, onProgress);
     try {
       const head = await reader.readHead();
       signal.throwIfAborted();
@@ -872,6 +1002,7 @@ export async function startWebUpgrade(options = {}) {
       }
       const wantLen = chunkEnd - chunkStart + 1;
       validateResumableChunkHead(head.status, head.headers, chunkStart, chunkEnd, wantLen, lockedETag);
+      onProgress?.();
       const body = await reader.readExactBytes(wantLen);
       return { head, body, route };
     } finally {
@@ -935,6 +1066,9 @@ export async function startWebUpgrade(options = {}) {
     if (responseHasPrivateMarkers(headers)) {
       throw new ProtocolMismatchError("private response headers on public download");
     }
+    if (hasNonIdentityEncoding(headers)) {
+      throw new ProtocolMismatchError("non-identity Content-Encoding on upgraded download");
+    }
     if (status !== 206) {
       throw new ProtocolMismatchError(`expected 206 Partial Content, got ${status}`);
     }
@@ -957,8 +1091,17 @@ export async function startWebUpgrade(options = {}) {
     let committedOffset = plan.start;
     let headCommitted = false;
     const lockedETag = plan.etag;
-    const lockedEncoding = plan.encoding;
     const lockedTotal = plan.total;
+
+    const notifyPreHeadProgress = () => {
+      if (!headCommitted && !signal.aborted) {
+        try {
+          reqPort.postMessage({ type: "progress" });
+        } catch {
+          // Ignore closed port.
+        }
+      }
+    };
 
     while (committedOffset <= plan.end) {
       if (signal.aborted) return;
@@ -978,10 +1121,10 @@ export async function startWebUpgrade(options = {}) {
             lockedETag,
             headCommitted,
             signal,
+            headCommitted ? null : notifyPreHeadProgress,
           );
           const cr = parseContentRangeHeader(res.head.headers.get("content-range") || "");
-          const enc = (res.head.headers.get("content-encoding") || "").trim();
-          if (!cr || cr.total !== lockedTotal || enc !== lockedEncoding) {
+          if (!cr || cr.total !== lockedTotal || hasNonIdentityEncoding(res.head.headers)) {
             throw new ProtocolMismatchError("representation length or Content-Encoding changed");
           }
           chunkResult = res;
@@ -1004,8 +1147,7 @@ export async function startWebUpgrade(options = {}) {
             try {
               const httpsRes = await fetchRangeChunkOverHTTPS(parsedURL, chunkStart, chunkEnd, lockedETag, signal);
               const cr = parseContentRangeHeader(httpsRes.head.headers.get("content-range") || "");
-              const enc = (httpsRes.head.headers.get("content-encoding") || "").trim();
-              if (!cr || cr.total !== lockedTotal || enc !== lockedEncoding) {
+              if (!cr || cr.total !== lockedTotal || hasNonIdentityEncoding(httpsRes.head.headers)) {
                 throw new ProtocolMismatchError("HTTPS fallback representation mismatch");
               }
               chunkResult = httpsRes;
@@ -1044,7 +1186,7 @@ export async function startWebUpgrade(options = {}) {
 
   function buildSynthesizedHeaders(firstChunkHeaders, plan) {
     const out = [];
-    for (const name of ["content-type", "last-modified", "cache-control", "content-disposition", "content-encoding"]) {
+    for (const name of ["content-type", "last-modified", "cache-control", "content-disposition"]) {
       const v = firstChunkHeaders.get(name);
       if (v !== null) out.push([name, v]);
     }
@@ -1082,7 +1224,13 @@ export async function startWebUpgrade(options = {}) {
       void unbindFromWorker();
       return fallback();
     }
-    if (head.status === 403 || head.status === 421 || responseHasPrivateMarkers(head.headers)) {
+    if (
+      head.status === 403 ||
+      head.status === 421 ||
+      responseHasPrivateMarkers(head.headers) ||
+      hasNonIdentityEncoding(head.headers) ||
+      head.headers.has("transfer-encoding")
+    ) {
       return fallback();
     }
 
@@ -1109,8 +1257,16 @@ export async function startWebUpgrade(options = {}) {
     } else if (head.status === 304 || head.status === 204) {
       expectedBodyBytes = 0;
     } else if (head.status === 404 || head.status === 412 || head.status === 416) {
-      const clRaw = head.headers.get("content-length");
-      expectedBodyBytes = method === "HEAD" || clRaw === null ? 0 : Math.max(0, Number(clRaw) || 0);
+      if (method === "HEAD") {
+        expectedBodyBytes = 0;
+      } else {
+        const clRaw = head.headers.get("content-length");
+        const cl = clRaw !== null && /^\d+$/.test(clRaw.trim()) ? Number(clRaw.trim()) : -1;
+        if (cl < 0) {
+          return fallback();
+        }
+        expectedBodyBytes = cl;
+      }
     } else {
       return fallback();
     }
@@ -1178,8 +1334,8 @@ export async function startWebUpgrade(options = {}) {
         type: "portal-upgrade:bind",
         origin: window.location.origin,
         generation: discovery.generation,
-        address: discovery.address || "",
-        name: discovery.name || "",
+        address: endpoint.expectedAddress,
+        name: endpoint.expectedName,
         upgradePaths: discovery.upgrade_paths || [],
         upgradeMinSize: Number(discovery.upgrade_min_size || 0),
         files: discovery.files || {},
@@ -1224,15 +1380,29 @@ export async function startWebUpgrade(options = {}) {
     return { active: false, reason, stats: snapshotStats, close: () => shutdown(false) };
   }
 
+  onWorkerMessage = (ev) => {
+    if (closed || revoked || lifecycle.signal.aborted) return;
+    if (ev.data?.type !== "portal-upgrade:need-bind") return;
+    const ctrl = navigator.serviceWorker.controller;
+    if (!ctrl) return;
+    try {
+      const u = new URL(ctrl.scriptURL);
+      if (u.origin !== window.location.origin || u.pathname !== WORKER_SCRIPT_PATH) return;
+    } catch {
+      return;
+    }
+    if (!rebindInFlight) {
+      rebindInFlight = bindChannelToWorker(ctrl).finally(() => {
+        rebindInFlight = null;
+      });
+    }
+  };
+  navigator.serviceWorker.addEventListener("message", onWorkerMessage);
+
   return {
     active: true,
     generation: discovery.generation,
     stats: snapshotStats,
-    rebind: () => {
-      if (!closed && !revoked && navigator.serviceWorker.controller) {
-        return bindChannelToWorker(navigator.serviceWorker.controller);
-      }
-    },
     close: () => shutdown(false),
     disable: () => shutdown(true),
   };
