@@ -201,10 +201,10 @@ build-wasm:
 	@echo "[wasm] building portal-tunnel wasm..."
 	@mkdir -p cmd/relay-server/dist/tunnel
 	@test "$$(go env GOVERSION)" = "$(GO_TOOLCHAIN_VERSION)"
-	@CGO_ENABLED=0 GOOS=js GOARCH=wasm go build $(GO_BUILD_FLAGS) -o cmd/relay-server/dist/tunnel/portal-js-wasm.wasm ./cmd/portal-tunnel/wasm
+	@CGO_ENABLED=0 GOOS=js GOARCH=wasm go build -buildvcs=false $(GO_BUILD_FLAGS) -o cmd/relay-server/dist/tunnel/portal-js-wasm.wasm ./cmd/portal-tunnel/wasm
 	@cp -f "$$(go env GOROOT)/lib/wasm/wasm_exec.js" cmd/relay-server/dist/tunnel/wasm_exec.js
 
-# The release checkout and the Docker build (without .git) must produce identical native assets.
+# The release checkout and the Docker build (without .git) must produce identical release assets.
 build-tunnel: build-wasm
 	@echo "[tunnel] building portal-tunnel binaries..."
 	@mkdir -p cmd/relay-server/dist/tunnel

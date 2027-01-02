@@ -182,6 +182,45 @@ func TestNativeInstallerChecksNamedPublisherChecksum(t *testing.T) {
 	})
 }
 
+func TestInstallShRejectsNonHTTPSReleaseBaseURL(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("install.sh is the Unix installer")
+	}
+	script, name, _ := Script(false)
+	work := t.TempDir()
+	installer := filepath.Join(work, name)
+	if err := os.WriteFile(installer, []byte(script), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PORTAL_INSTALL_VERSION", types.ReleaseVersion)
+	t.Setenv("HOME", work)
+	t.Setenv("PATH", work+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(work, "portal"), []byte("original"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	for _, publisher := range []string{
+		"http://example.invalid/releases",
+		"ftp://example.invalid/releases",
+		"example.invalid/releases",
+	} {
+		t.Run(publisher, func(t *testing.T) {
+			t.Setenv("PORTAL_RELEASE_BASE_URL", publisher)
+			cmd := exec.CommandContext(t.Context(), "/bin/sh", installer)
+			output, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("accepted non-HTTPS PORTAL_RELEASE_BASE_URL %q: %s", publisher, output)
+			}
+			if !strings.Contains(string(output), "PORTAL_RELEASE_BASE_URL must be an HTTPS release publisher.") {
+				t.Fatalf("installer failed before rejecting non-HTTPS publisher %q: %s", publisher, output)
+			}
+			got, readErr := os.ReadFile(filepath.Join(work, "portal"))
+			if readErr != nil || string(got) != "original" {
+				t.Fatalf("previous installation changed: %q, %v", got, readErr)
+			}
+		})
+	}
+}
+
 func TestVerifyUpdateChecksumValidation(t *testing.T) {
 	validHex := strings.Repeat("ab", 32)
 	got, err := parseVerifyUpdateChecksumExpected([]byte(validHex + "  portal-linux-amd64\n"))
