@@ -124,7 +124,7 @@ accepted in the same command; advanced flags do not require a configuration file
 | `--direct` | bool | `false` | Enable the parallel IVNP Direct Connect listener alongside the untouched HTTPS relay path and publish a signed `direct_statement` in lease metadata (env: `DIRECT_ENABLED`); cannot be combined with `--cache`; with `--discovery=false` and no `--relays`, the tunnel has no HTTPS URL |
 | `--http-route` | string | | HTTP route mapping in `PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT]` form; repeatable; route amounts require `--x402-pay-to` |
 | `--serve` | string | | Serve a local directory or HTML file; unknown paths fall back to the entry HTML |
-| `--gvx` | string | | Run an OCI container image or Linux ELF64 binary in externally installed `rungvx` and expose guest HTTP `<port>` (`1..65535`) via a `127.0.0.1` loopback forward; optional guest command arguments follow `--`; `portal expose` only (not `portal agent`) |
+| `--gvx` | string | | Run an OCI image or Linux ELF64 binary with Portal's embedded gvx runtime and expose guest HTTP `<port>` (`1..65535`) via a `127.0.0.1` loopback forward; optional guest command arguments follow `--`; `portal expose` only (not `portal agent`) |
 | `--tcp` | bool | `false` | Request a dedicated raw TCP port on the relay |
 | `--replica` | bool | `false` | Join HTTP replicas sharing one service identity key and URL; requires a supporting relay; excludes dedicated TCP/UDP ports, relay cache, overlay, email/SAML authentication, and Nano payments; Keyless HTTP replicas need `--name` or a legacy saved name |
 | `--udp` | bool | `false` | Enable public UDP relay in addition to the default stream path |
@@ -388,7 +388,7 @@ exporter verification; see the [security model](/security-model#local-tls-servic
   resolver options alone are invalid. Monitoring cannot be used with raw TCP,
   relay static cache, or browser/WASM exposures.
 - Choose one of `<target>`, `<port> --gvx <image-or-elf>`, `--serve`, or `--http-route`.
-- `--gvx` requires a bare decimal guest `<port>` (`1..65535`) and an externally installed `rungvx` binary with host self-lockdown and supported platform isolation (`whpx` on Windows, `hvf` on macOS, `systrap` or `kvm` with `seccomp` on Linux); it cannot be combined with `host:port` or URL targets, `--serve`, `--http-route`, `--cache`, `--tcp`, `--udp`, or `--udp-addr`, and has no `portal agent` `config.toml` equivalent.
+- `--gvx` requires a bare decimal guest `<port>` (`1..65535`) and [supported host isolation](/unprivileged-sandboxes#prerequisites), not a separate `rungvx` installation. It cannot be combined with `host:port` or URL targets, `--serve`, `--http-route`, `--cache`, `--tcp`, `--udp`, or `--udp-addr`, and has no `portal agent` `config.toml` equivalent. `portal gvx-license` prints the bundled runtime notices.
 - `--gvx-egress` and trailing guest command arguments after `--` require `--gvx`; unknown `--gvx-egress` values fail closed.
 - `--serve` cannot be combined with `--tcp` or `--udp`.
 - `--cache` requires `--serve` and cannot be combined with `--ban-mitm`.

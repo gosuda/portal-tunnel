@@ -1,3 +1,9 @@
+## Embedded gvx runtime
+
+`portal expose 80 --gvx nginx:alpine` runs an isolated workload without a
+separate `rungvx` installation on supported hosts. Run `portal gvx-license`
+for runtime license notices. Building the Go module now requires Go 1.27.5.
+
 ## Breaking URL and cache contract
 
 Only friendly aliases and negotiated Local TLS canonical URLs remain. Old

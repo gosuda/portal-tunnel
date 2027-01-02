@@ -26,20 +26,13 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/sdk/appauth"
 )
 
-func requireGvxRuntime(t *testing.T) {
+func requireGvxRuntime(t *testing.T, portalBin string) {
 	t.Helper()
 	mustRun := os.Getenv("PORTAL_REQUIRE_GVX_E2E") == "1"
-	binPath, err := exec.LookPath("rungvx")
-	if err != nil {
-		if mustRun {
-			t.Fatalf("PORTAL_REQUIRE_GVX_E2E=1 but rungvx is not in PATH: %v", err)
-		}
-		t.Skip("rungvx is not installed in PATH")
-	}
 
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
 	defer cancel()
-	out, err := exec.CommandContext(ctx, binPath, "system", "info", "--format", "json").Output()
+	out, err := exec.CommandContext(ctx, portalBin, "__gvx-info").Output()
 	if err != nil {
 		if mustRun {
 			t.Fatalf("rungvx system info failed: %v", err)
@@ -114,6 +107,8 @@ func startGvxExposeProcess(t *testing.T, portalBin string, extraEnv []string, ar
 	fullArgs := append([]string{"expose", "--log-format=json", "--exit-on-stdin-eof"}, args...)
 	cmd := exec.Command(portalBin, fullArgs...)
 	cmd.Env = append(os.Environ(), extraEnv...)
+	// An external rungvx installation must not be required or selected.
+	cmd.Env = append(cmd.Env, "PATH="+t.TempDir())
 	cmd.Stdin = stdinReader
 	cmd.Stdout = stdoutWriter
 	cmd.Stderr = stderrWriter
@@ -278,9 +273,8 @@ func TestPortalExposeGvxEndToEnd(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds portal and exercises a real rungvx sandbox")
 	}
-	requireGvxRuntime(t)
-
 	portalBin := buildPortalTunnelBinary(t)
+	requireGvxRuntime(t, portalBin)
 	guestBin := buildGvxGuestLinuxBinary(t)
 	relay := startMembershipRelay(t, t.Context())
 

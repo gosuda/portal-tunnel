@@ -49,6 +49,19 @@ var (
 )
 
 func main() {
+	// Run sandbox children before Portal config, logging or identity setup.
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "__gvx-info":
+			os.Exit(runGVX([]string{"system", "info", "--format", "json"}))
+		case "__gvx-run":
+			os.Args[1] = "run"
+			os.Exit(runGVX(os.Args[1:]))
+		case "gvx-license":
+			os.Args[1] = "license"
+			os.Exit(runGVX(os.Args[1:]))
+		}
+	}
 	zerolog.SetGlobalLevel(zerolog.InfoLevel)
 	log.Logger = log.Output(zerolog.NewConsoleWriter())
 	if err := cli.RunCommands(os.Args[1:], os.Stdout, os.Stderr, printRootUsage, map[string]cli.CommandFunc{
@@ -608,6 +621,7 @@ func printRootUsage(w io.Writer) {
 			"portal agent restart [flags]",
 			"portal list [flags]",
 			"portal update [flags]",
+			"portal gvx-license [-list]",
 			"portal version",
 		},
 		[]string{
@@ -682,7 +696,7 @@ func printExposeUsage(w io.Writer) {
 		group.PrintDefaults()
 	}
 	cli.WriteHelpSection(w, "Sandbox (--gvx)", []string{
-		"Runs only the workload in rungvx (--privileged=false, LAN-isolated, no host mounts); Portal and identity stay on the host",
+		"Uses the built-in gvx runtime in a separate process (unprivileged, LAN-isolated, no host mounts); no rungvx install needed",
 		"Public and listed on discovered relays by default; add --auth to restrict visitors, --hide to unlist, and --gvx-egress deny to block guest internet/DNS egress",
 	})
 	cli.WriteHelpSection(w, "Loopback", []string{

@@ -57,7 +57,7 @@ portal expose 80 --gvx nginx:alpine --name my-app --identity-path /absolute/path
 portal expose 8000 --gvx python:3.12-alpine --gvx-egress deny --name my-app --identity-path /absolute/path/to/identity.json -- python3 -m http.server 8000
 ```
 
-Requires externally installed `rungvx` with host lockdown (`whpx` on Windows, `hvf` on macOS, `systrap` or `kvm` with `seccomp` on Linux). Runs only the workload in `rungvx` (`--privileged=false`, LAN-isolated, no host mounts, Portal secrets scrubbed from child env), forwards guest HTTP `<port>` to `127.0.0.1`, and waits for guest HTTP reachability before starting relay exposure.
+Portal includes gvx and runs it in a separate child process. Do not install `rungvx` for `--gvx`. Host lockdown is still required (`whpx` on Windows, `hvf` on Apple Silicon with a hypervisor-entitled Portal binary, `systrap` or `kvm` with `seccomp` on Linux). Portal runs the workload unprivileged without host mounts, scrubs Portal secrets from the child environment and waits for guest HTTP on `127.0.0.1` before publishing.
 
 Multiple HTTP services:
 

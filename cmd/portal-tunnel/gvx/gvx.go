@@ -28,7 +28,6 @@ const (
 	EgressNAT  = "nat"
 	EgressDeny = "deny"
 
-	runtimeBin          = "rungvx"
 	infoTimeout         = 15 * time.Second
 	startupReadyTimeout = 30 * time.Second
 	probeRequestTimeout = 2 * time.Second
@@ -157,20 +156,20 @@ func verifyRuntime(ctx context.Context, binPath string, env []string) error {
 	infoCtx, cancel := context.WithTimeout(ctx, infoTimeout)
 	defer cancel()
 
-	cmd := exec.CommandContext(infoCtx, binPath, "system", "info", "--format", "json")
+	cmd := exec.CommandContext(infoCtx, binPath, "__gvx-info")
 	cmd.Env = env
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
 		if detail := strings.TrimSpace(stderr.String()); detail != "" {
-			return fmt.Errorf("probe gvx runtime (%s system info): %w: %s", runtimeBin, err, detail)
+			return fmt.Errorf("probe embedded gvx runtime: %w: %s", err, detail)
 		}
-		return fmt.Errorf("probe gvx runtime (%s system info): %w", runtimeBin, err)
+		return fmt.Errorf("probe embedded gvx runtime: %w", err)
 	}
 	var info systemInfo
 	if err := json.Unmarshal(stdout.Bytes(), &info); err != nil {
-		return fmt.Errorf("decode %s system info JSON: %w", runtimeBin, err)
+		return fmt.Errorf("decode embedded gvx system info: %w", err)
 	}
 	return validateSystemInfo(runtime.GOOS, info)
 }
@@ -257,7 +256,7 @@ func buildRunArgs(cfg Config, policyPath string) ([]string, error) {
 		return nil, fmt.Errorf("unsupported gvx egress mode %q", cfg.Egress)
 	}
 	return append([]string{
-		"run", "--backend=auto", "--privileged=false",
+		"__gvx-run", "--backend=auto", "--privileged=false",
 		"-net=" + netSpec,
 		fmt.Sprintf("-p=127.0.0.1:0:%d/tcp", cfg.GuestPort),
 		"--", cfg.Target,
@@ -315,9 +314,9 @@ type Workload struct {
 // Start verifies rungvx isolation capabilities, boots the confined workload,
 // and returns once its host loopback HTTP forward answers requests.
 func Start(ctx context.Context, cfg Config) (_ *Workload, err error) {
-	binPath, err := exec.LookPath(runtimeBin)
+	binPath, err := os.Executable()
 	if err != nil {
-		return nil, fmt.Errorf("%s not found in PATH; install gvx (https://github.com/gfire-sigs/gvx) to use --gvx: %w", runtimeBin, err)
+		return nil, fmt.Errorf("locate Portal for embedded gvx: %w", err)
 	}
 	env := scrubEnviron(os.Environ())
 	if err := verifyRuntime(ctx, binPath, env); err != nil {

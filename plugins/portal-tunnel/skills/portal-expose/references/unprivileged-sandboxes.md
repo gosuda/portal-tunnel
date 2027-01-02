@@ -14,6 +14,8 @@ Follow the main skill's installation, exposure, authentication and lifecycle rul
 
 ## Pattern 1: Host-Side Portal (Default for Untrusted Code)
 
+`--gvx` uses Portal's embedded runtime in a separate process, not `rungvx` on PATH. Only manual `rungvx` commands require a standalone installation. On Apple Silicon the Portal executable itself needs the [gvx hypervisor entitlements](https://github.com/gfire-sigs/gvx/blob/v0.46.10032026123100/entitlements.plist); Intel Mac builds do not include gvx. Never bypass a failed isolation check.
+
 Single-command supervised preview (no host mounts, Portal and identity stay on the host):
 
 ```bash

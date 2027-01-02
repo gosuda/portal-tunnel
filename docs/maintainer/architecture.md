@@ -68,8 +68,11 @@ granted friendly alias. The Local TLS canonical origin remains tunnel-owned.
   the only entry; the agent package owns tunnel lifecycle and never imports
   the dashboard.
 
-- `cmd/portal-tunnel/gvx`: owns `rungvx` workload supervision for `portal expose --gvx`:
-  host isolation capability verification (`rungvx system info`), environment
+- `cmd/portal-tunnel` links `z.gfire.dev/gvx/pkg/rungvx` on supported targets.
+  It re-executes the Portal binary for runtime probes and guest execution,
+  dispatching before Portal configuration and identity setup. The parent
+  retains the tunnel and publisher keys. `cmd/portal-tunnel/gvx` owns
+  host isolation capability verification, environment
   scrubbing, temporary host-NAT deny policy files, loopback port-forward parsing,
   HTTP readiness probing, and child process-tree confinement. `cmd/portal-tunnel`
   parses CLI flags and feeds `Workload.UpstreamURL()` into `tunnel.Config`,

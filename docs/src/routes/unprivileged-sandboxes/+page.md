@@ -21,9 +21,9 @@ A Portal process in the same guest shares the workload's security boundary. A se
 
 ## Prerequisites
 
-- Install `rungvx` and meet its platform/backend requirements using the [gvx setup guide](https://github.com/gfire-sigs/gvx#install). Rootless execution does not remove platform setup requirements; follow its [security model](https://github.com/gfire-sigs/gvx/blob/main/SECURITY.md) when choosing a backend for untrusted code:
+- `portal expose --gvx` runs the embedded gvx runtime in a separate copy of the Portal process. No `rungvx` installation is needed. Only the manual examples that call `rungvx` directly need the [standalone CLI](https://github.com/gfire-sigs/gvx#install). Follow the [gvx security model](https://github.com/gfire-sigs/gvx/blob/main/SECURITY.md) for host requirements:
   - **Windows (`amd64`, `arm64`)**: Requires Windows Hypervisor Platform (`whpx`) and host self-lockdown (`restricted-token+job-object+file-broker`). Windows `systrap` lacks hardware or kernel syscall isolation and is rejected for `portal expose --gvx`.
-  - **macOS (`darwin/arm64`)**: Requires Apple Silicon `Hypervisor.framework` (`hvf`) and Seatbelt lockdown.
+  - **macOS (`darwin/arm64`)**: Requires Apple Silicon `Hypervisor.framework` (`hvf`) and Seatbelt lockdown. The **Portal executable** must be signed with the [gvx hypervisor entitlements](https://github.com/gfire-sigs/gvx/blob/v0.46.10032026123100/entitlements.plist). For a local build use `codesign --sign - --entitlements entitlements.plist --force ./portal`. Intel Mac builds do not include gvx.
   - **Linux (`amd64`, `arm64`)**: Uses `systrap` (or `kvm`) with `seccomp` (and Landlock where the host kernel provides it).
 - These examples use Bash. The host-side example assumes `portal` is installed on the host; see [Getting Started](/getting-started). The installer prints its actual destination. It may update a shell profile, but cannot update the calling shell's PATH. If it installed to a user bin directory, run `export PATH="$HOME/.local/bin:$HOME/bin:$PATH"` in the current shell.
 - Allow DNS resolution and outbound HTTPS to the selected relays from the machine running Portal. Image pulls and package installation also need access to their registries and repositories before guest entry.
@@ -66,7 +66,7 @@ portal expose 8000 --gvx python:3.12-alpine --gvx-egress deny \
 
 `portal expose <port> --gvx <image>` enforces these boundaries:
 
-- Checks `rungvx system info --format json` before publishing and fails closed if `rungvx` is absent, host lockdown is disabled, or the platform lacks required isolation (`whpx` on Windows, `hvf` on macOS, `systrap` or `kvm` with `seccomp` on Linux).
+- Probes the embedded runtime before publishing and fails closed if host lockdown is disabled or the platform lacks required isolation. It never searches `PATH` for `rungvx`.
 - Runs `rungvx` with `--backend=auto --privileged=false`, mounts no host directories or volumes, scrubs Portal identity, authentication, and payment secrets (`IDENTITY_JSON`, `IDENTITY_PATH`, `AUTH_*`, `CSPR_CLOUD_API_KEY`) from the `rungvx` environment, and binds `-p 127.0.0.1:0:<port>/tcp` on host loopback only.
 - Waits for an HTTP response from the forwarded guest service before registering the tunnel, stops publishing if the guest exits, and terminates the `rungvx` process tree on startup failure, relay failure, `SIGINT`/`SIGTERM`, or `--exit-on-stdin-eof`.
 - Keeps inbound access control separate from guest outbound policy: exposure is unauthenticated and publicly listed on discovered relays by default unless `--auth`, `--hide`, or `--relays <url> --discovery=false` is configured.

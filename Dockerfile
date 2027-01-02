@@ -10,7 +10,7 @@ COPY frontend/ ./
 COPY shared/ /src/shared/
 RUN npm run build
 
-FROM --platform=$BUILDPLATFORM golang:1.27.4 AS go-builder
+FROM --platform=$BUILDPLATFORM golang:1.27.5 AS go-builder
 WORKDIR /src
 
 RUN apt-get update && apt-get install -y --no-install-recommends \

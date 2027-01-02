@@ -1,9 +1,7 @@
 package gvx
 
 import (
-	"context"
 	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -210,7 +208,7 @@ func TestBuildRunArgsAndDenyPolicy(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantNAT := []string{
-		"run",
+		"__gvx-run",
 		"--backend=auto",
 		"--privileged=false",
 		"-net=nat,isolate-lan",
@@ -278,17 +276,5 @@ func TestParsePublishedAddr(t *testing.T) {
 		if _, matched, err := parsePublishedAddr(bad, 80); !matched || err == nil {
 			t.Errorf("parsePublishedAddr(%q) = (matched=%v, err=%v), want matched error", bad, matched, err)
 		}
-	}
-}
-
-func TestStartFailsClosedWhenMissing(t *testing.T) {
-	t.Setenv("PATH", filepath.Join(t.TempDir(), "empty-bin"))
-	_, err := Start(context.Background(), Config{
-		Target:    "nginx:alpine",
-		Egress:    EgressNAT,
-		GuestPort: 80,
-	})
-	if err == nil || !strings.Contains(err.Error(), "rungvx not found in PATH") {
-		t.Fatalf("Start without rungvx = %v, want clear missing-runtime error", err)
 	}
 }
