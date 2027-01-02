@@ -1,4 +1,3 @@
-import { RELAY_API_PATHS } from "@/lib/apiPaths";
 import { normalizeExposeName } from "../../../shared/tunnel/expose-name";
 import type { ShareInput } from "../../../shared/tunnel/share-input";
 import { formatToken, type TunnelCommandOS } from "../../../shared/tunnel/shell";
@@ -49,31 +48,14 @@ export function buildTunnelCommandParts({
     : [...leadingArgs, ...exposeArgs];
   const runBlock = ["portal http", ...exposeOptions].join(" ");
 
-  const installBlock = buildInstallBlock(currentOrigin, os);
+  const installBlock = buildInstallBlock(os);
   return { installBlock, runBlock, command: `${installBlock}\n${runBlock}` };
 }
 
-function buildInstallBlock(currentOrigin: string, os: TunnelCommandOS): string {
-  const path = os === "windows" ? RELAY_API_PATHS.install.powershell : RELAY_API_PATHS.install.shell;
-  const url = formatToken(new URL(path, currentOrigin).toString(), os);
+function buildInstallBlock(os: TunnelCommandOS): string {
+  const release = "https://github.com/gosuda/portal-tunnel/releases/latest/download";
   if (os === "windows") {
-    return `$ProgressPreference = 'SilentlyContinue';\nirm ${url} | iex;`;
+    return `$ProgressPreference = 'SilentlyContinue';\nirm ${release}/install.ps1 -ErrorAction Stop | iex -ErrorAction Stop;`;
   }
-  const curlFlags = isLocalRelayOrigin(currentOrigin) ? "-fksSL" : "-fsSL";
-  return `curl ${curlFlags} ${url} | bash && export PATH="$HOME/.local/bin:$HOME/bin:$PATH"`;
-}
-
-export function isLocalRelayOrigin(origin: string): boolean {
-  try {
-    const hostname = new URL(origin).hostname.trim().toLowerCase();
-    return (
-      hostname === "localhost" ||
-      hostname === "127.0.0.1" ||
-      hostname === "::1" ||
-      hostname === "[::1]" ||
-      hostname.endsWith(".localhost")
-    );
-  } catch {
-    return false;
-  }
+  return `bash -o pipefail -c 'curl -fsSL ${release}/install.sh | bash' && export PATH="$HOME/.local/bin:$HOME/bin:$PATH" &&`;
 }

@@ -32,6 +32,14 @@ existing registration, renewal, restart, TLS, cache, and replica tests and E2Es.
 Adding a supported release requires real lifecycle coverage against that pinned
 module. The matrix does not promise support for every historical `v2` SDK.
 
+When bumping `[release].version` in `config.toml`, push the matching `vX.Y.Z`
+git tag right after the bump lands on `main`. Pushes to `main` immediately
+publish `ghcr.io/gosuda/portal:latest` with `config.toml`'s tag embedded into
+`/api/install.sh` and `/api/install.ps1`, while GitHub Release binaries and
+checksums are only uploaded from the `v*` tag build. Leaving `main` bumped
+without its tag makes `/api/install.{sh,ps1}` on `:latest` point at a release
+that does not exist yet.
+
 ## Negotiation and additive changes
 
 `GET /sdk/domain` reports:

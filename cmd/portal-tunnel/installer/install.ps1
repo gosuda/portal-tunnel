@@ -1,5 +1,12 @@
 $ErrorActionPreference = "Stop"
-$BaseUrl = if ($env:BASE_URL) { $env:BASE_URL } else { "https://github.com/gosuda/portal-tunnel/releases/latest/download" }
+$Version = if ($env:PORTAL_INSTALL_VERSION) { $env:PORTAL_INSTALL_VERSION } else { "@PORTAL_VERSION@" }
+if ($Version -cnotmatch '\Av[0-9][a-zA-Z0-9.+-]*\z') {
+    throw "Set PORTAL_INSTALL_VERSION to an exact release tag such as v2.8.0."
+}
+$Publisher = if ($env:PORTAL_RELEASE_BASE_URL) { $env:PORTAL_RELEASE_BASE_URL.TrimEnd('/') } else { "@PORTAL_RELEASE_BASE_URL@" }
+if (([uri]$Publisher).Scheme -ne 'https') { throw "PORTAL_RELEASE_BASE_URL must be an HTTPS release publisher." }
+$ReleaseUrl = "$Publisher/download/$Version"
+$BaseUrl = if ($env:BASE_URL) { $env:BASE_URL.TrimEnd('/') } else { $ReleaseUrl }
 $RelayUrl = if ($env:RELAY_URL) { $env:RELAY_URL } else { "https://your-relay.example.com" }
 $OriginalSecurityProtocol = [System.Net.ServicePointManager]::SecurityProtocol
 $OriginalCertCallback = [System.Net.ServicePointManager]::ServerCertificateValidationCallback
@@ -198,6 +205,21 @@ function Invoke-PortalDownload([string]$Uri, [string]$OutFile) {
     return Invoke-PortalDownloadLegacy -Uri $Uri -OutFile $OutFile
 }
 
+function Get-PortalFileSha256([string]$Path) {
+    $Sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $Stream = [System.IO.File]::OpenRead($Path)
+        try {
+            $HashBytes = $Sha256.ComputeHash($Stream)
+        } finally {
+            $Stream.Dispose()
+        }
+        return [System.BitConverter]::ToString($HashBytes).Replace("-", "").ToLowerInvariant()
+    } finally {
+        $Sha256.Dispose()
+    }
+}
+
 function Install-PortalBinary([string]$Source, [string]$Destination) {
     # Stage on the destination volume before touching the live executable.
     $Stage = "$Destination.$([Guid]::NewGuid()).tmp"
@@ -234,36 +256,48 @@ try {
         throw "Unsupported architecture: $Arch"
     }
 
-    $BinPathPrefix = if ($env:BIN_PATH_PREFIX) { $env:BIN_PATH_PREFIX.Trim() } else { "" }
-    if ($env:BIN_URL) {
-        $BinUrl = $env:BIN_URL
-    } elseif ([string]::IsNullOrWhiteSpace($BinPathPrefix)) {
-        $BinUrl = "$BaseUrl/portal-windows-$PortalArch.exe"
-    } else {
-        $BinUrl = "$BaseUrl/$BinPathPrefix/windows-$PortalArch"
+    $Filename = "portal-windows-$PortalArch.exe"
+    $BinUrl = if ($env:BIN_URL) { $env:BIN_URL } else { "$BaseUrl/$Filename" }
+    $PublishedChecksum = "$ReleaseUrl/$Filename.sha256"
+    $ChecksumUrl = if ($env:CHECKSUM_URL) { $env:CHECKSUM_URL } else { $PublishedChecksum }
+    $ChecksumUri = [uri]$ChecksumUrl
+    if ($ChecksumUrl -cne $PublishedChecksum) {
+        $suffix = "/$Version/$Filename.sha256"
+        if (!$ChecksumUrl.StartsWith('file:///') -or $ChecksumUri.IsUnc -or
+            !($ChecksumUri.LocalPath -replace '\\', '/').EndsWith($suffix, [StringComparison]::Ordinal)) {
+            throw "Use the tagged publisher checksum or a trusted local checksum ending in $suffix."
+        }
     }
-    $ChecksumUrl = if ($env:CHECKSUM_URL) { $env:CHECKSUM_URL } else { "$BinUrl.sha256" }
     $WorkDir = Join-Path $env:TEMP ("portal-install-" + [Guid]::NewGuid().ToString())
     New-Item -ItemType Directory -Force -Path $WorkDir | Out-Null
     $BinPath = Join-Path $WorkDir "portal.exe"
 
     Write-Host "Downloading portal (windows/$PortalArch)..."
-    Invoke-PortalDownload -Uri $BinUrl -OutFile $BinPath
+    $BinaryUri = [uri]$BinUrl
+    if ($BinaryUri.IsFile) {
+        Copy-Item -LiteralPath $BinaryUri.LocalPath -Destination $BinPath
+    } else {
+        Invoke-PortalDownload -Uri $BinUrl -OutFile $BinPath
+    }
 
     Write-Host "Verifying SHA256 checksum..."
-    $ChecksumResponse = Invoke-PortalDownload -Uri $ChecksumUrl -OutFile ""
-    if ($ChecksumResponse.Content -is [byte[]]) {
-        $ChecksumPayload = [System.Text.Encoding]::UTF8.GetString($ChecksumResponse.Content)
+    if ($ChecksumUri.IsFile) {
+        $ChecksumPayload = [IO.File]::ReadAllText($ChecksumUri.LocalPath)
     } else {
-        $ChecksumPayload = [string]$ChecksumResponse.Content
+        $ChecksumResponse = Invoke-PortalDownload -Uri $ChecksumUrl -OutFile ""
+        if ($ChecksumResponse.Content -is [byte[]]) {
+            $ChecksumPayload = [System.Text.Encoding]::UTF8.GetString($ChecksumResponse.Content)
+        } else {
+            $ChecksumPayload = [string]$ChecksumResponse.Content
+        }
     }
-    $ChecksumMatch = [regex]::Match($ChecksumPayload, '([A-Fa-f0-9]{64})')
+    $ChecksumPattern = '\A([a-fA-F0-9]{64})[ \t]+' + [regex]::Escape($Filename) + '(?:\r?\n)?\z'
+    $ChecksumMatch = [regex]::Match($ChecksumPayload, $ChecksumPattern)
     if (-not $ChecksumMatch.Success) {
-        throw "Invalid checksum payload from $ChecksumUrl. Expected '<sha256>  <filename>'."
+        throw "Expected a SHA-256 checksum for $Filename from $ChecksumUrl."
     }
-
     $ExpectedHash = $ChecksumMatch.Groups[1].Value.ToLowerInvariant()
-    $ActualHash = (Get-FileHash -Algorithm SHA256 -Path $BinPath).Hash.ToLowerInvariant()
+    $ActualHash = Get-PortalFileSha256 -Path $BinPath
     if ($ActualHash -ne $ExpectedHash) {
         throw "Checksum mismatch for portal binary."
     }

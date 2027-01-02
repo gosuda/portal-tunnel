@@ -126,8 +126,8 @@ jobs:
             CGO_ENABLED=0 GOOS=linux GOARCH="${GOARCH}" go build -trimpath -ldflags "-s -w" -o "${out}" ./cmd/relay-server
           done
 
-          cp cmd/portal-tunnel/installer/install.sh release/install.sh
-          cp cmd/portal-tunnel/installer/install.ps1 release/install.ps1
+          go run ./cmd/internal/release-installers release
+          cp cmd/portal-tunnel/installer/install_from_relay.py release/
 
       - name: Generate SHA256 checksums
         shell: bash

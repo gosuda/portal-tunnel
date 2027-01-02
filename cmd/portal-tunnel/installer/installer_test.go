@@ -3,81 +3,221 @@ package installer
 import (
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
+	"encoding/pem"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	"github.com/gosuda/portal-tunnel/v2/types"
 )
 
-func TestRelayScriptShell(t *testing.T) {
-	script, filename, contentType, err := RelayScript("https://relay.example.com", false)
-	if err != nil {
-		t.Fatalf("RelayScript failed: %v", err)
+func TestNativeInstallerChecksNamedPublisherChecksum(t *testing.T) {
+	for _, isWin := range []bool{false, true} {
+		rendered, renderedName, _ := Script(isWin)
+		if !strings.Contains(rendered, types.ReleaseVersion) || strings.Contains(rendered, "@PORTAL_VERSION@") {
+			t.Fatalf("%s did not embed %s cleanly", renderedName, types.ReleaseVersion)
+		}
+		if !strings.Contains(rendered, types.OfficialReleaseBaseURL) || strings.Contains(rendered, "@PORTAL_RELEASE_BASE_URL@") {
+			t.Fatalf("%s did not embed %s cleanly", renderedName, types.OfficialReleaseBaseURL)
+		}
+		if !isWin && strings.Contains(rendered, "\r") {
+			t.Fatalf("%s contains carriage returns", renderedName)
+		}
 	}
-	if filename != "install.sh" {
-		t.Errorf("expected install.sh, got %q", filename)
+	binary, ok := AssetFilename(runtime.GOOS + "-" + runtime.GOARCH)
+	if !ok {
+		t.Skip("no native release for this platform")
 	}
-	if contentType != "text/x-shellscript" {
-		t.Errorf("expected text/x-shellscript, got %q", contentType)
+	windows := runtime.GOOS == "windows"
+	script, name, _ := Script(windows)
+	work := t.TempDir()
+	installer := filepath.Join(work, name)
+	source := filepath.Join(work, binary)
+	checksums := filepath.Join(work, types.ReleaseVersion)
+	if err := os.Mkdir(checksums, 0700); err != nil {
+		t.Fatal(err)
 	}
-	if strings.Contains(script, "\r") {
-		t.Errorf("expected shell script to contain no carriage returns (\\r), but found one")
+	sidecar := filepath.Join(checksums, binary+".sha256")
+	payload := []byte("published binary")
+	for path, data := range map[string][]byte{installer: []byte(script), source: payload} {
+		if err := os.WriteFile(path, data, 0600); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if !strings.Contains(script, "BASE_URL='https://relay.example.com'") {
-		t.Errorf("expected script to contain BASE_URL override")
+	fileURL := func(path string) string {
+		path = filepath.ToSlash(path)
+		if windows {
+			path = "/" + path
+		}
+		return (&url.URL{Scheme: "file", Path: path}).String()
 	}
-}
 
-func TestRelayShellScriptLineEndings(t *testing.T) {
-	const script = "#!/usr/bin/env sh\nset -eu\necho hello\n"
-	const expected = "#!/usr/bin/env sh\n" +
-		"BASE_URL='https://relay.example.com'\n" +
-		"RELAY_URL='https://relay.example.com'\n" +
-		"BIN_PATH_PREFIX='api/install/bin'\n" +
-		"set -eu\necho hello\n"
+	t.Setenv("PORTAL_INSTALL_VERSION", types.ReleaseVersion)
+	t.Setenv("BIN_URL", fileURL(source))
+	t.Setenv("CHECKSUM_URL", fileURL(sidecar))
+	t.Setenv("HOME", work)
+	t.Setenv("LOCALAPPDATA", work)
+	t.Setenv("PATH", work+string(os.PathListSeparator)+os.Getenv("PATH"))
+	// If verification regresses, even the Windows installer must stop before modifying the user PATH.
+	if windows {
+		emptyModules := filepath.Join(work, "empty-ps-modules")
+		if err := os.Mkdir(emptyModules, 0700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PSModulePath", emptyModules)
+		if err := os.WriteFile(filepath.Join(work, "portal"), []byte("not a directory"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := os.WriteFile(filepath.Join(work, "portal"), []byte("original"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	run := func(t *testing.T) ([]byte, error) {
+		t.Helper()
+		var cmd *exec.Cmd
+		if windows {
+			cmd = exec.CommandContext(t.Context(), "powershell.exe", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", installer)
+		} else {
+			cmd = exec.CommandContext(t.Context(), "/bin/sh", installer)
+		}
+		return cmd.CombinedOutput()
+	}
+	digest := fmt.Sprintf("%x", sha256.Sum256(payload))
 	for _, tc := range []struct {
-		name, newline string
+		name, checksum, rejection string
 	}{
-		{"LF", "\n"},
-		{"CRLF", "\r\n"},
-		{"CR", "\r"},
+		{"wrong filename", digest + "  other-platform\n", "Expected a SHA-256 checksum"},
+		{"wrong digest", fmt.Sprintf("%064x  %s\n", 0, binary), "Checksum mismatch"},
+		{"ambiguous records", digest + "  " + binary + "\n" + digest + "  " + binary + "\n", "Expected a SHA-256 checksum"},
+		{"unavailable checksum", "", "missing"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			input := strings.ReplaceAll(script, "\n", tc.newline)
-			result := relayShellScript("https://relay.example.com", input)
-			if result != expected {
-				t.Errorf("normalized script = %q, want %q", result, expected)
+			if tc.checksum == "" {
+				t.Setenv("CHECKSUM_URL", fileURL(filepath.Join(work, "missing", types.ReleaseVersion, binary+".sha256")))
+			} else if err := os.WriteFile(sidecar, []byte(tc.checksum), 0600); err != nil {
+				t.Fatal(err)
+			}
+			output, err := run(t)
+			if err == nil {
+				t.Fatalf("installed with %s: %s", tc.name, output)
+			}
+			if !strings.Contains(string(output), tc.rejection) {
+				t.Fatalf("installer failed before checking %s: %s", tc.name, output)
+			}
+			if !windows {
+				got, err := os.ReadFile(filepath.Join(work, "portal"))
+				if err != nil || string(got) != "original" {
+					t.Fatalf("previous installation changed: %q, %v", got, err)
+				}
 			}
 		})
 	}
+	t.Run("percent-encoded plus tag", func(t *testing.T) {
+		tag := types.ReleaseVersion + "+build.1"
+		dir := filepath.Join(work, tag)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		encoded := filepath.Join(dir, binary+".sha256")
+		if err := os.WriteFile(encoded, fmt.Appendf(nil, "%064x  %s\n", 0, binary), 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PORTAL_INSTALL_VERSION", tag)
+		t.Setenv("CHECKSUM_URL", strings.ReplaceAll(fileURL(encoded), "+", "%2B"))
+		output, err := run(t)
+		if err == nil || !strings.Contains(string(output), "Checksum mismatch") {
+			t.Fatalf("expected checksum mismatch for percent-encoded plus tag, got err=%v: %s", err, output)
+		}
+	})
+	t.Run("untrusted checksum URL", func(t *testing.T) {
+		t.Setenv("PORTAL_INSTALL_VERSION", "")
+		t.Setenv("CHECKSUM_URL", "https://127.0.0.1:1/"+types.ReleaseVersion+"/"+binary+".sha256")
+		output, err := run(t)
+		if err == nil || !strings.Contains(string(output), "Use the tagged publisher checksum") {
+			t.Fatalf("expected untrusted checksum URL rejection, got err=%v: %s", err, output)
+		}
+	})
+	t.Run("default checksum uses publisher", func(t *testing.T) {
+		if err := os.WriteFile(source+".sha256", []byte(digest+"  "+binary+"\n"), 0600); err != nil {
+			t.Fatal(err)
+		}
+		wantPath := "/download/" + types.ReleaseVersion + "/" + binary + ".sha256"
+		var publisherHits atomic.Int32
+		publisher := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path != wantPath {
+				http.NotFound(w, r)
+				return
+			}
+			publisherHits.Add(1)
+			_, _ = fmt.Fprintf(w, "%064x  %s\n", 0, binary)
+		}))
+		defer publisher.Close()
+
+		caPath := filepath.Join(work, "publisher-ca.pem")
+		caPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: publisher.Certificate().Raw})
+		if err := os.WriteFile(caPath, caPEM, 0600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CURL_CA_BUNDLE", caPath)
+		t.Setenv("SSL_CERT_FILE", caPath)
+		t.Setenv("PORTAL_INSTALL_VERSION", "")
+		t.Setenv("PORTAL_RELEASE_BASE_URL", publisher.URL)
+		t.Setenv("BASE_URL", strings.TrimSuffix(fileURL(source), "/"+binary))
+		t.Setenv("BIN_URL", "")
+		t.Setenv("CHECKSUM_URL", "")
+		output, err := run(t)
+		if err == nil || !strings.Contains(string(output), "Checksum mismatch") {
+			t.Fatalf("expected checksum mismatch from publisher checksum, got err=%v: %s", err, output)
+		}
+		if got := publisherHits.Load(); got != 1 {
+			t.Fatalf("publisher checksum hits = %d, want 1 (path %s)", got, wantPath)
+		}
+	})
 }
 
-func TestRelayScript_PowerShell(t *testing.T) {
-	script, filename, contentType, err := RelayScript("https://relay.example.com", true)
-	if err != nil {
-		t.Fatalf("RelayScript failed: %v", err)
+func TestInstallShRejectsNonHTTPSReleaseBaseURL(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("install.sh is the Unix installer")
 	}
-	if filename != "install.ps1" {
-		t.Errorf("expected install.ps1, got %q", filename)
+	script, name, _ := Script(false)
+	work := t.TempDir()
+	installer := filepath.Join(work, name)
+	if err := os.WriteFile(installer, []byte(script), 0600); err != nil {
+		t.Fatal(err)
 	}
-	if contentType != "text/plain; charset=utf-8" {
-		t.Errorf("expected text/plain; charset=utf-8, got %q", contentType)
+	t.Setenv("PORTAL_INSTALL_VERSION", types.ReleaseVersion)
+	t.Setenv("HOME", work)
+	t.Setenv("PATH", work+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(filepath.Join(work, "portal"), []byte("original"), 0700); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(script, "$env:BASE_URL = 'https://relay.example.com'") {
-		t.Errorf("expected powershell script to contain BASE_URL override")
-	}
-}
-
-func TestRelayScript_EmptyPortalURL(t *testing.T) {
-	_, _, _, err := RelayScript("   ", false)
-	if !errors.Is(err, errPortalURLIsRequired) {
-		t.Errorf("expected errPortalURLIsRequired, got %v", err)
+	for _, publisher := range []string{
+		"http://example.invalid/releases",
+		"ftp://example.invalid/releases",
+		"example.invalid/releases",
+	} {
+		t.Run(publisher, func(t *testing.T) {
+			t.Setenv("PORTAL_RELEASE_BASE_URL", publisher)
+			cmd := exec.CommandContext(t.Context(), "/bin/sh", installer)
+			output, err := cmd.CombinedOutput()
+			if err == nil {
+				t.Fatalf("accepted non-HTTPS PORTAL_RELEASE_BASE_URL %q: %s", publisher, output)
+			}
+			if !strings.Contains(string(output), "PORTAL_RELEASE_BASE_URL must be an HTTPS release publisher.") {
+				t.Fatalf("installer failed before rejecting non-HTTPS publisher %q: %s", publisher, output)
+			}
+			got, readErr := os.ReadFile(filepath.Join(work, "portal"))
+			if readErr != nil || string(got) != "original" {
+				t.Fatalf("previous installation changed: %q, %v", got, readErr)
+			}
+		})
 	}
 }
 
@@ -118,9 +258,10 @@ func TestPowerShellDownloadLoopbackTLSAndRedirectSafety(t *testing.T) {
 		t.Skip("PowerShell runtime not available")
 	}
 
-	functionsOnly, _, ok := strings.Cut(installPowerShellScript, "\n$WorkDir = $null")
+	psScript, _, _ := Script(true)
+	functionsOnly, _, ok := strings.Cut(psScript, "\n$WorkDir = $null")
 	if !ok {
-		functionsOnly, _, ok = strings.Cut(strings.ReplaceAll(installPowerShellScript, "\r\n", "\n"), "\n$WorkDir = $null")
+		functionsOnly, _, ok = strings.Cut(strings.ReplaceAll(psScript, "\r\n", "\n"), "\n$WorkDir = $null")
 	}
 	if !ok {
 		t.Fatal("could not isolate download helpers in install.ps1")

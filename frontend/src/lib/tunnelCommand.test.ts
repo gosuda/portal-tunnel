@@ -4,10 +4,7 @@ import { describe, expect, it, vi } from "vitest";
 
 import { TunnelCommandForm } from "@/components/TunnelCommandForm";
 import { classifyShareInput } from "../../../shared/tunnel/share-input";
-import {
-  buildTunnelCommandParts,
-  isLocalRelayOrigin,
-} from "@/lib/tunnelCommand";
+import { buildTunnelCommandParts } from "@/lib/tunnelCommand";
 
 describe("tunnelCommand", () => {
   it("updates generated command across target presets, name, and platform toggle", () => {
@@ -47,7 +44,7 @@ describe("tunnelCommand", () => {
       const origin = window.location.origin;
       expect(writeText).toHaveBeenCalledWith([
         `$ProgressPreference = 'SilentlyContinue';`,
-        `irm ${origin}/api/install.ps1 | iex;`,
+        `irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 -ErrorAction Stop | iex -ErrorAction Stop;`,
         `portal http --serve index.html --relays ${origin}`,
       ].join("\n"));
     } finally {
@@ -65,7 +62,7 @@ describe("tunnelCommand", () => {
 
     expect(command).toBe(
       [
-        `curl -fksSL https://localhost/api/install.sh | bash && export PATH="$HOME/.local/bin:$HOME/bin:$PATH"`,
+        `bash -o pipefail -c 'curl -fsSL https://github.com/gosuda/portal-tunnel/releases/latest/download/install.sh | bash' && export PATH="$HOME/.local/bin:$HOME/bin:$PATH" &&`,
         "portal http 3000 --name my-app --relays https://localhost",
       ].join("\n")
     );
@@ -84,7 +81,7 @@ describe("tunnelCommand", () => {
     ).toBe(
       [
         `$ProgressPreference = 'SilentlyContinue';`,
-        `irm https://relay.example.com/api/install.ps1 | iex;`,
+        `irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 -ErrorAction Stop | iex -ErrorAction Stop;`,
         `portal http localhost:3000 --name my-app --relays https://relay.example.com`,
       ].join("\n")
     );
@@ -100,7 +97,7 @@ describe("tunnelCommand", () => {
       }).command
     ).toBe(
       [
-        `curl -fksSL https://localhost/api/install.sh | bash && export PATH="$HOME/.local/bin:$HOME/bin:$PATH"`,
+        `bash -o pipefail -c 'curl -fsSL https://github.com/gosuda/portal-tunnel/releases/latest/download/install.sh | bash' && export PATH="$HOME/.local/bin:$HOME/bin:$PATH" &&`,
         "portal http --serve /Users/me/site/main.html --name my-app --relays https://localhost",
       ].join("\n")
     );
@@ -150,7 +147,7 @@ describe("tunnelCommand", () => {
 
     expect(command).toBe(
       [
-        `curl -fksSL https://localhost/api/install.sh | bash && export PATH="$HOME/.local/bin:$HOME/bin:$PATH"`,
+        `bash -o pipefail -c 'curl -fsSL https://github.com/gosuda/portal-tunnel/releases/latest/download/install.sh | bash' && export PATH="$HOME/.local/bin:$HOME/bin:$PATH" &&`,
         "portal http 3000 --relays https://localhost",
       ].join("\n")
     );
@@ -167,16 +164,10 @@ describe("tunnelCommand", () => {
 
     expect(command).toBe(
       [
-        `curl -fsSL https://relay.example.com/api/install.sh | bash && export PATH="$HOME/.local/bin:$HOME/bin:$PATH"`,
+        `bash -o pipefail -c 'curl -fsSL https://github.com/gosuda/portal-tunnel/releases/latest/download/install.sh | bash' && export PATH="$HOME/.local/bin:$HOME/bin:$PATH" &&`,
         "portal http --name my-app --relays https://relay.example.com -- --serve=.",
       ].join("\n")
     );
   });
 
-  it("detects IPv4, IPv6, and subdomain loopback relay origins", () => {
-    expect(isLocalRelayOrigin("https://[::1]:8443")).toBe(true);
-    expect(isLocalRelayOrigin("https://127.0.0.1:8443")).toBe(true);
-    expect(isLocalRelayOrigin("https://sub.localhost")).toBe(true);
-    expect(isLocalRelayOrigin("https://portal.example.com")).toBe(false);
-  });
 });
