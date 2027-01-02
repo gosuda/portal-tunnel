@@ -67,9 +67,9 @@ spec:
             {{- if gt (int .Values.replicaCount) 1 }}
             - --replica
             {{- end }}
-            {{- if .Values.metrics.enabled }}
-            - --metrics-addr
-            - {{ printf ":%d" (int .Values.metrics.port) | quote }}
+            {{- if .Values.health.enabled }}
+            - --health-addr
+            - {{ printf ":%d" (int .Values.health.port) | quote }}
             {{- end }}
             {{- range .Values.args }}
             - {{ . | quote }}
@@ -96,15 +96,15 @@ spec:
             - secretRef:
                 name: {{ include "portal-tunnel.secretName" . }}
           {{- end }}
-          {{- if .Values.metrics.enabled }}
+          {{- if .Values.health.enabled }}
           ports:
-            - name: metrics
-              containerPort: {{ .Values.metrics.port }}
+            - name: health
+              containerPort: {{ .Values.health.port }}
               protocol: TCP
           livenessProbe:
             httpGet:
-              path: /metrics
-              port: metrics
+              path: /healthz
+              port: health
             periodSeconds: 20
           {{- end }}
           securityContext:

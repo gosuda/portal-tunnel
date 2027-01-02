@@ -48,16 +48,16 @@ spec:
             - --relays
             - https://portal.example.com
             - --discovery=false
-            - --metrics-addr
+            - --health-addr
             - ":9090"
             - my-app.default.svc.cluster.local:8080
           ports:
-            - name: metrics
+            - name: health
               containerPort: 9090
           livenessProbe:
             httpGet:
-              path: /metrics
-              port: metrics
+              path: /healthz
+              port: health
             periodSeconds: 20
           securityContext:
             allowPrivilegeEscalation: false
