@@ -653,8 +653,11 @@ func (g *streamResponseGate) serve(next http.Handler, r *http.Request) {
 	// ReverseProxy aborts the HTTP connection on body copy errors. On an
 	// intentional rejection the complete 403, not the upstream body, is ours.
 	defer func() {
-		if p := recover(); p != nil && !(g.rejected && p == http.ErrAbortHandler) {
-			panic(p)
+		if p := recover(); p != nil {
+			err, _ := p.(error)
+			if !g.rejected || !errors.Is(err, http.ErrAbortHandler) {
+				panic(p)
+			}
 		}
 	}()
 	next.ServeHTTP(g, r)
@@ -983,7 +986,7 @@ func bootstrapOffset(raw []byte) int {
 		offset += len(z.Raw())
 		switch kind {
 		case html.ErrorToken:
-			if z.Err() != io.EOF {
+			if !errors.Is(z.Err(), io.EOF) {
 				return -1
 			}
 			return insert
