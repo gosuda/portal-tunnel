@@ -2,8 +2,6 @@
 // Runs only after initial document load so the first page renders over ordinary
 // HTTPS without loading or waiting for a transport provider.
 
-import { disableWebUpgrade, startWebUpgrade } from "./runtime.js";
-
 const DISABLE_QUERY_PARAM = "portal_upgrade";
 const DISABLE_STORAGE_KEY = "__portal_webupgrade_disabled";
 
@@ -41,6 +39,7 @@ function scheduleAfterPageLoad(fn) {
 
 if (typeof window !== "undefined" && !window.__PORTAL_WEBUPGRADE_MANUAL__) {
   scheduleAfterPageLoad(async () => {
+    const { disableWebUpgrade, startWebUpgrade } = await import("./runtime.js");
     if (isDisabledByVisitor()) {
       await disableWebUpgrade();
       return;

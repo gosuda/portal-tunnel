@@ -116,8 +116,6 @@ auth_smtp_from = "Portal <portal@example.com>"
 [[tunnels]]
 id = "site"
 serve = "./site"
-upgrade_paths = ["/downloads"]
-upgrade_min_size = 8388608
 identity_json = "{}"
 
 [[tunnels]]
@@ -297,9 +295,6 @@ func TestExistingConfigKeysFillComponents(t *testing.T) {
 	}
 	if got := specs["web"]; *got.Discovery || !*got.BanMITM || got.MaxActiveRelays != 5 || !got.Overlay || !got.OverlayRequire || !got.Direct || !got.DirectRelayedOnly || got.DirectLANEnabled() || got.DirectListen != "127.0.0.1:4244" || got.DirectParticipation != "light" {
 		t.Errorf("web relays = %+v", got)
-	}
-	if got := specs["site"]; !reflect.DeepEqual(got.UpgradePaths, []string{"/downloads"}) || got.UpgradeMinSize != 8388608 {
-		t.Errorf("site upgrade = %v, %d", got.UpgradePaths, got.UpgradeMinSize)
 	}
 }
 

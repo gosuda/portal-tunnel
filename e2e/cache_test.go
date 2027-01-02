@@ -208,7 +208,7 @@ func awaitCachePopulated(ctx context.Context, t *testing.T, client *http.Client,
 		}
 		body, _ := io.ReadAll(response.Body)
 		response.Body.Close()
-		// The static origin also serves ETags while the relay is populating its cache.
+		// Only the relay can satisfy the request without contacting the origin.
 		if response.Header.Get("X-Origin") != "" || response.Header.Get("ETag") == "" {
 			select {
 			case <-ctx.Done():

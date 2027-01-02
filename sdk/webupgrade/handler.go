@@ -10,11 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"mime"
 	"net/http"
 	"os"
-	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -22,19 +20,20 @@ import (
 	"time"
 
 	"github.com/rs/zerolog/log"
+	"golang.org/x/net/html"
 
-	"github.com/gosuda/portal-tunnel/v2/sdk/staticsite"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
-//go:embed browser/bootstrap.js browser/runtime.js browser/sw.js browser/providers/ivnp.js
+//go:generate bun install --cwd browser --frozen-lockfile --ignore-scripts
+//go:generate bun --cwd browser run build-crypto.js
+//go:embed browser/bootstrap.js browser/runtime.js browser/sw.js browser/policy.js browser/crypto.js browser/providers/ivnp.js
 var browserFS embed.FS
 
 const (
 	maxInspectHTMLBytes    = 256 << 10
 	maxPublisherManifest   = 1 << 20
-	maxIndexedStaticFiles  = 4096
 	publisherFetchTimeout  = 2 * time.Second
 	bootstrapScriptTag     = `<script type="module" src="` + types.PathWebUpgradeBootstrap + `" async></script>`
 	injectedETagSuffix     = `-pu"`
@@ -133,7 +132,6 @@ type Handler struct {
 	generation      string
 	upgradePaths    []string
 	upgradeMinSize  int64
-	staticRoot      string
 	relayedOnly     bool
 	directStatement func() string
 	allowedHost     func(string) bool
@@ -184,7 +182,6 @@ func New(next http.Handler, cfg Config) (*Handler, error) {
 		generation:      gen,
 		upgradePaths:    paths,
 		upgradeMinSize:  cfg.UpgradeMinSize,
-		staticRoot:      strings.TrimSpace(cfg.StaticRoot),
 		relayedOnly:     cfg.RelayedOnly,
 		directStatement: cfg.DirectStatement,
 		allowedHost:     cfg.AllowedHost,
@@ -325,7 +322,7 @@ func (h *Handler) shouldInspectForBootstrap(r *http.Request) bool {
 		return false
 	}
 	if secDest := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Dest"))); secDest != "" &&
-		secDest != "document" && secDest != "iframe" && secDest != "empty" {
+		secDest != "document" && secDest != "iframe" {
 		return false
 	}
 	if strings.HasPrefix(utils.NormalizeURLPath(r.URL.Path), reservedPortalRoot) {
@@ -347,6 +344,10 @@ func (h *Handler) serveReservedEndpoint(w http.ResponseWriter, r *http.Request) 
 		h.serveEmbeddedJS(w, r, "browser/bootstrap.js", false)
 	case types.PathWebUpgradeRuntime:
 		h.serveEmbeddedJS(w, r, "browser/runtime.js", false)
+	case types.PathWebUpgradePolicy:
+		h.serveEmbeddedJS(w, r, "browser/policy.js", false)
+	case types.PathWebUpgradeCrypto:
+		h.serveEmbeddedJS(w, r, "browser/crypto.js", false)
 	case types.PathWebUpgradeProviderIVNP:
 		h.serveEmbeddedJS(w, r, "browser/providers/ivnp.js", false)
 	case types.PathWebUpgradeWorker:
@@ -463,7 +464,7 @@ func (h *Handler) serveDiscovery(w http.ResponseWriter, r *http.Request) {
 		SignalURL:        types.PathWebUpgradeSignal,
 		UpgradePaths:     slices.Clone(h.upgradePaths),
 		UpgradeMinSize:   h.upgradeMinSize,
-		Files:            h.collectFileMetadata(r.Context(), r.Host),
+		Files:            h.fetchPublisherManifest(r.Context(), r.Host),
 	}
 	payload, err := json.Marshal(resp)
 	if err != nil {
@@ -477,69 +478,13 @@ func (h *Handler) serveDiscovery(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Handler) collectFileMetadata(ctx context.Context, host string) map[string]FileMeta {
-	if h.staticRoot != "" {
-		return h.collectStaticFiles()
-	}
-	return h.fetchPublisherManifest(ctx, host)
-}
-
-func (h *Handler) collectStaticFiles() map[string]FileMeta {
-	dir, err := os.OpenRoot(h.staticRoot)
-	if err != nil {
-		return nil
-	}
-	defer dir.Close()
-
-	rootFS := dir.FS()
-	files := make(map[string]FileMeta)
-	for _, prefix := range h.upgradePaths {
-		relPrefix := strings.TrimPrefix(prefix, "/")
-		if relPrefix == "" {
-			continue
-		}
-		info, err := fs.Stat(rootFS, relPrefix)
-		if err != nil {
-			continue
-		}
-		if !info.IsDir() {
-			if info.Mode().IsRegular() && len(files) < maxIndexedStaticFiles {
-				files[prefix] = FileMeta{
-					Size: info.Size(),
-					ETag: staticsite.FileETag(info),
-				}
-			}
-			continue
-		}
-		_ = fs.WalkDir(rootFS, relPrefix, func(rel string, d fs.DirEntry, walkErr error) error {
-			if len(files) >= maxIndexedStaticFiles {
-				return fs.SkipAll
-			}
-			if walkErr == nil && !d.IsDir() {
-				if fi, statErr := fs.Stat(rootFS, rel); statErr == nil && fi.Mode().IsRegular() {
-					publicPath := "/" + path.Clean(rel)
-					if norm, ok := MatchPath(h.upgradePaths, publicPath); ok {
-						files[norm] = FileMeta{
-							Size: fi.Size(),
-							ETag: staticsite.FileETag(fi),
-						}
-					}
-				}
-			}
-			return nil
-		})
-	}
-	if len(files) == 0 {
-		return nil
-	}
-	return files
-}
-
+// File metadata alone cannot identify a representation across range requests.
+// Only the publisher can supply a version that the origin also enforces.
 func (h *Handler) fetchPublisherManifest(ctx context.Context, host string) map[string]FileMeta {
 	reqCtx, cancel := context.WithTimeout(ctx, publisherFetchTimeout)
 	defer cancel()
 
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://"+cmp.OrHost(host)+types.PathWebUpgradePublisherManifest, nil)
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, "https://"+host+types.PathWebUpgradePublisherManifest, nil)
 	if err != nil {
 		return nil
 	}
@@ -579,18 +524,6 @@ func (h *Handler) fetchPublisherManifest(ctx context.Context, host string) map[s
 	}
 	return out
 }
-
-type cmpHost struct{}
-
-func (cmpHost) OrHost(host string) string {
-	host = strings.TrimSpace(host)
-	if host == "" {
-		return "portal.local"
-	}
-	return host
-}
-
-var cmp cmpHost
 
 type boundedRecorder struct {
 	header      http.Header
@@ -677,13 +610,15 @@ func (h *Handler) StreamHandler() http.Handler {
 		utils.DelHeaderSpellings(r.Header, types.PortalIdentityHeaders...)
 		r.Header.Set("X-Forwarded-Proto", "https")
 
+		ctx, cancel := context.WithCancel(r.Context())
+		defer cancel()
 		gate := &streamResponseGate{
 			underlying:     w,
 			header:         make(http.Header),
-			reqMethod:      r.Method,
+			cancel:         cancel,
 			upgradeMinSize: h.upgradeMinSize,
 		}
-		h.next.ServeHTTP(gate, r)
+		gate.serve(h.next, r.WithContext(ctx))
 		gate.finalize()
 
 		if gate.rejected {
@@ -707,12 +642,22 @@ func (h *Handler) StreamHandler() http.Handler {
 type streamResponseGate struct {
 	underlying     http.ResponseWriter
 	header         http.Header
-	reqMethod      string
+	cancel         context.CancelFunc
 	upgradeMinSize int64
 	decided        bool
 	rejected       bool
-	rejectReason   string
 	bytesWritten   uint64
+}
+
+func (g *streamResponseGate) serve(next http.Handler, r *http.Request) {
+	// ReverseProxy aborts the HTTP connection on body copy errors. On an
+	// intentional rejection the complete 403, not the upstream body, is ours.
+	defer func() {
+		if p := recover(); p != nil && !(g.rejected && p == http.ErrAbortHandler) {
+			panic(p)
+		}
+	}()
+	next.ServeHTTP(g, r)
 }
 
 func (g *streamResponseGate) Header() http.Header {
@@ -726,7 +671,7 @@ func (g *streamResponseGate) WriteHeader(code int) {
 	g.decided = true
 	if reason := g.checkEligibility(code); reason != "" {
 		g.rejected = true
-		g.rejectReason = reason
+		g.cancel()
 		dst := g.underlying.Header()
 		dst.Set("Cache-Control", "no-store")
 		dst.Set("X-Portal-Upgrade-Ineligible", reason)
@@ -745,7 +690,7 @@ func (g *streamResponseGate) Write(p []byte) (int, error) {
 		g.WriteHeader(http.StatusOK)
 	}
 	if g.rejected {
-		return len(p), nil
+		return 0, context.Canceled
 	}
 	n, err := g.underlying.Write(p)
 	if n > 0 {
@@ -778,6 +723,10 @@ func (g *streamResponseGate) checkEligibility(code int) string {
 	if varyDependsOnCredentials(g.header) {
 		return "credentialed-vary"
 	}
+	mediaType, _, _ := mime.ParseMediaType(g.header.Get("Content-Type"))
+	if mediaType == "text/html" {
+		return "html-document"
+	}
 
 	switch code {
 	case http.StatusNotModified, http.StatusNotFound, http.StatusPreconditionFailed, http.StatusRequestedRangeNotSatisfiable:
@@ -798,7 +747,7 @@ func (g *streamResponseGate) checkEligibility(code int) string {
 		if !IsStrongETag(g.header.Get("ETag")) {
 			return "missing-strong-etag"
 		}
-		if mediaType, _, err := mime.ParseMediaType(g.header.Get("Content-Type")); err == nil && strings.EqualFold(mediaType, "multipart/byteranges") {
+		if mediaType == "multipart/byteranges" {
 			return "multipart-range"
 		}
 		start, end, total, ok := parseSingleContentRange(g.header.Get("Content-Range"))
@@ -959,18 +908,40 @@ func (w *htmlBootstrapWriter) Write(p []byte) (int, error) {
 		return w.ResponseWriter.Write(p)
 	}
 	if w.buf.Len()+len(p) > maxInspectHTMLBytes {
-		w.passthrough = true
-		w.ResponseWriter.WriteHeader(w.statusCode)
-		if w.buf.Len() > 0 {
-			if _, err := w.ResponseWriter.Write(w.buf.Bytes()); err != nil {
-				w.buf.Reset()
-				return 0, err
-			}
-			w.buf.Reset()
+		if err := w.startPassthrough(); err != nil {
+			return 0, err
 		}
 		return w.ResponseWriter.Write(p)
 	}
 	return w.buf.Write(p)
+}
+
+// A streaming response cannot be inspected as a complete HTML document.
+func (w *htmlBootstrapWriter) startPassthrough() error {
+	if !w.decided {
+		w.WriteHeader(http.StatusOK)
+	}
+	if w.passthrough {
+		return nil
+	}
+	w.passthrough = true
+	w.ResponseWriter.WriteHeader(w.statusCode)
+	if w.buf.Len() == 0 {
+		return nil
+	}
+	_, err := w.buf.WriteTo(w.ResponseWriter)
+	return err
+}
+
+func (w *htmlBootstrapWriter) FlushError() error {
+	if err := w.startPassthrough(); err != nil {
+		return err
+	}
+	return http.NewResponseController(w.ResponseWriter).Flush()
+}
+
+func (w *htmlBootstrapWriter) Flush() {
+	_ = w.FlushError()
 }
 
 func (w *htmlBootstrapWriter) finish() {
@@ -981,40 +952,65 @@ func (w *htmlBootstrapWriter) finish() {
 		return
 	}
 	raw := w.buf.Bytes()
-	w.buf.Reset()
-	if len(raw) == 0 || bytes.Contains(raw, []byte(types.PathWebUpgradeBootstrap)) || !CSPAllowsSameOriginScript(extractMetaCSP(raw)) {
-		if len(w.Header().Values("Content-Length")) > 0 {
-			w.Header().Set("Content-Length", strconv.Itoa(len(raw)))
-		}
-		w.ResponseWriter.WriteHeader(w.statusCode)
-		_, _ = w.ResponseWriter.Write(raw)
+	offset := bootstrapOffset(raw)
+	if offset < 0 {
+		_ = w.startPassthrough()
 		return
 	}
 
-	injected := injectBootstrapTag(raw)
 	hdr := w.Header()
-	hdr.Set("Content-Length", strconv.Itoa(len(injected)))
+	hdr.Set("Content-Length", strconv.Itoa(len(raw)+len(bootstrapScriptTag)))
 	if etag := strings.TrimSpace(hdr.Get("ETag")); strings.HasSuffix(etag, `"`) && !strings.HasSuffix(etag, injectedETagSuffix) {
 		hdr.Set("ETag", strings.TrimSuffix(etag, `"`)+injectedETagSuffix)
 	}
 	w.ResponseWriter.WriteHeader(w.statusCode)
-	_, _ = w.ResponseWriter.Write(injected)
+	_, _ = w.ResponseWriter.Write(raw[:offset])
+	_, _ = io.WriteString(w.ResponseWriter, bootstrapScriptTag)
+	_, _ = w.ResponseWriter.Write(raw[offset:])
 }
 
-func injectBootstrapTag(raw []byte) []byte {
-	lower := bytes.ToLower(raw)
-	tag := []byte(bootstrapScriptTag)
-	for _, needle := range [][]byte{[]byte("</head>"), []byte("</body>")} {
-		if idx := bytes.Index(lower, needle); idx >= 0 {
-			out := make([]byte, 0, len(raw)+len(tag))
-			out = append(out, raw[:idx]...)
-			out = append(out, tag...)
-			out = append(out, raw[idx:]...)
-			return out
+// Use byte offsets in the original document, not lowercased or reserialized
+// markup. Raw text (including script strings) and comments aren't end tags.
+func bootstrapOffset(raw []byte) int {
+	if len(raw) == 0 || bytes.Contains(raw, []byte(types.PathWebUpgradeBootstrap)) {
+		return -1
+	}
+	z := html.NewTokenizer(bytes.NewReader(raw))
+	offset, insert := 0, -1
+	for {
+		kind := z.Next()
+		start := offset
+		offset += len(z.Raw())
+		switch kind {
+		case html.ErrorToken:
+			if z.Err() != io.EOF {
+				return -1
+			}
+			return insert
+		case html.EndTagToken:
+			name, _ := z.TagName()
+			if insert < 0 && (string(name) == "head" || string(name) == "body") {
+				insert = start
+			}
+		case html.StartTagToken, html.SelfClosingTagToken:
+			name, more := z.TagName()
+			if string(name) != "meta" {
+				continue
+			}
+			var equiv, content string
+			for more {
+				var key, val []byte
+				key, val, more = z.TagAttr()
+				switch string(key) {
+				case "http-equiv":
+					equiv = string(val)
+				case "content":
+					content = string(val)
+				}
+			}
+			if strings.EqualFold(strings.TrimSpace(equiv), "content-security-policy") && !CSPAllowsSameOriginScript([]string{content}) {
+				return -1
+			}
 		}
 	}
-	out := make([]byte, 0, len(raw)+len(tag))
-	out = append(out, raw...)
-	out = append(out, tag...)
-	return out
 }

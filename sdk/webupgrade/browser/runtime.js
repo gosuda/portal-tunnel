@@ -4,12 +4,9 @@
 // pass-through and bounded resumable 206 range transfers over provider streams
 // with automatic fallback to native HTTPS.
 
-import { createIVNPProvider, verifyDirectStatement } from "./providers/ivnp.js";
+import { BYPASS_HEADER, DISCOVERY_PATH, isStrongETag, matchUpgradePath } from "./policy.js";
 
-const RESERVED_PORTAL_ROOT = "/_portal";
 const WORKER_SCRIPT_PATH = "/_portal/upgrade/sw.js";
-const DISCOVERY_PATH = "/_portal/upgrade/discovery";
-const BYPASS_HEADER = "x-portal-upgrade-bypass";
 
 const DEFAULT_LOGICAL_CHUNK_BYTES = 1024 * 1024; // 1 MiB logical validation chunk
 const EMIT_SLICE_BYTES = 64 * 1024; // 64 KiB MessageChannel transfer slice
@@ -84,60 +81,6 @@ export async function disableWebUpgrade() {
   }
 }
 
-function hasUnsafePathChars(raw) {
-  for (let i = 0; i < raw.length; i += 1) {
-    const code = raw.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f || code === 0x5c || code === 0x3f || code === 0x23) {
-      return true;
-    }
-    if (code === 0x25) {
-      if (i + 2 >= raw.length) return true;
-      const hex = raw.slice(i + 1, i + 3);
-      if (!/^[0-9a-fA-F]{2}$/.test(hex)) return true;
-      const val = Number.parseInt(hex, 16);
-      if (val < 0x20 || val === 0x7f || val === 0x2e || val === 0x2f || val === 0x5c) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-export function normalizeCleanPath(raw) {
-  if (!raw || raw[0] !== "/") return "";
-  if (raw.length > 1 && (raw[1] === "/" || raw[1] === "\\")) return "";
-  if (hasUnsafePathChars(raw)) return "";
-  const parts = raw.split("/");
-  const out = [];
-  for (let i = 0; i < parts.length; i += 1) {
-    const seg = parts[i];
-    if (seg === "." || seg === "..") return "";
-    if (seg === "" && i > 0) continue;
-    if (i > 0) out.push(seg);
-  }
-  return "/" + out.join("/");
-}
-
-export function matchUpgradePath(allowed, rawPathname) {
-  if (!Array.isArray(allowed) || allowed.length === 0) return "";
-  const norm = normalizeCleanPath(rawPathname);
-  if (!norm || norm === "/" || norm === RESERVED_PORTAL_ROOT || norm.startsWith(RESERVED_PORTAL_ROOT + "/")) {
-    return "";
-  }
-  for (const prefix of allowed) {
-    if (norm === prefix || norm.startsWith(prefix + "/")) {
-      return norm;
-    }
-  }
-  return "";
-}
-
-export function isStrongETag(etag) {
-  if (typeof etag !== "string") return false;
-  const s = etag.trim();
-  return s.length >= 3 && s.startsWith('"') && s.endsWith('"') && !s.slice(1, -1).includes('"');
-}
-
 async function fetchDiscovery(signal) {
   const resp = await fetch(DISCOVERY_PATH, {
     method: "GET",
@@ -160,6 +103,7 @@ async function fetchDiscovery(signal) {
 async function ensurePortalWorkerActive(signal) {
   const reg = await navigator.serviceWorker.register(WORKER_SCRIPT_PATH, {
     scope: "/",
+    type: "module",
     updateViaCache: "none",
   });
   if (signal.aborted) {
@@ -490,10 +434,6 @@ export async function startWebUpgrade(options = {}) {
   }
 
   const lifecycle = new AbortController();
-  if (options.signal) {
-    if (options.signal.aborted) lifecycle.abort();
-    else options.signal.addEventListener("abort", () => lifecycle.abort(), { once: true });
-  }
 
   let currentSession = null;
   let swChannelPort = null;
@@ -523,6 +463,11 @@ export async function startWebUpgrade(options = {}) {
     void shutdown(true);
   };
   foreignSWCallbacks.add(onForeignSW);
+  if (options.signal?.aborted) {
+    await shutdown(false);
+    return { active: false, reason: "aborted", stats: snapshotStats, close: () => shutdown(false) };
+  }
+  options.signal?.addEventListener("abort", onUnload, { once: true });
 
   async function unbindFromWorker() {
     if (swChannelPort) {
@@ -540,23 +485,26 @@ export async function startWebUpgrade(options = {}) {
     }
   }
 
+  async function closeSession(session) {
+    try {
+      await session?.close?.();
+    } catch {
+      // Ignore cleanup errors.
+    }
+  }
+
   async function shutdown(unregisterWorker) {
     if (closed) return;
     closed = true;
     lifecycle.abort();
+    options.signal?.removeEventListener("abort", onUnload);
     window.removeEventListener("pagehide", onUnload);
     window.removeEventListener("beforeunload", onUnload);
     foreignSWCallbacks.delete(onForeignSW);
     await unbindFromWorker();
     const s = currentSession;
     currentSession = null;
-    if (s && typeof s.close === "function") {
-      try {
-        await s.close();
-      } catch {
-        // Ignore.
-      }
-    }
+    await closeSession(s);
     if (unregisterWorker) {
       await disableWebUpgrade();
     }
@@ -587,13 +535,20 @@ export async function startWebUpgrade(options = {}) {
     signalURL: new URL(discovery.signal_url || "/_portal/upgrade/signal", window.location.origin).toString(),
   };
 
+  let provider = options.provider;
+  if (!provider && (!endpoint.directStatement || !globalThis.__PORTAL_IVNP_CLIENT__)) {
+    await shutdown(false);
+    return { active: false, reason: "provider-unavailable", stats: snapshotStats, close: () => shutdown(false) };
+  }
   if (endpoint.directStatement) {
     try {
+      const { verifyDirectStatement, createIVNPProvider } = await import("./providers/ivnp.js");
       const verifiedStmt = await verifyDirectStatement(endpoint.directStatement, {
         expectedAddress: endpoint.expectedAddress,
         expectedName: endpoint.expectedName,
       });
       endpoint.destination = verifiedStmt.ivnp_destination;
+      provider ??= createIVNPProvider();
       endpoint.relayedOnly = Boolean(endpoint.relayedOnly || verifiedStmt.relayed_only);
     } catch {
       await shutdown(false);
@@ -601,19 +556,23 @@ export async function startWebUpgrade(options = {}) {
     }
   }
 
-  const provider = options.provider || createIVNPProvider();
+  let connected;
   try {
-    currentSession = await provider.connect(endpoint, lifecycle.signal);
+    lifecycle.signal.throwIfAborted();
+    connected = await provider.connect(endpoint, lifecycle.signal);
   } catch {
+    const reason = lifecycle.signal.aborted ? "aborted" : "provider-unavailable";
     await shutdown(false);
-    return { active: false, reason: "provider-unavailable", stats: snapshotStats, close: () => shutdown(false) };
+    return { active: false, reason, stats: snapshotStats, close: () => shutdown(false) };
   }
 
-  // Discard late connections if tab closed, navigated, or aborted during negotiation.
-  if (closed || lifecycle.signal.aborted || !currentSession) {
+  // Shutdown may already have finished before a provider honors cancellation.
+  if (lifecycle.signal.aborted || !connected) {
+    await closeSession(connected);
     await shutdown(false);
     return { active: false, reason: "aborted", stats: snapshotStats, close: () => shutdown(false) };
   }
+  currentSession = connected;
 
   // Enforce peer destination and service identity binding.
   if (
@@ -679,26 +638,42 @@ export async function startWebUpgrade(options = {}) {
   }
 
   async function openProviderStreamWithReconnect(reqSignal) {
+    reqSignal.throwIfAborted();
     if (revoked || closed || lifecycle.signal.aborted) {
       throw new TerminalExposureError("exposure session closed");
     }
-    if (currentSession) {
+    const session = currentSession;
+    if (session) {
       try {
-        return await currentSession.openStream(reqSignal);
+        return await session.openStream(reqSignal);
       } catch (err) {
         if (reqSignal.aborted || lifecycle.signal.aborted || revoked) throw err;
-        try {
-          await currentSession.close();
-        } catch {
-          // Ignore.
+        if (currentSession === session) {
+          currentSession = null;
+          await closeSession(session);
         }
-        currentSession = null;
       }
     }
     // Reconnect through the provider if temporary data-path loss dropped the session.
-    const reconnected = await provider.connect(endpoint, reqSignal);
-    if (closed || lifecycle.signal.aborted || revoked) {
-      await reconnected?.close?.().catch(() => {});
+    reqSignal.throwIfAborted();
+    if (revoked) throw new TerminalExposureError("exposure session closed");
+    if (currentSession) return currentSession.openStream(reqSignal);
+
+    // Cancel the dial with this request, but don't let a later body cancel tear
+    // down a session that other requests are already using.
+    const dial = new AbortController();
+    const abortDial = () => dial.abort();
+    reqSignal.addEventListener("abort", abortDial, { once: true });
+    let reconnected;
+    try {
+      reconnected = await provider.connect(endpoint, dial.signal);
+    } finally {
+      reqSignal.removeEventListener("abort", abortDial);
+    }
+    if (reqSignal.aborted || closed || lifecycle.signal.aborted || revoked || currentSession) {
+      await closeSession(reconnected);
+      reqSignal.throwIfAborted();
+      if (currentSession && !revoked) return currentSession.openStream(reqSignal);
       throw new TerminalExposureError("exposure session closed");
     }
     if (
@@ -706,7 +681,7 @@ export async function startWebUpgrade(options = {}) {
       typeof reconnected.destination === "string" &&
       reconnected.destination.toLowerCase() !== endpoint.destination.toLowerCase()
     ) {
-      await reconnected?.close?.().catch(() => {});
+      await closeSession(reconnected);
       throw new TerminalExposureError("reconnected peer destination mismatch");
     }
     currentSession = reconnected;
@@ -739,55 +714,50 @@ export async function startWebUpgrade(options = {}) {
 
     activeTransfers += 1;
     const reqAbort = new AbortController();
-    const onParentAbort = () => reqAbort.abort();
-    lifecycle.signal.addEventListener("abort", onParentAbort, { once: true });
-
     let pullCredits = 0;
     /** @type {(() => void) | null} */
     let pullWake = null;
 
+    const finish = () => {
+      lifecycle.signal.removeEventListener("abort", onParentAbort);
+      activeTransfers -= 1;
+      reqPort.onmessage = null;
+      reqPort.close();
+    };
+    const cancel = () => {
+      finish();
+      reqAbort.abort();
+      pullWake?.();
+    };
+    const onParentAbort = () => {
+      // Port closure alone does not notify the worker's pending read.
+      reqPort.postMessage({ type: "error", message: "upgrade manager closed" });
+      cancel();
+    };
+    lifecycle.signal.addEventListener("abort", onParentAbort, { once: true });
+
     reqPort.onmessage = (ev) => {
-      const d = ev.data;
-      if (!d || typeof d.type !== "string") return;
-      if (d.type === "cancel") {
-        reqAbort.abort();
+      if (ev.data?.type === "cancel") {
+        cancel();
+      } else if (ev.data?.type === "pull") {
         if (pullWake) {
-          const wake = pullWake;
+          pullWake();
           pullWake = null;
-          wake();
-        }
-      } else if (d.type === "pull") {
-        pullCredits += 1;
-        if (pullWake) {
-          const wake = pullWake;
-          pullWake = null;
-          wake();
+        } else {
+          pullCredits += 1;
         }
       }
     };
 
-    const waitForPull = () =>
-      new Promise((resolve, reject) => {
-        if (reqAbort.signal.aborted) {
-          reject(new DOMException("Aborted", "AbortError"));
-          return;
-        }
-        if (pullCredits > 0) {
-          pullCredits -= 1;
-          resolve();
-          return;
-        }
-        pullWake = () => {
-          if (reqAbort.signal.aborted) {
-            reject(new DOMException("Aborted", "AbortError"));
-            return;
-          }
-          if (pullCredits > 0) {
-            pullCredits -= 1;
-          }
-          resolve();
-        };
-      });
+    const waitForPull = () => {
+      if (pullCredits > 0) {
+        pullCredits -= 1;
+      } else if (!reqAbort.signal.aborted) {
+        return new Promise((resolve) => {
+          pullWake = resolve;
+        });
+      }
+    };
 
     try {
       const reqHeaders = Array.isArray(msg.headers) ? msg.headers : [];
@@ -842,51 +812,56 @@ export async function startWebUpgrade(options = {}) {
         await runSingleStreamTransfer(method, parsedURL, reqHeaders, reqPort, waitForPull, reqAbort.signal);
       }
     } finally {
-      lifecycle.signal.removeEventListener("abort", onParentAbort);
-      activeTransfers -= 1;
-      try {
-        reqPort.close();
-      } catch {
-        // Ignore.
-      }
+      if (!reqAbort.signal.aborted) finish();
     }
   }
 
   async function emitValidatedChunk(bytes, reqPort, waitForPull, signal) {
     for (let offset = 0; offset < bytes.byteLength; offset += EMIT_SLICE_BYTES) {
       await waitForPull();
-      if (signal.aborted) throw new DOMException("Aborted", "AbortError");
+      if (signal.aborted) return;
       const end = Math.min(bytes.byteLength, offset + EMIT_SLICE_BYTES);
       const slice = bytes.slice(offset, end);
       reqPort.postMessage({ type: "chunk", buffer: slice.buffer }, [slice.buffer]);
     }
   }
 
-  async function fetchRangeChunkOverProvider(parsedURL, chunkStart, chunkEnd, lockedETag, sendIfRange, signal) {
+  async function sendProviderRequest(method, parsedURL, headers, signal) {
     const stream = await openProviderStreamWithReconnect(signal);
     const route = stream.route || currentSession?.route || "direct";
     const reader = new StreamHTTPReader(stream.readable, signal);
     const writer = stream.writable.getWriter();
+    const abortWrite = () => {
+      void writer.abort(signal.reason).catch(() => {});
+    };
+    signal.addEventListener("abort", abortWrite, { once: true });
     try {
-      const hdrs = [["Range", `bytes=${chunkStart}-${chunkEnd}`]];
-      if (sendIfRange && lockedETag) {
-        hdrs.push(["If-Range", lockedETag]);
-      }
-      const wireReq = encodeHTTP11Request("GET", parsedURL.pathname + parsedURL.search, parsedURL.host, hdrs);
+      // A provider can resolve openStream after cancellation. Close both halves
+      // without sending the request in that case.
+      signal.throwIfAborted();
+      const wireReq = encodeHTTP11Request(method, parsedURL.pathname + parsedURL.search, parsedURL.host, headers);
       await writer.write(wireReq);
+      signal.throwIfAborted();
       await writer.close();
+      return { reader, route };
     } catch (err) {
-      try {
-        await writer.abort(err);
-      } catch {
-        // Ignore.
-      }
+      void writer.abort(err).catch(() => {});
       await reader.close();
       throw err;
+    } finally {
+      signal.removeEventListener("abort", abortWrite);
     }
+  }
 
+  async function fetchRangeChunkOverProvider(parsedURL, chunkStart, chunkEnd, lockedETag, sendIfRange, signal) {
+    const hdrs = [["Range", `bytes=${chunkStart}-${chunkEnd}`]];
+    if (sendIfRange && lockedETag) {
+      hdrs.push(["If-Range", lockedETag]);
+    }
+    const { reader, route } = await sendProviderRequest("GET", parsedURL, hdrs, signal);
     try {
       const head = await reader.readHead();
+      signal.throwIfAborted();
       if (head.status === 410) {
         revoked = true;
         void unbindFromWorker();
@@ -918,14 +893,16 @@ export async function startWebUpgrade(options = {}) {
       signal,
     });
     const wantLen = chunkEnd - chunkStart + 1;
-    validateResumableChunkHead(resp.status, resp.headers, chunkStart, chunkEnd, wantLen, lockedETag);
     if (!resp.body) {
       throw new ProtocolMismatchError("HTTPS range response has no body");
     }
     const reader = resp.body.getReader();
-    const out = new Uint8Array(wantLen);
+    let out;
     let offset = 0;
     try {
+      signal.throwIfAborted();
+      validateResumableChunkHead(resp.status, resp.headers, chunkStart, chunkEnd, wantLen, lockedETag);
+      out = new Uint8Array(wantLen);
       while (true) {
         if (signal.aborted) throw new DOMException("Aborted", "AbortError");
         const { value, done } = await reader.read();
@@ -1043,6 +1020,7 @@ export async function startWebUpgrade(options = {}) {
         }
       }
 
+      if (signal.aborted) return;
       if (!headCommitted) {
         const outHeaders = buildSynthesizedHeaders(chunkResult.head.headers, plan);
         reqPort.postMessage({
@@ -1081,57 +1059,31 @@ export async function startWebUpgrade(options = {}) {
   }
 
   async function runSingleStreamTransfer(method, parsedURL, reqHeaders, reqPort, waitForPull, signal) {
-    let stream;
-    try {
-      stream = await openProviderStreamWithReconnect(signal);
-    } catch {
-      stats.httpsFallbackRequests += 1;
-      reqPort.postMessage({ type: "fallback" });
-      return;
-    }
-
-    const route = stream.route || currentSession?.route || "direct";
-    const reader = new StreamHTTPReader(stream.readable, signal);
-    const writer = stream.writable.getWriter();
-    try {
-      const wireReq = encodeHTTP11Request(method, parsedURL.pathname + parsedURL.search, parsedURL.host, reqHeaders);
-      await writer.write(wireReq);
-      await writer.close();
-    } catch (err) {
-      try {
-        await writer.abort(err);
-      } catch {
-        // Ignore.
-      }
-      await reader.close();
-      stats.httpsFallbackRequests += 1;
-      reqPort.postMessage({ type: "fallback" });
-      return;
-    }
-
+    let reader;
+    let route;
     let head;
-    try {
-      head = await reader.readHead();
-    } catch {
-      await reader.close();
+    const fallback = async () => {
+      await reader?.close();
+      if (signal.aborted) return;
       stats.httpsFallbackRequests += 1;
       reqPort.postMessage({ type: "fallback" });
-      return;
+    };
+
+    try {
+      ({ reader, route } = await sendProviderRequest(method, parsedURL, reqHeaders, signal));
+      head = await reader.readHead();
+      signal.throwIfAborted();
+    } catch {
+      return fallback();
     }
 
     if (head.status === 410) {
       revoked = true;
-      await reader.close();
       void unbindFromWorker();
-      stats.httpsFallbackRequests += 1;
-      reqPort.postMessage({ type: "fallback" });
-      return;
+      return fallback();
     }
     if (head.status === 403 || head.status === 421 || responseHasPrivateMarkers(head.headers)) {
-      await reader.close();
-      stats.httpsFallbackRequests += 1;
-      reqPort.postMessage({ type: "fallback" });
-      return;
+      return fallback();
     }
 
     let expectedBodyBytes = 0;
@@ -1140,30 +1092,18 @@ export async function startWebUpgrade(options = {}) {
       const clRaw = head.headers.get("content-length");
       const cl = clRaw !== null && /^\d+$/.test(clRaw.trim()) ? Number(clRaw.trim()) : -1;
       if (!isStrongETag(etag) || cl < 0) {
-        await reader.close();
-        stats.httpsFallbackRequests += 1;
-        reqPort.postMessage({ type: "fallback" });
-        return;
+        return fallback();
       }
       if (head.status === 206) {
         const cr = parseContentRangeHeader(head.headers.get("content-range") || "");
         if (!cr || cr.end - cr.start + 1 !== cl) {
-          await reader.close();
-          stats.httpsFallbackRequests += 1;
-          reqPort.postMessage({ type: "fallback" });
-          return;
+          return fallback();
         }
         if (discovery.upgrade_min_size > 0 && cr.total < discovery.upgrade_min_size) {
-          await reader.close();
-          stats.httpsFallbackRequests += 1;
-          reqPort.postMessage({ type: "fallback" });
-          return;
+          return fallback();
         }
       } else if (discovery.upgrade_min_size > 0 && cl < discovery.upgrade_min_size) {
-        await reader.close();
-        stats.httpsFallbackRequests += 1;
-        reqPort.postMessage({ type: "fallback" });
-        return;
+        return fallback();
       }
       expectedBodyBytes = method === "HEAD" ? 0 : cl;
     } else if (head.status === 304 || head.status === 204) {
@@ -1172,10 +1112,7 @@ export async function startWebUpgrade(options = {}) {
       const clRaw = head.headers.get("content-length");
       expectedBodyBytes = method === "HEAD" || clRaw === null ? 0 : Math.max(0, Number(clRaw) || 0);
     } else {
-      await reader.close();
-      stats.httpsFallbackRequests += 1;
-      reqPort.postMessage({ type: "fallback" });
-      return;
+      return fallback();
     }
 
     reqPort.postMessage({
@@ -1198,6 +1135,7 @@ export async function startWebUpgrade(options = {}) {
         await waitForPull();
         if (signal.aborted) return;
         const { value, done } = await reader.readNextChunk();
+        if (signal.aborted) return;
         if (done) {
           stats.failedClosed += 1;
           reqPort.postMessage({ type: "error", message: "truncated pass-through stream body" });

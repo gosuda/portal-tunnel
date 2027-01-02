@@ -323,28 +323,3 @@ func TestExposeAndConnectCLIGuards(t *testing.T) {
 		t.Fatal("env.Err() accepted malformed DIRECT_LAN=notabool")
 	}
 }
-
-func TestExposeUpgradeFlags(t *testing.T) {
-	resolved, err := exposeConfig(t, "--serve", "./dist", "--upgrade-path", "/downloads/", "--upgrade-path", "/media", "--upgrade-min-size", "8MiB")
-	if err != nil {
-		t.Fatalf("exposeConfig() error = %v", err)
-	}
-	if len(resolved.UpgradePaths) != 2 || resolved.UpgradePaths[0] != "/downloads" || resolved.UpgradePaths[1] != "/media" {
-		t.Fatalf("UpgradePaths = %v, want [/downloads /media]", resolved.UpgradePaths)
-	}
-	if resolved.UpgradeMinSize != 8<<20 {
-		t.Fatalf("UpgradeMinSize = %d, want %d", resolved.UpgradeMinSize, 8<<20)
-	}
-
-	for _, invalid := range [][]string{
-		{"--serve", "./dist", "--upgrade-min-size", "8MiB"},
-		{"--serve", "./dist", "--upgrade-path", "/"},
-		{"--serve", "./dist", "--upgrade-path", "/downloads", "--upgrade-min-size", "bad"},
-		{"--serve", "./dist", "--upgrade-path", "/downloads", "--auth", "siwe"},
-		{"--serve", "./dist", "--upgrade-path", "/downloads", "--cache"},
-	} {
-		if _, err := exposeConfig(t, invalid...); err == nil {
-			t.Fatalf("exposeConfig(%v) succeeded; want validation error", invalid)
-		}
-	}
-}

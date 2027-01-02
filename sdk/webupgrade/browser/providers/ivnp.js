@@ -4,6 +4,8 @@
 // any candidate gathering, and delegates stream dialing to an IVNP browser
 // stream client without exposing routing or NetDB state to Portal.
 
+import { keccak256, recoverPublicKey } from "../crypto.js";
+
 const STATEMENT_VERSION = "portal-direct-v1";
 const STATEMENT_TOKEN_PREFIX = STATEMENT_VERSION + ".";
 const STATEMENT_SIGN_DOMAIN = "portal-direct-statement-v1";
@@ -23,178 +25,6 @@ const ALLOWED_STATEMENT_KEYS = new Set([
   "expires_at",
   "signature",
 ]);
-
-const SECP256K1_P = 0xfffffffffffffffffffffffffffffffffffffffffffffffffffffffefffffc2fn;
-const SECP256K1_N = 0xfffffffffffffffffffffffffffffffebaaedce6af48a03bbfd25e8cd0364141n;
-const SECP256K1_GX = 0x79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798n;
-const SECP256K1_GY = 0x483ada7726a3c4655da4fbfc0e1108a8fd17b448a68554199c47d08ffb10d4b8n;
-
-const KECCAK_ROUNDS = 24;
-const KECCAK_RC = [
-  0x0000000000000001n, 0x0000000000008082n, 0x800000000000808an, 0x8000000080008000n,
-  0x000000000000808bn, 0x0000000080000001n, 0x8000000080008081n, 0x8000000000008009n,
-  0x000000000000008an, 0x0000000000000088n, 0x0000000080008009n, 0x000000008000000an,
-  0x000000008000808bn, 0x800000000000008bn, 0x8000000000008089n, 0x8000000000008003n,
-  0x8000000000008002n, 0x8000000000000080n, 0x000000000000800an, 0x800000008000000an,
-  0x8000000080008081n, 0x8000000000008080n, 0x0000000080000001n, 0x8000000080008008n,
-];
-const KECCAK_RHO = [
-  1n, 3n, 6n, 10n, 15n, 21n, 28n, 36n, 45n, 55n, 2n, 14n,
-  27n, 41n, 56n, 8n, 25n, 43n, 62n, 18n, 39n, 61n, 20n, 44n,
-];
-const KECCAK_PI = [
-  10, 7, 11, 17, 18, 3, 5, 16, 8, 21, 24, 4,
-  15, 23, 19, 13, 12, 2, 20, 14, 22, 9, 6, 1,
-];
-const MASK_64 = 0xffffffffffffffffn;
-
-function rotl64(x, n) {
-  return ((x << n) | (x >> (64n - n))) & MASK_64;
-}
-
-export function keccak256(inputBytes) {
-  const rate = 136;
-  const paddedLen = Math.ceil((inputBytes.length + 1) / rate) * rate;
-  const buf = new Uint8Array(paddedLen);
-  buf.set(inputBytes);
-  buf[inputBytes.length] = 0x01;
-  buf[paddedLen - 1] |= 0x80;
-
-  const state = new Array(25).fill(0n);
-  for (let offset = 0; offset < paddedLen; offset += rate) {
-    for (let lane = 0; lane < 17; lane += 1) {
-      let word = 0n;
-      const base = offset + lane * 8;
-      for (let b = 0; b < 8; b += 1) {
-        word |= BigInt(buf[base + b]) << BigInt(8 * b);
-      }
-      state[lane] ^= word;
-    }
-    keccakF1600(state);
-  }
-
-  const out = new Uint8Array(32);
-  for (let lane = 0; lane < 4; lane += 1) {
-    let word = state[lane];
-    for (let b = 0; b < 8; b += 1) {
-      out[lane * 8 + b] = Number(word & 0xffn);
-      word >>= 8n;
-    }
-  }
-  return out;
-}
-
-function keccakF1600(s) {
-  const c = new Array(5);
-  for (let round = 0; round < KECCAK_ROUNDS; round += 1) {
-    for (let x = 0; x < 5; x += 1) {
-      c[x] = s[x] ^ s[x + 5] ^ s[x + 10] ^ s[x + 15] ^ s[x + 20];
-    }
-    for (let x = 0; x < 5; x += 1) {
-      const d = c[(x + 4) % 5] ^ rotl64(c[(x + 1) % 5], 1n);
-      for (let y = 0; y < 25; y += 5) {
-        s[x + y] = (s[x + y] ^ d) & MASK_64;
-      }
-    }
-    let cur = s[1];
-    for (let i = 0; i < 24; i += 1) {
-      const j = KECCAK_PI[i];
-      const tmp = s[j];
-      s[j] = rotl64(cur, KECCAK_RHO[i]);
-      cur = tmp;
-    }
-    for (let y = 0; y < 25; y += 5) {
-      const t0 = s[y];
-      const t1 = s[y + 1];
-      const t2 = s[y + 2];
-      const t3 = s[y + 3];
-      const t4 = s[y + 4];
-      s[y] = (t0 ^ ((~t1 & MASK_64) & t2)) & MASK_64;
-      s[y + 1] = (t1 ^ ((~t2 & MASK_64) & t3)) & MASK_64;
-      s[y + 2] = (t2 ^ ((~t3 & MASK_64) & t4)) & MASK_64;
-      s[y + 3] = (t3 ^ ((~t4 & MASK_64) & t0)) & MASK_64;
-      s[y + 4] = (t4 ^ ((~t0 & MASK_64) & t1)) & MASK_64;
-    }
-    s[0] = (s[0] ^ KECCAK_RC[round]) & MASK_64;
-  }
-}
-
-function mod(a, m) {
-  const r = a % m;
-  return r >= 0n ? r : r + m;
-}
-
-function modInv(a, m) {
-  let t = 0n;
-  let newT = 1n;
-  let r = m;
-  let newR = mod(a, m);
-  while (newR !== 0n) {
-    const q = r / newR;
-    [t, newT] = [newT, t - q * newT];
-    [r, newR] = [newR, r - q * newR];
-  }
-  if (r !== 1n) throw new Error("value is not invertible");
-  return t < 0n ? t + m : t;
-}
-
-function modPow(base, exp, m) {
-  let result = 1n;
-  let b = mod(base, m);
-  let e = exp;
-  while (e > 0n) {
-    if (e & 1n) result = (result * b) % m;
-    b = (b * b) % m;
-    e >>= 1n;
-  }
-  return result;
-}
-
-function pointAdd(p1, p2) {
-  if (!p1) return p2;
-  if (!p2) return p1;
-  if (p1.x === p2.x) {
-    if (mod(p1.y + p2.y, SECP256K1_P) === 0n) return null;
-    const lam = mod(3n * p1.x * p1.x * modInv(2n * p1.y, SECP256K1_P), SECP256K1_P);
-    const x3 = mod(lam * lam - 2n * p1.x, SECP256K1_P);
-    const y3 = mod(lam * (p1.x - x3) - p1.y, SECP256K1_P);
-    return { x: x3, y: y3 };
-  }
-  const lam = mod((p2.y - p1.y) * modInv(p2.x - p1.x, SECP256K1_P), SECP256K1_P);
-  const x3 = mod(lam * lam - p1.x - p2.x, SECP256K1_P);
-  const y3 = mod(lam * (p1.x - x3) - p1.y, SECP256K1_P);
-  return { x: x3, y: y3 };
-}
-
-function scalarMul(k, pt) {
-  let acc = null;
-  let addend = pt;
-  let n = k;
-  while (n > 0n) {
-    if (n & 1n) acc = pointAdd(acc, addend);
-    addend = pointAdd(addend, addend);
-    n >>= 1n;
-  }
-  return acc;
-}
-
-function bytesToBigInt(bytes) {
-  let acc = 0n;
-  for (const b of bytes) {
-    acc = (acc << 8n) | BigInt(b);
-  }
-  return acc;
-}
-
-function bigIntTo32Bytes(value) {
-  const out = new Uint8Array(32);
-  let v = value;
-  for (let i = 31; i >= 0; i -= 1) {
-    out[i] = Number(v & 0xffn);
-    v >>= 8n;
-  }
-  return out;
-}
 
 function bytesToHex(bytes) {
   let out = "";
@@ -242,34 +72,11 @@ function recoverCompactSecp256k1Address(digest32, sig65) {
   } else {
     throw new Error("invalid compact secp256k1 recovery header");
   }
-  const r = bytesToBigInt(sig65.subarray(1, 33));
-  const s = bytesToBigInt(sig65.subarray(33, 65));
-  if (r <= 0n || r >= SECP256K1_N || s <= 0n || s >= SECP256K1_N) {
-    throw new Error("invalid secp256k1 signature scalar");
-  }
-  const x = r + BigInt(recId >> 1) * SECP256K1_N;
-  if (x >= SECP256K1_P) {
-    throw new Error("recovered x exceeds field prime");
-  }
-  const alpha = mod(x * x * x + 7n, SECP256K1_P);
-  const beta = modPow(alpha, (SECP256K1_P + 1n) >> 2n, SECP256K1_P);
-  if (mod(beta * beta, SECP256K1_P) !== alpha) {
-    throw new Error("recovered point is not on secp256k1");
-  }
-  const y = (beta & 1n) === BigInt(recId & 1) ? beta : SECP256K1_P - beta;
-  const R = { x, y };
-  const e = mod(bytesToBigInt(digest32), SECP256K1_N);
-  const rInv = modInv(r, SECP256K1_N);
-  const u1 = mod((SECP256K1_N - e) * rInv, SECP256K1_N);
-  const u2 = mod(s * rInv, SECP256K1_N);
-  const Q = pointAdd(scalarMul(u1, { x: SECP256K1_GX, y: SECP256K1_GY }), scalarMul(u2, R));
-  if (!Q) {
-    throw new Error("recovered public key at infinity");
-  }
-  const uncompressed64 = new Uint8Array(64);
-  uncompressed64.set(bigIntTo32Bytes(Q.x), 0);
-  uncompressed64.set(bigIntTo32Bytes(Q.y), 32);
-  const pubHash = keccak256(uncompressed64);
+  // Go compact signatures use a header starting at 27; noble expects the
+  // zero-based recovery ID followed by the same 64 signature bytes.
+  sig65[0] = recId;
+  const publicKey = recoverPublicKey(sig65, digest32, { prehash: false, isCompressed: false });
+  const pubHash = keccak256(publicKey.subarray(1));
   return normalizeEVMAddress("0x" + bytesToHex(pubHash.subarray(12)));
 }
 

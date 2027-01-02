@@ -4,9 +4,7 @@
 // verified session. Never imports IVNP, interprets peer addresses, selects a
 // route, or borrows another tab's session.
 
-const RESERVED_PORTAL_ROOT = "/_portal";
-const DISCOVERY_PATH = "/_portal/upgrade/discovery";
-const BYPASS_HEADER = "x-portal-upgrade-bypass";
+import { BYPASS_HEADER, DISCOVERY_PATH, RESERVED_PORTAL_ROOT, isStrongETag, matchUpgradePath } from "./policy.js";
 const HEAD_TIMEOUT_MS = 10000;
 const CLIENT_CHECK_MS = 250;
 
@@ -164,60 +162,6 @@ self.addEventListener("message", (event) => {
   }
 });
 
-function hasUnsafePathChars(raw) {
-  for (let i = 0; i < raw.length; i += 1) {
-    const code = raw.charCodeAt(i);
-    if (code < 0x20 || code === 0x7f || code === 0x5c || code === 0x3f || code === 0x23) {
-      return true;
-    }
-    if (code === 0x25) {
-      if (i + 2 >= raw.length) return true;
-      const hex = raw.slice(i + 1, i + 3);
-      if (!/^[0-9a-fA-F]{2}$/.test(hex)) return true;
-      const val = Number.parseInt(hex, 16);
-      if (val < 0x20 || val === 0x7f || val === 0x2e || val === 0x2f || val === 0x5c) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
-
-function normalizeCleanPath(raw) {
-  if (!raw || raw[0] !== "/") return "";
-  if (raw.length > 1 && (raw[1] === "/" || raw[1] === "\\")) return "";
-  if (hasUnsafePathChars(raw)) return "";
-  const parts = raw.split("/");
-  const out = [];
-  for (let i = 0; i < parts.length; i += 1) {
-    const seg = parts[i];
-    if (seg === "." || seg === "..") return "";
-    if (seg === "" && i > 0) continue;
-    if (i > 0) out.push(seg);
-  }
-  return "/" + out.join("/");
-}
-
-function matchUpgradePath(allowed, rawPathname) {
-  if (!Array.isArray(allowed) || allowed.length === 0) return "";
-  const norm = normalizeCleanPath(rawPathname);
-  if (!norm || norm === "/" || norm === RESERVED_PORTAL_ROOT || norm.startsWith(RESERVED_PORTAL_ROOT + "/")) {
-    return "";
-  }
-  for (const prefix of allowed) {
-    if (norm === prefix || norm.startsWith(prefix + "/")) {
-      return norm;
-    }
-  }
-  return "";
-}
-
-function isStrongETag(etag) {
-  if (typeof etag !== "string") return false;
-  const s = etag.trim();
-  return s.length >= 3 && s.startsWith('"') && s.endsWith('"') && !s.slice(1, -1).includes('"');
-}
-
 function isSingleByteRange(rawRange) {
   if (typeof rawRange !== "string") return false;
   const s = rawRange.trim();
@@ -288,23 +232,18 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  if (binding.upgradeMinSize > 0) {
-    const meta = binding.files ? binding.files[normPath] : null;
-    if (
-      !meta ||
-      typeof meta.size !== "number" ||
-      meta.size < binding.upgradeMinSize ||
-      !isStrongETag(meta.etag)
-    ) {
-      return;
-    }
+  const meta = binding.files[normPath];
+  if (!meta || !Number.isSafeInteger(meta.size) || meta.size < binding.upgradeMinSize || !isStrongETag(meta.etag)) {
+    return;
   }
 
   event.respondWith(delegateRequestToClient(clientId, binding, req));
 });
 
 async function delegateRequestToClient(clientId, binding, req) {
+  req.signal.throwIfAborted();
   const liveClient = await self.clients.get(clientId);
+  req.signal.throwIfAborted();
   if (!liveClient) {
     closeBinding(clientId);
     return fetch(req);
@@ -319,24 +258,25 @@ async function delegateRequestToClient(clientId, binding, req) {
   /** @type {((msg: any) => void) | null} */
   let waitingResolver = null;
   let portClosed = false;
-
-  const pushMsg = (msg) => {
-    if (waitingResolver) {
-      const resolve = waitingResolver;
-      waitingResolver = null;
-      resolve(msg);
-    } else {
-      msgQueue.push(msg);
-    }
-  };
+  let bodyController = null;
 
   reqPort.onmessage = (ev) => {
-    pushMsg(ev.data);
+    if (waitingResolver) waitingResolver(ev.data);
+    else msgQueue.push(ev.data);
+  };
+
+  const onAbort = () => {
+    closeReqPort("aborted");
+    bodyController?.error(req.signal.reason);
   };
 
   const closeReqPort = (sendCancelReason) => {
     if (portClosed) return;
     portClosed = true;
+    req.signal.removeEventListener("abort", onAbort);
+    reqPort.onmessage = null;
+    msgQueue.length = 0;
+    waitingResolver?.(null);
     if (sendCancelReason !== null) {
       try {
         reqPort.postMessage({ type: "cancel", reason: sendCancelReason });
@@ -357,40 +297,25 @@ async function delegateRequestToClient(clientId, binding, req) {
         resolve(msgQueue.shift());
         return;
       }
-      let settled = false;
-      let timer = null;
-      const livenessInterval = setInterval(async () => {
-        if (settled) return;
-        const c = await self.clients.get(clientId);
-        if (!c && !settled) {
-          settled = true;
-          clearInterval(livenessInterval);
-          if (timer !== null) clearTimeout(timer);
-          waitingResolver = null;
-          closeBinding(clientId);
-          resolve({ type: "client-lost" });
-        }
-      }, CLIENT_CHECK_MS);
-
-      if (timeoutMs > 0) {
-        timer = setTimeout(() => {
-          if (settled) return;
-          settled = true;
-          clearInterval(livenessInterval);
-          waitingResolver = null;
-          resolve({ type: "timeout" });
-        }, timeoutMs);
-      }
-
-      waitingResolver = (msg) => {
-        if (settled) return;
-        settled = true;
+      const finish = (msg) => {
+        waitingResolver = null;
         clearInterval(livenessInterval);
-        if (timer !== null) clearTimeout(timer);
+        clearTimeout(timer);
         resolve(msg);
       };
+      const livenessInterval = setInterval(async () => {
+        const c = await self.clients.get(clientId);
+        // An earlier poll can finish after cancellation or during the next pull.
+        if (!c && waitingResolver === finish) {
+          closeBinding(clientId);
+          finish({ type: "client-lost" });
+        }
+      }, CLIENT_CHECK_MS);
+      const timer = timeoutMs > 0 ? setTimeout(() => finish({ type: "timeout" }), timeoutMs) : null;
+      waitingResolver = finish;
     });
 
+  req.signal.addEventListener("abort", onAbort, { once: true });
   try {
     binding.port.postMessage(
       {
@@ -408,6 +333,11 @@ async function delegateRequestToClient(clientId, binding, req) {
   }
 
   const headMsg = await waitNextMessage(HEAD_TIMEOUT_MS);
+  req.signal.throwIfAborted();
+  if (headMsg?.type === "error") {
+    closeReqPort(null);
+    throw new TypeError(headMsg.message || "upgrade transfer interrupted");
+  }
   if (!headMsg || headMsg.type !== "head") {
     closeReqPort("fallback");
     return fetch(req);
@@ -434,6 +364,9 @@ async function delegateRequestToClient(clientId, binding, req) {
 
   const bodyStream = new ReadableStream(
     {
+      start(controller) {
+        bodyController = controller;
+      },
       async pull(controller) {
         try {
           reqPort.postMessage({ type: "pull" });
@@ -443,6 +376,7 @@ async function delegateRequestToClient(clientId, binding, req) {
           return;
         }
         const msg = await waitNextMessage(0);
+        if (portClosed) return;
         if (!msg) {
           closeReqPort(null);
           controller.error(new TypeError("upgrade transfer interrupted"));
@@ -461,7 +395,7 @@ async function delegateRequestToClient(clientId, binding, req) {
         controller.error(new TypeError(String(msg.message || msg.type || "upgrade stream failed")));
       },
       cancel(reason) {
-        closeReqPort(String(reason ?? "canceled"));
+        closeReqPort(typeof reason === "string" ? reason : "canceled");
       },
     },
     { highWaterMark: 2 },

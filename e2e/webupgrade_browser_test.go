@@ -488,8 +488,147 @@ func signTestDirectStatement(t *testing.T, id types.Identity, dest string, relay
 	return tok
 }
 
-// TestBrowserDownloadUpgradeEndToEnd exercises all 8 acceptance criteria of #932
-// in a real headless Chromium browser against a live Portal relay and tunnel.
+// Chrome's debugging pipe requires ExtraFiles, which is unavailable on Windows.
+// Connect to the ephemeral loopback socket of this test's isolated profile instead.
+type upgradeCDP struct {
+	*websocket.Conn
+	id        int
+	sessionID string
+}
+
+func dialUpgradeCDP(ctx context.Context, profile string) (*upgradeCDP, error) {
+	raw, err := os.ReadFile(filepath.Join(profile, "DevToolsActivePort"))
+	if err != nil {
+		return nil, err
+	}
+	fields := strings.Fields(string(raw))
+	if len(fields) != 2 {
+		return nil, fmt.Errorf("invalid DevToolsActivePort: %q", raw)
+	}
+	conn, _, err := websocket.Dial(ctx, "ws://127.0.0.1:"+fields[0]+fields[1], nil)
+	if err != nil {
+		return nil, err
+	}
+	return &upgradeCDP{Conn: conn}, nil
+}
+
+func (c *upgradeCDP) call(ctx context.Context, method string, params map[string]any, result any) error {
+	c.id++
+	cmd := map[string]any{"id": c.id, "method": method, "params": params}
+	if c.sessionID != "" {
+		cmd["sessionId"] = c.sessionID
+	}
+	raw, err := json.Marshal(cmd)
+	if err != nil {
+		return err
+	}
+	if err := c.Write(ctx, websocket.MessageText, raw); err != nil {
+		return err
+	}
+	for {
+		_, data, err := c.Read(ctx)
+		if err != nil {
+			return fmt.Errorf("read %s reply: %w", method, err)
+		}
+		reply, matched, err := parseCallReply(data, c.id)
+		if err != nil {
+			return err
+		}
+		if !matched {
+			continue
+		}
+		if reply.Error != nil {
+			return fmt.Errorf("%s: %s", method, reply.Error.Message)
+		}
+		if result == nil {
+			return nil
+		}
+		return json.Unmarshal(reply.Result, result)
+	}
+}
+
+func stopUpgradeWorker(ctx context.Context, profile, driverURL string) error {
+	c, err := dialUpgradeCDP(ctx, profile)
+	if err != nil {
+		return err
+	}
+	defer c.CloseNow()
+	var targets struct {
+		Infos []struct {
+			Type, URL, TargetID string
+		} `json:"targetInfos"`
+	}
+	if err := c.call(ctx, "Target.getTargets", map[string]any{}, &targets); err != nil {
+		return err
+	}
+	for _, info := range targets.Infos {
+		if info.Type != "page" || info.URL != driverURL {
+			continue
+		}
+		var attached struct{ SessionID string }
+		if err := c.call(ctx, "Target.attachToTarget", map[string]any{"targetId": info.TargetID, "flatten": true}, &attached); err != nil {
+			return err
+		}
+		c.sessionID = attached.SessionID
+		if err := c.call(ctx, "ServiceWorker.enable", map[string]any{}, nil); err != nil {
+			return err
+		}
+		// Only the Portal worker is registered in this profile at this point.
+		// Unlike stopWorker, stopAllWorkers replies after shutdown completes.
+		return c.call(ctx, "ServiceWorker.stopAllWorkers", map[string]any{}, nil)
+	}
+	return fmt.Errorf("Chrome driver tab not found: %s", driverURL)
+}
+
+func (c *upgradeCDP) awaitDownload(ctx context.Context, dir, wantURL, wantSHA string) error {
+	defer c.CloseNow()
+	var guid string
+	for {
+		_, raw, err := c.Read(ctx)
+		if err != nil {
+			return fmt.Errorf("wait for Chrome download: %w", err)
+		}
+		var event struct {
+			Method string
+			Params struct{ GUID, URL, State string }
+		}
+		if err := json.Unmarshal(raw, &event); err != nil {
+			return err
+		}
+		switch event.Method {
+		case "Browser.downloadWillBegin":
+			if event.Params.URL != wantURL {
+				return fmt.Errorf("unexpected download URL %q, want %q", event.Params.URL, wantURL)
+			}
+			guid = event.Params.GUID
+		case "Browser.downloadProgress":
+			if guid == "" || event.Params.GUID != guid {
+				continue
+			}
+			switch event.Params.State {
+			case "canceled":
+				return fmt.Errorf("Chrome canceled download of %s", wantURL)
+			case "completed":
+				f, err := os.Open(filepath.Join(dir, "8mb.bin"))
+				if err != nil {
+					return err
+				}
+				defer f.Close()
+				hash := sha256.New()
+				if _, err := io.Copy(hash, f); err != nil {
+					return err
+				}
+				if got := hex.EncodeToString(hash.Sum(nil)); got != wantSHA {
+					return fmt.Errorf("saved 8mb.bin SHA-256 = %s, want %s", got, wantSHA)
+				}
+				return nil
+			}
+		}
+	}
+}
+
+// TestBrowserDownloadUpgradeEndToEnd runs Chromium against a Portal relay
+// and tunnels. Both provider routes use the test WSS bridge, not an IVNP network.
 func TestBrowserDownloadUpgradeEndToEnd(t *testing.T) {
 	browser := requireBrowser(t)
 
@@ -529,7 +668,7 @@ func TestBrowserDownloadUpgradeEndToEnd(t *testing.T) {
 	// 2. Prepare origin HTTP application serving unmodified pages, a strict-CSP
 	// page, a publisher manifest, static downloads (7 MiB, 8 MiB, 10 MiB, 1.5 MiB),
 	// a private route, a POST write counter, and a private cookie route.
-	const minThreshold = 8 << 20 // 8 MiB exact threshold from #932!
+	const minThreshold = 8 << 20
 	file7MB, sha7MB := deterministicPayload(7<<20, 7)
 	file8MB, sha8MB := deterministicPayload(8<<20, 8)
 	file10MB, sha10MB := deterministicPayload(10<<20, 10)
@@ -543,29 +682,15 @@ func TestBrowserDownloadUpgradeEndToEnd(t *testing.T) {
 	file1536KB, sha1536KB := deterministicPayload(1536<<10, 42)
 	modTime := time.Date(2027, 1, 2, 0, 0, 0, 0, time.UTC)
 
-	var originHTTPSHits sync.Map // path -> *atomic.Int64
-	recordOriginHit := func(path string, isStream bool) {
-		key := "https:" + path
-		if isStream {
-			key = "stream:" + path
-		}
-		actual, _ := originHTTPSHits.LoadOrStore(key, new(atomic.Int64))
-		actual.(*atomic.Int64).Add(1)
-	}
-	getHits := func(prefix, path string) int64 {
-		if v, ok := originHTTPSHits.Load(prefix + ":" + path); ok {
-			return v.(*atomic.Int64).Load()
-		}
-		return 0
-	}
+	// Both delivery paths reach this origin. Pair these counts with the
+	// tunnel's stream counters to distinguish native HTTPS from a provider GET.
+	var hits7MB, hits8MB, hitsResumable atomic.Int64
 
 	var writeCount atomic.Int64
 	var dynamicHTTPSFault atomic.Value // "" | "etag" | "status200" | "badrange" | "truncate"
 	dynamicHTTPSFault.Store("")
 
 	serveBlob := func(w http.ResponseWriter, r *http.Request, name string, data []byte, etag string) {
-		// Distinguish stream vs HTTPS requests for test accounting via a marker added on relay vs stream?
-		// Note: Application origin sees identical HTTP requests; we count at relayProxy / wsStreamBridge and also track origin hits.
 		_ = name
 		fault, _ := dynamicHTTPSFault.Load().(string)
 		if fault != "" && r.Header.Get("X-Portal-Upgrade-Bypass") == "1" && strings.HasSuffix(r.URL.Path, "/resumable.bin") {
@@ -631,25 +756,24 @@ func TestBrowserDownloadUpgradeEndToEnd(t *testing.T) {
 		})
 	})
 	originMux.HandleFunc("GET /downloads/7mb.bin", func(w http.ResponseWriter, r *http.Request) {
-		recordOriginHit("/downloads/7mb.bin", false)
+		hits7MB.Add(1)
 		serveBlob(w, r, "7mb.bin", file7MB, `"etag-7mb"`)
 	})
 	originMux.HandleFunc("HEAD /downloads/7mb.bin", func(w http.ResponseWriter, r *http.Request) {
 		serveBlob(w, r, "7mb.bin", file7MB, `"etag-7mb"`)
 	})
 	originMux.HandleFunc("GET /downloads/8mb.bin", func(w http.ResponseWriter, r *http.Request) {
-		recordOriginHit("/downloads/8mb.bin", false)
+		hits8MB.Add(1)
 		serveBlob(w, r, "8mb.bin", file8MB, `"etag-8mb"`)
 	})
 	originMux.HandleFunc("HEAD /downloads/8mb.bin", func(w http.ResponseWriter, r *http.Request) {
 		serveBlob(w, r, "8mb.bin", file8MB, `"etag-8mb"`)
 	})
 	originMux.HandleFunc("GET /downloads/10mb.bin", func(w http.ResponseWriter, r *http.Request) {
-		recordOriginHit("/downloads/10mb.bin", false)
 		serveBlob(w, r, "10mb.bin", file10MB, `"etag-10mb"`)
 	})
 	originMux.HandleFunc("GET /downloads/resumable.bin", func(w http.ResponseWriter, r *http.Request) {
-		recordOriginHit("/downloads/resumable.bin", false)
+		hitsResumable.Add(1)
 		serveBlob(w, r, "resumable.bin", file1536KB, `"etag-resumable"`)
 	})
 	originMux.HandleFunc("GET /downloads/stream-128mb.bin", func(w http.ResponseWriter, r *http.Request) {
@@ -672,7 +796,6 @@ func TestBrowserDownloadUpgradeEndToEnd(t *testing.T) {
 		}
 	})
 	originMux.HandleFunc("GET /downloads/unknown.bin", func(w http.ResponseWriter, _ *http.Request) {
-		recordOriginHit("/downloads/unknown.bin", false)
 		w.Header().Set("Content-Type", "application/octet-stream")
 		// Chunked / no strong ETag / not in manifest -> must stay on native HTTPS.
 		_, _ = w.Write([]byte("unknown-size-payload"))
@@ -684,7 +807,6 @@ func TestBrowserDownloadUpgradeEndToEnd(t *testing.T) {
 		_, _ = io.WriteString(w, "cookie-gated")
 	})
 	originMux.HandleFunc("GET /downloads-private/secret.bin", func(w http.ResponseWriter, r *http.Request) {
-		recordOriginHit("/downloads-private/secret.bin", false)
 		serveBlob(w, r, "secret.bin", file8MB, `"etag-private"`)
 	})
 	originMux.HandleFunc("POST /api/write", func(w http.ResponseWriter, _ *http.Request) {
@@ -708,8 +830,7 @@ func TestBrowserDownloadUpgradeEndToEnd(t *testing.T) {
 	go func() { _ = originSrv.Serve(originLn) }()
 	t.Cleanup(func() { _ = originSrv.Close() })
 
-	// 3. Start main upgraded tunnel (threshold = 8 MiB), a resumable/no-min-size
-	// tunnel, a feature-off tunnel, and an existing-PWA tunnel on the same relay!
+	// 3. Configure each scenario directly through the tunnel runtime.
 	startTestTunnel := func(name string, modify func(*tunnel.Config)) (*tunnel.Runtime, string) {
 		t.Helper()
 		disc := false
@@ -786,7 +907,7 @@ window.addEventListener('load', async () => {
 		c.UpgradePaths = []string{"/downloads/"}
 	})
 
-	// Tunnel 3: Threshold 8 MiB tunnel (`--upgrade-path /downloads/ --upgrade-min-size 8MiB`)
+	// Tunnel 3: Upgrade files of at least 8 MiB under /downloads/.
 	threshRT, threshURL := startTestTunnel("threshsite", func(c *tunnel.Config) {
 		c.UpgradePaths = []string{"/downloads/"}
 		c.UpgradeMinSize = minThreshold
@@ -798,7 +919,7 @@ window.addEventListener('load', async () => {
 	}
 	threshBridge := startWSStreamBridge(t, ctx, threshRT.WebUpgradeStreamHandler())
 
-	// Tunnel 4: Resumable & lifecycle tunnel (`--upgrade-path /downloads/`, min-size 0)
+	// Tunnel 4: Resumable transfers and lifecycle, no minimum size.
 	resumeRT, resumeURL := startTestTunnel("resumesite", func(c *tunnel.Config) {
 		c.UpgradePaths = []string{"/downloads/"}
 	})
@@ -819,13 +940,13 @@ window.addEventListener('load', async () => {
 	}
 	resumeBridge := startWSStreamBridge(t, ctx, resumeRT.WebUpgradeStreamHandler())
 
-	// Tunnel 5: Ephemeral tunnel revoked mid-negotiation (AC #2)
+	// Tunnel 5: Ephemeral tunnel revoked mid-negotiation.
 	revokeRT, revokeURL := startTestTunnel("revokesite", func(c *tunnel.Config) {
 		c.UpgradePaths = []string{"/downloads/"}
 	})
 	revokeBridge := startWSStreamBridge(t, ctx, revokeRT.WebUpgradeStreamHandler())
 
-	// Verify feature-off tunnel serves unmodified HTML with zero bootstrap injection (AC #3).
+	// Verify the feature-off tunnel serves HTML without bootstrap injection.
 	relayCertPath := filepath.Join(relayStateDir, "fullchain.pem")
 	offBody, ok := tenantGet(relayPublicAddr, relayCertPath, offURL+"/")
 	if !ok || strings.Contains(offBody, types.PathWebUpgradeBootstrap) {
@@ -843,6 +964,10 @@ window.addEventListener('load', async () => {
 	}
 	coordURL := "https://" + coordLn.Addr().String()
 	reportCh := make(chan error, 1)
+	startURL := resumeURL + "/driver?coord=" + coordURL
+	profile := filepath.Join(t.TempDir(), "chrome-profile")
+	downloadDir := t.TempDir()
+	downloadDone := make(chan error, 1)
 
 	coordMux := http.NewServeMux()
 	coordMux.HandleFunc("/control", func(w http.ResponseWriter, r *http.Request) {
@@ -924,8 +1049,9 @@ window.addEventListener('load', async () => {
 				"transitDials":   bridge.transitDials.Load(),
 				"pipeWritten":    bridge.pipeWritten.Load(),
 				"activeConns":    bridge.activeConns.Load(),
-				"httpsHits7MB":   getHits("https", "/downloads/7mb.bin"),
-				"httpsHits8MB":   getHits("https", "/downloads/8mb.bin"),
+				"originHits7MB":  hits7MB.Load(),
+				"originHits8MB":  hits8MB.Load(),
+				"resumableHits":  hitsResumable.Load(),
 				"writeCount":     writeCount.Load(),
 				"tuStreamReqs":   tuStats.StreamRequests,
 				"tuDirectReqs":   tuStats.DirectRequests,
@@ -942,11 +1068,42 @@ window.addEventListener('load', async () => {
 				stmt = relayedOnlyResumeStmt
 			}
 			_ = resumeRT.UpdateMetadata(types.LeaseMetadata{DirectStatement: stmt})
-		case "disable-resume-upgrade":
-			// Simulate operator rollout disable via POST /_portal/upgrade/disable.
-			req := &http.Request{Method: http.MethodPost}
-			_ = req
-			// Trigger tunnel-side disable via HTTP against resumeURL or direct handler.
+		case "prepare-download":
+			c, err := dialUpgradeCDP(ctx, profile)
+			if err == nil {
+				err = c.call(ctx, "Browser.setDownloadBehavior", map[string]any{
+					"behavior":      "allow",
+					"downloadPath":  downloadDir,
+					"eventsEnabled": true,
+				}, nil)
+				if err != nil {
+					_ = c.CloseNow()
+				}
+			}
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
+			go func() {
+				waitCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+				defer cancel()
+				downloadDone <- c.awaitDownload(waitCtx, downloadDir, resumeURL+"/downloads/8mb.bin?dl_link=1", sha8MB)
+			}()
+		case "check-download":
+			select {
+			case err := <-downloadDone:
+				if err != nil {
+					http.Error(w, err.Error(), http.StatusInternalServerError)
+					return
+				}
+			case <-r.Context().Done():
+				return
+			}
+		case "stop-worker":
+			if err := stopUpgradeWorker(ctx, profile, startURL); err != nil {
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
+			}
 		}
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(resp)
@@ -976,8 +1133,7 @@ window.addEventListener('load', async () => {
 	go func() { _ = coordSrv.Serve(coordLn) }()
 	t.Cleanup(func() { _ = coordSrv.Close() })
 
-	// 5. Launch headless Chromium trusting the self-signed test SPKIs so Service Workers
-	// and WSS fixtures operate under standard browser HTTPS security rules.
+	// 5. Launch headless Chromium with local test certificates and a fresh profile.
 	spkiList := append(certFileSPKIHashes(t, relayCertPath), threshBridge.SPKIHash, resumeBridge.SPKIHash, revokeBridge.SPKIHash, coordSPKI)
 	logFile, err := os.Create(filepath.Join(t.TempDir(), "webupgrade-browser.log"))
 	if err != nil {
@@ -985,9 +1141,9 @@ window.addEventListener('load', async () => {
 	}
 	t.Cleanup(func() { _ = logFile.Close() })
 
-	startURL := resumeURL + "/driver?coord=" + coordURL
 	chromeArgs := headlessBrowserArgs(
-		filepath.Join(t.TempDir(), "chrome-profile"),
+		profile,
+		"--remote-debugging-port=0",
 		"--allow-insecure-localhost",
 		"--disable-popup-blocking",
 		"--ignore-certificate-errors-spki-list="+strings.Join(spkiList, ","),
@@ -1035,7 +1191,7 @@ async function ctrl(action, extra = {}) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ action, ...extra }),
   });
-  if (!r.ok) throw new Error("control " + action + " failed: " + r.status);
+  if (!r.ok) throw new Error("control " + action + " failed: " + r.status + " " + await r.text());
   return r.json();
 }
 
@@ -1158,9 +1314,6 @@ function openWebSocketByteStream(wsURL, route, signal) {
 function makeFixtureProvider(wsURL, opts = {}) {
   return {
     async connect(target, signal) {
-      if (opts.delayMs) {
-        await new Promise((r) => setTimeout(r, opts.delayMs));
-      }
       if (opts.failConnect) {
         throw new Error("simulated provider failure");
       }
@@ -1182,7 +1335,8 @@ function makeFixtureProvider(wsURL, opts = {}) {
   };
 }
 
-// Simulates the upstream IVNP browser stream client dial contract consumed by providers/ivnp.js.
+// Exercise the IVNP adapter contract with two labels on a local WSS fixture.
+// No overlay dialing or peer authentication takes place in this client.
 function makeMockIVNPClient(wsURL, destination) {
   return {
     async connect(dialCfg, signal) {
@@ -1200,16 +1354,16 @@ function makeMockIVNPClient(wsURL, destination) {
         }
       }
       if (!firstProbe) {
-        throw new Error("all IVNP first hops unreachable");
+        throw new Error("both fixture routes unreachable");
       }
-      // Close the probe socket cleanly and return an authenticated session bound to destination.
+      // Close the probe and report the destination supplied by the test.
       await firstProbe.readable.cancel().catch(() => {});
       let closed = false;
       return {
         destination,
         route: chosenRoute,
         async openStream(streamSignal) {
-          if (closed) throw new Error("ivnp session closed");
+          if (closed) throw new Error("fixture session closed");
           return openWebSocketByteStream(wsURL, chosenRoute, streamSignal);
         },
         async close() {
@@ -1266,7 +1420,7 @@ async function runThreshSubmode() {
   const { createIVNPProvider } = await import("/_portal/upgrade/providers/ivnp.js");
   await disableWebUpgrade();
 
-  // Load the 100% unmodified "/" page in a same-origin iframe BEFORE provider connects!
+  // Load the origin page with the injected bootstrap before connecting the provider.
   const unmod = await new Promise((resolve, reject) => {
     const f = document.createElement("iframe");
     f.src = "/";
@@ -1298,10 +1452,9 @@ async function runThreshSubmode() {
   const txtUnk = await rUnk.text();
   const afterNonEligible = h.stats().directBytes;
 
-  // 3. 8 MiB (>= 8 MiB threshold) MUST upgrade! Note: bind UpgradeManager in unmod window too so its clientId owns a session!
   unmod.remove();
 
-  // Now exercise fetch & <a download> in this window where h's session is bound!
+  // 3. Repeat from the bound client. Only the 8 MiB file should upgrade.
   const r7Main = await fetch("/downloads/7mb.bin?main=1");
   const sum7Main = await sha256Hex(await r7Main.arrayBuffer());
   const after7Main = h.stats().directBytes;
@@ -1331,15 +1484,7 @@ async function runThreshSubmode() {
   });
   const status416 = r416.status;
 
-  // 6. Trigger actual <a download> link click!
-  const dlLink = document.createElement("a");
-  dlLink.href = "/downloads/8mb.bin?dl_link=1";
-  dlLink.download = "8mb.bin";
-  document.body.appendChild(dlLink);
-  dlLink.click();
-  await new Promise((r) => setTimeout(r, 100));
-
-  // 7. Interrupt Portal Relay data path completely, then fetch uncached 8 MiB file over direct path!
+  // 6. Interrupt the relay data path, then fetch uncached data through the WSS fixture.
   await ctrl("set-relay-blocked", { target: "true" });
   let sumRelayDown = "";
   try {
@@ -1379,7 +1524,7 @@ async function main() {
   await disableWebUpgrade();
 
   // =========================================================================
-  // AC #7 (Part 1): Cryptographic DirectStatement verification in ivnp.js
+  // Cryptographic DirectStatement verification in ivnp.js
   // =========================================================================
   const verified = await verifyDirectStatement(cfg.validResumeStmt, {
     expectedAddress: cfg.expectedAddress,
@@ -1403,18 +1548,18 @@ async function main() {
   }
 
   // =========================================================================
-  // AC #1: Provider-independent runtime (absent/failing fallback, byte equality,
-  // backpressure, and cancellation) WITHOUT loading IVNP!
+  // Provider-independent runtime: failed connection, byte equality, native
+  // navigation, worker lifecycle, backpressure, and cancellation.
   // =========================================================================
   const failHandle = await startWebUpgrade({
     provider: makeFixtureProvider(cfg.resumeWS, { failConnect: true }),
   });
   assert(failHandle.active === false, "failing provider must not activate session");
   const fallbackResp = await fetch("/downloads/resumable.bin?fallback=1");
-  assert(fallbackResp.status === 200, "native HTTPS fallback failed when provider absent");
+  assert(fallbackResp.status === 200, "native HTTPS fallback failed after provider error");
   assert((await sha256Hex(await fallbackResp.arrayBuffer())) === cfg.sha1536KB, "HTTPS fallback bytes mismatch");
 
-  // Activate pure WSS fixture provider (no IVNP loaded).
+  // Activate the WSS fixture provider directly.
   const fixtureHandle = await startWebUpgrade({
     provider: makeFixtureProvider(cfg.resumeWS),
     logicalChunkBytes: 512 * 1024,
@@ -1427,6 +1572,44 @@ async function main() {
   assert(!upgradedResp.headers.has("x-portal-upgrade-ineligible"), "leaked internal header");
   assert((await sha256Hex(await upgradedResp.arrayBuffer())) === cfg.sha1536KB, "upgraded bytes SHA-256 mismatch");
   assert(fixtureHandle.stats().directBytes === 1536 * 1024, "expected 1.5 MiB directBytes");
+
+  // Chromium can block downloads initiated by cross-origin iframes. Click from
+  // the bound top-level page. Native downloads/navigations are not upgraded
+  // fetches: wait for Chrome's completion event and hash the actual saved file.
+  const beforeDownload = await ctrl("bridge-stats");
+  await ctrl("prepare-download");
+  const dlLink = document.createElement("a");
+  dlLink.href = "/downloads/8mb.bin?dl_link=1";
+  dlLink.download = "8mb.bin";
+  document.body.appendChild(dlLink);
+  dlLink.click();
+  await ctrl("check-download");
+  dlLink.remove();
+  const afterDownload = await ctrl("bridge-stats");
+  assert(afterDownload.originHits8MB > beforeDownload.originHits8MB &&
+    afterDownload.tuStreamReqs === beforeDownload.tuStreamReqs, "anchor download did not stay on native HTTPS");
+
+  // Stop the running worker without unregistering it or closing this Window's
+  // session. The next fetch wakes a fresh worker with no in-memory bindings.
+  const controller = navigator.serviceWorker.controller;
+  assert(controller?.scriptURL === location.origin + "/_portal/upgrade/sw.js", "missing Portal controller");
+  const beforeStop = fixtureHandle.stats().directBytes;
+  await ctrl("stop-worker");
+  const unbound = await fetch("/downloads/resumable.bin?unbound=1", { cache: "no-store" });
+  assert(unbound.status === 200 && (await sha256Hex(await unbound.arrayBuffer())) === cfg.sha1536KB,
+    "unbound worker did not fall back to native HTTPS");
+  assert(navigator.serviceWorker.controller === controller && controller.state === "activated",
+    "worker restart replaced the controller");
+  const afterUnbound = await ctrl("bridge-stats");
+  assert(afterUnbound.resumableHits > afterDownload.resumableHits &&
+    afterUnbound.tuStreamReqs === afterDownload.tuStreamReqs && fixtureHandle.stats().directBytes === beforeStop,
+    "unbound request did not reach the origin over native HTTPS");
+  assert(await fixtureHandle.rebind() === true, "restarted worker did not acknowledge rebind");
+  const rebound = await fetch("/downloads/resumable.bin?rebound=1", { cache: "no-store" });
+  assert(rebound.status === 200 && (await sha256Hex(await rebound.arrayBuffer())) === cfg.sha1536KB,
+    "rebound worker response mismatch");
+  assert(fixtureHandle.stats().directBytes === beforeStop + 1536 * 1024,
+    "rebound worker did not resume provider delivery");
 
   // Backpressure & Cancellation over pass-through stream (/downloads/stream-128mb.bin):
   // Chromium's internal Mojo DataPipe + Blink BufferingBytesConsumer prefetches up to ~64 MiB
@@ -1508,27 +1691,44 @@ async function main() {
   const cookieResp = await fetch("/downloads/cookie-gated.bin");
   assert((await cookieResp.text()) === "cookie-gated", "cookie-gated route failed native HTTPS fallback");
 
+  // Manager shutdown with a live tab must reject a pending body read, not
+  // leave the worker waiting forever on a closed MessagePort.
+  const pending = await fetch("/downloads/stream-128mb.bin?shutdown=1", {
+    headers: { "If-Match": '"etag-128mb"' },
+  });
+  const reader = pending.body.getReader();
+  assert(!(await reader.read()).done, "shutdown test never started streaming");
   await fixtureHandle.close();
+  let interrupted = false;
+  try {
+    while (!(await reader.read()).done) { /* drain prefetched bytes */ }
+  } catch {
+    interrupted = true;
+  }
+  assert(interrupted, "closing the manager did not interrupt the active stream");
 
   // =========================================================================
-  // AC #2: Late session discard on abort/tab-close, exposure revocation,
-  // and peer target destination mismatch!
+  // Late session discard on abort, exposure revocation, and destination mismatch.
   // =========================================================================
   let lateClosed = false;
   const abortMidNegotiation = new AbortController();
-  const slowConnectPromise = startWebUpgrade({
-    signal: abortMidNegotiation.signal,
-    provider: makeFixtureProvider(cfg.resumeWS, {
-      delayMs: 200,
-      onClose: () => { lateClosed = true; },
-    }),
+  const lateProvider = makeFixtureProvider(cfg.resumeWS, {
+    onClose: () => { lateClosed = true; },
   });
-  setTimeout(() => abortMidNegotiation.abort(), 40);
-  const abortedHandle = await slowConnectPromise;
+  const abortedHandle = await startWebUpgrade({
+    signal: abortMidNegotiation.signal,
+    provider: {
+      async connect(target, signal) {
+        const session = await lateProvider.connect(target, signal);
+        abortMidNegotiation.abort();
+        return session;
+      },
+    },
+  });
   assert(abortedHandle.active === false && abortedHandle.reason === "aborted", "aborted negotiation activated late session");
   assert(lateClosed === true, "late session was not closed after tab abort");
 
-  // Peer authenticated for wrong destination (destB != destA) must be rejected!
+  // A provider reporting the wrong destination must be rejected.
   let mismatchClosed = false;
   const mismatchHandle = await startWebUpgrade({
     provider: makeFixtureProvider(cfg.resumeWS, {
@@ -1548,17 +1748,15 @@ async function main() {
     "revoked exposure published late session: " + JSON.stringify(revokeRes));
 
   // =========================================================================
-  // AC #6 (PWA preservation): Existing PWA Service Worker is never replaced!
+  // Existing PWA Service Worker is never replaced.
   // =========================================================================
   const pwaRes = await runCrossOriginSubmode(cfg.pwaURL + "/", "pwa");
   assert(pwaRes.scripts.length === 1 && pwaRes.scripts[0].endsWith("/app-sw.js"), "PWA Service Worker was replaced: " + JSON.stringify(pwaRes.scripts));
   assert(pwaRes.txt === "pwa-native-payload", "PWA native fetch broken");
 
   // =========================================================================
-  // AC #3 & AC #4: Unmodified site loads before negotiation completes;
-  // 8 MiB threshold (7 MiB -> HTTPS, 8 MiB -> upgrade, 1 MiB Range of 10 MiB -> upgrade,
-  // unknown & /downloads-private -> HTTPS, 416 preserved, <a download> works);
-  // AND new eligible fetch succeeds while Portal Relay data path is interrupted!
+  // Initial render, 8 MiB threshold, range semantics, path exclusions and
+  // eligible fetches while the Portal relay data path is interrupted.
   // =========================================================================
   const threshRes = await runCrossOriginSubmode(
     cfg.threshURL + "/driver?submode=thresh&coord=" + encodeURIComponent(coord),
@@ -1579,33 +1777,33 @@ async function main() {
   assert(threshRes.sumRelayDown === cfg.sha8MB, "eligible download failed when Portal relay data path was interrupted!");
 
   // =========================================================================
-  // AC #5: Block direct peer path while allowing IVNP transit first hop;
-  // verify transit delivery + counters + relayed_only direct-candidate suppression!
+  // Block the fixture's direct route, leaving its transit route available.
+  // Check adapter route accounting and relayed_only probe suppression.
   // =========================================================================
   await ctrl("set-bridge-blocked", { target: "resume", route: "direct", fault: "true" });
   await ctrl("set-bridge-blocked", { target: "resume", route: "transit", fault: "false" });
 
-  const ivnpTransitHandle = await startWebUpgrade({
+  const transitHandle = await startWebUpgrade({
     provider: createIVNPProvider({ client: makeMockIVNPClient(cfg.resumeWS, cfg.destA) }),
     logicalChunkBytes: 512 * 1024,
   });
-  assert(ivnpTransitHandle.active === true, "IVNP transit session failed to connect: " + ivnpTransitHandle.reason);
+  assert(transitHandle.active === true, "fixture transit session failed to connect: " + transitHandle.reason);
 
-  // Interrupt Portal relay data path to prove transit leg (not Portal relay!) delivers the payload.
+  // The fixture's transit stream is independent of the Portal relay.
   await ctrl("set-relay-blocked", { target: "true" });
   try {
     const trResp = await fetch("/downloads/resumable.bin?via=transit");
-    assert(trResp.status === 200, "IVNP transit fetch status=" + trResp.status);
-    assert((await sha256Hex(await trResp.arrayBuffer())) === cfg.sha1536KB, "IVNP transit payload mismatch");
+    assert(trResp.status === 200, "fixture transit fetch status=" + trResp.status);
+    assert((await sha256Hex(await trResp.arrayBuffer())) === cfg.sha1536KB, "fixture transit payload mismatch");
   } finally {
     await ctrl("set-relay-blocked", { target: "false" });
   }
-  const trStats = ivnpTransitHandle.stats();
+  const trStats = transitHandle.stats();
   assert(trStats.transitBytes === 1536 * 1024 && trStats.directBytes === 0,
     "expected transit counters only, got " + JSON.stringify(trStats));
   const goTransitStats = await ctrl("bridge-stats", { target: "resume" });
   assert(goTransitStats.tuTransitBytes >= 1536 * 1024, "tunnel-side transit byte counter did not record payload");
-  await ivnpTransitHandle.close();
+  await transitHandle.close();
 
   // Verify relayed_only: even with direct unblocked, relayed_only statement must NEVER dial direct!
   await ctrl("set-bridge-blocked", { target: "resume", route: "direct", fault: "false" });
@@ -1616,23 +1814,23 @@ async function main() {
   });
   assert(relayedOnlyHandle.active === true, "relayed_only session failed");
   const dialsAfterRelayedOnly = (await ctrl("bridge-stats", { target: "resume" })).directDials;
-  assert(dialsAfterRelayedOnly === dialsBeforeRelayedOnly, "relayed_only gathered/dialed direct peer path!");
+  assert(dialsAfterRelayedOnly === dialsBeforeRelayedOnly, "relayed_only probed the direct fixture route");
   await relayedOnlyHandle.close();
   await ctrl("set-relayed-only-stmt", { fault: "false" });
 
-  // Block BOTH IVNP paths -> native HTTPS remains usable! (AC #6)
+  // Block both fixture routes; native HTTPS remains usable.
   await ctrl("set-bridge-blocked", { target: "resume", route: "direct", fault: "true" });
   await ctrl("set-bridge-blocked", { target: "resume", route: "transit", fault: "true" });
   const bothBlockedHandle = await startWebUpgrade({
     provider: createIVNPProvider({ client: makeMockIVNPClient(cfg.resumeWS, cfg.destA) }),
   });
-  assert(bothBlockedHandle.active === false, "session should not activate with both IVNP paths blocked");
+  assert(bothBlockedHandle.active === false, "session should not activate with both fixture routes blocked");
   const bothBlockedResp = await fetch("/downloads/resumable.bin?both_blocked=1");
-  assert((await sha256Hex(await bothBlockedResp.arrayBuffer())) === cfg.sha1536KB, "HTTPS unusable when both IVNP paths blocked");
+  assert((await sha256Hex(await bothBlockedResp.arrayBuffer())) === cfg.sha1536KB, "HTTPS unusable when both fixture routes blocked");
 
   // =========================================================================
-  // AC #8: Interrupt bounded download mid-chunk -> recover via IVNP transit ->
-  // interrupt again mid-chunk -> recover via HTTPS -> exact byte equality!
+  // Interrupt the fixture's direct and transit streams mid-chunk, then
+  // recover via HTTPS and check byte equality.
   // Then repeat with changed ETag, ignored Range (200), invalid Content-Range,
   // and truncated body -> all fail closed!
   // =========================================================================
@@ -1646,17 +1844,9 @@ async function main() {
   });
   assert(recoveryHandle.active === true, "recovery session failed to start");
 
-  // Custom multi-hop recovery test:
-  // Chunk 0 (0..512 KiB): direct succeeds.
-  // Before Chunk 1 completes: drop direct mid-chunk at 200 KiB & block direct -> reconnects via transit & recovers Chunk 1!
-  // Actually let's arm direct to drop on Chunk 1? Even better: fetch Chunk 0, or arm drop after 200 KiB on direct during Chunk 1 by blocking direct after first stream!
-  // Wait: each chunk opens a fresh stream! Let's trace:
-  // If direct is open for Stream #1 (Chunk 0: 512 KiB), and we configure mock client so:
-  // - Stream #1 uses direct (succeeds: 512 KiB)
-  // - Stream #2 uses direct with drop-next 200 KiB, then direct blocks -> retry opens Stream #3 on transit (succeeds: 512 KiB)
-  // - Stream #4 uses transit with drop-next 150 KiB, then transit blocks -> retry exhausts provider and recovers Chunk 2 via native HTTPS (succeeds: 512 KiB)!
   await recoveryHandle.close();
 
+  // Script the provider's stream sequence independently of the adapter.
   let streamSeq = 0;
   const scriptedMultiHopProvider = {
     async connect(target) {
@@ -1675,7 +1865,7 @@ async function main() {
             return openWebSocketByteStream(cfg.resumeWS, "direct", sig);
           }
           if (streamSeq === 3) {
-            // Chunk 1 attempt 2: recovers through IVNP transit!
+            // Chunk 1 attempt 2: recover over the fixture's transit stream.
             return openWebSocketByteStream(cfg.resumeWS, "transit", sig);
           }
           if (streamSeq === 4) {

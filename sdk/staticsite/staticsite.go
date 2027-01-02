@@ -3,21 +3,12 @@ package staticsite
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"strings"
 
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
-
-// FileETag returns the strong entity-tag emitted for a concrete static file.
-func FileETag(info os.FileInfo) string {
-	if info == nil {
-		return ""
-	}
-	return fmt.Sprintf(`"%x-%x"`, info.ModTime().UTC().UnixNano(), info.Size())
-}
 
 // NewHandler serves files under root with SPA/CSR fallback: a
 // concrete file is served as-is, while the root and any unknown path return
@@ -77,9 +68,6 @@ func serveStaticFile(w http.ResponseWriter, req *http.Request, dir *os.Root, rel
 	}
 	if info.IsDir() {
 		return false, nil
-	}
-	if w.Header().Get("ETag") == "" {
-		w.Header().Set("ETag", FileETag(info))
 	}
 	http.ServeContent(w, req, info.Name(), info.ModTime(), f)
 	return true, nil

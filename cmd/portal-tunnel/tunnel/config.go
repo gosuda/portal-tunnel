@@ -69,9 +69,9 @@ type Config struct {
 	DirectParticipation string `toml:"direct_participation,omitempty"`
 	DirectMeshConfig    string `toml:"direct_mesh_config,omitempty"`
 
-	// Browser download upgrade (opt-in per public path allowlist).
-	UpgradePaths   []string `toml:"upgrade_paths,omitempty"`
-	UpgradeMinSize int64    `toml:"upgrade_min_size,omitempty"`
+	// Programmatic only until a browser transport ships with the tunnel.
+	UpgradePaths   []string `toml:"-" json:"-"`
+	UpgradeMinSize int64    `toml:"-" json:"-"`
 
 	types.LeaseMetadata
 	AuthConfig
@@ -252,9 +252,6 @@ func (c Config) validate() error {
 		return fmt.Errorf("upgrade_min_size requires at least one upgrade_path")
 	}
 	if len(c.UpgradePaths) > 0 {
-		if _, err := webupgrade.NormalizePaths(c.UpgradePaths); err != nil {
-			return err
-		}
 		if c.Cache != nil {
 			return fmt.Errorf("browser download upgrade cannot be combined with relay cache")
 		}

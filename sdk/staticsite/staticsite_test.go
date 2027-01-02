@@ -49,19 +49,6 @@ func TestStaticSiteHandlerServesConcreteFile(t *testing.T) {
 	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/css") {
 		t.Fatalf("Content-Type = %q, want text/css", ct)
 	}
-	etag := rec.Header().Get("ETag")
-	if etag == "" || strings.HasPrefix(etag, "W/") {
-		t.Fatalf("ETag = %q, want strong ETag", etag)
-	}
-
-	rangeReq := httptest.NewRequest(http.MethodGet, "https://public.example/assets/app.css", nil)
-	rangeReq.Header.Set("Range", "bytes=0-3")
-	rangeReq.Header.Set("If-Range", etag)
-	rangeRec := httptest.NewRecorder()
-	handler.ServeHTTP(rangeRec, rangeReq)
-	if rangeRec.Code != http.StatusPartialContent || rangeRec.Body.String() != "body" {
-		t.Fatalf("If-Range status=%d body=%q, want 206 \"body\"", rangeRec.Code, rangeRec.Body.String())
-	}
 }
 
 func TestStaticSiteHandlerFallsBackToIndex(t *testing.T) {

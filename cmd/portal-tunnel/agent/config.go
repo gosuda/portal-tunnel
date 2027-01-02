@@ -326,9 +326,6 @@ func (cfg *Config) normalize(configPath string) error {
 		if len(t.EmailList) == 0 {
 			t.EmailList = nil
 		}
-		if len(t.UpgradePaths) == 0 {
-			t.UpgradePaths = nil
-		}
 		t.Serve = resolveAgentPath(configDir, t.Serve)
 		t.SAMLMetadataFile = resolveAgentPath(configDir, t.SAMLMetadataFile)
 		t.TLSCert = resolveAgentPath(configDir, t.TLSCert)

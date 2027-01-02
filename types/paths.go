@@ -70,6 +70,8 @@ const (
 	PathWebUpgradePrefix            = "/_portal/upgrade/"
 	PathWebUpgradeBootstrap         = PathWebUpgradePrefix + "bootstrap.js"
 	PathWebUpgradeRuntime           = PathWebUpgradePrefix + "runtime.js"
+	PathWebUpgradePolicy            = PathWebUpgradePrefix + "policy.js"
+	PathWebUpgradeCrypto            = PathWebUpgradePrefix + "crypto.js"
 	PathWebUpgradeWorker            = PathWebUpgradePrefix + "sw.js"
 	PathWebUpgradeProviderIVNP      = PathWebUpgradePrefix + "providers/ivnp.js"
 	PathWebUpgradeDiscovery         = PathWebUpgradePrefix + "discovery"

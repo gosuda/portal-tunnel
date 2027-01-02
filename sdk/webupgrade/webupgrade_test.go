@@ -1,13 +1,18 @@
 package webupgrade
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/gosuda/portal-tunnel/v2/sdk/staticsite"
 	"github.com/gosuda/portal-tunnel/v2/types"
@@ -144,6 +149,95 @@ func TestHandlerBootstrapInjectionRespectsCSPAndSignedContent(t *testing.T) {
 	}
 }
 
+func TestBootstrapKeepsRawTextAndHonorsMetaPolicy(t *testing.T) {
+	t.Parallel()
+	const prefix = `<html><head><title>İ</title><!-- </head> --><script>const close = "</head>";</script>`
+	const suffix = `</HEAD><body>page</body></html>`
+	const meta = `<meta data-note=">" http-equiv="Content-Security-Policy" content="script-src &#39;none&#39;">`
+	for _, tc := range []struct{ input, want string }{
+		{prefix + suffix, prefix + bootstrapScriptTag + suffix},
+		{prefix + meta + suffix, prefix + meta + suffix},
+		{prefix, prefix},
+	} {
+		h, err := New(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			_, _ = io.WriteString(w, tc.input)
+		}), Config{UpgradePaths: []string{"/files"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		if got := rec.Body.String(); got != tc.want {
+			t.Errorf("got %q, want %q", got, tc.want)
+		}
+	}
+}
+
+func TestBootstrapPreservesStreamingFlush(t *testing.T) {
+	t.Parallel()
+	for _, mediaType := range []string{"text/event-stream", "text/html"} {
+		rec := httptest.NewRecorder()
+		h, err := New(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", mediaType)
+			_, _ = io.WriteString(w, "first\n\n")
+			if err := http.NewResponseController(w).Flush(); err != nil {
+				t.Fatal(err)
+			}
+			if !rec.Flushed || rec.Body.String() != "first\n\n" {
+				t.Fatalf("%s buffered the first event", mediaType)
+			}
+			_, _ = io.WriteString(w, "last\n\n")
+		}), Config{UpgradePaths: []string{"/files"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/events", nil))
+		if rec.Body.String() != "first\n\nlast\n\n" {
+			t.Fatalf("%s stream: %q", mediaType, rec.Body.String())
+		}
+	}
+}
+
+func TestRejectedDownloadCancelsUpstreamBeforeBody(t *testing.T) {
+	t.Parallel()
+	canceled := make(chan struct{})
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "private")
+		w.WriteHeader(http.StatusOK)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+		close(canceled)
+	}))
+	defer origin.Close()
+	target, err := url.Parse(origin.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, err := New(httputil.NewSingleHostReverseProxy(target), Config{UpgradePaths: []string{"/files"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(h.StreamHandler())
+	defer server.Close()
+	client := server.Client()
+	client.Timeout = 3 * time.Second
+	res, err := client.Get(server.URL + "/files/blob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer res.Body.Close()
+	body, err := io.ReadAll(res.Body)
+	if err != nil || res.StatusCode != http.StatusForbidden || !bytes.Contains(body, []byte("private-cache-control")) {
+		t.Fatalf("rejected response: %d %q %v", res.StatusCode, body, err)
+	}
+	select {
+	case <-canceled:
+	case <-time.After(3 * time.Second):
+		t.Fatal("origin request still running after rejection")
+	}
+}
+
 func TestHandlerSkipsActivationOnConflict(t *testing.T) {
 	t.Parallel()
 
@@ -178,40 +272,61 @@ func TestHandlerSkipsActivationOnConflict(t *testing.T) {
 	}
 }
 
-func TestDiscoveryIndexesStaticFilesAndStreamGateEnforcesPolicy(t *testing.T) {
+func TestUnversionedStaticFilesStayOnHTTPS(t *testing.T) {
+	t.Parallel()
+	root := t.TempDir()
+	path := filepath.Join(root, "asset.bin")
+	stamp := time.Unix(1700000000, 0)
+	h, err := New(staticsite.NewHandler("/", root, "index.html"), Config{
+		UpgradePaths: []string{"/asset.bin"},
+		StaticRoot:   root,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, contents := range []string{"first", "other"} {
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, stamp, stamp); err != nil {
+			t.Fatal(err)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "https://demo.example/asset.bin", nil))
+		if rec.Body.String() != contents || IsStrongETag(rec.Header().Get("ETag")) {
+			t.Fatalf("unversioned file: %q, headers %v", rec.Body.String(), rec.Header())
+		}
+		stream := httptest.NewRecorder()
+		h.StreamHandler().ServeHTTP(stream, httptest.NewRequest(http.MethodGet, "https://demo.example/asset.bin", nil))
+		if stream.Code != http.StatusForbidden || strings.Contains(stream.Body.String(), contents) {
+			t.Fatalf("unversioned stream: %d %q", stream.Code, stream.Body.String())
+		}
+	}
+}
+
+func TestPublisherDiscoveryAndStreamGateEnforcePolicy(t *testing.T) {
 	t.Parallel()
 
-	root := t.TempDir()
-	if err := os.MkdirAll(filepath.Join(root, "downloads"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(filepath.Join(root, "downloads-private"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "index.html"), []byte("<html></html>"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	small := make([]byte, 1024)
-	large := make([]byte, 4096)
-	for i := range large {
-		large[i] = byte(i % 251)
-	}
-	if err := os.WriteFile(filepath.Join(root, "downloads", "small.bin"), small, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "downloads", "large.bin"), large, 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(root, "downloads-private", "secret.bin"), large, 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	staticHandler := staticsite.NewHandler("/", root, "index.html")
-	h, err := New(staticHandler, Config{
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+types.PathWebUpgradePublisherManifest, func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"version":"1","files":{
+			"/downloads/large.bin":{"size":4096,"etag":"\"large\""},
+			"/downloads-private/secret.bin":{"size":4096,"etag":"\"secret\""}
+		}}`))
+	})
+	mux.HandleFunc("GET /downloads/{file}", func(w http.ResponseWriter, r *http.Request) {
+		size := 4096
+		if r.PathValue("file") == "small.bin" {
+			size = 1024
+		}
+		w.Header().Set("ETag", `"large"`)
+		http.ServeContent(w, r, "file.bin", time.Time{}, bytes.NewReader(make([]byte, size)))
+	})
+	h, err := New(mux, Config{
 		Identity:       types.Identity{Address: "0x0000000000000000000000000000000000000001", Name: "demo"},
 		UpgradePaths:   []string{"/downloads/"},
 		UpgradeMinSize: 2048,
-		StaticRoot:     root,
 		AllowedHost:    func(host string) bool { return host == "demo.example" },
 	})
 	if err != nil {
@@ -246,6 +361,10 @@ func TestDiscoveryIndexesStaticFilesAndStreamGateEnforcesPolicy(t *testing.T) {
 	streamGate.ServeHTTP(rangeRec, rangeReq)
 	if rangeRec.Code != http.StatusPartialContent || rangeRec.Body.Len() != 1024 {
 		t.Fatalf("eligible range status=%d len=%d, want 206 len=1024", rangeRec.Code, rangeRec.Body.Len())
+	}
+
+	if got := rangeRec.Header().Get("ETag"); got != disc.Files["/downloads/large.bin"].ETag {
+		t.Fatalf("range ETag %q does not match publisher manifest", got)
 	}
 
 	// 2. Below-threshold file (1 KiB < 2 KiB) is rejected at tunnel gate.

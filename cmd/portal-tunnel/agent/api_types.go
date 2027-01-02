@@ -44,8 +44,6 @@ type AgentTunnelStatus struct {
 	DirectRelayedOnly bool                `json:"direct_relayed_only,omitempty"`
 	DirectDestination string              `json:"direct_destination,omitempty"`
 	DirectStatement   string              `json:"direct_statement,omitempty"`
-	UpgradePaths      []string            `json:"upgrade_paths,omitempty"`
-	UpgradeMinSize    int64               `json:"upgrade_min_size,omitempty"`
 	Replica           bool                `json:"replica"`
 	MaxActiveRelays   int                 `json:"max_active_relays,omitempty"`
 	Metadata          types.LeaseMetadata `json:"metadata"`
@@ -99,8 +97,6 @@ type AgentTunnelRequest struct {
 	OverlayRequire      bool               `json:"overlay_require,omitempty"`
 	Direct              bool               `json:"direct,omitempty"`
 	DirectRelayedOnly   bool               `json:"direct_relayed_only,omitempty"`
-	UpgradePaths        []string           `json:"upgrade_paths,omitempty"`
-	UpgradeMinSize      int64              `json:"upgrade_min_size,omitempty"`
 	Replica             bool               `json:"replica,omitempty"`
 	MaxActiveRelays     int                `json:"max_active_relays,omitempty"`
 	tunnel.AuthConfig
