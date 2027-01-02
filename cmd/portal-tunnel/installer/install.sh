@@ -31,7 +31,7 @@ if [ "$valid_tag" != true ]; then
   echo "Set PORTAL_INSTALL_VERSION to an exact release tag such as v2.8.0." >&2
   exit 1
 fi
-PUBLISHER="${PORTAL_RELEASE_BASE_URL:-https://github.com/gosuda/portal-tunnel/releases}"
+PUBLISHER="${PORTAL_RELEASE_BASE_URL:-@PORTAL_RELEASE_BASE_URL@}"
 case "$PUBLISHER" in
   https://*) ;;
   *) echo "PORTAL_RELEASE_BASE_URL must be an HTTPS release publisher." >&2; exit 1 ;;

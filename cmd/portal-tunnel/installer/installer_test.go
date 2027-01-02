@@ -25,6 +25,9 @@ func TestNativeInstallerChecksNamedPublisherChecksum(t *testing.T) {
 		if !strings.Contains(rendered, types.ReleaseVersion) || strings.Contains(rendered, "@PORTAL_VERSION@") {
 			t.Fatalf("%s did not embed %s cleanly", renderedName, types.ReleaseVersion)
 		}
+		if !strings.Contains(rendered, types.OfficialReleaseBaseURL) || strings.Contains(rendered, "@PORTAL_RELEASE_BASE_URL@") {
+			t.Fatalf("%s did not embed %s cleanly", renderedName, types.OfficialReleaseBaseURL)
+		}
 		if !isWin && strings.Contains(rendered, "\r") {
 			t.Fatalf("%s contains carriage returns", renderedName)
 		}

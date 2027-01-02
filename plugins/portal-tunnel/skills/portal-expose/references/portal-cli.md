@@ -24,7 +24,7 @@ $ProgressPreference = 'SilentlyContinue';
 irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 | iex;
 ```
 
-Installation changes user or system paths. Obtain approval before running it. The relay website uses the official installer. If the user selects a mirror, use the [verified mirror procedure](https://gosuda.github.io/portal-tunnel/cli-reference#verified-relay-mirrors). Obtain the launcher and tagged release metadata through a trusted channel independent of the relay.
+Installation changes user or system paths. Obtain approval before running it. Relays on v2.9.1 and older still show their own `/api/install.sh` or PowerShell installer command; do not run that command. Use the official GitHub installer instead. If the user selects a mirror on v2.10.0 or later, use the [verified mirror procedure](https://gosuda.github.io/portal-tunnel/cli-reference#verified-relay-mirrors). Obtain the launcher and tagged release metadata through a trusted channel independent of the relay.
 
 ## Temporary exposure
 

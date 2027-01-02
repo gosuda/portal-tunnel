@@ -19,18 +19,7 @@ when offline and never fall back to cached content.
 
 # Release notes
 
-## v2.9.1
-
-### Relay: failed admin guesses block their address
-
-After ten wrong admin tokens in a row from one address, the relay answers `429`
-to that address for some seconds, also when a later token is right. Someone who
-keeps guessing keeps the block in place. Behind a TCP proxy, all visitors share
-the address of the proxy, so this can lock you out.
-
-A token of 32 or more characters still works during the block, so it must be
-random. If yours is shorter or is a phrase, replace `ADMIN_TOKEN` with the output
-of `openssl rand -hex 32`.
+## Unreleased
 
 ### Installer: relay and mirror installs verify against publisher releases
 
@@ -46,6 +35,19 @@ To install both the script and binary from a relay mirror or an offline
 directory without trusting the mirror, run `install_from_relay.py --version <tag>`
 (with `--metadata <release.json>` when disconnected). See
 [Verified relay mirrors](/cli-reference#verified-relay-mirrors).
+
+## v2.9.1
+
+### Relay: failed admin guesses block their address
+
+After ten wrong admin tokens in a row from one address, the relay answers `429`
+to that address for some seconds, also when a later token is right. Someone who
+keeps guessing keeps the block in place. Behind a TCP proxy, all visitors share
+the address of the proxy, so this can lock you out.
+
+A token of 32 or more characters still works during the block, so it must be
+random. If yours is shorter or is a phrase, replace `ADMIN_TOKEN` with the output
+of `openssl rand -hex 32`.
 
 ### Relay: large TCP/UDP lease ranges can run on the host network
 

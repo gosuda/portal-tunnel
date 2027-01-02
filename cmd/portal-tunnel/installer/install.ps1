@@ -3,7 +3,7 @@ $Version = if ($env:PORTAL_INSTALL_VERSION) { $env:PORTAL_INSTALL_VERSION } else
 if ($Version -cnotmatch '\Av[0-9][a-zA-Z0-9.+-]*\z') {
     throw "Set PORTAL_INSTALL_VERSION to an exact release tag such as v2.8.0."
 }
-$Publisher = if ($env:PORTAL_RELEASE_BASE_URL) { $env:PORTAL_RELEASE_BASE_URL.TrimEnd('/') } else { "https://github.com/gosuda/portal-tunnel/releases" }
+$Publisher = if ($env:PORTAL_RELEASE_BASE_URL) { $env:PORTAL_RELEASE_BASE_URL.TrimEnd('/') } else { "@PORTAL_RELEASE_BASE_URL@" }
 if (([uri]$Publisher).Scheme -ne 'https') { throw "PORTAL_RELEASE_BASE_URL must be an HTTPS release publisher." }
 $ReleaseUrl = "$Publisher/download/$Version"
 $BaseUrl = if ($env:BASE_URL) { $env:BASE_URL.TrimEnd('/') } else { $ReleaseUrl }

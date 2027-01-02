@@ -18,7 +18,11 @@ func Script(isWindows bool) (script, filename, contentType string) {
 	if isWindows {
 		script, filename, contentType = installPowerShellScript, "install.ps1", "text/plain; charset=utf-8"
 	}
-	return strings.Replace(script, "@PORTAL_VERSION@", types.ReleaseVersion, 1), filename, contentType
+	script = strings.NewReplacer(
+		"@PORTAL_VERSION@", types.ReleaseVersion,
+		"@PORTAL_RELEASE_BASE_URL@", types.OfficialReleaseBaseURL,
+	).Replace(script)
+	return script, filename, contentType
 }
 
 func AssetFilename(slug string) (string, bool) {
