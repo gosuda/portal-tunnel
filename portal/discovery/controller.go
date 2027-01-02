@@ -201,8 +201,8 @@ func (c *Controller) SetOverlayRequirement(requireOverlay bool) {
 	c.signal()
 }
 
-// SetLocalAddress sets the ingress identity address used by MOLS route
-// selection to derive a deterministic row index.
+// SetLocalAddress sets the ingress identity address mixed into rendezvous
+// relay selection.
 func (c *Controller) SetLocalAddress(address string) {
 	if c == nil {
 		return
@@ -212,7 +212,7 @@ func (c *Controller) SetLocalAddress(address string) {
 	c.mu.Unlock()
 }
 
-// SetSelectionKey sets the per-client secret key mixed into all MOLS ranking
+// SetSelectionKey sets the per-client secret key mixed into rendezvous ranking
 // hashes, making rankings unpredictable to outside observers and immune to
 // relay URL grinding. The sdk derives a stable key from the identity private
 // key, so rankings stay stable across restarts.

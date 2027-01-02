@@ -705,7 +705,7 @@ func resolveExposeMembership(relayURLs []string, cfg options, identity types.Ide
 }
 
 func deriveSelectionKey(identity types.Identity) []byte {
-	sum := sha256.Sum256(append([]byte("portal-tunnel/mols-selection-key\x00"), identity.PrivateKey...))
+	sum := sha256.Sum256(append([]byte("portal-tunnel/relay-selection-key\x00"), identity.PrivateKey...))
 	return sum[:]
 }
 
