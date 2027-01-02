@@ -203,6 +203,13 @@ func TestNodePersistsDestinationIdentityAndStreamsOverLoopback(t *testing.T) {
 	}
 }
 
+func waitTestDestinationReady(t *testing.T, ctx context.Context, node *Node, name string) {
+	t.Helper()
+	if err := node.dest.WaitReady(ctx); err != nil {
+		t.Fatalf("destination WaitReady(%s): %v", name, err)
+	}
+}
+
 func TestNodeDatagram2RoundTripAndAuthenticatedSource(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
@@ -249,6 +256,8 @@ func TestNodeDatagram2RoundTripAndAuthenticatedSource(t *testing.T) {
 	if err := nodeB.WaitReady(ctx); err != nil {
 		t.Fatalf("WaitReady(B): %v", err)
 	}
+	waitTestDestinationReady(t, ctx, nodeA, "A")
+	waitTestDestinationReady(t, ctx, nodeB, "B")
 
 	pktA, err := nodeA.ListenPacket(ctx, "4020")
 	if err != nil {
@@ -359,6 +368,8 @@ func TestNodeDatagram3RoundTripAndDatagram2Coexistence(t *testing.T) {
 	if err := nodeB.WaitReady(ctx); err != nil {
 		t.Fatalf("WaitReady(B): %v", err)
 	}
+	waitTestDestinationReady(t, ctx, nodeA, "A")
+	waitTestDestinationReady(t, ctx, nodeB, "B")
 
 	// Bind BOTH Datagram2 (proto 19) and Datagram3 (proto 20) on the exact same virtual port 4020.
 	dg2A, err := nodeA.ListenPacket(ctx, "4020")
