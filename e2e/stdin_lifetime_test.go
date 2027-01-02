@@ -72,7 +72,7 @@ func TestPortalExposeStdinLifetime(t *testing.T) {
 			t.Fatal(err)
 		}
 		defer input.Close()
-		cmd := exec.CommandContext(t.Context(), bin, "expose", "--exit-on-stdin-eof", "3000")
+		cmd := exec.CommandContext(t.Context(), bin, "http", "--exit-on-stdin-eof", "3000")
 		cmd.Stdin = input
 		if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "requires a caller-owned stdin pipe") {
 			t.Fatalf("non-pipe stdin: err=%v output=%s", err, out)
@@ -260,10 +260,10 @@ func newStdinLifetimeProcess(t *testing.T, bin, relayURL string, flags ...string
 		reader.Close()
 		writer.Close()
 	})
-	args := []string{bin, "expose", "--log-format=json", "--discovery=false",
+	args := []string{bin, "http", "--log-format=json", "--discovery=false",
 		"--name", "stdin-lifetime",
 		"--relays", relayURL, "--identity-path", filepath.Join(t.TempDir(), "identity.json"),
-		"--http-route", "/=" + service.URL}
+		"--route", "/=" + service.URL}
 	return &stdinLifetimeProcess{args: append(args, flags...), inputReader: reader, stdin: writer}
 }
 

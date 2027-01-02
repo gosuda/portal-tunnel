@@ -23,7 +23,7 @@ import (
 const defaultResolveHTTPTimeout = 10 * time.Second
 
 var (
-	errNoDirectConnectMetadata = errors.New("direct: service does not advertise IVNP Direct Connect metadata (enable --direct on portal expose)")
+	errNoDirectConnectMetadata = errors.New("direct: service does not advertise IVNP Direct Connect metadata (enable --direct on the tunnel)")
 	errServiceNotFoundOnRelays = errors.New("direct: service not found on queried Portal relays")
 	errExpectedAddressMismatch = errors.New("direct: verified service address does not match expected address")
 	errExpectedAddressUnproven = errors.New("direct: --expected-address requires a signed DirectStatement (bare .b32.i2p cannot prove a Portal identity)")

@@ -25,6 +25,13 @@ import (
 	"testing"
 	"time"
 
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/health"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/status"
+
 	"github.com/gosuda/portal-tunnel/v2/portal/identity"
 	"github.com/gosuda/portal-tunnel/v2/portal/localtls"
 	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
@@ -369,4 +376,159 @@ func TestUnnamedNamespaceReservesDefaultService(t *testing.T) {
 		t.Fatalf("explicit reserved service should be rejected: %v", err)
 	}
 	namespaceResponse(t, h, ready.PublicURL, "unnamed", true)
+}
+
+func TestLocalTLSForwardsCleartextGRPCStreamAndTrailers(t *testing.T) {
+	h := newHarness(t)
+	h.waitForPublicURL()
+
+	grpcServer := grpc.NewServer()
+	healthpb.RegisterHealthServer(grpcServer, health.NewServer())
+	t.Cleanup(grpcServer.Stop)
+	origin := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case healthpb.Health_Check_FullMethodName:
+			grpcServer.ServeHTTP(w, r)
+		case "/status":
+			if r.ProtoMajor != 1 {
+				http.Error(w, "status expected HTTP/1.1", http.StatusHTTPVersionNotSupported)
+				return
+			}
+			_, _ = io.WriteString(w, "OK.")
+		case "/polycentric.v2.FeedsService/GetExploreFeed":
+			if r.ProtoMajor != 2 || r.Header.Get("Te") != "trailers" {
+				http.Error(w, "gRPC expected h2c with TE: trailers", http.StatusHTTPVersionNotSupported)
+				return
+			}
+			w.Header().Set("Content-Type", "application/grpc")
+			w.WriteHeader(http.StatusOK)
+			rc := http.NewResponseController(w)
+			_ = rc.Flush()
+
+			msg := make([]byte, 5)
+			if _, err := io.ReadFull(r.Body, msg); err != nil {
+				return
+			}
+			_, _ = w.Write([]byte("feed:" + string(msg)))
+			_ = rc.Flush()
+			w.Header().Set(http.TrailerPrefix+"Grpc-Status", "0")
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	origin.Config.Protocols = new(http.Protocols)
+	origin.Config.Protocols.SetHTTP1(true)
+	origin.Config.Protocols.SetUnencryptedHTTP2(true)
+	origin.Start()
+	t.Cleanup(origin.Close)
+
+	routes, err := sdk.NewHTTPRoutes([]sdk.HTTPRouteConfig{{Prefix: "/", Upstream: origin.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := identity.Generate("harbor")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exposure, err := sdk.Expose(t.Context(), id, []string{"https://" + h.sniAddr}, sdk.WithAutomaticTLS(t.TempDir(), true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- sdk.RunHTTP(t.Context(), exposure, routes, "") }()
+	t.Cleanup(func() {
+		_ = exposure.Close()
+		<-done
+	})
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	ready, err := exposure.WaitReady(ctx)
+	if err != nil || len(ready) != 1 {
+		t.Fatalf("WaitReady = %+v, %v", ready, err)
+	}
+	for ready[0].PublicURL == "" && ready[0].CertificateError == nil {
+		select {
+		case <-ctx.Done():
+			t.Fatalf("canonical URL not ready: %+v", exposure.Relays())
+		case <-exposure.Updates():
+			ready = exposure.Relays()
+		}
+	}
+
+	client, transport, ok := tenantTLSClient(h.sniAddr, h.certificate)
+	if !ok {
+		t.Fatal("load tenant trust")
+	}
+	transport.ForceAttemptHTTP2 = true
+	transport.TLSClientConfig.NextProtos = []string{"h2", "http/1.1"}
+	defer transport.CloseIdleConnections()
+
+	// Ordinary HTTP requests still reach the same upstream over HTTP/1.1.
+	statusResp, err := client.Get(ready[0].PublicURL + "/status")
+	if err != nil {
+		t.Fatalf("GET /status: %v", err)
+	}
+	statusBody, _ := io.ReadAll(statusResp.Body)
+	statusResp.Body.Close()
+	if statusResp.StatusCode != http.StatusOK || statusResp.ProtoMajor != 2 || string(statusBody) != "OK." {
+		t.Fatalf("/status = %d %s %q", statusResp.StatusCode, statusResp.Proto, statusBody)
+	}
+
+	// Exercise protobuf framing and non-OK RPC status with grpc-go. Dial the
+	// harness listener while retaining the tenant authority for SNI and HTTP/2.
+	publicURL, err := url.Parse(ready[0].PublicURL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	conn, err := grpc.NewClient("passthrough:///"+publicURL.Host,
+		grpc.WithTransportCredentials(credentials.NewTLS(transport.TLSClientConfig)),
+		grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+			return transport.DialContext(ctx, "tcp", addr)
+		}),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	checker := healthpb.NewHealthClient(conn)
+	result, err := checker.Check(ctx, &healthpb.HealthCheckRequest{})
+	if err != nil || result.GetStatus() != healthpb.HealthCheckResponse_SERVING {
+		t.Fatalf("Health.Check = %v, %v", result, err)
+	}
+	if _, err := checker.Check(ctx, &healthpb.HealthCheckRequest{Service: "unknown"}); status.Code(err) != codes.NotFound {
+		t.Fatalf("Health.Check(unknown) = %v, want NotFound", err)
+	}
+
+	// Verify headers arrive before the request body, then check the raw trailer.
+	pr, pw := io.Pipe()
+	defer pr.Close()
+	defer pw.Close()
+	grpcReq, err := http.NewRequestWithContext(ctx, http.MethodPost, ready[0].PublicURL+"/polycentric.v2.FeedsService/GetExploreFeed", pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	grpcReq.Header.Set("Content-Type", "application/grpc")
+	grpcReq.Header.Set("Te", "trailers")
+
+	grpcResp, err := client.Do(grpcReq)
+	if err != nil {
+		t.Fatalf("gRPC Do: %v", err)
+	}
+	defer grpcResp.Body.Close()
+	if grpcResp.StatusCode != http.StatusOK || grpcResp.ProtoMajor != 2 {
+		t.Fatalf("gRPC status=%d proto=%s", grpcResp.StatusCode, grpcResp.Proto)
+	}
+
+	if _, err := pw.Write([]byte("hello")); err != nil {
+		t.Fatalf("gRPC stream write: %v", err)
+	}
+	_ = pw.Close()
+	grpcBody, err := io.ReadAll(grpcResp.Body)
+	if err != nil || string(grpcBody) != "feed:hello" {
+		t.Fatalf("gRPC body = %q, %v", grpcBody, err)
+	}
+	if got := grpcResp.Trailer.Get("Grpc-Status"); got != "0" {
+		t.Fatalf("Grpc-Status trailer = %q, want 0", got)
+	}
 }

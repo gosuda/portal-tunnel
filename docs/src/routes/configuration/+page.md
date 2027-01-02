@@ -8,7 +8,7 @@ description: Complete reference for all Portal environment variables, CLI flags,
 ## Static relay cache
 
 Capability is enabled by default in the relay binary. Exposures are eligible
-only with `portal expose --serve ./dist --cache`. Cached responses terminate
+only with `portal http --serve ./dist --cache`. Cached responses terminate
 TLS at the selected relay and lose browser-to-origin end-to-end encryption.
 Only currently granted friendly aliases use the cache. New canonical
 `<service>.<address>.<relay-root>` hostnames are never relay cached.
@@ -245,11 +245,11 @@ On shutdown, the relay calls `Drain` for up to `OVERLAY_DRAIN_TIMEOUT` (default
 Tunnel clients can opt into strict fail-closed overlay routing with
 `--overlay-require` (`OVERLAY_REQUIRE=true`), which suppresses `ReportedIP`
 self-reporting and rejects relays that cannot establish an overlay gateway.
-Clients can also enable the parallel IVNP Direct Connect stack alongside the
-untouched HTTPS relay path with `portal expose --direct` (add `--udp` to also
-expose Direct Connect UDP on virtual port `4020` over authenticated IVNP session
-datagrams, protocol `241`), which publishes a secp256k1-signed `direct_statement` in lease
-metadata so clients can dial via `portal connect https://<portal-url>` (or
+Enable IVNP Direct Connect alongside the relay path with `portal http --direct`,
+`portal tcp --direct`, or `portal udp --direct`. UDP uses virtual port `4020`
+over authenticated IVNP session datagrams (protocol `241`). The tunnel publishes
+a secp256k1-signed `direct_statement` in lease metadata so clients can dial via
+`portal connect https://<portal-url>` (or
 `--udp` / `--udp-listen` for UDP), `portal connect <name>:<0xaddress>`, or an
 offline `<direct-statement | b32.i2p[:port]>` directly over `ivnp_net`.
 
@@ -471,7 +471,7 @@ For Local TLS leases on external managed DNS, reserve the exact service hostname
 
 ## Portal Tunnel CLI Flags
 
-The `portal expose` subcommand accepts the following flags. Flags that read from environment variables are noted in the **Env Var** column.
+The `portal http`, `portal tcp`, and `portal udp` subcommands accept the following flags. Flags that read from environment variables are noted in the **Env Var** column. Connection, identity, metadata, and diagnostics flags are shared across all three commands (except `--overlay-require`, which applies only to `http` and `tcp`), while TLS, application auth, x402 payment, routing, static site, and HTTP inspector flags exist only on `portal http`.
 
 ### Connection
 
@@ -481,7 +481,7 @@ The `portal expose` subcommand accepts the following flags. Flags that read from
 | `--discovery` | | bool | `true` | Include public registry relays and discover additional relay bootstraps |
 | `--max-active-relays` | `MAX_ACTIVE_RELAYS` | int | `3` | Maximum auto-selected relays to keep connected; explicit relays are always included |
 | `--overlay` | `OVERLAY_ENABLED` | bool | `false` | Prefer an [IVNP overlay path](/concepts#ivnp-backed-overlay-networking) for reverse streams when available; retains direct fallback and suppresses `ReportedIP` self-reporting |
-| `--overlay-require` | `OVERLAY_REQUIRE` | bool | `false` | Require an IVNP overlay gateway and fail closed if unavailable; suppresses `ReportedIP` self-reporting; cannot be combined with `--udp` |
+| `--overlay-require` | `OVERLAY_REQUIRE` | bool | `false` | Require an IVNP overlay gateway and fail closed if unavailable (`portal http` and `portal tcp`); suppresses `ReportedIP` self-reporting |
 | `--direct` | `DIRECT_ENABLED` | bool | `false` | Enable the parallel IVNP Direct Connect listener alongside the HTTPS relay path and publish a signed `direct_statement` |
 | `--direct-relayed-only` | `DIRECT_RELAYED_ONLY` | bool | `false` | Disable direct WAN dialing and require relayed IVNP paths for Direct Connect |
 | `--direct-lan` | `DIRECT_LAN` | bool | `true` | Allow local LAN peer discovery/dialing for Direct Connect (ignored when `--direct-relayed-only` is set) |
@@ -532,7 +532,7 @@ relay's `TENANT_CERTIFICATES`, explicit service approval, and
 | `--auth-smtp-from` | `AUTH_SMTP_FROM` | string | | Fixed sender address of every login link for `--auth email` |
 | `--auth-identity-headers` | | bool | `false` | Inject verified `X-Portal-User` and `X-Portal-Auth` upstream headers; requires `--auth` |
 | `--auth-identity-proof` | `AUTH_IDENTITY_PROOF` | string | | Secret sent as `X-Portal-Proof` with the identity headers; at least 16 visible ASCII characters; requires `--auth-identity-headers`; set it by environment variable, not on the command line, because process lists show arguments |
-| `--strip-request-header` | | string | | Client request header removed before routed HTTP forwards it upstream; repeatable; case-insensitive, and the underscore spelling of a name (`X_Custom` for `X-Custom`) goes with it; applies to HTTP and WebSocket upgrades; `Host` and `X-Forwarded-Proto` cannot be stripped (always regenerated before this middleware runs); `X-Forwarded-Prefix` and `X-Portal-User`/`Auth`/`Proof` are allowed; requires a positional HTTP target or `--http-route` |
+| `--strip-request-header` | | string | | Client request header removed before proxied HTTP forwards it upstream (`portal http`); repeatable; case-insensitive, and the underscore spelling of a name (`X_Custom` for `X-Custom`) goes with it; applies to HTTP and WebSocket upgrades; `Host` and `X-Forwarded-Proto` cannot be stripped (always regenerated before this middleware runs); `X-Forwarded-Prefix` and `X-Portal-User`/`Auth`/`Proof` are allowed; requires a positional HTTP target or `--route` |
 | `--x402-pay-to` | | string | | Payment recipient address for this tunnel |
 | `--x402-testnet` | | bool | `false` | Use Sui testnet when `--x402-network` is omitted |
 | `--x402-network` | | string | | Optional Sui, Casper, or Nano CAIP-2 network |
@@ -540,17 +540,17 @@ relay's `TENANT_CERTIFICATES`, explicit service approval, and
 | `--x402-endpoint` | | string | | Optional Sui RPC, Casper facilitator, or Nano RPC endpoint; repeatable |
 | `--x402-facilitator-token` | `CSPR_CLOUD_API_KEY` | string | | Casper facilitator authorization token |
 
-### Routing
+### Routing (`portal http`)
 
 | Flag | Env Var | Type | Default | Description |
 |------|---------|------|---------|-------------|
-| `--http-route` | | string | | HTTP route mapping in `PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT]` form; repeat to aggregate multiple local HTTP services behind one public URL; route amounts require `--x402-pay-to` |
+| `--route` | | string | | HTTP route mapping in `PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT]` form; repeat to aggregate multiple local HTTP services behind one public URL; route amounts require `--x402-pay-to` |
 
-### Static Sites
+### Static Sites (`portal http`)
 
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
-| `--serve` | string | | Serve a directory or HTML file with SPA fallback; excludes positional target, `--http-route`, `--tcp`, and `--udp` |
+| `--serve` | string | | Serve a directory or HTML file with SPA fallback; excludes positional target and `--route` |
 | `--cache` | bool | `false` | Allow selected relays to store `--serve` content and terminate browser TLS; excludes `--ban-mitm` |
 | `--cache-ttl` | duration | `0` | Offline TTL request; requires `--cache`; `0` uses relay policy, otherwise `1s` to `8760h`, clamped by the relay |
 
@@ -562,14 +562,6 @@ fields. See [static serving](/cli-reference#serve-a-static-site).
 | Flag | Type | Default | Description |
 |------|------|---------|-------------|
 | `--health-addr` | string | empty | Optional `host:port` serving `/healthz` for process liveness; no environment fallback |
-
-### Transport
-
-| Flag | Env Var | Type | Default | Description |
-|------|---------|------|---------|-------------|
-| `--udp` | `UDP_ENABLED` | bool | `false` | Enable public UDP relay in addition to the default stream path |
-| `--udp-addr` | `UDP_ADDR` | string | | Local UDP target address for relayed datagrams (`host:port` or port only); defaults to the target when `--udp` is enabled |
-| `--tcp` | `TCP_ENABLED` | bool | `false` | Request a dedicated TCP port on the relay for raw TCP services (no TLS; e.g., Minecraft, game servers) |
 
 The `portal list` subcommand accepts the following flags:
 
@@ -665,18 +657,19 @@ The local agent dashboard and mutating control API calls use the bearer token in
 the agent state directory. Wallet-authenticated agent requests are read-only and
 can only read `/agent/status`.
 
-Supported tunnel fields follow the corresponding `portal expose` options.
+Supported tunnel fields follow the corresponding `portal http`, `portal tcp`, and `portal udp` options.
 The agent supports `serve` for static sites. It does not support `cache` or `cache_ttl`:
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `id` | string | Stable tunnel ID used by the agent dashboard |
+| `protocol` | string | Tunnel protocol: `http` (default), `tcp`, or `udp` |
 | `name` | string | Selects this service under the signing key, overriding any legacy saved name without rewriting the identity file; omitted uses the saved name; without one, Keyless HTTP gets a random name that changes on every run, and Local TLS and raw TCP/UDP stay unnamed |
 | `max_active_relays` | int | Auto-selected relay limit; defaults to `3`; explicit relays remain included |
 | `ban_mitm` | bool | Ban on suspected TLS termination; defaults to warning-only |
-| `target` | string | Local TCP target, equivalent to the `portal expose <target>` argument |
-| `http_routes` | table array | HTTP route mappings; cannot be combined with `target`, `serve`, `tcp`, or `udp` |
-| `serve` | string | Static site directory or HTML file, relative to the config file's directory; cannot be combined with `target`, `http_routes`, `tcp`, or `udp`. Directories use `index.html`; unknown paths fall back to the entry file, which must exist when the tunnel starts |
+| `target` | string | Local target, equivalent to the `portal http|tcp|udp <target>` argument |
+| `http_routes` | table array | HTTP route mappings (`protocol = "http"`); cannot be combined with `target` or `serve` |
+| `serve` | string | Static site directory or HTML file (`protocol = "http"`), relative to the config file's directory; cannot be combined with `target` or `http_routes`. Directories use `index.html`; unknown paths fall back to the entry file, which must exist when the tunnel starts |
 | `relays` | string array | Explicit relay API URLs |
 | `discovery` | bool | Include registry and relay discovery expansion; defaults to `true` |
 | `overlay` | bool | Prefer an [IVNP overlay path](/concepts#ivnp-backed-overlay-networking) for reverse streams when available; defaults to direct, retains direct fallback, and suppresses `ReportedIP` self-reporting |
@@ -697,7 +690,6 @@ The agent supports `serve` for static sites. It does not support `cache` or `cac
 | `tls_monitor_state_dir` | string | Opt into warning-only CT/CAA observations and persist public evidence; omitted disables monitoring |
 | `tls_monitor_baseline` | string | Operator-maintained CAA/SPKI baseline JSON; requires `tls_monitor_state_dir`; omitted leaves CAA unconfigured |
 | `tls_monitor_dns_resolver` | string | Independent DNS resolver IP:port; requires `tls_monitor_state_dir`; defaults to `1.1.1.1:53` when monitoring is enabled |
-| `udp`, `udp_addr`, `tcp` | bool/string | UDP and raw TCP relay options |
 | `description`, `tags`, `owner`, `thumbnail`, `hide` | mixed | Lease metadata shown by relays |
 | `auth` | string | Application login provider: `siwe`, `credential`, `oidc`, `saml`, or `email`; cannot be combined with TCP or UDP |
 | `auth_allowed_wallets` | string array | Principals allowed to sign in with `siwe` (Ethereum wallets) or `credential` (subjects); empty allows any valid principal; `oidc` and `saml` also read it, as `auth_email_list`; requires `auth` when set |
@@ -851,7 +843,7 @@ for the optional baseline, evidence format, and observation limits.
 
 ### `identity.json`
 
-Stores the secp256k1 identity used to sign tunnel sessions and relay descriptors. `portal expose` treats `--identity-path` as a direct JSON file path. `relay-server` treats `IDENTITY_PATH` as a state directory and stores this file at `IDENTITY_PATH/identity.json`.
+Stores the secp256k1 identity used to sign tunnel sessions and relay descriptors. `portal http`, `portal tcp`, and `portal udp` treat `--identity-path` as a direct JSON file path. `relay-server` treats `IDENTITY_PATH` as a state directory and stores this file at `IDENTITY_PATH/identity.json`.
 
 | Field | Type | Description |
 |-------|------|-------------|
@@ -1000,12 +992,12 @@ identity headers (for example `Tailscale-User-Login`, `X-Remote-User`, or
 before they reach the upstream:
 
 ```
-portal expose 127.0.0.1:3000 \
+portal http 127.0.0.1:3000 \
   --strip-request-header Tailscale-User-Login \
   --strip-request-header X-Remote-User
 ```
 
-`--strip-request-header` works with a positional HTTP target or `--http-route`.
+`--strip-request-header` works with a positional HTTP target or `--route`.
 It cannot be combined with `--serve` because static sites do not proxy request
 headers. `Host` and `X-Forwarded-Proto` are always regenerated before this
 middleware runs and cannot be suppressed through this option.
@@ -1013,7 +1005,7 @@ middleware runs and cannot be suppressed through this option.
 reverse proxy, so stripping them here is safe and has no lasting effect.
 
 The same policy applies automatically to WebSocket upgrade requests routed
-through `--http-route`. Portal-owned forwarding headers are set after stripping,
+through `portal http` (`<target>` or `--route`). Portal-owned forwarding headers are set after stripping,
 so they remain correct and trusted.
 
 ### Public tenant issuance admission

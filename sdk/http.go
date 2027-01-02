@@ -249,9 +249,9 @@ type HTTPRoutes struct {
 }
 
 // NewHTTPRoutes creates routed HTTP handling for the given route configs. Each
-// upstream gets a copy of http.DefaultTransport as it is at the time of the call,
-// with more idle connections that close after a second. A remote HTTPS upstream
-// therefore costs a new handshake after a second without requests.
+// upstream uses the current http.DefaultTransport settings with a larger idle
+// pool and a one-second idle timeout. For cleartext upstreams, native gRPC
+// POSTs arriving over HTTP/2 use prior-knowledge h2c instead of HTTP/1.1.
 func NewHTTPRoutes(routeConfigs []HTTPRouteConfig) (*HTTPRoutes, error) {
 	if len(routeConfigs) == 0 {
 		return nil, errLeastOneHTTPRouteRequired
@@ -373,13 +373,28 @@ func (r *httpRoute) baseHandler() http.Handler {
 	}
 }
 
+type upstreamTransport struct {
+	standard *http.Transport
+	h2c      *http.Transport
+}
+
 // newUpstreamTransport adapts http.DefaultTransport to a proxy in front of one
-// local app: many connections under load, and none left idle for long.
+// local app: many connections under load, none left idle for long, and prior-
+// knowledge h2c when an HTTP/2 client forwards native gRPC to a cleartext
+// upstream.
 func newUpstreamTransport() http.RoundTripper {
 	base, ok := http.DefaultTransport.(*http.Transport)
 	if !ok {
 		return http.DefaultTransport
 	}
+	standard := cloneUpstreamTransport(base)
+	h2c := cloneUpstreamTransport(base)
+	h2c.Protocols = new(http.Protocols)
+	h2c.Protocols.SetUnencryptedHTTP2(true)
+	return &upstreamTransport{standard: standard, h2c: h2c}
+}
+
+func cloneUpstreamTransport(base *http.Transport) *http.Transport {
 	transport := base.Clone()
 	if transport.MaxIdleConnsPerHost == 0 {
 		transport.MaxIdleConnsPerHost = upstreamIdleConnections
@@ -388,6 +403,13 @@ func newUpstreamTransport() http.RoundTripper {
 		transport.IdleConnTimeout = upstreamIdleTimeout
 	}
 	return transport
+}
+
+func (t *upstreamTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Scheme == "http" && utils.IsNativeGRPCRequest(req) {
+		return t.h2c.RoundTrip(req)
+	}
+	return t.standard.RoundTrip(req)
 }
 
 func (r *httpRoute) rewriteProxyRequest(pr *httputil.ProxyRequest) {

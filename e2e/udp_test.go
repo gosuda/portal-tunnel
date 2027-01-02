@@ -218,8 +218,8 @@ func startUDPTestTunnel(t *testing.T, relayHost, relayName, originAddress string
 	restart := ownUDPServerRestart(t, ctx, config, relayHost, port)
 
 	runtime, err := tunnel.Start(ctx, tunnel.Config{
-		Name: "udp", RelayURLs: []string{relayURL}, Discovery: new(false),
-		TargetAddr: originAddress, UDPEnabled: true,
+		Protocol: tunnel.ProtocolUDP, Name: "udp", RelayURLs: []string{relayURL}, Discovery: new(false),
+		TargetAddr: originAddress,
 	})
 	if err != nil {
 		t.Fatalf("start UDP tunnel: %v", err)

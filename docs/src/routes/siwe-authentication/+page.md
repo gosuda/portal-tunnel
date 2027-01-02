@@ -42,7 +42,7 @@ For the full operational guide, see [Wallet and ENS](/wallet-and-ens).
 
 ## Tunnel Registration
 
-`portal expose` and `portal agent` create or load a local secp256k1 identity
+`portal http` and `portal agent` create or load a local secp256k1 identity
 from `identity.json`. During registration, the relay returns a SIWE challenge
 with statement `Register a portal lease`; the tunnel signs it with the local
 identity private key and receives a lease access token.
@@ -54,7 +54,7 @@ time.
 This flow is automatic. It does not require a browser wallet.
 
 ```bash
-portal expose 3000 --name myapp
+portal http 3000 --name myapp
 ```
 
 ## Portal Credentials
@@ -63,7 +63,7 @@ Use the `credential` provider when visitors should not need an Ethereum wallet o
 EIP-1193 browser extension:
 
 ```bash
-portal expose 3000 --name myapp --auth credential
+portal http 3000 --name myapp --auth credential
 portal auth issue myapp.example.com --subject alice --expires 720h
 ```
 
@@ -99,7 +99,7 @@ review window before opening the tunnel. Use a fresh preview identity where
 practical, stored outside the project, and an explicit non-empty allowlist:
 
 ```bash
-portal expose 127.0.0.1:3000 --name review-3f9k2a \
+portal http 127.0.0.1:3000 --name review-3f9k2a \
   --relays https://<selected-relay> --discovery=false --ban-mitm \
   --identity-path /absolute/path/outside-project/private-review.json \
   --auth credential --auth-allow alice-review --hide
@@ -135,7 +135,7 @@ Use `--auth siwe` to require a browser wallet login before Portal forwards an
 HTTP request:
 
 ```bash
-portal expose 3000 --auth siwe --auth-allow 0x1234...
+portal http 3000 --auth siwe --auth-allow 0x1234...
 ```
 
 With no `--auth-allow`, any wallet that proves control of its address can sign
@@ -182,12 +182,12 @@ tunnel:
 
 ```bash
 (umask 077 && mkdir -p ~/.config/portal && openssl rand -hex 32 > ~/.config/portal/myapp.proof)
-AUTH_IDENTITY_PROOF="$(cat ~/.config/portal/myapp.proof)" portal expose 3000 --auth siwe --auth-identity-headers
+AUTH_IDENTITY_PROOF="$(cat ~/.config/portal/myapp.proof)" portal http 3000 --auth siwe --auth-identity-headers
 ```
 
 `openssl rand -hex 32` writes 64 random hexadecimal characters, and `umask 077`
 makes the file readable by you alone. The secret is never typed, so it stays out
-of the shell history, and the variable is set for that `portal expose` only, not
+of the shell history, and the variable is set for that `portal http` only, not
 for later tunnels started from the same shell. It is passed through the
 environment rather than as `--auth-identity-proof` because process lists show
 command-line arguments. The application reads the same file.
@@ -212,7 +212,7 @@ Use `--auth oidc` to authenticate visitors against any standard OpenID Connect p
 
 ```bash
 # AUTH_OIDC_CLIENT_SECRET is set in this shell first; see the prompt below
-portal expose 3000 \
+portal http 3000 \
   --name myapp \
   --auth oidc \
   --auth-oidc-issuer https://accounts.google.com \
@@ -228,7 +228,7 @@ Email and domain entries are compared in lowercase and must be ASCII, so write a
 
 An OIDC session lasts as long as the ID token, but never less than 15 minutes, so a short-lived token does not send the visitor through the provider again at once, and never more than 24 hours. Revoking a principal takes effect on the next request whatever the session lifetime, because `--auth-email-list` is checked every time.
 
-Pass the client secret as `AUTH_OIDC_CLIENT_SECRET`, as above, so it stays out of the process list. Typing the secret after `export` saves it in the shell history; reading it at a prompt avoids that. Run these lines in the same shell session that then starts `portal expose`. If you press Ctrl-C at the Linux and macOS prompt, run `stty echo` to see what you type again.
+Pass the client secret as `AUTH_OIDC_CLIENT_SECRET`, as above, so it stays out of the process list. Typing the secret after `export` saves it in the shell history; reading it at a prompt avoids that. Run these lines in the same shell session that then starts `portal http`. If you press Ctrl-C at the Linux and macOS prompt, run `stty echo` to see what you type again.
 
 Linux and macOS (bash, zsh):
 
@@ -253,7 +253,7 @@ verifies each signed response on your machine. The relay never sees the
 assertion.
 
 ```bash
-portal expose 3000 \
+portal http 3000 \
   --name myapp \
   --auth saml \
   --auth-saml-metadata-url https://idp.example.com/realms/main/protocol/saml/descriptor \
@@ -366,7 +366,7 @@ never sees them.
 
 ```bash
 # AUTH_SMTP_PASSWORD is set in this shell first; see the prompt below
-portal expose 3000 \
+portal http 3000 \
   --name myapp \
   --auth email \
   --auth-smtp-addr smtp.gmail.com:587 \
@@ -399,7 +399,7 @@ at the startup check.
 Pass the password as `AUTH_SMTP_PASSWORD`, as with the OIDC client
 secret, so that it stays out of the process list. Read it at a prompt to keep it
 out of the shell history. Run these lines in the same shell session that then
-starts `portal expose`.
+starts `portal http`.
 
 Linux and macOS (bash, zsh):
 

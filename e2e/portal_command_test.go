@@ -39,7 +39,7 @@ func writeIdentity(t *testing.T, name string) (types.Identity, string) {
 // config, which has a certificate of its own.
 func exposeArgs(_ *testing.T, config tunnel.Config) []string {
 	return []string{
-		"expose", "--name", config.Name, "--identity-path", config.IdentityPath, "--relays", config.RelayURLs[0], "--discovery=false",
+		"http", "--name", config.Name, "--identity-path", config.IdentityPath, "--relays", config.RelayURLs[0], "--discovery=false",
 		"--tls-cert", config.TLSCert, "--tls-key", config.TLSKey, "--tls-monitor-state-dir", config.TLSMonitorStateDir,
 		"--tls-monitor-baseline", config.TLSMonitorBaseline, "--tls-monitor-dns-resolver", config.TLSMonitorDNSResolver, config.TargetAddr,
 	}

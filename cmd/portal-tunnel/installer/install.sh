@@ -207,10 +207,10 @@ case ":$PATH:" in
       echo "Added $INSTALL_DIR to PATH in $PROFILE_PATH" >&2
       echo "Open a new shell or run: export PATH=\"$INSTALL_DIR:\$PATH\"" >&2
     else
-      echo "Warning: $INSTALL_DIR is not on PATH. Add it before running 'portal expose 3000'." >&2
+      echo "Warning: $INSTALL_DIR is not on PATH. Add it before running 'portal http 3000'." >&2
     fi
     ;;
 esac
 
 echo "Next step:" >&2
-echo "  portal expose 3000 --relays $RELAY_URL" >&2
+echo "  portal http 3000 --relays $RELAY_URL" >&2

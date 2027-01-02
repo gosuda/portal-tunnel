@@ -344,7 +344,7 @@ try {
 
     Write-Host "Installed portal to $InstallPath"
     Write-Host "Next step:"
-    Write-Host "  portal expose 3000 --relays $RelayUrl"
+    Write-Host "  portal http 3000 --relays $RelayUrl"
 } finally {
     [System.Net.ServicePointManager]::ServerCertificateValidationCallback = $OriginalCertCallback
     [System.Net.ServicePointManager]::SecurityProtocol = $OriginalSecurityProtocol

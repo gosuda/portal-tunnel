@@ -51,32 +51,33 @@ Portal 是一个本地隧道运行时和中继网络，用于将服务发布到 
 **macOS / Linux:**
 ```bash
 curl -fsSL https://github.com/gosuda/portal-tunnel/releases/latest/download/install.sh | bash
-portal expose 3000
+portal http 3000
 ```
 
 **Windows (PowerShell):**
 ```powershell
 $ProgressPreference = 'SilentlyContinue';
 irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 | iex;
-portal expose 3000
+portal http 3000
 ```
 
 隧道就绪后，Portal 会打印公共 HTTPS 网址。未指定 `--name` 时，Keyless HTTP 默认分配一个随机短网址（例如 `https://sunny-otter-k7m2q6rt3vx5z4ab.<relay-domain>/`），在当前运行及重连期间保持不变，下次重启时重新生成。如需稳定的短网址，可通过 `--name myapp` 选择服务名称：名称可用时，就绪消息会打印 `short URL`（JSON 日志中的 `alias_url`）`https://myapp.<relay-domain>/`，可选的中继静态缓存（`--cache`）也仅作用于该友好短网址；启用本地 TLS（`--tls-auto` 或 `--tls-cert`/`--tls-key`）时，还会额外提供绑定身份的规范网址 `https://myapp.<address>.<relay-domain>/`（永不经过中继静态缓存）。身份文件（`identity.json`）提供可复用的签名密钥：显式传入 `--name` 不会改写已有身份文件，不同服务名可共享同一签名密钥并保持独立租约；新创建的身份文件不再保存名称，旧身份文件中保存的名称仍作为未传 `--name` 时的默认值。详见 [身份名称与网址规则](https://gosuda.github.io/portal-tunnel/cli-reference#identity-names)。更多常用示例：
 
 ```bash
 # 自定义名称与显式指定中继
-portal expose 3000 --name myapp --relays https://portal.example.com --discovery=false
+portal http 3000 --name myapp --relays https://portal.example.com --discovery=false
 
 # 在单个域名下挂载多个本地服务
-portal expose --name myapp \
-  --http-route /api=http://127.0.0.1:3001 \
-  --http-route /=http://127.0.0.1:5173
+portal http --name myapp \
+  --route /api=http://127.0.0.1:3001 \
+  --route /=http://127.0.0.1:5173
 
-# 专用原生 TCP 端口（Minecraft、SSH、数据库）
-portal expose localhost:25565 --name minecraft --tcp
+# 专用原生 TCP 或 UDP 端口（Minecraft、SSH、数据库、游戏服务器）
+portal tcp localhost:25565 --name minecraft
+portal udp localhost:19132 --name game
 
 # 优先使用 IVNP 覆盖网络回程路径
-portal expose 3000 --overlay
+portal http 3000 --overlay
 ```
 
 ### 2. 使用本地 AI Agent 插件

@@ -364,6 +364,26 @@ func checkStaticSiteWithTargetRejected(t *testing.T, siteJSON []byte, common str
 	}
 }
 
+func TestRawTunnelRequiresExplicitTarget(t *testing.T) {
+	t.Setenv("CSPR_CLOUD_API_KEY", "http-only")
+	m, _ := testManager(t)
+	startManager(t, m)
+	for _, protocol := range []string{"tcp", "udp"} {
+		body := `{"id":"` + protocol + `","protocol":"` + protocol + `","discovery":false,"relays":["` + unreachableRelay + `"]}`
+		code, response := callControl(t, m, http.MethodPost, types.PathAgentTunnels, body)
+		if code != http.StatusBadRequest || !strings.Contains(response, "target is required") {
+			t.Fatalf("%s without target: %d %s", protocol, code, response)
+		}
+		body = strings.TrimSuffix(body, "}") + `,"target_addr":"1234"}`
+		if code, response := callControl(t, m, http.MethodPost, types.PathAgentTunnels, body); code != http.StatusAccepted {
+			t.Fatalf("%s with target: %d %s", protocol, code, response)
+		}
+		if tunnelStatus(t, m, protocol).X402FacilitatorTokenSet {
+			t.Fatalf("%s inherited the HTTP payment token", protocol)
+		}
+	}
+}
+
 func TestAddTunnelSavesOnlyWhatWasSent(t *testing.T) {
 	m, path := testManager(t)
 	startManager(t, m)
@@ -520,9 +540,9 @@ func TestUpdateTunnelAuthRejectionChangesNothing(t *testing.T) {
 	signedIn.Provider = "siwe"
 	signedIn.Allow = []string{wallet}
 	tcp := testTunnel("tcp")
-	tcp.TCPEnabled = true
+	tcp.Protocol = tunnel.ProtocolTCP
 	udp := testTunnel("udp")
-	udp.UDPEnabled = true
+	udp.Protocol = tunnel.ProtocolUDP
 	m, path := testManager(t, testTunnel("plain"), signedIn, tcp, udp)
 
 	for _, tc := range []updateRejectionCase{
@@ -538,8 +558,8 @@ func TestUpdateTunnelAuthRejectionChangesNothing(t *testing.T) {
 		{name: "settings together with sign-in turned off", id: "signedin", want: "leave out the other auth fields",
 			body: `{"auth":"","auth_oidc_issuer":"https://accounts.example.com"}`},
 		{name: "unknown auth field", id: "signedin", want: "unknown field", body: `{"auth_oidc_isuer":"https://accounts.example.com"}`},
-		{name: "tcp", id: "tcp", want: "cannot be combined with TCP or UDP", body: `{"auth":"siwe"}`},
-		{name: "udp", id: "udp", want: "cannot be combined with TCP or UDP", body: `{"auth":"credential"}`},
+		{name: "tcp", id: "tcp", want: "HTTP settings require protocol", body: `{"auth":"siwe"}`},
+		{name: "udp", id: "udp", want: "HTTP settings require protocol", body: `{"auth":"credential"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			checkUpdateRejectionUnchanged(t, m, path, secret, tc)

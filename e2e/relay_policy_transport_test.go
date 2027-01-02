@@ -44,7 +44,7 @@ func serveTCPEchoTarget(t *testing.T) net.Listener {
 
 func launchTCPExpose(t *testing.T, portalBin, relayPort, targetAddr, healthAddr string) chan map[string]any {
 	t.Helper()
-	cmd := exec.Command(portalBin, "expose", "--log-format", "json", "--tcp",
+	cmd := exec.Command(portalBin, "tcp", "--log-format", "json",
 		"--relays", "https://localhost:"+relayPort, "--discovery=false",
 		"--health-addr", healthAddr,
 		"--identity-path", filepath.Join(t.TempDir(), "identity.json"), targetAddr)

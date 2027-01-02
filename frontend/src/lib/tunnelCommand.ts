@@ -46,7 +46,7 @@ export function buildTunnelCommandParts({
   const exposeOptions = isOptionLikeTarget
     ? [...exposeArgs, "--", formatToken(targetValue, os)]
     : [...leadingArgs, ...exposeArgs];
-  const runBlock = ["portal expose", ...exposeOptions].join(" ");
+  const runBlock = ["portal http", ...exposeOptions].join(" ");
 
   const installBlock = buildInstallBlock(os);
   return { installBlock, runBlock, command: `${installBlock}\n${runBlock}` };

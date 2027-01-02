@@ -2,6 +2,9 @@ package dashboard
 
 import (
 	"context"
+	"errors"
+	"io"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -9,6 +12,8 @@ import (
 
 	"github.com/charmbracelet/bubbles/textinput"
 	tea "github.com/charmbracelet/bubbletea"
+	"github.com/rs/zerolog"
+	"github.com/rs/zerolog/log"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/agent"
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
@@ -117,6 +122,52 @@ func RunDashboard(configPath, stateDir, themeName string, stopsAgent bool) error
 	model.stopsAgent = stopsAgent
 	_, err := tea.NewProgram(model, tea.WithAltScreen(), tea.WithMouseCellMotion()).Run()
 	return err
+}
+
+// RunForeground starts the Portal agent in-process with terminal logs suppressed,
+// opens the interactive dashboard once the Control API is ready, and shuts the agent
+// down when the dashboard exits.
+func RunForeground(ctx context.Context, configPath string, cfg agent.Config, themeName string) error {
+	resolvedConfigPath, err := filepath.Abs(strings.TrimSpace(configPath))
+	if err != nil {
+		return err
+	}
+	runCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	prevLogger := log.Logger
+	log.Logger = zerolog.New(io.Discard)
+	defer func() {
+		log.Logger = prevLogger
+	}()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- agent.Run(runCtx, cfg)
+	}()
+
+	readyCtx, readyCancel := context.WithTimeout(runCtx, 15*time.Second)
+	_, readyErr := agent.WaitStatus(readyCtx, cfg.Agent.StateDir, errCh)
+	readyCancel()
+	if readyErr != nil {
+		cancel()
+		runErr := <-errCh
+		if errors.Is(runErr, context.Canceled) {
+			runErr = nil
+		}
+		return errors.Join(readyErr, runErr)
+	}
+
+	dashboardErr := RunDashboard(resolvedConfigPath, cfg.Agent.StateDir, themeName, true)
+	cancel()
+	runErr := <-errCh
+	if errors.Is(runErr, context.Canceled) {
+		runErr = nil
+	}
+	if dashboardErr != nil {
+		return dashboardErr
+	}
+	return runErr
 }
 
 func newAgentDashboardModel(configPath, stateDir string, theme agentDashboardTheme) agentDashboardModel {

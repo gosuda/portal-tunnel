@@ -116,7 +116,13 @@ var agentDashboardBindings = []agentDashboardBinding{
 		run: func(m agentDashboardModel, _ string) (tea.Model, tea.Cmd) { return m.disconnectSelectedRelay() },
 	},
 	{
-		keys: []string{"o"}, label: "Open", when: agentDashboardModel.inRelays,
+		keys: []string{"o"}, label: "Open", when: func(m agentDashboardModel) bool {
+			if !m.inRelays() {
+				return false
+			}
+			selected, ok := m.selectedTunnelStatus()
+			return ok && isHTTPProtocol(selected.Protocol)
+		},
 		run: func(m agentDashboardModel, _ string) (tea.Model, tea.Cmd) { return m.openRelayTunnelURL("", "") },
 	},
 	{

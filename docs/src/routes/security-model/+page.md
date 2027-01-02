@@ -36,9 +36,13 @@ bindings. Standard browser JavaScript cannot obtain the exporter and has no
 identical authentication proof. Relay-cached sessions are outside this
 live tunnel-terminated channel-binding guarantee.
 
-Local HTTP handlers support HTTP/2 with HTTP/1.1 backend translation, and retain
-HTTP/1.1. Raw decrypted stream consumers do not gain HTTP/2 merely from ALPN.
+Local HTTP handlers support HTTP/1.1 and HTTP/2. For `http://` upstreams,
+native gRPC POSTs received over HTTP/2 use cleartext HTTP/2 (h2c) on the
+tunnel-to-app connection. The upstream must accept h2c without an upgrade.
+Other requests, including gRPC-Web, use HTTP/1.1 on that connection.
+Raw decrypted stream consumers do not gain HTTP/2 merely from ALPN.
 Neither the friendly Keyless path nor relay-cache/control-plane ALPN changes.
+
 ## Opt-in Static Cache
 
 Cache publication is bound to the currently owned friendly alias. A new owner
@@ -53,7 +57,7 @@ not provide the live tunnel's native channel-binding guarantees. Reassigning
 an alias keeps the same browser origin: relay invalidation does not clear
 cookies, storage, service workers, or browser caches.
 
-`portal expose --serve ./dist --cache` explicitly permits selected relays to
+`portal http --serve ./dist --cache` explicitly permits selected relays to
 store the site's files and terminate browser TLS. Cached connections therefore
 expose HTTP headers and content to the serving relay. If that connection falls
 back to the live origin, it still trusts the relay; browser-to-origin end-to-end
@@ -73,7 +77,7 @@ See [cache configuration](/configuration#static-relay-cache) for expiry and limi
 
 ## Application Access Authentication
 
-`portal expose 3000 --auth siwe` places a SIWE login gate at the local tunnel
+`portal http 3000 --auth siwe` places a SIWE login gate at the local tunnel
 HTTP endpoint. `--auth credential` uses Portal-native credentials instead. Those
 credentials are signed by a distinct
 key derived from the tunnel identity and bind the subject, tunnel identity,

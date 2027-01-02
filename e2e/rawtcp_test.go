@@ -157,8 +157,8 @@ func startRawTCPTestTunnel(t *testing.T, host, target string) (string, *tunnel.R
 	relayURL := bootRawTCPServer(t, ctx, host)
 
 	runtime, err := tunnel.Start(ctx, tunnel.Config{
-		Name: "rawtcp", RelayURLs: []string{relayURL}, Discovery: new(false),
-		TargetAddr: target, TCPEnabled: true,
+		Protocol: tunnel.ProtocolTCP, Name: "rawtcp", RelayURLs: []string{relayURL}, Discovery: new(false),
+		TargetAddr: target,
 	})
 	if err != nil {
 		t.Fatalf("start raw TCP tunnel: %v", err)

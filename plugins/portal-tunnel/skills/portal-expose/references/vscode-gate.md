@@ -1020,7 +1020,7 @@ printf '%s' "$PASSWORD" | "$STATE_DIR/vscode-gate" \
   --default-folder /absolute/workspace/path
 ```
 
-To expose a second dedicated Portal URL rooted at a subdirectory without starting a second `code serve-web` server, add an `extra_listeners` entry to `state.json`, restart `vscode-gate`, and point a second `portal expose` tunnel at `127.0.0.1:18453`:
+To expose a second dedicated Portal URL rooted at a subdirectory without starting a second `code serve-web` server, add an `extra_listeners` entry to `state.json`, restart `vscode-gate`, and point a second `portal http` tunnel at `127.0.0.1:18453`:
 
 ```json
 "extra_listeners": [

@@ -18,6 +18,8 @@ import (
 	"sync"
 	"time"
 	"unicode"
+
+	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
 const (
@@ -152,6 +154,8 @@ func (i *httpInspector) capture(w http.ResponseWriter, r *http.Request, replayed
 	}
 	if upgrade {
 		t.ReplayDisabled = "Upgraded and CONNECT requests cannot be replayed."
+	} else if utils.IsNativeGRPCRequest(r) {
+		t.ReplayDisabled = "Native gRPC calls cannot be replayed."
 	}
 	response := &inspectResponse{ResponseWriter: w, bodies: i.bodies && !upgrade}
 	i.next.ServeHTTP(response, r)

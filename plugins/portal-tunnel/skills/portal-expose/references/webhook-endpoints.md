@@ -47,7 +47,7 @@ For slash commands and other interactions over HTTP (not the Gateway):
 - **Example:**
 
   ```sh
-  portal expose 3000 --name discord-bot \
+  portal http 3000 --name discord-bot \
     --identity-path /absolute/path/outside/repo/discord-bot.json \
     --relays https://portal.example.com --discovery=false
   ```

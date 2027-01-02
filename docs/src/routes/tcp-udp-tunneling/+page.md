@@ -14,7 +14,7 @@ of a browser HTTPS hostname.
 The default stream path is best for web services:
 
 ```bash
-portal expose 3000
+portal http 3000
 ```
 
 For protocols that do not fit a public HTTPS URL, use one of the port modes:
@@ -202,7 +202,7 @@ MAX_PORT=20000
 Expose your local service:
 
 ```bash
-portal expose --tcp --name myapp localhost:8080
+portal tcp --name myapp localhost:8080
 ```
 
 The tunnel logs the assigned TCP address:
@@ -238,12 +238,10 @@ MAX_PORT=20000
 Expose your local service:
 
 ```bash
-portal expose --udp --udp-addr localhost:19132 --name myapp localhost:8080
+portal udp --name myapp localhost:19132
 ```
 
-`--udp-addr` is the local UDP address that receives relayed datagrams. When it is
-omitted, Portal uses the primary target address. The primary positional target
-is still used for stream traffic on the same lease.
+`localhost:19132` (or bare port `19132`) is the local UDP address that receives relayed datagrams.
 
 The relay also needs its QUIC backhaul reachable over UDP on the public
 `PORTAL_URL` port (normally `443/udp`), in addition to the lease port range.
@@ -280,7 +278,7 @@ reserved. See
 Expose the server:
 
 ```bash
-portal expose --tcp --name minecraft localhost:25565
+portal tcp --name minecraft localhost:25565
 ```
 
 Output:
@@ -298,18 +296,24 @@ relay.example.com:13742
 The assigned port remains stable while the lease is active and held by the same
 identity.
 
-## Combining TCP And UDP
+## Running TCP And UDP Together
 
-A single lease can carry both a raw TCP port and a UDP relay:
+Run separate `portal tcp` and `portal udp` processes on the CLI, or define two
+`[[tunnels]]` entries in [`portal agent`](/portal-agent) `config.toml`:
 
-```bash
-portal expose --tcp --udp --udp-addr localhost:19132 localhost:25565
+```toml
+[[tunnels]]
+id = "game-tcp"
+protocol = "tcp"
+name = "game-tcp"
+target = "localhost:25565"
+
+[[tunnels]]
+id = "game-udp"
+protocol = "udp"
+name = "game-udp"
+target = "localhost:19132"
 ```
-
-This registers one lease with:
-
-- a dedicated TCP port for `localhost:25565`
-- a dedicated UDP port forwarding datagrams to `localhost:19132`
 
 Both ports are drawn from the same `MIN_PORT` to `MAX_PORT` range on the relay.
 

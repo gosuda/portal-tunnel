@@ -5,7 +5,7 @@ services:
       context: ../..
       dockerfile: cmd/portal-tunnel/Dockerfile
     command:
-      - expose
+      - http
       - ${PORTAL_TUNNEL_TARGET:-host.docker.internal:3000}
       - --name
       - ${PORTAL_TUNNEL_NAME:-my-app}

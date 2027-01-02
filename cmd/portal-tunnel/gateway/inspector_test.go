@@ -108,6 +108,42 @@ func TestInspectorCaptureAndReplayStayOnConfiguredRoute(t *testing.T) {
 	}
 }
 
+func TestInspectorDisablesReplayForNativeGRPCOnly(t *testing.T) {
+	t.Parallel()
+	const frame = "\x00\x00\x00\x00\x00"
+	for _, tc := range []struct {
+		contentType string
+		replayable  bool
+	}{
+		{"application/grpc", false},
+		{"Application/GRPC+proto; charset=utf-8", false},
+		{"application/grpc-web+proto", true},
+	} {
+		t.Run(tc.contentType, func(t *testing.T) {
+			i := newTestInspector(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = io.Copy(w, r.Body)
+			}), true)
+			req := httptest.NewRequest(http.MethodPost, "/grpc.health.v1.Health/Check", strings.NewReader(frame))
+			req.Proto, req.ProtoMajor, req.ProtoMinor = "HTTP/2.0", 2, 0
+			req.Header.Set("Content-Type", tc.contentType)
+			rec := httptest.NewRecorder()
+			i.ServeHTTP(rec, req)
+			captured := readInspection(t, inspectorRequest(t, i, http.MethodGet, "/transactions/1"))
+			if rec.Body.String() != frame || captured.RequestBody != frame || captured.Replayable != tc.replayable {
+				t.Fatalf("forwarded %q, captured %+v", rec.Body.String(), captured)
+			}
+			replay := inspectorRequest(t, i, http.MethodPost, "/transactions/1/replay")
+			if tc.replayable {
+				if got := readInspection(t, replay).ResponseBody; got != frame {
+					t.Fatalf("gRPC-Web replay body = %q", got)
+				}
+			} else if replay.StatusCode != http.StatusConflict {
+				t.Fatalf("native gRPC replay status = %d, want 409", replay.StatusCode)
+			}
+		})
+	}
+}
+
 func TestInspectorLocalOriginProtection(t *testing.T) {
 	t.Parallel()
 	i := newTestInspector(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusNoContent) }), false)

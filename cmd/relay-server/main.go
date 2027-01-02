@@ -187,10 +187,10 @@ func printRootUsage(w io.Writer) {
 	cli.WriteFlagDefaults(w, fs)
 	cli.WriteHelpSection(w, "Loopback", []string{
 		"relay-server --portal-url https://127.0.0.1:8443",
-		"portal expose 127.0.0.1:8080 --relays https://127.0.0.1:8443 --discovery=false",
+		"portal http 127.0.0.1:8080 --relays https://127.0.0.1:8443 --discovery=false",
 	})
 	cli.WriteHelpSection(w, "Ready", []string{
-		"After portal expose succeeds, it logs a line starting with: service ready at",
+		"After portal http succeeds, it logs a line starting with: service ready at",
 	})
 }
 

@@ -76,7 +76,7 @@ use `docker compose up -d --build` to build the image from the current checkout.
 Start your local app, then run:
 
 ```bash
-portal expose 3000 --name myapp
+portal http 3000 --name myapp
 ```
 
 Portal accepts:
@@ -110,7 +110,7 @@ keeps a legacy file's saved name as the default.
 No local web server is needed for a directory or HTML file:
 
 ```bash
-portal expose --serve ./dist
+portal http --serve ./dist
 ```
 
 See [static serving and optional relay caching](/cli-reference#serve-a-static-site)
@@ -118,7 +118,7 @@ for SPA fallback, offline TTL, and the cache TLS trust boundary.
 
 ## What Happened
 
-When you ran `portal expose`:
+When you ran `portal http`:
 
 1. Portal loaded or created a local identity at `identity.json`.
 2. Portal selected relay URLs from the public registry and discovery.
@@ -136,34 +136,34 @@ receive tenant TLS session keys on the default stream path.
 Most web apps use the default stream mode:
 
 ```bash
-portal expose 3000 --name myapp
+portal http 3000 --name myapp
 ```
 
 Use routed HTTP mode when one public URL should mount multiple local HTTP
 services:
 
 ```bash
-portal expose --name myapp \
-  --http-route /api=http://127.0.0.1:3001 \
-  --http-route /=http://127.0.0.1:5173
+portal http --name myapp \
+  --route /api=http://127.0.0.1:3001 \
+  --route /=http://127.0.0.1:5173
 ```
 
 Use dedicated raw TCP mode for non-HTTP servers such as Minecraft:
 
 ```bash
-portal expose localhost:25565 --name minecraft --tcp
+portal tcp localhost:25565 --name minecraft
 ```
 
 Use UDP mode for datagram services:
 
 ```bash
-portal expose localhost:8080 --udp --udp-addr localhost:19132 --name game
+portal udp localhost:19132 --name game
 ```
 
 ## Use A Specific Relay
 
 ```bash
-portal expose 3000 --relays https://portal.example.com --discovery=false
+portal http 3000 --relays https://portal.example.com --discovery=false
 ```
 
 `--discovery=false` limits the tunnel to the explicit relay URLs you supplied.
@@ -174,7 +174,7 @@ By default, Portal writes `identity.json` in the current working directory. Use 
 fixed path when you want stable identity across projects or restarts:
 
 ```bash
-portal expose 3000 \
+portal http 3000 \
   --name myapp \
   --identity-path ~/.config/portal/myapp.identity.json
 ```
