@@ -134,13 +134,12 @@ func TestDirectConnectLoopbackHTTPAndTCPForward(t *testing.T) {
 	t.Cleanup(func() { _ = serverLn.Close() })
 
 	dialer, err := NewDialer(ctx, DialerConfig{
-		Listen:              "127.0.0.1:0",
-		Advertise:           "127.0.0.1:0",
-		DisableAutoNAT:      true,
-		Participation:       ivnpnet.ParticipationContributor,
-		EnableInboundDirect: true,
-		AllowPrivatePeers:   true,
-		DisableReseed:       true,
+		Listen:            "127.0.0.1:0",
+		Advertise:         "127.0.0.1:0",
+		DisableAutoNAT:    true,
+		Participation:     ivnpnet.ParticipationContributor,
+		AllowPrivatePeers: true,
+		DisableReseed:     true,
 	})
 	if err != nil {
 		t.Fatalf("NewDialer(): %v", err)
@@ -214,16 +213,15 @@ func TestDirectConnectLoopbackHTTPAndTCPForward(t *testing.T) {
 }
 
 func TestDialerCannotEnableLANForOutboundOnlyClients(t *testing.T) {
-	for _, cfg := range []DialerConfig{
-		{LAN: true, EnableInboundDirect: true, Participation: ivnpnet.ParticipationClient},
-		{LAN: true, EnableInboundDirect: false},
-	} {
-		cfg.PrivateOnly = true
-		cfg.Listen = "127.0.0.1:0"
-		if d, err := NewDialer(t.Context(), cfg); err == nil {
-			_ = d.Close()
-			t.Errorf("outbound-only dialer accepted LAN with participation %q", cfg.Participation)
-		}
+	cfg := DialerConfig{
+		LAN:           true,
+		Participation: ivnpnet.ParticipationClient,
+		PrivateOnly:   true,
+		Listen:        "127.0.0.1:0",
+	}
+	if d, err := NewDialer(t.Context(), cfg); err == nil {
+		_ = d.Close()
+		t.Errorf("outbound-only dialer accepted LAN with participation %q", cfg.Participation)
 	}
 }
 
@@ -233,9 +231,9 @@ func TestDialerMeshDoesNotPromoteClientsToContributors(t *testing.T) {
 		cfg  DialerConfig
 		want ivnpnet.Participation
 	}{
-		{"inbound disabled", DialerConfig{Participation: ivnpnet.ParticipationOff}, ivnpnet.ParticipationClient},
-		{"relayed only", DialerConfig{RelayedOnly: true, EnableInboundDirect: true, Participation: ivnpnet.ParticipationOff}, ivnpnet.ParticipationClient},
-		{"inbound enabled", DialerConfig{EnableInboundDirect: true}, ivnpnet.ParticipationOff},
+		{"client outbound", DialerConfig{Participation: ivnpnet.ParticipationClient}, ivnpnet.ParticipationClient},
+		{"relayed only", DialerConfig{RelayedOnly: true, Participation: ivnpnet.ParticipationOff}, ivnpnet.ParticipationClient},
+		{"default inbound", DialerConfig{}, ivnpnet.ParticipationOff},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.cfg.Mesh = &ivnpnet.MeshConfig{NetID: 42}
@@ -353,13 +351,12 @@ func TestDirectConnectUDPDatagram2ForwardingAndRejection(t *testing.T) {
 	}
 
 	dialer, err := NewDialer(ctx, DialerConfig{
-		Listen:              "127.0.0.1:0",
-		Advertise:           "127.0.0.1:0",
-		DisableAutoNAT:      true,
-		Participation:       ivnpnet.ParticipationContributor,
-		EnableInboundDirect: true,
-		AllowPrivatePeers:   true,
-		DisableReseed:       true,
+		Listen:            "127.0.0.1:0",
+		Advertise:         "127.0.0.1:0",
+		DisableAutoNAT:    true,
+		Participation:     ivnpnet.ParticipationContributor,
+		AllowPrivatePeers: true,
+		DisableReseed:     true,
 	})
 	if err != nil {
 		t.Fatalf("NewDialer(): %v", err)

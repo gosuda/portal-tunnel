@@ -585,7 +585,7 @@ func resolveListenAdvertise(cfg Config) (bindAddr, advAddr netip.AddrPort, err e
 }
 
 func isOutboundOnly(cfg Config) bool {
-	return cfg.Role == RoleEphemeralCLI && !cfg.EnableInboundDirect
+	return cfg.Participation == ParticipationClient
 }
 
 func overlayListenOptions(cfg Config, bindAddr netip.AddrPort) []ivnp.NetworkOption {

@@ -30,9 +30,8 @@ func TestOutboundDialerNeverListensOrMapsPorts(t *testing.T) {
 		name string
 		cfg  Config
 	}{
-		{"inbound disabled with participation off", Config{Participation: ParticipationOff}},
-		{"relayed only with participation off", Config{EnableInboundDirect: true, RelayedOnly: true, Participation: ParticipationOff, LAN: true}},
-		{"client participation", Config{EnableInboundDirect: true, Participation: ParticipationClient}},
+		{"relayed only with participation off", Config{RelayedOnly: true, Participation: ParticipationOff, LAN: true}},
+		{"client participation", Config{Participation: ParticipationClient}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			tc.cfg.Role = RoleEphemeralCLI
@@ -70,7 +69,7 @@ func TestInboundMeshDialerRequiresTransitOptIn(t *testing.T) {
 		{ParticipationContributor, ivnp.ParticipationContributor, true},
 	} {
 		cfg, err := (Config{
-			Role: RoleEphemeralCLI, EnableInboundDirect: true, Participation: tc.part,
+			Role: RoleEphemeralCLI, Participation: tc.part,
 			PrivateOnly: true, Mesh: &MeshConfig{NetID: 42},
 		}).Normalize()
 		if err != nil {

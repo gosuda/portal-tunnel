@@ -296,21 +296,20 @@ func (l *Listener) Close() error {
 
 // DialerConfig configures a Portal Direct Connect client backed by IVNP.
 type DialerConfig struct {
-	StateDir            string
-	Listen              string
-	Advertise           string
-	DisableAutoNAT      bool
-	Participation       ivnpnet.Participation
-	LAN                 bool
-	RelayedOnly         bool
-	PrivateOnly         bool
-	EnableInboundDirect bool
-	I2PFallback         bool
-	Hops                int
-	Mesh                *ivnpnet.MeshConfig
-	MeshConfigPath      string
-	AllowPrivatePeers   bool
-	DisableReseed       bool
+	StateDir          string
+	Listen            string
+	Advertise         string
+	DisableAutoNAT    bool
+	Participation     ivnpnet.Participation
+	LAN               bool
+	RelayedOnly       bool
+	PrivateOnly       bool
+	I2PFallback       bool
+	Hops              int
+	Mesh              *ivnpnet.MeshConfig
+	MeshConfigPath    string
+	AllowPrivatePeers bool
+	DisableReseed     bool
 }
 
 // Dialer dials Portal Direct Connect targets over IVNP (LAN 0-hop -> ivnp_net DirectFirst -> 1-hop fallback).
@@ -323,22 +322,21 @@ type Dialer struct {
 // NewDialer starts an embedded IVNP node configured for Direct Connect dialing.
 func NewDialer(ctx context.Context, cfg DialerConfig) (*Dialer, error) {
 	nodeCfg := ivnpnet.Config{
-		Role:                ivnpnet.RoleEphemeralCLI,
-		PrivateOnly:         cfg.PrivateOnly,
-		StateDir:            cfg.StateDir,
-		Listen:              cfg.Listen,
-		Advertise:           cfg.Advertise,
-		DisableAutoNAT:      cfg.DisableAutoNAT,
-		Participation:       cfg.Participation,
-		Hops:                cfg.Hops,
-		I2PFallback:         cfg.I2PFallback,
-		LAN:                 cfg.LAN,
-		RelayedOnly:         cfg.RelayedOnly,
-		EnableInboundDirect: cfg.EnableInboundDirect,
-		Mesh:                cfg.Mesh,
-		MeshConfigPath:      cfg.MeshConfigPath,
-		AllowPrivatePeers:   cfg.AllowPrivatePeers,
-		DisableReseed:       cfg.DisableReseed,
+		Role:              ivnpnet.RoleEphemeralCLI,
+		PrivateOnly:       cfg.PrivateOnly,
+		StateDir:          cfg.StateDir,
+		Listen:            cfg.Listen,
+		Advertise:         cfg.Advertise,
+		DisableAutoNAT:    cfg.DisableAutoNAT,
+		Participation:     cfg.Participation,
+		Hops:              cfg.Hops,
+		I2PFallback:       cfg.I2PFallback,
+		LAN:               cfg.LAN,
+		RelayedOnly:       cfg.RelayedOnly,
+		Mesh:              cfg.Mesh,
+		MeshConfigPath:    cfg.MeshConfigPath,
+		AllowPrivatePeers: cfg.AllowPrivatePeers,
+		DisableReseed:     cfg.DisableReseed,
 	}
 	node, err := ivnpnet.New(ctx, nodeCfg)
 	if err != nil {

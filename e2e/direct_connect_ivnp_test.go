@@ -41,13 +41,12 @@ func pairDirectNodes(t testing.TB, ctx context.Context, id types.Identity) (*dir
 	t.Cleanup(func() { _ = directLn.Close() })
 
 	dialer, err := direct.NewDialer(ctx, direct.DialerConfig{
-		Listen:              "127.0.0.1:0",
-		Advertise:           "127.0.0.1:0",
-		DisableAutoNAT:      true,
-		Participation:       ivnpnet.ParticipationContributor,
-		EnableInboundDirect: true,
-		AllowPrivatePeers:   true,
-		DisableReseed:       true,
+		Listen:            "127.0.0.1:0",
+		Advertise:         "127.0.0.1:0",
+		DisableAutoNAT:    true,
+		Participation:     ivnpnet.ParticipationContributor,
+		AllowPrivatePeers: true,
+		DisableReseed:     true,
 	})
 	if err != nil {
 		t.Fatalf("direct.NewDialer(): %v", err)
@@ -272,13 +271,12 @@ func TestDirectConnectViaPortalAddressMetadataAndIVNPNet(t *testing.T) {
 
 	// Pair client IVNP node over loopback ivnp_net and verify end-to-end HTTP over Direct Connect.
 	dialer, err := direct.NewDialer(ctx, direct.DialerConfig{
-		Listen:              "127.0.0.1:0",
-		Advertise:           "127.0.0.1:0",
-		DisableAutoNAT:      true,
-		Participation:       ivnpnet.ParticipationContributor,
-		EnableInboundDirect: true,
-		AllowPrivatePeers:   true,
-		DisableReseed:       true,
+		Listen:            "127.0.0.1:0",
+		Advertise:         "127.0.0.1:0",
+		DisableAutoNAT:    true,
+		Participation:     ivnpnet.ParticipationContributor,
+		AllowPrivatePeers: true,
+		DisableReseed:     true,
 	})
 	if err != nil {
 		t.Fatalf("direct.NewDialer(): %v", err)
@@ -445,13 +443,12 @@ func TestDirectConnectUDPDatagram2ViaPortalMetadata(t *testing.T) {
 	}
 
 	dialer, err := direct.NewDialer(ctx, direct.DialerConfig{
-		Listen:              "127.0.0.1:0",
-		Advertise:           "127.0.0.1:0",
-		DisableAutoNAT:      true,
-		Participation:       ivnpnet.ParticipationContributor,
-		EnableInboundDirect: true,
-		AllowPrivatePeers:   true,
-		DisableReseed:       true,
+		Listen:            "127.0.0.1:0",
+		Advertise:         "127.0.0.1:0",
+		DisableAutoNAT:    true,
+		Participation:     ivnpnet.ParticipationContributor,
+		AllowPrivatePeers: true,
+		DisableReseed:     true,
 	})
 	if err != nil {
 		t.Fatalf("direct.NewDialer(): %v", err)

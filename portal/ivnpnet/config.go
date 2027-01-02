@@ -155,7 +155,7 @@ type Config struct {
 	PrivateOnly bool
 	// Participation sets ivnp_net contribution policy. Empty selects the role default:
 	// RoleRelay -> contributor (with DefaultRelayMaxTransitTunnels / DefaultRelayMaxTransitBPS),
-	// RoleAgent and inbound CLI -> off, outbound-only CLI -> client.
+	// RoleAgent and RoleEphemeralCLI -> off (or client when RelayedOnly is set on RoleEphemeralCLI).
 	Participation Participation
 	// MaxTransitTunnels bounds concurrent transit tunnels when transit is enabled.
 	// Zero uses the role default (512 on RoleRelay, 32 on RoleAgent light; uncapped on warm).
@@ -166,17 +166,14 @@ type Config struct {
 	// Hops sets per-direction hop count on ivnp_net (default 1, range 1..3).
 	Hops int
 	// I2PFallback enables public I2P (netId=2) as a staggered fallback network.
-	// Public I2P always runs as ParticipationOnDemand (or ParticipationClient on CLI)
+	// Public I2P always runs as ParticipationOnDemand (or ParticipationClient when outbound-only)
 	// and never contributes transit by default.
 	I2PFallback bool
-	// LAN enables the local direct LAN network (netId=109) for listeners and inbound CLI.
+	// LAN enables the local direct LAN network (netId=109) for inbound nodes.
 	LAN bool
 	// RelayedOnly disables 0-hop direct shortcuts and live roaming across LAN/ivnp_net.
 	// Always enforced on RoleRelay.
 	RelayedOnly bool
-	// EnableInboundDirect allows RoleEphemeralCLI to open a listener + AutoNAT for
-	// direct inbound P2P streams instead of staying OutboundOnly.
-	EnableInboundDirect bool
 	// Mesh configures an optional self-hosted dedicated IVNP network.
 	Mesh *MeshConfig
 	// MeshConfigPath loads Mesh from a JSON file when Mesh is nil.
@@ -410,17 +407,14 @@ func (c Config) Normalize() (Config, error) {
 	if part == "" {
 		part = ParticipationOff
 	}
-	if c.Role == RoleEphemeralCLI {
-		c.EnableInboundDirect = c.EnableInboundDirect && !c.RelayedOnly && part != ParticipationClient
-		if !c.EnableInboundDirect {
-			if c.LAN {
-				return Config{}, errors.New("ivnpnet: LAN discovery requires inbound Direct Connect")
-			}
-			if part != ParticipationClient && part != ParticipationOff {
-				return Config{}, fmt.Errorf("%w: outbound-only CLI cannot participate in transit", ErrInvalidParticipation)
-			}
-			part = ParticipationClient
+	if c.Role == RoleEphemeralCLI && c.RelayedOnly {
+		if part != ParticipationClient && part != ParticipationOff {
+			return Config{}, fmt.Errorf("%w: relayed-only CLI cannot participate in transit", ErrInvalidParticipation)
 		}
+		part = ParticipationClient
+	}
+	if part == ParticipationClient && c.LAN {
+		return Config{}, errors.New("ivnpnet: LAN discovery requires inbound Direct Connect")
 	}
 	c.Participation = part
 
