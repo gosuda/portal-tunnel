@@ -59,7 +59,7 @@ Stop Portal first (Ctrl+C in terminal 2), then the forward (Ctrl+C in terminal 1
 
 ## Prerequisites
 
-- Install `rungv` and meet its platform/backend requirements using the [gvx setup guide](https://github.com/gfire-sigs/gvx#3-quickstart). Rootless execution does not remove platform setup requirements; follow its [security model](https://github.com/gfire-sigs/gvx/blob/main/SECURITY.md) when choosing a backend for untrusted code.
+- For a new sandbox, install [standalone `rungvx`](https://github.com/gfire-sigs/gvx#install) separately from Portal. Check `rungvx system info --format json` before running untrusted code. Require host lockdown and an available isolation backend: Linux `systrap` or `kvm` with seccomp, Windows `whpx` (not `systrap`), or Apple Silicon `hvf` with Seatbelt. If unavailable, stop and follow the [gvx security guide](https://github.com/gfire-sigs/gvx/blob/main/SECURITY.md).
 - These examples use Bash. The host-side example assumes `portal` is installed on the host; see [Getting Started](/getting-started). The installer prints its actual destination. It may update a shell profile, but cannot update the calling shell's PATH. If it installed to a user bin directory, run `export PATH="$HOME/.local/bin:$HOME/bin:$PATH"` in the current shell.
 - Allow DNS resolution and outbound HTTPS to the selected relays from the machine running Portal. Image pulls and package installation also need access to their registries and repositories.
 - The examples assume `IDENTITY_JSON` is unset: it takes precedence over `--identity-path`.
@@ -73,37 +73,62 @@ Visitor -> Relay -> established outbound tunnel -> Portal on trusted host
                                                    |
                                           127.0.0.1:8080
                                                    |
-                                          rungv port forward
+                                          rungvx port forward
                                                    |
                                           sandbox application :80
 ```
 
-**Host terminal 1:** Run the application in the foreground, forwarding only to host loopback:
+**Host terminal 1:** This nginx preview needs no outbound connections. Deny guest egress (including DNS) and allow only the loopback forward to guest TCP port 80. The host still needs network access to pull the image. No host directory or credential is mounted.
 
 ```bash
-rungv run \
-  -net=nat \
-  -isolate-lan \
-  -privileged=false \
-  -p 127.0.0.1:8080:80 \
-  nginx:alpine
+(
+  set -eu
+  dir=$(mktemp -d)
+  policy="$dir/policy.json"
+  trap 'rm -f "$policy"; rmdir "$dir"' EXIT
+  cat >"$policy" <<'JSON'
+{
+  "egress": {"default": "deny"},
+  "ingress": {"default": "deny", "rules": [
+    {"action": "allow", "cidr": "127.0.0.1/32", "protocol": "tcp", "ports": "80"}
+  ]}
+}
+JSON
+  rungvx run --backend=auto --privileged=false \
+    "-net=nat,isolate-lan,policy=$policy" \
+    -p 127.0.0.1:8080:80/tcp -- nginx:alpine
+)
 ```
 
-`rungv` has no background daemon and does not support `run -d`. Keep this terminal running. The sample does not mount host directories or pass host secrets to the guest.
+Keep this terminal running. If the app needs internet access, review its destinations before adjusting the policy. `-net=nat,isolate-lan` alone still allows public internet access and DNS.
 
-`-privileged=false` disables guest raw sockets, packet socket writes and SUID handling; it does not describe host root access. `-isolate-lan` restricts private-network and loopback destinations in NAT mode, while the explicit application port forward remains available. It is not a complete egress allowlist. For arbitrary code execution, enforce a separate network policy for the destinations the workload needs; host loopback binding alone is not an egress policy.
-
-**Host terminal 2:** Verify the local application, then start Portal with an identity outside the repository and guest mounts:
+**Host terminal 2:** Check that the forward is still running and the response is your nginx page. If the bind failed, another service may own port 8080. Do not publish it.
 
 ```bash
 curl --fail --max-time 5 http://127.0.0.1:8080/
-umask 077
-mkdir -p "$HOME/.local/state/portal/sandbox-preview"
-portal http 127.0.0.1:8080 --name my-app-preview \
-  --identity-path "$HOME/.local/state/portal/sandbox-preview/identity.json"
 ```
 
-This pattern has a host loopback listener, not a public host port. The guest application can still return arbitrary content through the forwarded service; keeping keys on the host does not make that content trusted.
+For a private preview, agree on the reviewer and review window, then set `RELAY` to the approved HTTPS relay URL. This example creates a fresh identity and service name for each review so a previous reviewer's unexpired link cannot grant access to the next app. Keep the identity directory outside the repository, document root and guest mounts.
+
+```bash
+(
+  set -eu
+  : "${RELAY:?Set RELAY to the approved HTTPS relay URL}"
+  unset IDENTITY_JSON
+  umask 077
+  mkdir -p "$HOME/.local/state/portal"
+  dir=$(mktemp -d "$HOME/.local/state/portal/review-XXXXXXXXXX")
+  name=$(printf '%s' "${dir##*/}" | LC_ALL=C tr 'A-Z' 'a-z')
+  printf 'Preview identity path: %s\n' "$dir/identity.json"
+  portal http 127.0.0.1:8080 --name "$name" --relays "$RELAY" --discovery=false \
+    --ban-mitm --hide --auth credential --auth-allow alice-review \
+    --identity-path "$dir/identity.json"
+)
+```
+
+**Host terminal 3:** Once Portal is ready, follow [Private Agent Preview](/siwe-authentication#private-agent-preview) in a private terminal with `IDENTITY_JSON` unset. Use the exact granted hostname and the identity path printed in terminal 2. Require anonymous GET and HEAD to redirect to Portal login (`303`) and POST to return `401`. Stop Portal if any check fails.
+
+Issue the link for `alice-review` with an explicit lifetime within the remaining review window (for example, `--expires 1h`). Verify authorized access to the intended app and share only the redeem URL privately. The guest still controls the content visitors receive. After stopping Portal, discard the disposable identity created for this review.
 
 ## Pattern 2: In-Sandbox Portal for Trusted Workloads
 
@@ -112,7 +137,7 @@ Use this pattern when the workload is trusted and outbound relay access is avail
 Start an Ubuntu guest:
 
 ```bash
-rungv run -it --rm -net=nat ubuntu:24.04 bash
+rungvx run -it -net=nat -- ubuntu:24.04 bash
 ```
 
 The following commands run **inside the guest**. The Ubuntu shell uses guest root for package installation; no host `sudo` is used. A non-root or read-only CI image should provide these dependencies in its image instead.
@@ -155,4 +180,4 @@ For a persistent publisher identity, reuse its private host-side identity file. 
 
 The samples publish a plain demo page. Protect administrative interfaces, interactive shells and code execution APIs with a deliberate visitor authentication policy; see [Application Authentication](/siwe-authentication). For untrusted workloads, run Portal's authentication on the trusted host. Visitor sign-in controls public access and does not isolate co-resident guest processes from signing keys.
 
-Keep both the application and Portal processes running. Stop the foreground Portal command and the `rungv` run when the preview is finished. For CI, retain process handles and clean them up on job completion or cancellation.
+Stop Portal first, then `rungvx`. They run independently: if the sandbox exits, stop Portal immediately to prevent another service reusing the port from being published. In CI, retain both process handles and clean them up on failure or cancellation.
