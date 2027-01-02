@@ -127,14 +127,71 @@ environment:
 ```
 
 This serves `/api/x402/supported`, `/api/x402/verify`, and `/api/x402/settle`.
-Portal payments intentionally support only Sui mainnet/testnet USDC through the
+These relay-owned payments support only Sui mainnet/testnet USDC through the
 gasless stablecoin address-balance flow.
 
-Tunnel paid routes do not use these relay settings. Route-level payment
-enforcement is configured separately by the tunnel with
-`portal expose --x402-pay-to` and optional `--x402-testnet`; relay
-`X402_PAY_TO` and `X402_TESTNET` are reserved for relay-owned control-plane
-resources.
+## Tenant payments
+
+To settle payments for tunnels, set `--x402-tenants /etc/portal/tenants.json`
+or `X402_TENANTS=/etc/portal/tenants.json` on the relay. This is independent of
+`X402_ENABLED`, `X402_TESTNET` and `X402_PAY_TO`. Without a file, tenant
+support is off. Mount the file read-only, readable only by the relay account.
+For example, to charge 0.01 USDC on Sui testnet:
+
+```json
+[
+  {
+    "token": "REPLACE_WITH_A_RANDOM_TOKEN",
+    "config": {
+      "Network": "sui:testnet",
+      "PayTo": "0x82bf73a2f9b44be3220fd59bd6b93538dfcf80ec4a684652319fcad648fe20aa"
+    },
+    "routes": [{"Prefix": "/paid", "Amount": "0.01"}]
+  }
+]
+```
+
+Replace the example recipient with the tenant's canonical address (for Sui,
+`0x` followed by 64 lowercase hex digits). Generate a unique
+secret per tenant (for example `openssl rand -hex 32`, minimum 32 characters)
+and deliver it privately. Do not repeat a network/recipient pair. Set
+`Network` explicitly and list only paid prefixes, each with a human `Amount`
+and no `Methods`. The tunnel chooses which methods to charge.
+
+Restart the relay and serve `/api/x402/tenant/` over HTTPS. Give the tenant
+the origin, not the API path. With `PORTAL_X402_FACILITATOR_TOKEN` set to
+that secret, the matching tunnel runs:
+
+```sh
+portal expose --http-route "/paid=http://127.0.0.1:3001 GET:0.01" \
+  --x402-option relay_url=https://trusted.example \
+  --x402-network sui:testnet \
+  --x402-pay-to 0x82bf73a2f9b44be3220fd59bd6b93538dfcf80ec4a684652319fcad648fe20aa
+```
+
+Verify an unpaid GET returns `402` with the intended recipient and amount.
+The tenant trusts this operator to report settlement correctly. Forwarding
+relay discovery does not grant that trust or move TLS termination.
+
+### Moving existing backends to the relay
+
+- Put custom RPC URLs in `config.Endpoints` (a JSON array), not in tunnel
+  flags. For Casper set `config.Asset` to the canonical wCSPR contract hash, use
+  `config.Endpoints` for the hosted facilitator URL and provision its API
+  key as `config.FacilitatorToken`. This provider key is **not** `token`.
+- For Nano use a dedicated recipient, at least two independent RPC nodes
+  when overriding defaults, and durable writable storage. For example,
+  set `config.Options` to
+  `{"nano_claims_file":"/var/lib/portal/nano-claims.jsonl","nano_require_binding":"true"}`.
+  The claims path is required. Binding requires the payer to sign the nonce
+  and resource in the challenge (`nano-block-sig/1`); preserve existing
+  binding requirements.
+- Stop the old payment handler before moving its complete claims log.
+  Back it up, copy it to the configured path with restrictive permissions,
+  and keep one active writer per recipient. Never start replicas with
+  separate claim histories or reset the log on restart. If the old history
+  was in memory only or is incomplete, switch to a fresh recipient rather
+  than accepting previously spent hashes again.
 
 ## Connecting Your Tunnel
 

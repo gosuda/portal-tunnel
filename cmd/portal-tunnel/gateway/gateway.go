@@ -8,8 +8,8 @@ import (
 	"strings"
 
 	"github.com/gosuda/x402-facilitator/resource/paywall"
-	"github.com/gosuda/x402-facilitator/resource/paywall/all"
 
+	"github.com/gosuda/portal-tunnel/v2/portal/tenantclient"
 	"github.com/gosuda/portal-tunnel/v2/sdk"
 	"github.com/gosuda/portal-tunnel/v2/sdk/appauth"
 	"github.com/gosuda/portal-tunnel/v2/types"
@@ -33,9 +33,7 @@ type X402Config struct {
 	PayTo            string   `json:"x402_pay_to,omitempty" toml:"x402_pay_to,omitempty"`
 	Endpoints        []string `json:"x402_endpoints,omitempty" toml:"x402_endpoints,omitempty"`
 	FacilitatorToken string   `json:"-" toml:"x402_facilitator_token,omitempty"`
-	// Options are network-specific settings passed through to the
-	// facilitator's paywall unchanged, such as nano_claims_file. The
-	// paywall rejects a key the selected network does not understand.
+	// Options pins the payment authority independently of forwarding relays.
 	Options map[string]string `json:"x402_options,omitempty" toml:"x402_options,omitempty"`
 }
 
@@ -161,7 +159,7 @@ func ComposeHTTPRoutes(routes []ExposedHTTPRoute, contract X402Config) (*HTTPGat
 	if err != nil {
 		return nil, err
 	}
-	pw, err := paywall.New(all.Open, contract.paywallConfig(), paid)
+	pw, err := paywall.New(tenantclient.Open, contract.paywallConfig(), paid)
 	if err != nil {
 		return nil, fmt.Errorf("x402 payment: %w", err)
 	}

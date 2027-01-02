@@ -41,7 +41,7 @@ The envelope does not apply to streaming or delegated endpoints:
 | `/llms.txt` | Markdown-formatted plain-text relay and tunnel connection guide |
 | `/sdk/connect` | HTTP/1.1 connection hijack |
 | `/v1/sign` | keyless TLS signer protocol |
-| `/api/x402/*` | relay-owned x402 facilitator response |
+| `/api/x402/*` | relay-owned or authenticated tenant facilitator response |
 | `/api/install.sh`, `/api/install.ps1`, `/api/install/bin/*` | script or binary bytes |
 
 Unknown routes may be handled by the frontend fallback or return a normal
@@ -192,7 +192,7 @@ Discovery protocol versions and signed descriptors have separate contracts.
 
 ### Payments
 
-Relay `/api/x402/*` endpoints are optional relay-owned control-plane
+Relay `/api/x402/{supported,verify,settle}` endpoints are optional relay-owned control-plane
 facilitator endpoints. Enable them with `X402_ENABLED=true` when a relay
 operator wants to reserve support for relay resources such as future tunnel
 registration fees, lease renewal fees, raw TCP/UDP port allocation, or premium
@@ -202,9 +202,11 @@ Sui testnet when `X402_TESTNET=true`. Portal accepts only USDC gasless
 stablecoin address-balance payments. `X402_PAY_TO` is the relay-owned payment
 recipient.
 
-Relay x402 settings do not affect tunnel paid routes. Tunnel payment recipients
-and payment networks are local tunnel configuration and are not part of the
-relay lease API.
+Separately, [tenant payments](/self-hosting#tenant-payments) use the
+operator-provisioned tenant token as `Authorization: Bearer <token>`.
+Only the gateway calls these endpoints, never the public wallet client.
+The gateway sends payment data, not application headers or bodies. Tenant
+recipients and networks are not part of the relay lease API.
 
 Paid routed HTTP tunnels additionally expose `/x402/prepare` and
 `/x402/client.js` on the public tunnel origin. Those are tunnel-owned helper
@@ -212,14 +214,16 @@ endpoints for app frontends, not relay API routes, and they do not use the
 `/api` prefix. `/x402/client.js` and the transaction-building prepare response
 are Sui-only. Casper clients consume the protected resource's 402 requirements,
 sign with an external Casper x402 SDK, and retry with `PAYMENT-SIGNATURE` or
-`X-PAYMENT`; Portal then delegates verification and settlement to the configured
-Casper facilitator.
+`X-PAYMENT`; the trusted tenant relay contacts the Casper facilitator.
 
 | Method | Path | Auth | Body | Response |
 |--------|------|------|------|----------|
 | `GET` | `/api/x402/supported` | None | none | x402 supported kinds |
 | `POST` | `/api/x402/verify` | None | x402 verify request | x402 verify response |
 | `POST` | `/api/x402/settle` | None | x402 settle request | x402 settle response |
+| `POST` | `/api/x402/tenant/policy` | Tenant bearer | tunnel payment terms | tenant policy check |
+| `POST` | `/api/x402/tenant/prepare` | Tenant bearer | Sui preparation request | transaction to sign |
+| `POST` | `/api/x402/tenant/settle` | Tenant bearer | tenant payment request | settlement result |
 
 ### Policy
 

@@ -543,7 +543,7 @@ func (cfg *TunnelConfig) effectiveFacilitatorToken() string {
 	if token := strings.TrimSpace(cfg.FacilitatorToken); token != "" {
 		return token
 	}
-	return strings.TrimSpace(os.Getenv("CSPR_CLOUD_API_KEY"))
+	return strings.TrimSpace(os.Getenv("PORTAL_X402_FACILITATOR_TOKEN"))
 }
 
 func (cfg TunnelConfig) renderTunnelStatus(runtime *tunnel.Runtime, done chan struct{}, address, lastError string) AgentTunnelStatus {

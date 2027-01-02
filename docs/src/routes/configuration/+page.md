@@ -259,6 +259,7 @@ offline `<direct-statement | b32.i2p[:port]>` directly over `ivnp_net`.
 
 | Variable | Default | Type | Description |
 |----------|---------|------|-------------|
+| `X402_TENANTS` | `""` | string | Path to the [tenant facilitator policy file](/self-hosting#tenant-payments); unset disables tenant payments on this relay |
 | `X402_ENABLED` | `false` | bool | Enable relay-owned Sui x402 facilitator endpoints under `/api/x402` for future control-plane payments |
 | `X402_TESTNET` | `false` | bool | Use Sui testnet for relay-owned x402 facilitator payments; `false` uses Sui mainnet |
 | `X402_PAY_TO` | `""` | string | Sui payment recipient address for relay-owned control-plane x402 resources; required (non-empty) when `X402_ENABLED=true` |
@@ -539,8 +540,8 @@ relay's `TENANT_CERTIFICATES`, explicit service approval, and
 | `--x402-testnet` | | bool | `false` | Use Sui testnet when `--x402-network` is omitted |
 | `--x402-network` | | string | | Optional Sui, Casper, or Nano CAIP-2 network |
 | `--x402-asset` | | string | | wCSPR CEP-18 contract hash required by Casper |
-| `--x402-endpoint` | | string | | Optional Sui RPC, Casper facilitator, or Nano RPC endpoint; repeatable |
-| `--x402-facilitator-token` | `CSPR_CLOUD_API_KEY` | string | | Casper facilitator authorization token |
+| `--x402-option` | | string | | `relay_url=https://trusted.example` for paid routes; no other tunnel options accepted |
+| `--x402-facilitator-token` | `PORTAL_X402_FACILITATOR_TOKEN` | string | | Tenant bearer token (at least 32 characters); prefer the environment |
 
 ### Routing
 
@@ -621,6 +622,7 @@ id = "api"
 name = "myapp"
 x402_pay_to = "0x..."
 x402_testnet = true
+x402_options = { relay_url = "https://trusted.example" }
 
 [[tunnels.http_routes]]
 prefix = "/api"
@@ -721,9 +723,8 @@ The agent supports `serve` for static sites. It does not support `cache` or `cac
 | `x402_testnet` | bool | Use Sui testnet when `x402_network` is omitted; omitted or `false` uses Sui mainnet |
 | `x402_network` | string | Optional CAIP-2 network: `sui:mainnet`, `sui:testnet`, `casper:casper`, `casper:casper-test`, or `nano:mainnet` |
 | `x402_asset` | string | wCSPR CEP-18 contract hash; required for Casper payments |
-| `x402_endpoints` | string array | Optional Sui RPC endpoints, Casper facilitator URL, or Nano RPC nodes; Casper uses the first endpoint, Nano requires at least two |
-| `x402_facilitator_token` | string | Casper facilitator authorization token; when omitted, the agent uses `CSPR_CLOUD_API_KEY` |
-| `x402_options` | table of strings | Network-specific options passed to the x402-facilitator paywall unchanged, such as `nano_claims_file`; an option the network does not support stops the tunnel |
+| `x402_facilitator_token` | string | Tenant bearer token; defaults to `PORTAL_X402_FACILITATOR_TOKEN` in the agent service environment |
+| `x402_options` | table of strings | Paid routes require `relay_url`, the trusted payment origin; no other keys accepted |
 | `http_routes[].amount` | string | Optional human payment amount, such as `0.01`, for one HTTP route prefix; requires `x402_pay_to` |
 | `http_routes[].methods` | string array | Optional HTTP methods that require payment on that route; empty means every method |
 
@@ -743,60 +744,39 @@ external SDK, and retry with `PAYMENT-SIGNATURE` or `X-PAYMENT`; the embedded
 browser client remains Sui-only. Payment is enforced by the tunnel before the
 request reaches the upstream.
 
-The tunnel does not implement any payment network itself. It passes the
-`x402_*` settings to the `resource/paywall` package of
-[x402-facilitator](https://github.com/gosuda/x402-facilitator), which validates
-the network, pay-to, asset and amounts, settles payments, and owns network
-state such as Nano claim logs. A network the facilitator adds is usable here
-after a dependency update.
-
 #### x402 payment networks
 
-| Network | Asset | Decimals | Facilitator |
-|---|---|---|---|
-| `sui:mainnet`, `sui:testnet` | USDC gasless stablecoin | 6 | Built-in Sui facilitator |
-| `casper:casper`, `casper:casper-test` | wCSPR CEP-18 token | 9 | `https://x402-facilitator.cspr.cloud`, overridable per payment |
-| `nano:mainnet` | XNO native coin | 30 | Built-in Nano facilitator reading public RPC nodes |
+| Network | Asset | Decimals | Trusted relay's role |
+| --- | --- | --- | --- |
+| `sui:mainnet`, `sui:testnet` | Gasless USDC | 6 | Prepare transactions and settle via Sui RPC |
+| `casper:casper`, `casper:casper-test` | wCSPR CEP-18 | 9 | Call the Casper facilitator; set `x402_asset` to the contract hash |
+| `nano:mainnet` | XNO | 30 | Confirm the exact send on independent RPC nodes and durably claim its hash once |
 
-Casper has no Go chain SDK, so `casper:*` payments delegate `/verify` and
-`/settle` to a remote x402 facilitator over HTTP. The wCSPR CEP-18 contract
-hash differs per network deployment, so it must be set as the payment asset.
-The default CSPR.cloud facilitator requires an access token in
-`CSPR_CLOUD_API_KEY`; use `x402_facilitator_token` only when the agent service
-cannot receive that environment variable.
+Every paid tunnel needs a tenant account on a [trusted facilitator](/self-hosting#tenant-payments).
+It can assert that a payment succeeded. Set `x402_options = { relay_url = "https://trusted.example" }`
+and provision its tenant token (at least 32 characters) in the agent service
+environment as `PORTAL_X402_FACILITATOR_TOKEN`. Use a per-tunnel token in
+a private config when tenants differ. Use only an HTTPS origin (HTTP only on
+loopback), with no credentials, path, query or fragment. Discovery, `relays`
+and forwarding failover never select or change this authority.
 
-```toml
-x402_network = "casper:casper-test"
-x402_asset = "hash-..."
-x402_pay_to = "account-hash-..."
-x402_endpoints = ["https://x402-facilitator.cspr.cloud"]
-```
+The tunnel checks support and policy before enabling payments. Its network,
+asset, recipient, paid prefixes and human prices must match the tenant policy.
+Use the canonical recipient (Sui: `0x` plus 64 lowercase hex digits) and
+canonical Casper asset hash. Nano tunnel replicas must share one authority
+and claims history. Methods stay local. The gateway forwards paid requests
+only after confirmed settlement. If settlement is uncertain, reconcile the
+transaction ID with the operator instead of submitting again elsewhere.
+Free tunnels need no payment configuration. Older relays can still forward
+traffic, but a relay offering only relay-owned Sui payments cannot authorize
+tenant payments.
 
-Nano payers broadcast their own send block and pay with its block hash
-(`payload.blockHash`). The tunnel confirms the block on every configured RPC
-node (at least two; the facilitator's public nodes when `x402_endpoints` is
-omitted), requires a confirmed send of exactly the route amount to
-`x402_pay_to`, and accepts each block hash once per tunnel process. The route
-amount is in XNO and is published in raw units (1 XNO = 10^30 raw). Nano has no
-memo field, so use a dedicated pay-to account for each paid tunnel.
-
-Two Nano options close the remaining gaps:
-
-- `nano_claims_file`: keeps accepted block hashes refused after a restart.
-  Each hash is appended and synced to the file (mode 0600) before the request
-  is served, and a file with an unreadable line stops the tunnel. Use an absolute
-  path and one file per tunnel; the tunnel closes it when it stops.
-- `nano_require_binding = "true"`: a block hash is public once broadcast, so
-  this accepts a payment only when the payer also signs it with the key of the
-  account that sent the block, over the `extra.binding` nonce and resource
-  published in the route's 402 (`nano-block-sig/1`).
-
-```toml
-x402_network = "nano:mainnet"
-x402_pay_to = "nano_..."
-x402_endpoints = ["https://rpc.nano.to", "https://rainstorm.city/api"]
-x402_options = { nano_claims_file = "/var/lib/portal/nano-claims.jsonl", nano_require_binding = "true" }
-```
+**Migrating:** Remove `--x402-endpoint`, `x402_endpoints` and all old tunnel
+options; they are rejected. Move RPC settings, Casper credentials and Nano
+state to the facilitator [before switching](/self-hosting#tenant-payments).
+Replace any saved Casper `x402_facilitator_token` with a new tenant token or
+remove it and set the new environment variable. `CSPR_CLOUD_API_KEY` is no
+longer read by the tunnel. Never reuse a provider key as a tenant token.
 
 For a task-oriented walkthrough, see [Portal Agent](/portal-agent).
 

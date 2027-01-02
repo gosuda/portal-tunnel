@@ -152,6 +152,7 @@ relays = ["https://portal.example.com"]
 discovery = false
 x402_pay_to = "0x..."
 x402_testnet = true
+x402_options = { relay_url = "https://trusted.example" }
 
 [[tunnels.http_routes]]
 prefix = "/api"
@@ -170,16 +171,18 @@ For Casper, replace the Sui payment fields with:
 x402_network = "casper:casper-test"
 x402_asset = "hash-..."
 x402_pay_to = "account-hash-..."
-x402_endpoints = ["https://x402-facilitator.cspr.cloud"]
+x402_options = { relay_url = "https://trusted.example" }
 ```
 
-Set `CSPR_CLOUD_API_KEY` in the agent service environment for the hosted
-CSPR.cloud facilitator. If the service cannot receive that environment
-variable, set `x402_facilitator_token` in this tunnel's TOML instead. Custom
-facilitators that do not require authentication can omit both.
+For every network, use an explicitly trusted HTTPS payment origin (HTTP only
+on loopback) and set `PORTAL_X402_FACILITATOR_TOKEN` in the agent service
+environment. The token must be at least 32 characters. For different tenants,
+set `x402_facilitator_token` per tunnel in a private config. Never use a
+Casper API key here. [Migrate old endpoints and Nano state](/configuration#x402-payment-networks)
+before restarting.
 
 Sending `"x402_facilitator_token": ""` with `PATCH /agent/tunnels/{id}` removes
-the saved override and restores the `CSPR_CLOUD_API_KEY` fallback.
+the saved override and restores the `PORTAL_X402_FACILITATOR_TOKEN` fallback.
 With bearer authentication, `GET /agent/status` reports `x402_facilitator_token_set: true` when either
 source supplies a nonblank token. The agent never saves the environment token
 to `config.toml` or returns it in the response.
@@ -188,7 +191,7 @@ If a route has `amount`, the tunnel serves `/x402/client.js` and
 `/x402/prepare` on the public tunnel origin for the Sui wallet flow. Casper
 clients consume the protected route's 402 requirements, sign with an external
 Casper x402 SDK, and retry with `PAYMENT-SIGNATURE` or `X-PAYMENT`. The tunnel
-still verifies and settles payment before proxying the paid route.
+requires settlement confirmation from the tenant relay before proxying the paid route.
 
 Relative paths in the config are resolved from the config file directory.
 
@@ -369,9 +372,10 @@ this syntax:
 /paid=3001 GET:0.01; /=5173
 ```
 
-Each entry is `PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT]`. Fill `X402 Pay
-To` when any route has an amount. Sui uses `X402 Testnet`; Casper additionally
-uses `X402 Network`, `X402 Asset`, and optionally its facilitator in `X402 Endpoints`.
+Each entry is `PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT]`. For paid
+routes fill `X402 Pay To` and `X402 Relay` with the canonical recipient and
+trusted payment origin. Choose the network and, for Casper, set `X402 Asset`.
+Provision the tenant token in the agent service environment.
 The form also accepts explicit `Relays`,
 `Discovery`, and `Max Relays`; max relays caps auto-selected discovery relays
 while explicit relays are still included.
@@ -379,7 +383,7 @@ while explicit relays are still included.
 After creation, routed HTTP paths, x402 payment amounts, payment network, and
 discovery mode are read-only in the Settings pane. To change routes, payment
 amounts, payment network, or discovery mode, edit `http_routes`,
-`x402_pay_to`, `x402_testnet`, `x402_network`, `x402_asset`, `x402_endpoints`,
+`x402_pay_to`, `x402_testnet`, `x402_network`, `x402_asset`, `x402_options`,
 and `discovery` in `config.toml`, then restart
 the agent or tunnel. Other advanced options such as UDP, TCP, or custom
 identity JSON are also configured in
@@ -488,7 +492,7 @@ Common fields:
 | `tls_monitor_state_dir`, `tls_monitor_baseline`, `tls_monitor_dns_resolver` | Optional warning-only CT/CAA observation; see [monitoring](/keyless-tls#certificate-monitoring) |
 | `udp`, `udp_addr` | UDP transport settings |
 | `tcp` | Dedicated raw TCP port setting |
-| `replica` | Join concurrent HTTP leases sharing this service identity key and URL; defaults to false; cannot combine with dedicated TCP/UDP ports, relay cache, overlay, email/SAML authentication, or Nano payments |
+| `replica` | Join concurrent HTTP leases sharing this service identity key and URL; defaults to false; cannot combine with dedicated TCP/UDP ports, relay cache, overlay or email/SAML authentication; Nano replicas must share one payment authority |
 | `ban_mitm` | Ban relays when the TLS self-probe detects termination; defaults to warning-only |
 | `description`, `tags`, `owner`, `thumbnail`, `hide` | Public relay metadata |
 | `auth` | Application login provider: `siwe`, `credential`, `oidc`, `saml`, or `email` |
@@ -511,9 +515,8 @@ Common fields:
 | `x402_testnet` | Use Sui testnet when `x402_network` is omitted |
 | `x402_network` | Optional Sui, Casper, or Nano CAIP-2 network |
 | `x402_asset` | wCSPR CEP-18 contract hash required by Casper |
-| `x402_endpoints` | Optional Sui RPC endpoints, Casper facilitator URL, or at least two Nano RPC nodes |
-| `x402_facilitator_token` | Casper facilitator token; falls back to `CSPR_CLOUD_API_KEY` |
-| `x402_options` | Network-specific payment options, such as `nano_claims_file`; an option the network does not support stops the tunnel |
+| `x402_facilitator_token` | Tenant bearer token; falls back to `PORTAL_X402_FACILITATOR_TOKEN` |
+| `x402_options` | Only `relay_url` is accepted; required for paid routes |
 | `http_routes[].amount` | Optional human payment amount, such as `0.01`, for one HTTP route prefix |
 | `http_routes[].methods` | Optional HTTP methods that require payment on that route; empty means every method |
 
@@ -601,7 +604,7 @@ Control endpoints:
 | `POST` | `/agent/tunnels/{id}/relays` | Bearer token | Connect a relay |
 | `DELETE` | `/agent/tunnels/{id}/relays` | Bearer token | Disconnect a relay |
 
-`POST /agent/tunnels` accepts the `auth`, `auth_allowed_wallets`, `auth_email_list`, `auth_identity_headers`, `auth_oidc_*`, `auth_saml_*`, `auth_smtp_*`, `x402_testnet`, `x402_network`, `x402_asset`, `x402_pay_to`, `x402_endpoints`, `x402_options`, and `x402_facilitator_token` fields, with the meaning they have in `config.toml`. `x402_facilitator_token` is write-only. It also accepts `strip_request_headers`, `overlay_require`, `direct`, and `direct_relayed_only`; set the other `direct_*` keys in `config.toml`. The agent does not write the settings that the request leaves out, such as `discovery` or `max_active_relays`, to `config.toml`. `GET /agent/status` reports their defaults. It also reports `overlay_require`, `direct`, and `direct_relayed_only` when set, and `direct_destination` and `direct_statement` while Direct Connect runs.
+`POST /agent/tunnels` accepts the `auth`, `auth_allowed_wallets`, `auth_email_list`, `auth_identity_headers`, `auth_oidc_*`, `auth_saml_*`, `auth_smtp_*`, `x402_testnet`, `x402_network`, `x402_asset`, `x402_pay_to`, `x402_options`, and `x402_facilitator_token` fields, with the meaning they have in `config.toml`. `x402_facilitator_token` is write-only. It also accepts `strip_request_headers`, `overlay_require`, `direct`, and `direct_relayed_only`; set the other `direct_*` keys in `config.toml`. The agent does not write the settings that the request leaves out, such as `discovery` or `max_active_relays`, to `config.toml`. `GET /agent/status` reports their defaults. It also reports `overlay_require`, `direct`, and `direct_relayed_only` when set, and `direct_destination` and `direct_statement` while Direct Connect runs.
 
 `POST /agent/tunnels` accepts `serve`, a static site directory or HTML file with the meaning it has in `config.toml`. A tunnel with `serve` gets no default target, and `serve` cannot be combined with `target_addr` or `http_routes`. A relative `serve` path is resolved from the directory of `config.toml`, not from the caller's working directory, and saved as the resulting absolute path.
 

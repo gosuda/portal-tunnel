@@ -5,10 +5,13 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/gosuda/x402-facilitator/resource/paywall"
+
+	"github.com/gosuda/portal-tunnel/v2/portal/tenantpay"
 )
 
 // Per-network payment, conversion and claim tests live with the payment
@@ -16,6 +19,31 @@ import (
 // tunnel composes its routes with the paywall.
 
 const nanoTestPayTo = "nano_3t6k35gi95xu6tergt6p69ck76ogmitsa8mnijtpxm9fkcm736xtoncuohr3"
+
+func nanoContract(t *testing.T, prefixes ...string) X402Config {
+	t.Helper()
+	tenant := tenantpay.Tenant{
+		Token: strings.Repeat("a", 32),
+		Config: paywall.Config{
+			Network: "nano:mainnet", PayTo: nanoTestPayTo,
+			Options: map[string]string{"nano_claims_file": filepath.Join(t.TempDir(), "claims.jsonl")},
+		},
+	}
+	for _, prefix := range prefixes {
+		tenant.Routes = append(tenant.Routes, paywall.Route{Prefix: prefix, Amount: "0.01"})
+	}
+	handler, err := tenantpay.New([]tenantpay.Tenant{tenant})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = handler.Close() })
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	return X402Config{
+		Network: tenant.Config.Network, PayTo: tenant.Config.PayTo, FacilitatorToken: tenant.Token,
+		Options: map[string]string{"relay_url": server.URL},
+	}
+}
 
 func checkPrepareRouted(t *testing.T, handler http.Handler, path, method string, status int) {
 	t.Helper()
@@ -40,7 +68,7 @@ func TestComposeHTTPRoutesPaymentFollowsSelectedRoute(t *testing.T) {
 		{Prefix: "/pay", Upstream: upstream.URL, Amount: "0.01"},
 		{Prefix: "/pay/free/", Upstream: upstream.URL},
 		{Prefix: "/pay/free/locked", Upstream: upstream.URL, Amount: "0.01", Methods: []string{"POST"}},
-	}, X402Config{Network: "nano:mainnet", PayTo: nanoTestPayTo})
+	}, nanoContract(t, "/pay", "/pay/free/locked"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +154,7 @@ func TestComposeHTTPRoutesUnpaidGatewayPassesHelperPaths(t *testing.T) {
 func TestComposeHTTPRoutesPaidGatewayServesClient(t *testing.T) {
 	t.Parallel()
 	gw, err := ComposeHTTPRoutes([]ExposedHTTPRoute{{Prefix: "/", Upstream: "http://127.0.0.1:1", Amount: "0.01"}},
-		X402Config{Network: "nano:mainnet", PayTo: nanoTestPayTo})
+		nanoContract(t, "/"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -140,10 +168,19 @@ func TestComposeHTTPRoutesPaidGatewayServesClient(t *testing.T) {
 
 func TestComposeHTTPRoutesRejectsInvalidPayment(t *testing.T) {
 	t.Parallel()
-	for name, contract := range map[string]X402Config{
-		"unsupported network": {Network: "eip155:8453", PayTo: "0x1"},
-		"invalid pay-to":      {Network: "nano:mainnet", PayTo: "0x1"},
+	tenant := nanoContract(t, "/")
+	for name, change := range map[string]func(*X402Config){
+		"other network":   func(c *X402Config) { c.Network = "sui:mainnet" },
+		"other recipient": func(c *X402Config) { c.PayTo = "0x1" },
+		"other tenant":    func(c *X402Config) { c.FacilitatorToken = strings.Repeat("b", 32) },
+		"no authority":    func(c *X402Config) { c.Options = nil },
+		"legacy RPC":      func(c *X402Config) { c.Endpoints = []string{"https://rpc.example"} },
+		"local claims": func(c *X402Config) {
+			c.Options = map[string]string{"relay_url": tenant.Options["relay_url"], "nano_claims_file": "local"}
+		},
 	} {
+		contract := tenant
+		change(&contract)
 		if gw, err := ComposeHTTPRoutes([]ExposedHTTPRoute{{Prefix: "/", Upstream: "http://127.0.0.1:1", Amount: "0.01"}}, contract); err == nil {
 			_ = gw.Close()
 			t.Errorf("%s: ComposeHTTPRoutes() error = nil", name)
@@ -156,28 +193,6 @@ func TestHTTPGatewayCloseIsNilSafe(t *testing.T) {
 	var gw *HTTPGateway
 	if err := gw.Close(); err != nil {
 		t.Fatalf("nil Close() = %v", err)
-	}
-}
-
-// Network options reach the facilitator's paywall unchanged: a known option
-// takes effect, an unknown one is refused instead of silently dropped.
-func TestComposeHTTPRoutesPassesX402Options(t *testing.T) {
-	t.Parallel()
-	routes := []ExposedHTTPRoute{{Prefix: "/", Upstream: "http://127.0.0.1:1", Amount: "0.01"}}
-	path := filepath.Join(t.TempDir(), "claims.jsonl")
-	gw, err := ComposeHTTPRoutes(routes, X402Config{Network: "nano:mainnet", PayTo: nanoTestPayTo, Options: map[string]string{"nano_claims_file": path}})
-	if err != nil {
-		t.Fatalf("ComposeHTTPRoutes() error = %v", err)
-	}
-	if _, err := os.Stat(path); err != nil {
-		t.Fatalf("claim log not created: %v", err)
-	}
-	if err := gw.Close(); err != nil {
-		t.Fatalf("Close() = %v", err)
-	}
-	if gw, err := ComposeHTTPRoutes(routes, X402Config{Network: "nano:mainnet", PayTo: nanoTestPayTo, Options: map[string]string{"nano_claim_file": path}}); err == nil {
-		_ = gw.Close()
-		t.Fatal("ComposeHTTPRoutes() accepted an unknown x402 option")
 	}
 }
 

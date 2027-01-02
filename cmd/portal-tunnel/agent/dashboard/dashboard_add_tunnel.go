@@ -25,7 +25,7 @@ const (
 	agentDashboardAddFieldX402Testnet
 	agentDashboardAddFieldX402Network
 	agentDashboardAddFieldX402Asset
-	agentDashboardAddFieldX402Endpoints
+	agentDashboardAddFieldX402Relay
 	agentDashboardAddFieldRelays
 	agentDashboardAddFieldDiscovery
 	agentDashboardAddFieldMaxRelays
@@ -64,8 +64,8 @@ func (m *agentDashboardModel) focusedAddTunnelInput() *textinput.Model {
 		return &m.addX402Network
 	case agentDashboardAddFieldX402Asset:
 		return &m.addX402Asset
-	case agentDashboardAddFieldX402Endpoints:
-		return &m.addX402Endpoints
+	case agentDashboardAddFieldX402Relay:
+		return &m.addX402Relay
 	case agentDashboardAddFieldRelays:
 		return &m.addRelays
 	case agentDashboardAddFieldDiscovery:
@@ -86,7 +86,7 @@ func (m *agentDashboardModel) blurAddTunnelInputs() {
 		&m.addX402Testnet,
 		&m.addX402Network,
 		&m.addX402Asset,
-		&m.addX402Endpoints,
+		&m.addX402Relay,
 		&m.addRelays,
 		&m.addDiscovery,
 		&m.addMaxRelays,
@@ -104,7 +104,7 @@ func (m *agentDashboardModel) resetAddTunnelForm() {
 		&m.addX402Testnet,
 		&m.addX402Network,
 		&m.addX402Asset,
-		&m.addX402Endpoints,
+		&m.addX402Relay,
 		&m.addRelays,
 	} {
 		input.Reset()
@@ -181,12 +181,16 @@ func (m agentDashboardModel) addTunnelX402Config() (gateway.X402Config, error) {
 	if err != nil {
 		return gateway.X402Config{}, fmt.Errorf("X402 Testnet must be true or false")
 	}
+	var options map[string]string
+	if relay := strings.TrimSpace(m.addX402Relay.Value()); relay != "" {
+		options = map[string]string{"relay_url": relay}
+	}
 	return gateway.X402Config{
-		PayTo:     strings.TrimSpace(m.addX402PayTo.Value()),
-		Testnet:   x402Testnet,
-		Network:   strings.ToLower(strings.TrimSpace(m.addX402Network.Value())),
-		Asset:     strings.TrimSpace(m.addX402Asset.Value()),
-		Endpoints: utils.SplitCSV(m.addX402Endpoints.Value()),
+		PayTo:   strings.TrimSpace(m.addX402PayTo.Value()),
+		Testnet: x402Testnet,
+		Network: strings.ToLower(strings.TrimSpace(m.addX402Network.Value())),
+		Asset:   strings.TrimSpace(m.addX402Asset.Value()),
+		Options: options,
 	}, nil
 }
 
@@ -263,7 +267,7 @@ func (m agentDashboardModel) renderAddTunnelForm(pane *agentDashboardView, width
 		{label: "X402 Testnet", input: m.addX402Testnet, field: agentDashboardAddFieldX402Testnet},
 		{label: "X402 Network", input: m.addX402Network, field: agentDashboardAddFieldX402Network},
 		{label: "X402 Asset", input: m.addX402Asset, field: agentDashboardAddFieldX402Asset},
-		{label: "X402 Endpoints", input: m.addX402Endpoints, field: agentDashboardAddFieldX402Endpoints},
+		{label: "X402 Relay", input: m.addX402Relay, field: agentDashboardAddFieldX402Relay},
 		{label: "Relays", input: m.addRelays, field: agentDashboardAddFieldRelays},
 		{label: "Discovery", input: m.addDiscovery, field: agentDashboardAddFieldDiscovery},
 		{label: "Max Relays", input: m.addMaxRelays, field: agentDashboardAddFieldMaxRelays},

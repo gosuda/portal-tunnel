@@ -23,13 +23,13 @@ import (
 	"time"
 
 	x402http "github.com/gosuda/x402-facilitator/resource/http"
+	"github.com/gosuda/x402-facilitator/resource/paywall"
 	suirpc "github.com/gosuda/x402-facilitator/scheme/sui/grpc/pb/sui/rpc/v2"
 	x402types "github.com/gosuda/x402-facilitator/types"
 	"github.com/rs/zerolog"
 	"github.com/rs/zerolog/log"
 	"google.golang.org/grpc"
 
-	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gateway"
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
 	"github.com/gosuda/portal-tunnel/v2/cmd/relay-server/policy"
 	"github.com/gosuda/portal-tunnel/v2/portal"
@@ -847,13 +847,13 @@ func benchOverlay(b *testing.B) {
 	benchHTTP(b, "request", reuseConnection, 0, plain, with)
 }
 
-func benchX402Endpoint(b *testing.B, cfg gateway.X402Config, proofFn func(x402types.PaymentRequirements) string) (*benchRelay, benchEndpoint) {
+func benchX402Endpoint(b *testing.B, cfg paywall.Config, proofFn func(x402types.PaymentRequirements) string) (*benchRelay, benchEndpoint) {
 	b.Helper()
 	r := startBenchRelay(b)
 	origin := startBenchOrigin(b)
 	status, _ := r.expose(b, tunnel.Config{
 		Name:       "paid",
-		X402Config: cfg,
+		X402Config: startPaymentAuthority(b, cfg),
 		HTTPRoutes: []tunnel.HTTPRoute{
 			{Prefix: "/", Upstream: origin},
 			{Prefix: "/paid", Upstream: origin, Amount: "0.01"},
@@ -897,7 +897,7 @@ func benchX402Casper(b *testing.B) {
 	}))
 	b.Cleanup(facilitator.Close)
 	var sig string
-	r, with := benchX402Endpoint(b, gateway.X402Config{
+	r, with := benchX402Endpoint(b, paywall.Config{
 		Network:          "casper:casper-test",
 		Asset:            strings.Repeat("b", 64),
 		PayTo:            "account-hash-" + strings.Repeat("a", 64),
@@ -929,10 +929,11 @@ func benchX402Nano(b *testing.B) {
 	b.Cleanup(first.Close)
 	b.Cleanup(second.Close)
 	var seq atomic.Uint64
-	r, with := benchX402Endpoint(b, gateway.X402Config{
+	r, with := benchX402Endpoint(b, paywall.Config{
 		Network:   "nano:mainnet",
 		PayTo:     payTo,
 		Endpoints: []string{first.URL, second.URL},
+		Options:   nanoClaims(b),
 	}, func(requirements x402types.PaymentRequirements) string {
 		hash := fmt.Sprintf("%064X", seq.Add(1))
 		return encodeX402Signature(b, requirements, map[string]any{"blockHash": hash})
@@ -958,7 +959,7 @@ func benchX402Sui(b *testing.B) {
 	b.Cleanup(server.Stop)
 
 	var sig string
-	r, with := benchX402Endpoint(b, gateway.X402Config{
+	r, with := benchX402Endpoint(b, paywall.Config{
 		Network:   network,
 		PayTo:     payTo,
 		Endpoints: []string{"http://" + listener.Addr().String()},

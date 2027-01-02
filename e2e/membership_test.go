@@ -173,16 +173,25 @@ func startMembershipRelay(t *testing.T, ctx context.Context) membershipRelay {
 // startMembershipRelayServer starts a relay without tenant certificate issuance.
 func startMembershipRelayServer(t *testing.T, ctx context.Context) (membershipRelay, *portal.Server) {
 	t.Helper()
+	return startMembershipRelayWithHandler(t, ctx, relayHandlerForMembership)
+}
+
+func relayHandlerForMembership(server *portal.Server) http.Handler {
+	return relayHandler(server, nil)
+}
+
+func startMembershipRelayWithHandler(t *testing.T, ctx context.Context, handler func(*portal.Server) http.Handler) (membershipRelay, *portal.Server) {
+	t.Helper()
 	sniPort := harnessPort(t, "127.0.0.1")
 	sniAddr := "127.0.0.1:" + strconv.Itoa(sniPort)
 	relayURL := "https://" + sniAddr
 	stateDir := t.TempDir()
-	relay := startRelayServer(t, ctx, portal.ServerConfig{
+	relay := startRelayWithHandler(t, ctx, portal.ServerConfig{
 		PortalURL:     relayURL,
 		StateDir:      stateDir,
 		SNIListenAddr: sniAddr,
 		SNIPort:       sniPort,
-	})
+	}, handler)
 	return membershipRelay{
 		relayURL: relayURL,
 		sniAddr:  sniAddr,
@@ -194,11 +203,16 @@ func startMembershipRelayServer(t *testing.T, ctx context.Context) (membershipRe
 
 func startRelayServer(t *testing.T, ctx context.Context, config portal.ServerConfig) *portal.Server {
 	t.Helper()
+	return startRelayWithHandler(t, ctx, config, relayHandlerForMembership)
+}
+
+func startRelayWithHandler(t *testing.T, ctx context.Context, config portal.ServerConfig, handler func(*portal.Server) http.Handler) *portal.Server {
+	t.Helper()
 	relay, err := portal.NewServer(config)
 	if err != nil {
 		t.Fatalf("create relay: %v", err)
 	}
-	if err := relay.Start(ctx, relayHandler(relay, nil)); err != nil {
+	if err := relay.Start(ctx, handler(relay)); err != nil {
 		t.Fatalf("start relay: %v", err)
 	}
 	t.Cleanup(func() {

@@ -100,6 +100,7 @@ services:
       X402_ENABLED: ${X402_ENABLED:-false}
       X402_TESTNET: ${X402_TESTNET:-false}
       X402_PAY_TO: ${X402_PAY_TO:-}
+      X402_TENANTS: ${X402_TENANTS:-}
 
       # Optional diagnostics; keep loopback unless the pprof port is protected.
       PPROF_ENABLED: ${PPROF_ENABLED:-false}

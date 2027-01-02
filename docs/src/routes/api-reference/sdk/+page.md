@@ -12,7 +12,7 @@ that upgrades from ordinary HTTP into the reverse transport.
 
 ## Flow
 
-1. `GET /sdk/domain` checks relay compatibility, hostname namespace and tenant issuance capabilities, optional ENS support, and optional relay-owned Sui x402 control-plane facilitator support.
+1. `GET /sdk/domain` checks relay compatibility, hostname namespace and tenant issuance capabilities, optional ENS support, and separate relay-owned and tenant x402 capabilities.
 2. `POST /sdk/register/challenge` creates a SIWE challenge for the requested identity.
 3. The SDK signs the returned `siwe_message`.
 4. `POST /sdk/register` exchanges the signature for a lease `access_token` and
@@ -63,6 +63,7 @@ as terminal for that relay.
 | `cache` | `StaticCacheLimits` | optional; advertised when static caching is enabled |
 | `ens` | `ENSStatus` | gasless ENS status |
 | `x402` | `X402FacilitatorInfo` | relay-owned Sui x402 control-plane facilitator status |
+| `x402_tenant` | object | Optional tenant payment support: `enabled: true`, `url` ending in `/api/x402/tenant` |
 | `overlay` | `OverlayCapabilities` | optional; advertised when the relay's IVNP overlay is ready (`networks`, `mux`, `fail_closed`) |
 
 `ENSStatus`:
@@ -82,6 +83,11 @@ as terminal for that relay.
 This object describes the relay's own optional x402 facilitator for
 control-plane resources. It is separate from tunnel-owned routed HTTP payments,
 which are configured locally by the tunnel process.
+
+An absent `x402_tenant` does not imply tenant support, even if `x402` is
+enabled. An advertisement is not authorization to send a token. Configure
+the trusted payment origin separately from forwarding relays. The core SDK
+does not enforce payments.
 
 ## Register Challenge
 
@@ -506,9 +512,10 @@ public host list. It supersedes the `Since` fallback used with older relays. An
 alias ownership change invalidates earlier sessions and login state; adding a
 replica does not. The canonical host needs no epoch.
 
-The CLI and agent reject email/SAML authentication and paid Nano routes with
-replicas: email link redemption, SAML assertion consumption and Nano payment-proof
-consumption are local to each gateway. SDK embedders must not compose independent
+For paid Nano routes, all tunnel replicas must use the same trusted payment
+authority and durable claims history. The CLI and agent reject email/SAML
+authentication with replicas because email link redemption and SAML assertion
+consumption remain local to each gateway. SDK embedders must not compose independent
 instances of those gates with `WithReplicas()`. Custom handlers and upstream
 applications own their service-wide session and replay guarantees.
 

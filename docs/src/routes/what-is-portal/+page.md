@@ -24,7 +24,7 @@ Unlike traditional hosted reverse proxies:
 - **Transport**: Expose web apps via HTTPS, mount multi-service microservices via routed HTTP, or allocate raw TCP and UDP ports.
 - **Self-hostable & open source**: Run your own MIT-licensed relay server with zero telemetry, or attach to the public relay registry.
 - **Overlay networking**: Bridge reverse backhauls over an independent IVNP overlay network when enhanced routing privacy is desired.
-- **Native agentic payments**: Monetize endpoints directly using Sui or Casper x402 payment requirements.
+- **Native agentic payments**: Charge for HTTP routes using Sui, Casper or Nano x402 payments through a trusted relay.
 
 ---
 

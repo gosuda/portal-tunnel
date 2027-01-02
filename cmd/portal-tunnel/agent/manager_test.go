@@ -883,8 +883,8 @@ func statusHasRelay(status AgentTunnelStatus, relayURL string) bool {
 }
 
 func TestClearFacilitatorTokenRestoresEnvironmentFallback(t *testing.T) {
-	const fallback = "env-cspr-token"
-	t.Setenv("CSPR_CLOUD_API_KEY", " "+fallback+" ")
+	const fallback = "env-tenant-token"
+	t.Setenv("PORTAL_X402_FACILITATOR_TOKEN", " "+fallback+" ")
 	cfg := testTunnel("paid")
 	cfg.FacilitatorToken = "override"
 	m, path := testManager(t, cfg)
@@ -906,7 +906,8 @@ func TestClearFacilitatorTokenRestoresEnvironmentFallback(t *testing.T) {
 }
 
 func TestX402FacilitatorTokenWriteOnlyLifecycle(t *testing.T) {
-	t.Setenv("CSPR_CLOUD_API_KEY", "")
+	t.Setenv("PORTAL_X402_FACILITATOR_TOKEN", "")
+	t.Setenv("CSPR_CLOUD_API_KEY", "old-casper-key")
 	const initialToken = "cspr-secret-token-1"
 	const updatedToken = "cspr-secret-token-2"
 	m, path := testManager(t)

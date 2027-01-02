@@ -117,7 +117,7 @@ accepted in the same command; advanced flags do not require a configuration file
 | `--http-route` | string | | HTTP route mapping in `PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT]` form; repeatable; route amounts require `--x402-pay-to` |
 | `--serve` | string | | Serve a local directory or HTML file; unknown paths fall back to the entry HTML |
 | `--tcp` | bool | `false` | Request a dedicated raw TCP port on the relay |
-| `--replica` | bool | `false` | Join HTTP replicas sharing one service identity key and URL; requires a supporting relay; excludes dedicated TCP/UDP ports, relay cache, overlay, email/SAML authentication, and Nano payments; Keyless HTTP replicas need `--name` or a legacy saved name |
+| `--replica` | bool | `false` | Join HTTP replicas sharing one service identity key and URL; requires a supporting relay; excludes dedicated TCP/UDP ports, relay cache, overlay and email/SAML authentication; Nano replicas must share one payment authority; Keyless HTTP replicas need `--name` or a legacy saved name |
 | `--udp` | bool | `false` | Enable public UDP relay in addition to the default stream path |
 | `--auth` | string | | Protect HTTP application access with `siwe`, `credential`, `oidc`, `saml`, or `email`; cannot be combined with `--cache` |
 | `--auth-allow` | string | | Principal allowed to sign in with `siwe` (Ethereum wallet) or `credential` (subject); repeat for multiple principals (empty allows any valid principal); `oidc` and `saml` also read it, as `--auth-email-list`; requires `--auth` |
@@ -161,9 +161,8 @@ accepted in the same command; advanced flags do not require a configuration file
 | `--x402-testnet` | bool | `false` | Use Sui testnet when `--x402-network` is omitted |
 | `--x402-network` | string | | Optional Sui, Casper, or Nano CAIP-2 network |
 | `--x402-asset` | string | | wCSPR CEP-18 contract hash required by Casper |
-| `--x402-endpoint` | string | | Optional Sui RPC, Casper facilitator, or Nano RPC endpoint; repeatable |
-| `--x402-facilitator-token` | string | `CSPR_CLOUD_API_KEY` | Casper facilitator authorization token; prefer the environment variable so the secret is not exposed in the process arguments |
-| `--x402-option` | string | | Network-specific option in `KEY=VALUE` form passed to the x402-facilitator paywall, such as `nano_claims_file=/var/lib/portal/claims.jsonl` or `nano_require_binding=true`; repeatable; an unsupported option is an error |
+| `--x402-facilitator-token` | string | `PORTAL_X402_FACILITATOR_TOKEN` | Tenant bearer token (at least 32 characters); prefer the environment to avoid exposing secrets in process arguments |
+| `--x402-option` | string | | Required for paid routes: `relay_url=https://trusted.example`; only an HTTPS origin or loopback HTTP origin, without credentials |
 | `--strip-request-header` | string | | Client request header removed before proxied HTTP forwards it upstream; repeatable; case-insensitive; applies to HTTP and WebSocket upgrades; `Host` and `X-Forwarded-Proto` are rejected; the tunnel always replaces or removes `X-Forwarded-For`, `X-Forwarded-Host`, and `X-Forwarded-Prefix` itself; requires a positional HTTP target or `--http-route`; incompatible with `--serve` |
 | `--cache` | bool | `false` | Opt in to relay storage and browser TLS termination for `--serve` |
 | `--cache-ttl` | duration | `0` | Requested offline cache lifetime; `0` uses relay policy; requires `--cache` |
@@ -393,15 +392,11 @@ exporter verification; see the [security model](/security-model#local-tls-servic
 - `--tcp` and `--udp` require matching transport support on the relay.
 - Route payment amounts are part of `--http-route` and require a tunnel-owned
   `--x402-pay-to`.
-- Tunnel paid routes use Sui mainnet by default. Casper requires an explicit
-  `--x402-network casper:...` and `--x402-asset`; it uses the hosted facilitator
-  by default or the first `--x402-endpoint` override. The default CSPR.cloud
-  facilitator also requires `CSPR_CLOUD_API_KEY`. Nano requires
-  `--x402-network nano:mainnet` and a `nano_` pay-to address; repeat
-  `--x402-endpoint` for at least two RPC nodes or omit it for the public
-  defaults. `--x402-option nano_claims_file=PATH` keeps spent blocks spent
-  across restarts, and `--x402-option nano_require_binding=true` requires a
-  payer signature.
+- Paid routes require a trusted `relay_url` and tenant token, independent of
+  forwarding relays. Sui mainnet is the default. Casper requires its network
+  and `--x402-asset`; Nano requires `--x402-network nano:mainnet` and a Nano
+  recipient. `--x402-endpoint` and network-specific options are rejected;
+  [move backend settings to the relay](/configuration#x402-payment-networks).
 
 ### Application-Owned Tunnel Lifetime
 
@@ -618,12 +613,14 @@ Ban relays on MITM probe detection:
 portal expose 3000 --ban-mitm
 ```
 
-Publish a paid HTTP route:
+Publish a paid HTTP route after setting `PORTAL_X402_FACILITATOR_TOKEN` in
+the environment and agreeing on the recipient and price with the operator:
 
 ```bash
 portal expose --name paid-app \
   --http-route "/paid=http://127.0.0.1:3001 GET:0.01" \
   --http-route /=http://127.0.0.1:5173 \
+  --x402-option relay_url=https://trusted.example \
   --x402-pay-to 0x...
 ```
 

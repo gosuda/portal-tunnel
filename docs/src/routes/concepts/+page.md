@@ -120,13 +120,18 @@ receives the stream, parses HTTP, and executes reverse proxy logic:
 
 ### In-Flow x402 Payments
 
-Routed HTTP mode also integrates native micropayments. By attaching pricing to an
-HTTP route and providing `--x402-pay-to`:
+The gateway prices HTTP routes and checks methods locally. A trusted relay
+handles chain operations and can assert settlement. Choose it explicitly,
+not through forwarding relay discovery, and set its tenant token in
+`PORTAL_X402_FACILITATOR_TOKEN`. For example, with a matching
+[tenant policy](/self-hosting#tenant-payments):
 
 ```bash
 portal expose --name paid-app \
   --http-route "/paid=http://127.0.0.1:3001 GET:0.01" \
   --http-route /=http://127.0.0.1:5173 \
+  --x402-network sui:testnet \
+  --x402-option relay_url=https://trusted.example \
   --x402-pay-to 0x...
 ```
 

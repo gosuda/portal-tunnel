@@ -460,7 +460,7 @@ func (runtime *Runtime) Run(ctx context.Context) error {
 }
 
 // Close stops the exposure, drains/closes any Direct Connect listener, and
-// releases the gateway's payment runtime, such as RPC connections and claim logs.
+// releases the gateway's payment runtime.
 func (runtime *Runtime) Close() error {
 	var errs []error
 	if runtime.Direct != nil {

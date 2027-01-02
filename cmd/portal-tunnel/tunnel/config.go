@@ -8,8 +8,6 @@ import (
 	"strings"
 	"time"
 
-	nanoscheme "github.com/gosuda/x402-facilitator/scheme/nano"
-
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/gateway"
 	"github.com/gosuda/portal-tunnel/v2/portal/certmonitor"
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
@@ -195,7 +193,6 @@ type CacheConfig struct{ TTL time.Duration }
 var (
 	errReplicaRequiresHTTP    = errors.New("replicas require HTTP without dedicated TCP/UDP ports, relay cache, or overlay")
 	errReplicaApplicationAuth = errors.New("replicas cannot use email or SAML authentication: one-time login consumption is local to each gateway")
-	errReplicaNanoPayments    = errors.New("replicas cannot use Nano payments: payment proof consumption is local to each gateway")
 )
 
 func (c Config) validate() error {
@@ -242,13 +239,6 @@ func (c Config) validate() error {
 	if c.Replica {
 		if c.Cache != nil || c.Overlay || c.OverlayRequire || c.TCPEnabled || c.UDPEnabled {
 			return errReplicaRequiresHTTP
-		}
-		if nanoscheme.IsNanoNetwork(c.Network) {
-			for _, route := range c.HTTPRoutes {
-				if route.Amount != "" {
-					return errReplicaNanoPayments
-				}
-			}
 		}
 		if c.Provider == appauth.ProviderEmail || c.Provider == appauth.ProviderSAML {
 			return errReplicaApplicationAuth

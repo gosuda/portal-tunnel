@@ -236,38 +236,6 @@ func TestReplicaAuthCompatibility(t *testing.T) {
 	}
 }
 
-func TestReplicaRejectsPaidNanoRoutes(t *testing.T) {
-	for _, tc := range []struct {
-		name    string
-		network string
-		replica bool
-		amount  string
-		reject  bool
-	}{
-		{name: "Nano replica", network: "nano:mainnet", replica: true, amount: "0.01", reject: true},
-		{name: "normalized Nano replica", network: " NANO:MAINNET ", replica: true, amount: "0.01", reject: true},
-		{name: "exclusive Nano", network: "nano:mainnet", amount: "0.01"},
-		{name: "unpaid replica", network: "nano:mainnet", replica: true},
-		{name: "Sui replica", network: "sui:mainnet", replica: true, amount: "0.01"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := Config{
-				Replica:    tc.replica,
-				HTTPRoutes: []HTTPRoute{{Prefix: "/", Upstream: "localhost:3000", Amount: tc.amount}},
-				X402Config: gateway.X402Config{Network: tc.network, PayTo: "recipient"},
-			}
-			_, err := cfg.Resolve()
-			if tc.reject {
-				if !errors.Is(err, errReplicaNanoPayments) {
-					t.Fatalf("got %v, want incompatible-Nano error", err)
-				}
-			} else if err != nil {
-				t.Fatal(err)
-			}
-		})
-	}
-}
-
 func TestConfigResolveDefaults(t *testing.T) {
 	off, on := false, true
 	for _, tc := range []struct {
@@ -322,7 +290,7 @@ func TestConfigResolveHTTPMode(t *testing.T) {
 }
 
 func TestConfigResolveOIDC(t *testing.T) {
-	t.Setenv("CSPR_CLOUD_API_KEY", "")
+	t.Setenv("PORTAL_X402_FACILITATOR_TOKEN", "")
 	cfg := Config{TargetAddr: " localhost:3000 "}
 	cfg.Provider, cfg.Allow = " OIDC ", []string{"Bob@Example.com", "bob@example.com"}
 	cfg.OIDCIssuerURL, cfg.OIDCClientID, cfg.OIDCClientSecret = " https://accounts.google.com ", " client-123 ", " secret "
@@ -347,7 +315,7 @@ func TestConfigResolveOIDC(t *testing.T) {
 }
 
 func TestConfigResolveSAML(t *testing.T) {
-	t.Setenv("CSPR_CLOUD_API_KEY", "")
+	t.Setenv("PORTAL_X402_FACILITATOR_TOKEN", "")
 	cfg := Config{TargetAddr: "localhost:3000"}
 	cfg.Provider, cfg.Allow, cfg.IdentityHeaders = "saml", []string{"@example.com", "sub:G-7f3a"}, true
 	cfg.SAMLMetadataURL, cfg.SAMLSubjectAttribute = " https://idp.example/metadata ", " email "
@@ -373,7 +341,7 @@ func TestConfigResolveSAML(t *testing.T) {
 }
 
 func TestConfigResolveX402(t *testing.T) {
-	t.Setenv("CSPR_CLOUD_API_KEY", "")
+	t.Setenv("PORTAL_X402_FACILITATOR_TOKEN", "")
 	cfg := Config{HTTPRoutes: []HTTPRoute{{Prefix: " /paid ", Upstream: "127.0.0.1:3001", Methods: []string{"get", "GET", " post "}, Amount: " 0.01 "}}}
 	cfg.PayTo, cfg.Network, cfg.Endpoints = " 0x1234 ", " SUI:TESTNET ", []string{" https://rpc.example ", ""}
 	cfg.FacilitatorToken = " token "
@@ -395,7 +363,7 @@ func TestConfigResolveX402(t *testing.T) {
 }
 
 func TestConfigResolveDoesNotReadEnvironment(t *testing.T) {
-	t.Setenv("CSPR_CLOUD_API_KEY", " env-token ")
+	t.Setenv("PORTAL_X402_FACILITATOR_TOKEN", " env-token ")
 	cfg := Config{HTTPRoutes: []HTTPRoute{{Prefix: "/", Upstream: "127.0.0.1:3001"}}}
 	resolved, err := cfg.Resolve()
 	if err != nil {

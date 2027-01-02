@@ -131,9 +131,8 @@ func registerPaymentTransportFlags(fs *flag.FlagSet, cfg *tunnel.Config, flags *
 	fs.BoolVar(&cfg.Testnet, "x402-testnet", false, "Use the testnet for x402 payments when --x402-network is omitted; default is Sui mainnet")
 	fs.StringVar(&cfg.Network, "x402-network", "", "x402 CAIP-2 network supported by the x402-facilitator paywall, such as sui:mainnet, sui:testnet, casper:casper, casper:casper-test, or nano:mainnet; default is Sui")
 	fs.StringVar(&cfg.Asset, "x402-asset", "", "Payment asset where the network needs one named, such as the Casper wCSPR contract hash")
-	cli.RepeatedStringFlag(fs, &cfg.Endpoints, "x402-endpoint", "x402 chain RPC or hosted facilitator endpoint; repeat for Sui RPC fallback, while Casper uses the first facilitator endpoint and Nano verifies each payment on every listed RPC node (at least two)")
-	env.String(fs, &cfg.FacilitatorToken, "x402-facilitator-token", "", "Casper facilitator authorization token", "CSPR_CLOUD_API_KEY")
-	cli.RepeatedStringFlag(fs, &flags.x402Options, "x402-option", "Network-specific x402 option in KEY=VALUE form, passed to the facilitator unchanged, such as nano_claims_file=/var/lib/portal/claims.jsonl or nano_require_binding=true; repeatable; an option the network does not support is an error")
+	env.String(fs, &cfg.FacilitatorToken, "x402-facilitator-token", "", "Tenant bearer token for the trusted payment relay", "PORTAL_X402_FACILITATOR_TOKEN")
+	cli.RepeatedStringFlag(fs, &flags.x402Options, "x402-option", "Payment authority for paid routes: relay_url=https://payments.example.com (independent of forwarding relays)")
 	cli.RepeatedStringFlag(fs, &flags.httpRoutes, "http-route", "HTTP route mapping in PATH=UPSTREAM [METHOD[,METHOD...]:PAYMENT_AMOUNT] form; repeat to aggregate multiple local HTTP services behind one public URL")
 	cli.RepeatedStringFlag(fs, &cfg.StripRequestHeaders, "strip-request-header", "Client request header removed before proxied HTTP forwards it upstream; repeat for multiple headers; case-insensitive; applies to HTTP and WebSocket upgrades; Host and X-Forwarded-Proto are rejected; the tunnel always replaces or removes X-Forwarded-For, X-Forwarded-Host, and X-Forwarded-Prefix itself; requires a positional HTTP target or --http-route; incompatible with --serve")
 	fs.StringVar(&cfg.Serve, "serve", "", "Serve a local static site: pass a directory (served with index.html) or an HTML file (its folder is served with that file as the SPA/CSR entry). Unknown paths fall back to the entry file")
@@ -548,8 +547,7 @@ func printRootUsage(w io.Writer) {
 			"portal auth issue gentle-puffin-jam.gosunuts.xyz --subject alice --expires 720h",
 			"portal expose localhost:8080 --name my-app",
 			"portal expose --http-route /api=http://127.0.0.1:3001 --http-route /=http://127.0.0.1:5173 --name my-app",
-			"portal expose --http-route \"/paid=http://127.0.0.1:3001 GET:0.01\" --http-route /=http://127.0.0.1:5173 --x402-pay-to 0x...",
-			"portal expose --http-route \"/paid=http://127.0.0.1:3001 GET:0.01\" --x402-network casper:casper-test --x402-asset hash-... --x402-pay-to account-hash-...",
+			"portal expose --http-route \"/paid=http://127.0.0.1:3001 GET:0.01\" --http-route /=http://127.0.0.1:5173 --x402-pay-to 0x... --x402-option relay_url=https://payments.example.com",
 			"portal agent run",
 			"portal agent dashboard",
 			"portal agent stop",

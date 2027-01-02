@@ -70,19 +70,19 @@ type agentDashboardModel struct {
 	confirmStop      bool
 	stopsAgent       bool
 
-	addingTunnel     bool
-	addFocus         int
-	addName          textinput.Model
-	addTarget        textinput.Model
-	addHTTPRoutes    textinput.Model
-	addX402PayTo     textinput.Model
-	addX402Testnet   textinput.Model
-	addX402Network   textinput.Model
-	addX402Asset     textinput.Model
-	addX402Endpoints textinput.Model
-	addRelays        textinput.Model
-	addDiscovery     textinput.Model
-	addMaxRelays     textinput.Model
+	addingTunnel   bool
+	addFocus       int
+	addName        textinput.Model
+	addTarget      textinput.Model
+	addHTTPRoutes  textinput.Model
+	addX402PayTo   textinput.Model
+	addX402Testnet textinput.Model
+	addX402Network textinput.Model
+	addX402Asset   textinput.Model
+	addX402Relay   textinput.Model
+	addRelays      textinput.Model
+	addDiscovery   textinput.Model
+	addMaxRelays   textinput.Model
 
 	settingsEditTunnelID string
 	settingsFocus        int
@@ -140,7 +140,7 @@ func (m *agentDashboardModel) setDashboardInputs(theme agentDashboardTheme) {
 	m.addX402Testnet = theme.newInput("false")
 	m.addX402Network = theme.newInput("casper:casper-test")
 	m.addX402Asset = theme.newInput("hash-...")
-	m.addX402Endpoints = theme.newInput("https://x402-facilitator.cspr.cloud")
+	m.addX402Relay = theme.newInput("https://payments.example.com")
 	m.addRelays = theme.newInput("https://portal.example.com")
 	m.addDiscovery = theme.newInput("true")
 	defaultMaxRelays := strconv.Itoa(discovery.DefaultMaxActiveRelays)
@@ -506,7 +506,7 @@ func (m *agentDashboardModel) resizeInputs(width int) {
 		&m.addX402Testnet,
 		&m.addX402Network,
 		&m.addX402Asset,
-		&m.addX402Endpoints,
+		&m.addX402Relay,
 		&m.addRelays,
 		&m.addDiscovery,
 		&m.addMaxRelays,

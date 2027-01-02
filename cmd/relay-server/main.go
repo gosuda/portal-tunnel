@@ -60,6 +60,7 @@ type appConfig struct {
 	X402Enabled          bool
 	X402Testnet          bool
 	X402PayTo            string
+	X402Tenants          string
 }
 
 func resolveAppConfig(args []string, environ []string) (appConfig, *cli.Env, error) {
@@ -140,6 +141,7 @@ func registerAppFlags(fs *flag.FlagSet, cfg *appConfig, env *cli.Env) {
 	env.Bool(fs, &cfg.X402Enabled, "x402-enabled", false, "enable relay-owned Sui x402 facilitator endpoints under /api/x402 for future control-plane payments", "X402_ENABLED")
 	env.Bool(fs, &cfg.X402Testnet, "x402-testnet", false, "use Sui testnet for relay-owned x402 facilitator payments", "X402_TESTNET")
 	env.String(fs, &cfg.X402PayTo, "x402-pay-to", "", "Sui payment recipient address for relay-owned control-plane x402 resources", "X402_PAY_TO")
+	env.String(fs, &cfg.X402Tenants, "x402-tenants", "", "path to the JSON array of tunnel payment tenants; empty disables tenant payments", "X402_TENANTS")
 
 	env.Bool(fs, &cfg.Relay.TenantCertificates, "tenant-certificates", false, "allow explicitly approved tenants to request certificates using shared CA quota", "TENANT_CERTIFICATES")
 	env.String(fs, &cfg.Relay.ACME.TenantIssuanceStateDir, "tenant-issuance-state-dir", "", "durable lock-coherent directory shared by every relay using the same CA quota; required for public tenant issuance", "TENANT_ISSUANCE_STATE_DIR")

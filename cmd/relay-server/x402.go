@@ -1,9 +1,12 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"os"
 	"strings"
 
 	facilitatorapi "github.com/gosuda/x402-facilitator/api"
@@ -13,6 +16,7 @@ import (
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/relay-server/policy"
 	"github.com/gosuda/portal-tunnel/v2/portal"
+	"github.com/gosuda/portal-tunnel/v2/portal/tenantpay"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
@@ -25,17 +29,31 @@ type x402FacilitatorSettings struct {
 	Enabled bool
 	Testnet bool
 	PayTo   string
+	Tenants []tenantpay.Tenant
 }
 
 func resolveX402Facilitator(cfg appConfig) (x402FacilitatorSettings, error) {
-	if !cfg.X402Enabled {
-		return x402FacilitatorSettings{}, nil
+	var settings x402FacilitatorSettings
+	if cfg.X402Enabled {
+		settings.PayTo = suischeme.NormalizeAddress(cfg.X402PayTo)
+		if settings.PayTo == "" {
+			return settings, errX402FacilitatorRequiresValidSuiPay
+		}
+		settings.Enabled, settings.Testnet = true, cfg.X402Testnet
 	}
-	payTo := suischeme.NormalizeAddress(cfg.X402PayTo)
-	if payTo == "" {
-		return x402FacilitatorSettings{}, errX402FacilitatorRequiresValidSuiPay
+	if cfg.X402Tenants != "" {
+		file, err := os.Open(cfg.X402Tenants)
+		if err != nil {
+			return settings, fmt.Errorf("open x402 tenants: %w", err)
+		}
+		defer file.Close()
+		dec := json.NewDecoder(file)
+		dec.DisallowUnknownFields()
+		if dec.Decode(&settings.Tenants) != nil || len(settings.Tenants) == 0 || dec.Decode(new(struct{})) != io.EOF {
+			return settings, errors.New("x402 tenants must be a non-empty JSON array of tenant configurations")
+		}
 	}
-	return x402FacilitatorSettings{Enabled: true, Testnet: cfg.X402Testnet, PayTo: payTo}, nil
+	return settings, nil
 }
 
 const (
@@ -54,7 +72,8 @@ type x402FacilitatorInfo struct {
 
 type domainResponse struct {
 	types.DomainResponse
-	X402 x402FacilitatorInfo `json:"x402"`
+	X402       x402FacilitatorInfo  `json:"x402"`
+	X402Tenant *x402FacilitatorInfo `json:"x402_tenant,omitempty"`
 }
 
 func mountRelayRoutes(settings x402FacilitatorSettings, server *portal.Server, policies *policy.Store, mux *http.ServeMux) (func() error, error) {
@@ -80,6 +99,18 @@ func mountRelayRoutes(settings x402FacilitatorSettings, server *portal.Server, p
 		log.Info().Str("path", pathX402Facilitator).Str("network", network).Msg("relay-owned x402 facilitator enabled")
 	}
 
+	if len(settings.Tenants) != 0 {
+		tenants, err := tenantpay.New(settings.Tenants)
+		if err != nil {
+			_ = closeFn()
+			return nil, fmt.Errorf("mount x402 tenants: %w", err)
+		}
+		closeOwned := closeFn
+		closeFn = func() error { return errors.Join(tenants.Close(), closeOwned()) }
+		mux.Handle(types.PathTenantPayment, tenants)
+		log.Info().Str("path", types.PathTenantPayment).Msg("tunnel x402 payments enabled")
+	}
+
 	mux.HandleFunc(types.PathSDKDomain, func(w http.ResponseWriter, r *http.Request) {
 		if !utils.RequireMethod(w, r, http.MethodGet) {
 			return
@@ -95,6 +126,12 @@ func mountRelayRoutes(settings x402FacilitatorSettings, server *portal.Server, p
 				NetworkName:  suischeme.GetNetworkName(network),
 				SupportedURL: baseURL + x402SupportedPath,
 				PayTo:        settings.PayTo,
+			}
+		}
+		if len(settings.Tenants) != 0 {
+			report.X402Tenant = &x402FacilitatorInfo{
+				Enabled: true,
+				URL:     strings.TrimRight(server.PortalURL(), "/") + strings.TrimSuffix(types.PathTenantPayment, "/"),
 			}
 		}
 		utils.WriteAPIData(w, http.StatusOK, report)

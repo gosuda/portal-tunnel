@@ -365,7 +365,8 @@ Several clients share one URL in HTTP replica mode (`--replica`), and the
 relay spreads new connections among them. Without it, each registration
 replaces the leases of the same identity. Replica mode needs a relay that
 supports it, and rules out dedicated TCP/UDP ports, the relay cache, overlay,
-email and SAML authentication, and paid Nano routes; see
+and email and SAML authentication. For Nano, point every replica at the
+same payment authority with one durable claims log; see
 [HTTP Replicas](/api-reference/sdk#http-replicas). The chart adds `--replica`
 when `replicaCount` is above 1. If something else scales the Deployment, such
 as an autoscaler, add `--replica` to `args`.
