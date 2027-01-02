@@ -55,24 +55,26 @@ func main() {
 }
 
 func runRootCommand(args []string, stdout, stderr io.Writer) error {
+	printTCP := func(w io.Writer) { printRawUsage(w, tunnel.ProtocolTCP, "25565") }
+	printUDP := func(w io.Writer) { printRawUsage(w, tunnel.ProtocolUDP, "19132") }
 	return cli.RunCommands(args, stdout, stderr, printRootUsage, map[string]cli.CommandFunc{
-		"http":    runHTTPCommand,
-		"tcp":     runTCPCommand,
-		"udp":     runUDPCommand,
-		"expose":  func([]string) error { return errExposeRemoved },
-		"connect": runConnectCommand,
-		"agent":   runAgentCommand,
-		"auth":    runAuthCommand,
-		"list":    runListCommand,
-		"update":  runUpdateCommand,
+		tunnel.ProtocolHTTP: runHTTPCommand,
+		tunnel.ProtocolTCP:  func(a []string) error { return runRawCommand(tunnel.ProtocolTCP, a, printTCP) },
+		tunnel.ProtocolUDP:  func(a []string) error { return runRawCommand(tunnel.ProtocolUDP, a, printUDP) },
+		"expose":            func([]string) error { return errExposeRemoved },
+		"connect":           runConnectCommand,
+		"agent":             runAgentCommand,
+		"auth":              runAuthCommand,
+		"list":              runListCommand,
+		"update":            runUpdateCommand,
 		"version": func([]string) error {
 			fmt.Fprintln(stdout, types.ReleaseVersion)
 			return nil
 		},
 		"help": cli.MakeHelpCommand(printRootUsage, []cli.HelpTopic{
-			{Name: "http", Usage: printHTTPUsage},
-			{Name: "tcp", Usage: printTCPUsage},
-			{Name: "udp", Usage: printUDPUsage},
+			{Name: tunnel.ProtocolHTTP, Usage: printHTTPUsage},
+			{Name: tunnel.ProtocolTCP, Usage: printTCP},
+			{Name: tunnel.ProtocolUDP, Usage: printUDP},
 			{Name: "connect", Usage: printConnectUsage},
 			{Name: "agent", Usage: printAgentUsage},
 			{Name: "auth", Usage: printAuthUsage},
@@ -206,102 +208,83 @@ func configureLogFormat(format string) error {
 	}
 }
 
-func parseHTTPCommand(args []string, usage func(io.Writer)) (tunnel.Config, sharedTunnelFlags, error) {
-	var cfg tunnel.Config
+func parseHTTPCommand(args []string, usage func(io.Writer)) (cfg tunnel.Config, _ sharedTunnelFlags, err error) {
 	var flags httpFlags
-	fs := cli.NewFlagSet("http", usage)
+	fs := cli.NewFlagSet(tunnel.ProtocolHTTP, usage)
 	env := registerHTTPFlags(fs, &cfg, &flags)
-	if err := cli.ParseFlagSet(fs, args, usage); err != nil {
+	if err = cli.ParseFlagSet(fs, args, usage); err != nil {
 		return tunnel.Config{}, sharedTunnelFlags{}, err
 	}
-	if err := env.Err(); err != nil {
+	if err = env.Err(); err != nil {
 		return tunnel.Config{}, sharedTunnelFlags{}, err
 	}
-	rawTarget, err := cli.OptionalSingleArg(fs.Args(), "target")
-	if err != nil {
-		if usage != nil {
+	defer func() {
+		if err != nil && usage != nil {
 			usage(os.Stderr)
 		}
-		return tunnel.Config{}, sharedTunnelFlags{}, err
-	}
-	cfg, err = tunnelConfigFromHTTPFlags(fs, cfg, flags, rawTarget)
-	if err != nil {
-		if usage != nil {
-			usage(os.Stderr)
-		}
-		return tunnel.Config{}, sharedTunnelFlags{}, err
-	}
-	return cfg, flags.sharedTunnelFlags, nil
-}
+	}()
 
-func tunnelConfigFromHTTPFlags(fs *flag.FlagSet, cfg tunnel.Config, flags httpFlags, rawTarget string) (tunnel.Config, error) {
+	cfg.Protocol = tunnel.ProtocolHTTP
+	if cfg.TargetAddr, err = cli.OptionalSingleArg(fs.Args(), "target"); err != nil {
+		return tunnel.Config{}, sharedTunnelFlags{}, err
+	}
 	if !flags.cache && flags.cacheTTL != 0 {
-		return tunnel.Config{}, errCacheTTLRequiresCache
+		return tunnel.Config{}, sharedTunnelFlags{}, errCacheTTLRequiresCache
 	}
 	for _, raw := range flags.routes {
-		route, err := tunnel.ParseHTTPRoute(raw)
-		if err != nil {
-			return tunnel.Config{}, fmt.Errorf("--route %q: %w", raw, err)
+		route, parseErr := tunnel.ParseHTTPRoute(raw)
+		if parseErr != nil {
+			return tunnel.Config{}, sharedTunnelFlags{}, fmt.Errorf("--route %q: %w", raw, parseErr)
 		}
 		cfg.HTTPRoutes = append(cfg.HTTPRoutes, route)
 	}
 	for _, raw := range flags.x402Options {
-		key, value, err := gateway.ParseX402Option(raw)
-		if err != nil {
-			return tunnel.Config{}, fmt.Errorf("--x402-option: %w", err)
+		key, value, parseErr := gateway.ParseX402Option(raw)
+		if parseErr != nil {
+			return tunnel.Config{}, sharedTunnelFlags{}, fmt.Errorf("--x402-option: %w", parseErr)
 		}
 		if cfg.Options == nil {
 			cfg.Options = make(map[string]string)
 		}
 		cfg.Options[key] = value
 	}
-	if rawTarget = strings.TrimSpace(rawTarget); rawTarget != "" {
-		upstream, err := utils.NormalizeHTTPUpstream(rawTarget)
-		if err != nil {
-			return tunnel.Config{}, fmt.Errorf("target: %w", err)
-		}
-		cfg.TargetAddr = upstream.String()
-	} else if strings.TrimSpace(cfg.Serve) == "" && len(cfg.HTTPRoutes) == 0 {
-		return tunnel.Config{}, errors.New("HTTP tunnel requires a target, --route, or --serve")
-	}
-
 	applySharedTunnelFlags(fs, &cfg, &flags.sharedTunnelFlags)
 	if flags.cache {
 		cfg.Cache = &tunnel.CacheConfig{TTL: flags.cacheTTL}
 	}
 
-	oidcFlagGiven, samlFlagGiven, emailFlagGiven, proofFlagGiven := false, false, false, false
+	var oidcGiven, samlGiven, emailGiven, proofGiven bool
 	fs.Visit(func(f *flag.Flag) {
-		oidcFlagGiven = oidcFlagGiven || strings.HasPrefix(f.Name, "auth-oidc-")
-		samlFlagGiven = samlFlagGiven || strings.HasPrefix(f.Name, "auth-saml-")
-		emailFlagGiven = emailFlagGiven || strings.HasPrefix(f.Name, "auth-smtp-")
-		proofFlagGiven = proofFlagGiven || f.Name == "auth-identity-proof"
+		oidcGiven = oidcGiven || strings.HasPrefix(f.Name, "auth-oidc-")
+		samlGiven = samlGiven || strings.HasPrefix(f.Name, "auth-saml-")
+		emailGiven = emailGiven || strings.HasPrefix(f.Name, "auth-smtp-")
+		proofGiven = proofGiven || f.Name == "auth-identity-proof"
 	})
 	provider := strings.ToLower(strings.TrimSpace(cfg.Provider))
-	if provider != appauth.ProviderOIDC && !oidcFlagGiven {
+	if provider != appauth.ProviderOIDC && !oidcGiven {
 		cfg.OIDCConfig = appauth.OIDCConfig{}
 	}
-	if provider != appauth.ProviderSAML && !samlFlagGiven {
+	if provider != appauth.ProviderSAML && !samlGiven {
 		cfg.SAMLConfig = appauth.SAMLConfig{}
 	}
-	if provider != appauth.ProviderEmail && !emailFlagGiven {
+	if provider != appauth.ProviderEmail && !emailGiven {
 		cfg.EmailConfig = appauth.EmailConfig{}
 	}
-	if !cfg.IdentityHeaders && !proofFlagGiven {
+	if !cfg.IdentityHeaders && !proofGiven {
 		cfg.IdentityProof = ""
 	}
-	if _, err := cfg.Resolve(); err != nil {
-		return tunnel.Config{}, err
+	if _, err = cfg.Resolve(); err != nil {
+		return tunnel.Config{}, sharedTunnelFlags{}, err
 	}
-	return cfg, nil
+	return cfg, flags.sharedTunnelFlags, nil
 }
 
-func parseRawTunnelCommand(name string, allowOverlayRequire bool, args []string, usage func(io.Writer)) (tunnel.Config, sharedTunnelFlags, error) {
-	var cfg tunnel.Config
+func parseRawTunnelCommand(protocol string, args []string, usage func(io.Writer)) (tunnel.Config, sharedTunnelFlags, error) {
+	cfg := tunnel.Config{Protocol: protocol}
 	var flags sharedTunnelFlags
-	fs := cli.NewFlagSet(name, usage)
+	fs := cli.NewFlagSet(protocol, usage)
 	env := cli.NewEnv(os.Environ())
-	registerSharedTunnelFlags(fs, &cfg, &flags, env, allowOverlayRequire)
+	registerSharedTunnelFlags(fs, &cfg, &flags, env, protocol == tunnel.ProtocolTCP)
 	if err := cli.ParseFlagSet(fs, args, usage); err != nil {
 		return tunnel.Config{}, sharedTunnelFlags{}, err
 	}
@@ -312,14 +295,9 @@ func parseRawTunnelCommand(name string, allowOverlayRequire bool, args []string,
 		if usage != nil {
 			usage(os.Stderr)
 		}
-		return tunnel.Config{}, sharedTunnelFlags{}, fmt.Errorf("%s requires exactly one target (<port | host:port>)", name)
+		return tunnel.Config{}, sharedTunnelFlags{}, fmt.Errorf("%s requires exactly one target (<port | host:port>)", protocol)
 	}
 	cfg.TargetAddr = strings.TrimSpace(fs.Arg(0))
-	if name == "tcp" {
-		cfg.TCPEnabled = true
-	} else {
-		cfg.UDPEnabled = true
-	}
 	applySharedTunnelFlags(fs, &cfg, &flags)
 	if _, err := cfg.Resolve(); err != nil {
 		if usage != nil {
@@ -342,21 +320,9 @@ func runHTTPCommand(args []string) error {
 	return executeTunnelCommand(cfg, flags)
 }
 
-func runTCPCommand(args []string) error {
+func runRawCommand(protocol string, args []string, usage func(io.Writer)) error {
 	installer.StartUpdateCheck(types.ReleaseVersion)
-	cfg, flags, err := parseRawTunnelCommand("tcp", true, args, printTCPUsage)
-	if err != nil {
-		if errors.Is(err, flag.ErrHelp) {
-			return nil
-		}
-		return err
-	}
-	return executeTunnelCommand(cfg, flags)
-}
-
-func runUDPCommand(args []string) error {
-	installer.StartUpdateCheck(types.ReleaseVersion)
-	cfg, flags, err := parseRawTunnelCommand("udp", false, args, printUDPUsage)
+	cfg, flags, err := parseRawTunnelCommand(protocol, args, usage)
 	if err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -476,8 +442,7 @@ func runAuthCommand(args []string) error {
 	fs.DurationVar(&expires, "expires", 30*24*time.Hour, "Credential lifetime")
 	env.String(fs, &identityPath, "identity-path", "identity.json", "Existing tunnel identity json file path", "IDENTITY_PATH")
 	env.String(fs, &identityJSON, "identity-json", "", "Existing tunnel identity json payload", "IDENTITY_JSON")
-	host, err := parseRunAuthCommandHost(fs, args)
-	if err != nil {
+	if err := cli.ParseFlagSet(fs, args[1:], printAuthUsage); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
 		}
@@ -485,6 +450,11 @@ func runAuthCommand(args []string) error {
 	}
 	if err := env.Err(); err != nil {
 		return err
+	}
+	host, err := cli.OptionalSingleArg(fs.Args(), "tunnel")
+	if err != nil || host == "" {
+		printAuthUsage(os.Stderr)
+		return cmp.Or(err, errTunnelIsRequired)
 	}
 	if strings.TrimSpace(subject) == "" {
 		return errSubjectIsRequired
@@ -496,7 +466,11 @@ func runAuthCommand(args []string) error {
 	if err != nil {
 		return fmt.Errorf("load tunnel identity: %w", err)
 	}
-	credential, redeemURL, err := issueRunAuthCommandCredential(tunnelIdentity, host, subject, expires)
+	credential, err := appauth.IssueCredential(tunnelIdentity, host, subject, time.Now().UTC().Add(expires))
+	if err != nil {
+		return err
+	}
+	redeemURL, err := appauth.CredentialRedeemURL(host, credential)
 	if err != nil {
 		return err
 	}
@@ -504,38 +478,10 @@ func runAuthCommand(args []string) error {
 	return nil
 }
 
-func parseRunAuthCommandHost(fs *flag.FlagSet, args []string) (string, error) {
-	if err := cli.ParseFlagSet(fs, args[1:], printAuthUsage); err != nil {
-		return "", err
-	}
-	host, err := cli.OptionalSingleArg(fs.Args(), "tunnel")
-	if err != nil || host == "" {
-		printAuthUsage(os.Stderr)
-		if err != nil {
-			return "", err
-		}
-		return "", errTunnelIsRequired
-	}
-	return host, nil
-}
-
-func issueRunAuthCommandCredential(tunnelIdentity types.Identity, host, subject string, expires time.Duration) (string, string, error) {
-	credential, err := appauth.IssueCredential(tunnelIdentity, host, subject, time.Now().UTC().Add(expires))
-	if err != nil {
-		return "", "", err
-	}
-	redeemURL, err := appauth.CredentialRedeemURL(host, credential)
-	if err != nil {
-		return "", "", err
-	}
-	return credential, redeemURL, nil
-}
-
 func runUpdateCommand(args []string) error {
 	var version string
 	fs := cli.NewFlagSet("update", printUpdateUsage)
 	fs.StringVar(&version, "version", "", "Release version to install; defaults to latest")
-
 	if err := cli.ParseFlagSet(fs, args, printUpdateUsage); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -546,29 +492,20 @@ func runUpdateCommand(args []string) error {
 		printUpdateUsage(os.Stderr)
 		return err
 	}
-
 	if err := installer.UpdateCurrentBinary(version); err != nil {
 		return err
 	}
-
 	fmt.Fprintln(os.Stderr, "Updated portal.")
 	return nil
 }
 
-type listFlags struct {
-	relayCSV      string
-	defaultRelays bool
-}
-
 func runListCommand(args []string) error {
 	installer.StartUpdateCheck(types.ReleaseVersion)
-
-	flags := listFlags{}
+	var relayCSV string
+	defaultRelays := true
 	fs := cli.NewFlagSet("list", printListUsage)
-
-	fs.StringVar(&flags.relayCSV, "relays", "", "Additional Portal relay server API URLs (comma-separated; scheme omitted defaults to https)")
-	fs.BoolVar(&flags.defaultRelays, "default-relays", true, "Include bootstrap relays")
-
+	fs.StringVar(&relayCSV, "relays", "", "Additional Portal relay server API URLs (comma-separated; scheme omitted defaults to https)")
+	fs.BoolVar(&defaultRelays, "default-relays", true, "Include bootstrap relays")
 	if err := cli.ParseFlagSet(fs, args, printListUsage); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
 			return nil
@@ -582,10 +519,7 @@ func runListCommand(args []string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-
-	relayInputs := utils.SplitCSV(flags.relayCSV)
-
-	relayURLs, err := discovery.ResolveRelayURLs(relayInputs, flags.defaultRelays)
+	relayURLs, err := discovery.ResolveRelayURLs(utils.SplitCSV(relayCSV), defaultRelays)
 	if err != nil {
 		return fmt.Errorf("resolve relay urls: %w", err)
 	}
@@ -596,17 +530,14 @@ func runListCommand(args []string) error {
 	versions := make([]string, len(relayURLs))
 	var wg sync.WaitGroup
 	for i, u := range relayURLs {
-		wg.Go(func() {
-			versions[i] = fetchRelayVersion(ctx, u)
-		})
+		wg.Go(func() { versions[i] = fetchRelayVersion(ctx, u) })
 	}
 	wg.Wait()
 
 	table := tabwriter.NewWriter(os.Stdout, 0, 0, 2, ' ', 0)
 	fmt.Fprintln(table, "RELAY\tVERSION")
 	for i, relayURL := range relayURLs {
-		ver := cmp.Or(versions[i], "unknown")
-		fmt.Fprintf(table, "%s\t%s\n", relayURL, ver)
+		fmt.Fprintf(table, "%s\t%s\n", relayURL, cmp.Or(versions[i], "unknown"))
 	}
 	return table.Flush()
 }
@@ -684,7 +615,7 @@ func printHTTPUsage(w io.Writer) {
 			"portal http 3000 --direct",
 		},
 	)
-	fs := cli.NewFlagSet("http", nil)
+	fs := cli.NewFlagSet(tunnel.ProtocolHTTP, nil)
 	registerHTTPFlags(fs, &tunnel.Config{}, &httpFlags{})
 	common := flag.NewFlagSet("Common flags", flag.ContinueOnError)
 	advanced := flag.NewFlagSet("Advanced flags", flag.ContinueOnError)
@@ -713,41 +644,20 @@ func printHTTPUsage(w io.Writer) {
 	})
 }
 
-func printTCPUsage(w io.Writer) {
+func printRawUsage(w io.Writer, protocol, samplePort string) {
 	if w == nil {
 		return
 	}
 	cli.WriteCommandUsage(w,
+		[]string{fmt.Sprintf("portal %s [flags] <port | host:port>", protocol)},
 		[]string{
-			"portal tcp [flags] <port | host:port>",
-		},
-		[]string{
-			"portal tcp 25565",
-			"portal tcp 127.0.0.1:5432 --relays https://relay.example.com --discovery=false",
-			"portal tcp 25565 --direct",
+			fmt.Sprintf("portal %s %s", protocol, samplePort),
+			fmt.Sprintf("portal %s 127.0.0.1:%s --relays https://relay.example.com --discovery=false", protocol, samplePort),
+			fmt.Sprintf("portal %s %s --direct", protocol, samplePort),
 		},
 	)
-	fs := cli.NewFlagSet("tcp", nil)
-	registerSharedTunnelFlags(fs, &tunnel.Config{}, &sharedTunnelFlags{}, cli.NewEnv(nil), true)
-	cli.WriteFlagDefaults(w, fs)
-}
-
-func printUDPUsage(w io.Writer) {
-	if w == nil {
-		return
-	}
-	cli.WriteCommandUsage(w,
-		[]string{
-			"portal udp [flags] <port | host:port>",
-		},
-		[]string{
-			"portal udp 19132",
-			"portal udp 127.0.0.1:5353 --relays https://relay.example.com --discovery=false",
-			"portal udp 19132 --direct",
-		},
-	)
-	fs := cli.NewFlagSet("udp", nil)
-	registerSharedTunnelFlags(fs, &tunnel.Config{}, &sharedTunnelFlags{}, cli.NewEnv(nil), false)
+	fs := cli.NewFlagSet(protocol, nil)
+	registerSharedTunnelFlags(fs, &tunnel.Config{}, &sharedTunnelFlags{}, cli.NewEnv(nil), protocol == tunnel.ProtocolTCP)
 	cli.WriteFlagDefaults(w, fs)
 }
 
@@ -766,31 +676,19 @@ func printAuthUsage(w io.Writer) {
 
 func printListUsage(w io.Writer) {
 	cli.WriteCommandUsage(w,
-		[]string{
-			"portal list [flags]",
-		},
-		[]string{
-			"portal list",
-			"portal list --relays https://portal.example.com --default-relays=false",
-		},
+		[]string{"portal list [flags]"},
+		[]string{"portal list", "portal list --relays https://portal.example.com --default-relays=false"},
 	)
 	fs := cli.NewFlagSet("list", nil)
-	var flags listFlags
-	fs.StringVar(&flags.relayCSV, "relays", "", "Additional Portal relay server API URLs (comma-separated; scheme omitted defaults to https)")
-	fs.BoolVar(&flags.defaultRelays, "default-relays", true, "Include bootstrap relays")
+	var relayCSV string
+	var defaultRelays bool
+	fs.StringVar(&relayCSV, "relays", "", "Additional Portal relay server API URLs (comma-separated; scheme omitted defaults to https)")
+	fs.BoolVar(&defaultRelays, "default-relays", true, "Include bootstrap relays")
 	cli.WriteFlagDefaults(w, fs)
 }
 
 func printUpdateUsage(w io.Writer) {
-	cli.WriteCommandUsage(w,
-		[]string{
-			"portal update [flags]",
-		},
-		[]string{
-			"portal update",
-			"portal update --version v2.1.9",
-		},
-	)
+	cli.WriteCommandUsage(w, []string{"portal update [flags]"}, []string{"portal update", "portal update --version v2.8.0"})
 	fs := cli.NewFlagSet("update", nil)
 	var version string
 	fs.StringVar(&version, "version", "", "Release version to install; defaults to latest")

@@ -198,6 +198,7 @@ func newTunnelConfig(req AgentTunnelRequest) (TunnelConfig, error) {
 	x402 := req.X402Config
 	x402.FacilitatorToken = cmp.Or(strings.TrimSpace(req.X402FacilitatorToken), strings.TrimSpace(x402.FacilitatorToken))
 	return TunnelConfig{ID: id, Config: tunnel.Config{
+		Protocol:            req.Protocol,
 		Name:                cmp.Or(name, id),
 		TargetAddr:          target,
 		Serve:               req.Serve,
@@ -570,6 +571,7 @@ func (cfg TunnelConfig) renderTunnelStatus(runtime *tunnel.Runtime, done chan st
 	status := AgentTunnelStatus{
 		Address:                 address,
 		ID:                      cfg.ID,
+		Protocol:                cfg.ProtocolOrDefault(),
 		Name:                    cfg.Name,
 		State:                   state,
 		TargetAddr:              cfg.TargetAddr,
@@ -639,6 +641,7 @@ func agentRelayStatuses(relays []sdk.RelayStatus) []AgentRelayStatus {
 			PublicURL:        relay.PublicURL,
 			AliasURL:         aliasURL,
 			TCPAddr:          relay.TCPAddr,
+			UDPAddr:          relay.UDPAddr,
 			Version:          relay.Version,
 			State:            relay.State,
 			Failure:          relay.Failure,

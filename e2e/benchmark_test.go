@@ -124,7 +124,7 @@ func BenchmarkFeature(b *testing.B) {
 		echo, stop := startTCPEcho(b, "127.0.0.1")
 		b.Cleanup(stop)
 		r := startBenchRelay(b)
-		status, _ := r.expose(b, tunnel.Config{Name: "tcp", TargetAddr: echo, TCPEnabled: true})
+		status, _ := r.expose(b, tunnel.Config{Protocol: tunnel.ProtocolTCP, Name: "tcp", TargetAddr: echo})
 		benchTCP(b, echo, publicPortAddr(b, status.TCPAddr))
 		benchGreeting(b)
 	})
@@ -298,7 +298,7 @@ func (r *benchRelay) expose(b *testing.B, config tunnel.Config) (sdk.RelayStatus
 	readyCtx, stop := context.WithTimeout(ctx, 20*time.Second)
 	defer stop()
 	wait := runtime.Exposure.WaitReady
-	if config.UDPEnabled {
+	if config.ProtocolOrDefault() == tunnel.ProtocolUDP {
 		wait = runtime.Exposure.WaitDatagramReady
 	}
 	ready, err := wait(readyCtx)
@@ -569,7 +569,7 @@ func benchGreeting(b *testing.B) {
 		}
 	}()
 	r := startBenchRelay(b)
-	status, _ := r.expose(b, tunnel.Config{Name: "greeting", TargetAddr: server.Addr().String(), TCPEnabled: true})
+	status, _ := r.expose(b, tunnel.Config{Protocol: tunnel.ProtocolTCP, Name: "greeting", TargetAddr: server.Addr().String()})
 	for _, v := range []struct{ name, addr string }{
 		{"direct", server.Addr().String()}, {"with", publicPortAddr(b, status.TCPAddr)},
 	} {
@@ -597,7 +597,7 @@ func benchUDP(b *testing.B) {
 	b.Cleanup(func() { _ = origin.Close() })
 	go runUDPEchoServer(origin, make(chan struct{}))
 	r := startBenchRelay(b)
-	status, _ := r.expose(b, tunnel.Config{Name: "udp", TargetAddr: origin.LocalAddr().String(), UDPEnabled: true})
+	status, _ := r.expose(b, tunnel.Config{Protocol: tunnel.ProtocolUDP, Name: "udp", TargetAddr: origin.LocalAddr().String()})
 	for _, v := range []struct{ name, addr string }{
 		{"direct", origin.LocalAddr().String()}, {"with", publicPortAddr(b, status.UDPAddr)},
 	} {

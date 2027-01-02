@@ -30,9 +30,11 @@ protocol command directly:
 - `portal tcp 25565` (`--tcp` and `TCP_ENABLED` CLI flags are removed)
 - `portal udp 19132` (`--udp`, `--udp-addr`, `UDP_ENABLED`, and `UDP_ADDR` CLI flags are removed)
 
-`portal agent` and its `config.toml` `[[tunnels]]` keys (`tcp`, `udp`,
-`udp_addr`, `http_routes`) remain unchanged. For the tunnel Helm chart,
-`protocol` defaults to `http` and accepts `http`, `tcp`, or `udp`.
+`portal agent` `config.toml` `[[tunnels]]` entries now also select one protocol
+via `protocol = "http" | "tcp" | "udp"` (default `"http"`), replacing the
+removed `tcp`, `udp`, and `udp_addr` keys (`config.toml` parsing fails closed
+on unknown keys). For the tunnel Helm chart, `protocol` likewise defaults to
+`http` and accepts `http`, `tcp`, or `udp`.
 
 ### Breaking change: tunnel liveness replaces client metrics
 

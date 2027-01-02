@@ -666,12 +666,13 @@ The agent supports `serve` for static sites. It does not support `cache` or `cac
 | Field | Type | Description |
 |-------|------|-------------|
 | `id` | string | Stable tunnel ID used by the agent dashboard |
+| `protocol` | string | Tunnel protocol: `http` (default), `tcp`, or `udp` |
 | `name` | string | Selects this service under the signing key, overriding any legacy saved name without rewriting the identity file; omitted uses the saved name; without one, Keyless HTTP gets a random name that changes on every run, and Local TLS and raw TCP/UDP stay unnamed |
 | `max_active_relays` | int | Auto-selected relay limit; defaults to `3`; explicit relays remain included |
 | `ban_mitm` | bool | Ban on suspected TLS termination; defaults to warning-only |
 | `target` | string | Local target, equivalent to the `portal http|tcp|udp <target>` argument |
-| `http_routes` | table array | HTTP route mappings; cannot be combined with `target`, `serve`, `tcp`, or `udp` |
-| `serve` | string | Static site directory or HTML file, relative to the config file's directory; cannot be combined with `target`, `http_routes`, `tcp`, or `udp`. Directories use `index.html`; unknown paths fall back to the entry file, which must exist when the tunnel starts |
+| `http_routes` | table array | HTTP route mappings (`protocol = "http"`); cannot be combined with `target` or `serve` |
+| `serve` | string | Static site directory or HTML file (`protocol = "http"`), relative to the config file's directory; cannot be combined with `target` or `http_routes`. Directories use `index.html`; unknown paths fall back to the entry file, which must exist when the tunnel starts |
 | `relays` | string array | Explicit relay API URLs |
 | `discovery` | bool | Include registry and relay discovery expansion; defaults to `true` |
 | `overlay` | bool | Prefer an [IVNP overlay path](/concepts#ivnp-backed-overlay-networking) for reverse streams when available; defaults to direct, retains direct fallback, and suppresses `ReportedIP` self-reporting |
@@ -692,7 +693,6 @@ The agent supports `serve` for static sites. It does not support `cache` or `cac
 | `tls_monitor_state_dir` | string | Opt into warning-only CT/CAA observations and persist public evidence; omitted disables monitoring |
 | `tls_monitor_baseline` | string | Operator-maintained CAA/SPKI baseline JSON; requires `tls_monitor_state_dir`; omitted leaves CAA unconfigured |
 | `tls_monitor_dns_resolver` | string | Independent DNS resolver IP:port; requires `tls_monitor_state_dir`; defaults to `1.1.1.1:53` when monitoring is enabled |
-| `udp`, `udp_addr`, `tcp` | bool/string | UDP and raw TCP relay options |
 | `description`, `tags`, `owner`, `thumbnail`, `hide` | mixed | Lease metadata shown by relays |
 | `auth` | string | Application login provider: `siwe`, `credential`, `oidc`, `saml`, or `email`; cannot be combined with TCP or UDP |
 | `auth_allowed_wallets` | string array | Principals allowed to sign in with `siwe` (Ethereum wallets) or `credential` (subjects); empty allows any valid principal; `oidc` and `saml` also read it, as `auth_email_list`; requires `auth` when set |

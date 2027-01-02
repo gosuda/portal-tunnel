@@ -118,7 +118,9 @@ func readConfigDocument(absPath string) (Config, os.FileMode, error) {
 
 func parseConfigDocument(data []byte, absPath string) (Config, error) {
 	var cfg Config
-	if err := toml.Unmarshal(data, &cfg); err != nil {
+	dec := toml.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&cfg); err != nil {
 		return Config{}, err
 	}
 	cfg.sourcePath = absPath

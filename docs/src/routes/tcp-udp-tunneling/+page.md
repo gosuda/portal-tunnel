@@ -296,26 +296,24 @@ relay.example.com:13742
 The assigned port remains stable while the lease is active and held by the same
 identity.
 
-## Combining TCP And UDP
+## Running TCP And UDP Together
 
-On the CLI, run separate `portal tcp` and `portal udp` processes, or define a
-single combined `[[tunnels]]` entry in [`portal agent`](/portal-agent)
-`config.toml` so one lease carries both a raw TCP port and a UDP relay:
+Run separate `portal tcp` and `portal udp` processes on the CLI, or define two
+`[[tunnels]]` entries in [`portal agent`](/portal-agent) `config.toml`:
 
 ```toml
 [[tunnels]]
-id = "game"
-name = "game"
+id = "game-tcp"
+protocol = "tcp"
+name = "game-tcp"
 target = "localhost:25565"
-tcp = true
-udp = true
-udp_addr = "localhost:19132"
+
+[[tunnels]]
+id = "game-udp"
+protocol = "udp"
+name = "game-udp"
+target = "localhost:19132"
 ```
-
-This registers one lease with:
-
-- a dedicated TCP port for `localhost:25565`
-- a dedicated UDP port forwarding datagrams to `localhost:19132`
 
 Both ports are drawn from the same `MIN_PORT` to `MAX_PORT` range on the relay.
 

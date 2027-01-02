@@ -35,7 +35,7 @@ func TestRuntimeRunDirectReturnsNilOnCancel(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = ln.Close() })
 
-	runtime := &Runtime{Direct: ln, target: "127.0.0.1:9", udpTarget: "127.0.0.1:9"}
+	runtime := &Runtime{Direct: ln, protocol: ProtocolUDP, target: "127.0.0.1:9"}
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan error, 1)
 	go func() { done <- runtime.Run(ctx) }()

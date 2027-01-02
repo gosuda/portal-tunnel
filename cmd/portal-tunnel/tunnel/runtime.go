@@ -1,7 +1,6 @@
 package tunnel
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -32,10 +31,10 @@ type Runtime struct {
 	Exposure     *sdk.Exposure
 	Direct       *direct.Listener
 	InspectorURL string
+	protocol     string
 	gateway      *gateway.HTTPGateway
 	handler      http.Handler
 	target       string
-	udpTarget    string
 	authProvider atomic.Pointer[authProviderCheck]
 
 	metadataMu sync.RWMutex
@@ -45,7 +44,7 @@ type Runtime struct {
 type authProviderCheck struct{ err error }
 
 func buildExposedRoutes(resolved Config) ([]gateway.ExposedHTTPRoute, error) {
-	if !resolved.usesHTTP() {
+	if resolved.ProtocolOrDefault() != ProtocolHTTP {
 		return nil, nil
 	}
 	if resolved.Serve != "" {
@@ -85,11 +84,11 @@ func buildExposureOptions(resolved Config) []sdk.Option {
 	if monitor := resolved.certificateMonitor(); monitor != nil {
 		opts = append(opts, sdk.WithCertificateMonitoring(monitor.StateDir, monitor.BaselineFile, monitor.DNSResolver))
 	}
-	if resolved.UDPEnabled {
-		opts = append(opts, sdk.WithUDP())
-	}
-	if resolved.TCPEnabled {
+	switch resolved.ProtocolOrDefault() {
+	case ProtocolTCP:
 		opts = append(opts, sdk.WithTCP())
+	case ProtocolUDP:
+		opts = append(opts, sdk.WithUDP())
 	}
 	if resolved.OverlayRequire {
 		opts = append(opts, sdk.WithOverlayRequire())
@@ -150,16 +149,14 @@ func Start(ctx context.Context, config Config) (_ *Runtime, err error) {
 	// Draw it up front when Direct Connect is also enabled so the signed
 	// DirectStatement binds the exact service name registered on the relay.
 	if config.Direct && usesRelayExposure && strings.TrimSpace(listenerIdentity.Name) == "" &&
-		!config.TLSAuto && config.TLSCert == "" && !config.UDPEnabled && !config.TCPEnabled && !config.Replica {
+		config.Protocol == ProtocolHTTP && !config.TLSAuto && config.TLSCert == "" && !config.Replica {
 		listenerIdentity.Name = namespace.RandomServiceName()
 	}
 	runtime := &Runtime{
 		Identity: listenerIdentity,
+		protocol: config.Protocol,
 		target:   config.TargetAddr,
 		metadata: config.Copy(),
-	}
-	if config.UDPEnabled {
-		runtime.udpTarget = cmp.Or(config.UDPAddr, config.TargetAddr)
 	}
 	defer func() {
 		if err != nil {
@@ -180,7 +177,7 @@ func Start(ctx context.Context, config Config) (_ *Runtime, err error) {
 			return nil, fmt.Errorf("failed to start relays: %w", err)
 		}
 	}
-	if !config.usesHTTP() {
+	if config.Protocol != ProtocolHTTP {
 		return runtime, nil
 	}
 	if runtime.handler, err = runtime.composeHTTPHandler(config, routes); err != nil {
@@ -216,7 +213,7 @@ func startDirectListener(ctx context.Context, config Config, listenerIdentity ty
 		RelayedOnly:    config.DirectRelayedOnly,
 		MeshConfigPath: config.DirectMeshConfig,
 		PrivateOnly:    !config.DiscoveryEnabled(),
-		EnableUDP:      config.UDPEnabled,
+		EnableUDP:      config.Protocol == ProtocolUDP,
 	})
 	if err != nil {
 		return nil, "", err
@@ -264,37 +261,14 @@ func (runtime *Runtime) AuthProviderCheck() (checked bool, err error) {
 }
 
 func (runtime *Runtime) runDirect(ctx context.Context) error {
-	streamLn := runtime.Direct.StreamListener()
-	runStream := func(runCtx context.Context) error {
-		if runtime.handler != nil {
-			return direct.ServeHTTP(runCtx, streamLn, runtime.handler)
-		}
-		return direct.ProxyTCP(runCtx, streamLn, runtime.target)
+	switch runtime.protocol {
+	case ProtocolUDP:
+		return runtime.Direct.ProxyUDP(ctx, runtime.target)
+	case ProtocolTCP:
+		return direct.ProxyTCP(ctx, runtime.Direct.StreamListener(), runtime.target)
+	default:
+		return direct.ServeHTTP(ctx, runtime.Direct.StreamListener(), runtime.handler)
 	}
-	if runtime.udpTarget == "" || runtime.Direct.PacketPort() == "" {
-		return runStream(ctx)
-	}
-
-	runCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	var (
-		wg        sync.WaitGroup
-		streamErr error
-		udpErr    error
-	)
-	wg.Go(func() {
-		streamErr = runStream(runCtx)
-		cancel()
-	})
-	wg.Go(func() {
-		udpErr = runtime.Direct.ProxyUDP(runCtx, runtime.udpTarget)
-		cancel()
-	})
-	wg.Wait()
-	if ctx.Err() != nil {
-		return nil
-	}
-	return errors.Join(streamErr, udpErr)
 }
 
 func (runtime *Runtime) serveDirect(ctx context.Context) error {
@@ -320,13 +294,14 @@ func (runtime *Runtime) serveDirect(ctx context.Context) error {
 }
 
 func (runtime *Runtime) runExposure(ctx context.Context) error {
-	if runtime.handler != nil {
+	switch runtime.protocol {
+	case ProtocolUDP:
+		return sdk.ProxyUDP(ctx, runtime.Exposure, runtime.target)
+	case ProtocolTCP:
+		return sdk.Proxy(ctx, runtime.Exposure, runtime.target)
+	default:
 		return sdk.RunHTTP(ctx, runtime.Exposure, runtime.handler, "")
 	}
-	return sdk.ProxyWithConfig(ctx, runtime.Exposure, sdk.ProxyConfig{
-		TCPTarget: runtime.target,
-		UDPTarget: runtime.udpTarget,
-	})
 }
 
 // CurrentDirectStatement returns the latest signed DirectStatement token.

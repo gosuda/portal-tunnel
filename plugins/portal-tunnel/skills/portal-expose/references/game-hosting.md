@@ -31,7 +31,7 @@ If no participating relay has raw transport enabled, tell the user they need a r
 
 - UDP datagrams above 1238 bytes are dropped by the relay; check the game's packet size or MTU settings before promising UDP support.
 - UDP flows idle for 5 minutes are forgotten by the relay; protocols that can go quiet need keepalives.
-- In `portal agent` `config.toml`, one `[[tunnels]]` lease may carry both `tcp = true` and `udp = true` (with `udp_addr = "localhost:19132"`); both ports come from the same `MIN_PORT`–`MAX_PORT` range. On the CLI, run `portal tcp` or `portal udp`.
+- When a game needs both TCP and UDP, run separate `portal tcp` and `portal udp` tunnels on the CLI, or define two `[[tunnels]]` entries (`protocol = "tcp"` and `protocol = "udp"`) in `portal agent` `config.toml`; both ports come from the same `MIN_PORT`–`MAX_PORT` range.
 - A relay serves at most `MAX_PORT - MIN_PORT + 1` concurrent leases per protocol; size the range for the expected number of simultaneous tunnels.
 - Raw TCP/UDP adds no Portal tenant TLS, so game traffic is visible to the relay; rely on the game's own password or allowlist.
 

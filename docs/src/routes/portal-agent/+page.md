@@ -469,9 +469,10 @@ Common fields:
 | Field | Description |
 |-------|-------------|
 | `id` | Stable local tunnel ID used by the dashboard and control API |
+| `protocol` | Tunnel protocol: `http` (default), `tcp`, or `udp` |
 | `name` | Selects this service under the signing key; overrides a legacy saved name without rewriting the identity file |
 | `target` | Local target, equivalent to `portal http|tcp|udp <target>` |
-| `http_routes` | Routed HTTP mappings; cannot be combined with `target`, `serve`, `tcp`, or `udp` |
+| `http_routes` | Routed HTTP mappings (`protocol = "http"`); cannot be combined with `target` or `serve` |
 | `serve` | Static site directory or HTML file; relative to the config file's directory |
 | `inspect` | Opt-in [local HTTP traffic inspector](/cli-reference#local-http-traffic-inspector), disabled by default; each tunnel gets its own ephemeral loopback listener |
 | `inspect_bodies` | Opt-in request/response body capture, up to 8 KiB each; may contain secrets; requires `inspect = true` |
@@ -486,9 +487,7 @@ Common fields:
 | `tls_auto`, `tls_state_dir`, `tls_require_local` | Automatic canonical Local TLS, persistent material, and required relay support for the Local TLS namespace; see [Local TLS configuration](/configuration#local-tls-services) |
 | `tls_cert`, `tls_key` | Manual exact canonical certificate/key pair, instead of automatic issuance |
 | `tls_monitor_state_dir`, `tls_monitor_baseline`, `tls_monitor_dns_resolver` | Optional warning-only CT/CAA observation; see [monitoring](/keyless-tls#certificate-monitoring) |
-| `udp`, `udp_addr` | UDP transport settings |
-| `tcp` | Dedicated raw TCP port setting |
-| `replica` | Join concurrent HTTP leases sharing this service identity key and URL; defaults to false; cannot combine with dedicated TCP/UDP ports, relay cache, overlay, email/SAML authentication, or Nano payments |
+| `replica` | Join concurrent HTTP leases sharing this service identity key and URL; defaults to false; cannot combine with `tcp`/`udp`, relay cache, overlay, email/SAML authentication, or Nano payments |
 | `ban_mitm` | Ban relays when the TLS self-probe detects termination; defaults to warning-only |
 | `description`, `tags`, `owner`, `thumbnail`, `hide` | Public relay metadata |
 | `auth` | Application login provider: `siwe`, `credential`, `oidc`, `saml`, or `email` |
@@ -522,10 +521,11 @@ cache options `cache` and `cache_ttl` are not supported in agent TOML.
 
 Constraints:
 
-- `target` cannot be combined with `http_routes`.
-- `serve` cannot be combined with `target`, `http_routes`, `tcp`, or `udp`.
-- `http_routes` cannot be combined with `tcp` or `udp`.
-- Application auth cannot be combined with `tcp` or `udp`; `auth_allowed_wallets`, `auth_email_list`, `auth_identity_headers`, and the `auth_oidc_*`, `auth_saml_*` and `auth_smtp_*` fields require `auth`, `auth_email_list` requires `auth = "oidc"`, `"saml"` or `"email"`, `auth_allowed_wallets` and `auth_email_list` cannot both be set, `auth = "email"` takes only `auth_email_list`, the `auth_oidc_*` fields require `auth = "oidc"`, the `auth_saml_*` fields require `auth = "saml"`, and the `auth_smtp_*` fields require `auth = "email"`.
+- `protocol` must be `http` (default), `tcp`, or `udp`; unknown TOML keys are rejected.
+- `http_routes`, `serve`, Local TLS, certificate monitoring, `replica`, `inspect`, `strip_request_headers`, application `auth`, and `x402_*` settings require `protocol = "http"`.
+- `overlay_require` cannot be combined with `protocol = "udp"`.
+- On `protocol = "http"`, choose exactly one of `target`, `http_routes`, or `serve`.
+- `auth_allowed_wallets`, `auth_email_list`, `auth_identity_headers`, and the `auth_oidc_*`, `auth_saml_*` and `auth_smtp_*` fields require `auth`, `auth_email_list` requires `auth = "oidc"`, `"saml"` or `"email"`, `auth_allowed_wallets` and `auth_email_list` cannot both be set, `auth = "email"` takes only `auth_email_list`, the `auth_oidc_*` fields require `auth = "oidc"`, the `auth_saml_*` fields require `auth = "saml"`, and the `auth_smtp_*` fields require `auth = "email"`.
 - `http_routes[].amount` requires `x402_pay_to`.
 - `http_routes[].methods` requires `http_routes[].amount`.
 

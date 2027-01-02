@@ -136,14 +136,13 @@ amount = "0.01"
 
 [[tunnels]]
 id = "tcp"
+protocol = "tcp"
 target = "127.0.0.1:25565"
-tcp = true
 
 [[tunnels]]
 id = "udp"
+protocol = "udp"
 target = "127.0.0.1:19132"
-udp = true
-udp_addr = "127.0.0.1:19133"
 
 [[tunnels]]
 id = "replica"
@@ -214,6 +213,20 @@ Hide = true
 	}
 	if got := loadConfigFixture(t, path).Tunnels[0].LeaseMetadata; !reflect.DeepEqual(got, want) {
 		t.Fatalf("reloaded metadata = %+v, want %+v", got, want)
+	}
+}
+
+func TestRemovedRawTransportKeysFailClosed(t *testing.T) {
+	for _, legacy := range []string{
+		"[[tunnels]]\nid = \"tcp\"\ntarget = \"25565\"\ntcp = true\n",
+		"[[tunnels]]\nid = \"udp\"\ntarget = \"19132\"\nudp = true\n",
+		"[[tunnels]]\nid = \"udp\"\nprotocol = \"udp\"\ntarget = \"19132\"\nudp_addr = \"19133\"\n",
+	} {
+		path := filepath.Join(t.TempDir(), "config.toml")
+		writeConfigFixture(t, path, legacy)
+		if _, err := LoadExistingConfig(path); err == nil {
+			t.Fatalf("LoadExistingConfig accepted removed key:\n%s", legacy)
+		}
 	}
 }
 
