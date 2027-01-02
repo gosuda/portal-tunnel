@@ -13,8 +13,9 @@ import (
 var errReverseConnectionIsRequired = errors.New("reverse connection is required")
 
 var (
-	errPoolFull   = errors.New("reverse ready queue full")
-	errPoolPaused = errors.New("reverse pool paused")
+	errPoolFull       = errors.New("reverse ready queue full")
+	errPoolPaused     = errors.New("reverse pool paused")
+	errPoolQUICActive = errors.New("reverse pool served by quic")
 )
 
 // ReversePool owns idle connections and an optional authenticated QUIC stream
@@ -47,6 +48,7 @@ type pooledConn struct {
 type offerReservation struct {
 	pool     *ReversePool
 	conn     net.Conn
+	gen      uint64
 	finished bool
 }
 
@@ -81,11 +83,14 @@ func (p *ReversePool) ReserveOffer(conn net.Conn) (*offerReservation, error) {
 	if p.closing {
 		return nil, net.ErrClosed
 	}
+	if p.hasActiveQUICLocked() {
+		return nil, errPoolQUICActive
+	}
 	if p.readyLimit > 0 && len(p.ready)+p.reserved+p.probing >= p.readyLimit {
 		return nil, errPoolFull
 	}
 	p.reserved++
-	return &offerReservation{pool: p, conn: conn}, nil
+	return &offerReservation{pool: p, conn: conn, gen: p.pauseGen}, nil
 }
 
 func (r *offerReservation) Commit() error {
@@ -100,6 +105,10 @@ func (r *offerReservation) Commit() error {
 	if p.paused {
 		p.cond.Broadcast()
 		return errPoolPaused
+	}
+	if p.hasActiveQUICLocked() || r.gen != p.pauseGen {
+		p.cond.Broadcast()
+		return errPoolQUICActive
 	}
 	// Close drains acknowledged reservations after their ownership transfers.
 	var nextKeepalive time.Time
@@ -140,6 +149,7 @@ func (p *ReversePool) AttachQUIC(conn *quic.Conn) error {
 		p.mu.Unlock()
 		return errPoolPaused
 	}
+	p.pauseGen++
 	old := p.detachQUICLocked()
 	idle := p.detachReadyLocked()
 	p.quicConn = conn
@@ -155,6 +165,17 @@ func (p *ReversePool) AttachQUIC(conn *quic.Conn) error {
 		_ = old.CloseWithError(0, "replaced")
 	}
 	return nil
+}
+
+func (p *ReversePool) hasActiveQUICLocked() bool {
+	if p.quicConn == nil {
+		return false
+	}
+	if p.quicConn.Context().Err() != nil {
+		_ = p.detachQUICLocked()
+		return false
+	}
+	return true
 }
 
 func (p *ReversePool) detachQUICLocked() *quic.Conn {
@@ -201,6 +222,18 @@ func (p *ReversePool) acquire(ctx context.Context, wait bool) (net.Conn, error) 
 			p.mu.Unlock()
 			return nil, net.ErrClosed
 		}
+		var qc *quic.Conn
+		if !p.paused && p.hasActiveQUICLocked() {
+			qc = p.quicConn
+		}
+		if qc != nil {
+			p.mu.Unlock()
+			streamConn, retry := p.openQUICStream(ctx, qc, wait)
+			if retry {
+				continue
+			}
+			return streamConn, nil
+		}
 		if n := len(p.ready); n > 0 {
 			c := p.ready[n-1]
 			p.ready[n-1] = nil
@@ -211,22 +244,6 @@ func (p *ReversePool) acquire(ctx context.Context, wait bool) (net.Conn, error) 
 				return nil, err
 			}
 			return c.Conn, nil
-		}
-		var qc *quic.Conn
-		if !p.paused && p.quicConn != nil {
-			if p.quicConn.Context().Err() != nil {
-				_ = p.detachQUICLocked()
-			} else {
-				qc = p.quicConn
-			}
-		}
-		if qc != nil {
-			p.mu.Unlock()
-			streamConn, retry := p.openQUICStream(ctx, qc, wait)
-			if retry {
-				continue
-			}
-			return streamConn, nil
 		}
 		if !wait {
 			p.mu.Unlock()
@@ -346,7 +363,7 @@ func (p *ReversePool) ReadyCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	ready := len(p.ready)
-	if !p.closing && !p.paused && p.quicConn != nil && p.quicConn.Context().Err() == nil {
+	if !p.closing && !p.paused && p.hasActiveQUICLocked() {
 		ready++
 	}
 	return ready
@@ -413,7 +430,7 @@ func (p *ReversePool) probeIdle(c *pooledConn, gen uint64, now time.Time) {
 	for {
 		err := WriteKeepalive(c.Conn)
 		p.mu.Lock()
-		if err == nil && !p.closing && !p.paused && p.pauseGen == gen {
+		if err == nil && !p.closing && !p.paused && !p.hasActiveQUICLocked() && p.pauseGen == gen {
 			c.nextKeepalive = time.Now().Add(p.idleInterval)
 			p.ready = append(p.ready, c)
 			p.signalLocked()
@@ -422,7 +439,7 @@ func (p *ReversePool) probeIdle(c *pooledConn, gen uint64, now time.Time) {
 			_ = c.Close()
 			p.mu.Lock()
 		}
-		if p.pauseGen != gen {
+		if p.pauseGen != gen || p.hasActiveQUICLocked() {
 			c = nil
 		} else {
 			c = p.takeDueLocked(now)

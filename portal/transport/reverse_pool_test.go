@@ -557,3 +557,143 @@ func TestReversePoolQUICStreamAcquirePauseAndFallback(t *testing.T) {
 	}
 	_ = fallbackConn.Close()
 }
+
+func TestReversePoolAttachQUICInvalidatesInFlightOffersAndProbes(t *testing.T) {
+	t.Parallel()
+	pool := NewReversePool(10*time.Millisecond, 8)
+	t.Cleanup(pool.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+
+	// 1. An already-acquired TCP stream must remain alive across QUIC handoff.
+	activeServer, activeClient := net.Pipe()
+	t.Cleanup(func() { _ = activeServer.Close(); _ = activeClient.Close() })
+	if err := pool.Offer(activeServer); err != nil {
+		t.Fatal(err)
+	}
+	inUse, err := pool.Acquire(ctx)
+	if err != nil || inUse != activeServer {
+		t.Fatalf("initial TCP Acquire = %v, %v", inUse, err)
+	}
+
+	// 2. Put one idle TCP connection into an in-flight keepalive probe (blocked
+	// writing on an unbuffered net.Pipe) and hold one uncommitted ReserveOffer.
+	probingServer, probingClient := net.Pipe()
+	t.Cleanup(func() { _ = probingClient.Close() })
+	if err := pool.Offer(probingServer); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(time.Second); pool.ReadyCount() != 0; time.Sleep(2 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("idle TCP connection did not enter keepalive probe")
+		}
+	}
+
+	reservedServer, reservedClient := net.Pipe()
+	t.Cleanup(func() { _ = reservedServer.Close(); _ = reservedClient.Close() })
+	res, err := pool.ReserveOffer(reservedServer)
+	if err != nil {
+		t.Fatalf("ReserveOffer before AttachQUIC: %v", err)
+	}
+
+	// 3. Attach QUIC while both the probe and the reservation are in flight.
+	serverQUIC, clientQUIC := newAuthTestConnections(t, quicBackhaulClientConfig(true))
+	if err := pool.AttachQUIC(serverQUIC); err != nil {
+		t.Fatalf("AttachQUIC: %v", err)
+	}
+
+	// 4. Unblock WriteKeepalive on the probing TCP connection; probeIdle must
+	// close it rather than reparking it into p.ready.
+	_ = probingClient.SetReadDeadline(time.Now().Add(time.Second))
+	var marker [1]byte
+	if _, err := io.ReadFull(probingClient, marker[:]); err != nil || marker[0] != types.ReverseMarkerKeepalive {
+		t.Fatalf("read in-flight keepalive = %x, %v", marker, err)
+	}
+	if _, err := probingClient.Read(marker[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("probed pre-QUIC TCP connection was not closed after AttachQUIC: %v", err)
+	}
+
+	// 5. Committing the pre-QUIC reservation and offering a new TCP socket while
+	// QUIC is active must both be rejected.
+	if err := res.Commit(); err == nil {
+		t.Fatal("pre-QUIC reservation Commit succeeded after AttachQUIC")
+	}
+	_ = reservedServer.Close()
+
+	lateServer, lateClient := net.Pipe()
+	t.Cleanup(func() { _ = lateClient.Close() })
+	if err := pool.Offer(lateServer); err == nil {
+		t.Fatal("Offer of TCP fallback socket succeeded while QUIC was active")
+	}
+	_ = lateClient.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := lateClient.Read(marker[:]); !errors.Is(err, io.EOF) {
+		t.Fatalf("rejected post-QUIC TCP offer stayed open: %v", err)
+	}
+
+	// 6. Acquire must open a live QUIC stream rather than returning any TCP socket,
+	// while the already-acquired TCP connection continues carrying data.
+	quicStream, err := pool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("Acquire after AttachQUIC: %v", err)
+	}
+	defer quicStream.Close()
+	if err := WriteRawStart(quicStream); err != nil {
+		t.Fatalf("WriteRawStart on QUIC stream: %v", err)
+	}
+	acceptedRaw, err := clientQUIC.AcceptStream(ctx)
+	if err != nil {
+		t.Fatalf("clientQUIC.AcceptStream: %v (Acquire did not use QUIC)", err)
+	}
+	accepted := WrapQUICStream(clientQUIC, acceptedRaw)
+	defer accepted.Close()
+	if binding, err := ReadStart(ctx, accepted, time.Second); err != nil || binding != nil {
+		t.Fatalf("ReadStart on QUIC stream = %v, %v", binding, err)
+	}
+
+	verifyUnframedPayload(t, inUse, activeClient)
+}
+
+func TestReversePoolQUICSupportsOver128ConcurrentStreams(t *testing.T) {
+	t.Parallel()
+	pool := NewReversePool(0, 8)
+	t.Cleanup(pool.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	serverQUIC, clientQUIC := newAuthTestConnections(t, quicBackhaulClientConfig(true))
+	if err := pool.AttachQUIC(serverQUIC); err != nil {
+		t.Fatalf("AttachQUIC: %v", err)
+	}
+
+	const streamCount = 160
+	serverStreams := make([]net.Conn, 0, streamCount)
+	for i := range streamCount {
+		conn, err := pool.TryAcquire(ctx)
+		if err != nil || conn == nil {
+			t.Fatalf("TryAcquire stream %d/%d = %v, %v; want non-nil stream above 128", i+1, streamCount, conn, err)
+		}
+		if err := WriteRawStart(conn); err != nil {
+			t.Fatalf("WriteRawStart %d: %v", i+1, err)
+		}
+		serverStreams = append(serverStreams, conn)
+	}
+	t.Cleanup(func() {
+		for _, c := range serverStreams {
+			_ = c.Close()
+		}
+	})
+
+	for i := range streamCount {
+		raw, err := clientQUIC.AcceptStream(ctx)
+		if err != nil {
+			t.Fatalf("AcceptStream %d/%d: %v", i+1, streamCount, err)
+		}
+		peer := WrapQUICStream(clientQUIC, raw)
+		binding, err := ReadStart(ctx, peer, time.Second)
+		if err != nil || binding != nil {
+			_ = peer.Close()
+			t.Fatalf("ReadStart %d/%d = %v, %v", i+1, streamCount, binding, err)
+		}
+		_ = peer.Close()
+	}
+}

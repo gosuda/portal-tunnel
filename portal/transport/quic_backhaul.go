@@ -22,7 +22,9 @@ var errQUICBackhaulAccessTokenRequired = errors.New("quic backhaul access token 
 const (
 	quicBackhaulControlTimeout   = 10 * time.Second
 	quicBackhaulControlBodyLimit = 4096
-	maxQUICReverseStreams        = 128
+	// Headroom above the 128-bridge per-lease limit so MAX_STREAMS credit RTTs
+	// and SDK half-closed stream eviction on the 129th stream never stall opens.
+	maxQUICReverseStreams = 512
 )
 
 type quicBackhaulControlMessage struct {
