@@ -294,6 +294,14 @@ func runExposeCommand(args []string) error {
 		}()
 	}
 
+	if flags.healthAddr != "" {
+		health, err := startHealthServer(ctx, flags.healthAddr)
+		if err != nil {
+			return err
+		}
+		defer health.Close()
+	}
+
 	var workload *gvx.Workload
 	if gvxCfg != nil {
 		workload, err = gvx.Start(ctx, *gvxCfg)
@@ -306,8 +314,6 @@ func runExposeCommand(args []string) error {
 		defer workload.Close()
 		cfg.TargetAddr = workload.UpstreamURL()
 	}
-
-	startRunExposeCommandMetrics(flags.metricsAddr)
 
 	runtime, err := tunnel.Start(ctx, cfg)
 	if err != nil {
