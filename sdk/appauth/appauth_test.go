@@ -17,6 +17,28 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
 
+func TestAllowedSubjectByteLimit(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		provider string
+		prefix   string
+	}{
+		{ProviderCredential, ""},
+		{ProviderOIDC, "sub:"},
+	} {
+		for _, subject := range []string{strings.Repeat("a", 256), strings.Repeat("가", 85) + "a"} {
+			entry := tc.prefix + subject
+			got, err := normalizeAllowed(tc.provider, []string{entry})
+			if err != nil || !slices.Equal(got, []string{entry}) {
+				t.Errorf("%s: 256-byte subject %q normalized to %q, %v", tc.provider, subject, got, err)
+			}
+			if _, err := normalizeAllowed(tc.provider, []string{entry + "a"}); err == nil {
+				t.Errorf("%s: accepted 257-byte subject %q", tc.provider, subject+"a")
+			}
+		}
+	}
+}
+
 func TestApplicationAuthRequiresLogin(t *testing.T) {
 	handler := newApplicationAuthTestHandler(t, nil, false, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
 		t.Fatal("unauthenticated request reached upstream")

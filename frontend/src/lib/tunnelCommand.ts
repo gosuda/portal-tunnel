@@ -1,40 +1,36 @@
 import { RELAY_API_PATHS } from "@/lib/apiPaths";
 import { normalizeExposeName } from "../../../shared/tunnel/expose-name";
-import type { ShareKind } from "../../../shared/tunnel/share-input";
+import type { ShareInput } from "../../../shared/tunnel/share-input";
 import { formatToken, type TunnelCommandOS } from "../../../shared/tunnel/shell";
 
 export type { TunnelCommandOS };
 
-export interface TunnelCommandOptions {
+interface TunnelCommandOptions {
   currentOrigin: string;
-  target: string;
+  share: ShareInput;
   name: string;
   os: TunnelCommandOS;
-  shareKind?: ShareKind;
-  servePath?: string;
 }
 
 export function buildTunnelCommandParts({
   currentOrigin,
   name,
   os,
-  target,
-  shareKind = "port",
-  servePath = "",
+  share,
 }: TunnelCommandOptions): {
   installBlock: string;
   runBlock: string;
   command: string;
 } {
-  const isFile = shareKind === "file";
-  const targetValue = target.trim() === "" ? "3000" : target.trim();
+  const isFile = share.kind === "file";
+  const targetValue = share.target || "3000";
   const normalizedName = normalizeExposeName(name);
   const isOptionLikeTarget = !isFile && targetValue.startsWith("-");
   const leadingArgs = isFile
     ? [
-        servePath.startsWith("-")
-          ? formatToken(`--serve=${servePath}`, os)
-          : `--serve ${formatToken(servePath, os)}`,
+        share.path.startsWith("-")
+          ? formatToken(`--serve=${share.path}`, os)
+          : `--serve ${formatToken(share.path, os)}`,
       ]
     : isOptionLikeTarget
       ? []

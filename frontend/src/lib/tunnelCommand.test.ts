@@ -3,6 +3,7 @@ import { createElement } from "react";
 import { describe, expect, it, vi } from "vitest";
 
 import { TunnelCommandForm } from "@/components/TunnelCommandForm";
+import { classifyShareInput } from "../../../shared/tunnel/share-input";
 import {
   buildTunnelCommandParts,
   isLocalRelayOrigin,
@@ -57,7 +58,7 @@ describe("tunnelCommand", () => {
   it("keeps copied unix commands flat and directly pasteable", () => {
     const { command } = buildTunnelCommandParts({
       currentOrigin: "https://localhost",
-      target: "3000",
+      share: classifyShareInput("3000"),
       name: "My App",
       os: "unix",
     });
@@ -76,7 +77,7 @@ describe("tunnelCommand", () => {
     expect(
       buildTunnelCommandParts({
         currentOrigin: "https://relay.example.com",
-        target: "localhost:3000",
+        share: classifyShareInput("localhost:3000"),
         name: "my-app",
         os: "windows",
       }).command
@@ -93,11 +94,9 @@ describe("tunnelCommand", () => {
     expect(
       buildTunnelCommandParts({
         currentOrigin: "https://localhost",
-        target: "",
+        share: classifyShareInput("/Users/me/site/main.html"),
         name: "my-app",
         os: "unix",
-        shareKind: "file",
-        servePath: "/Users/me/site/main.html",
       }).command
     ).toBe(
       [
@@ -110,11 +109,9 @@ describe("tunnelCommand", () => {
   it("quotes an option-like serve path as one shell token", () => {
     const { command } = buildTunnelCommandParts({
       currentOrigin: "https://localhost",
-      target: "",
+      share: { kind: "file", target: "", path: "-my site" },
       name: "my-app",
       os: "unix",
-      shareKind: "file",
-      servePath: "-my site",
     });
     expect(command).toContain("portal expose '--serve=-my site' --name my-app");
     expect(command).not.toContain("--serve='-my site'");
@@ -123,16 +120,14 @@ describe("tunnelCommand", () => {
   it("quotes serve paths that contain spaces per OS", () => {
     const base = {
       currentOrigin: "https://relay.example.com",
-      target: "",
       name: "my-app",
-      shareKind: "file" as const,
     };
 
     expect(
       buildTunnelCommandParts({
         ...base,
         os: "unix",
-        servePath: "/Users/me/my site/main.html",
+        share: classifyShareInput("/Users/me/my site/main.html"),
       }).command
     ).toContain("portal expose --serve '/Users/me/my site/main.html' --name my-app");
 
@@ -140,7 +135,7 @@ describe("tunnelCommand", () => {
       buildTunnelCommandParts({
         ...base,
         os: "windows",
-        servePath: "C:\\Users\\me\\site\\main.html",
+        share: classifyShareInput("C:\\Users\\me\\site\\main.html"),
       }).command
     ).toContain(`portal expose --serve 'C:\\Users\\me\\site\\main.html' --name my-app`);
   });
@@ -148,7 +143,7 @@ describe("tunnelCommand", () => {
   it("omits --name when name is blank", () => {
     const { command } = buildTunnelCommandParts({
       currentOrigin: "https://localhost",
-      target: "3000",
+      share: classifyShareInput("3000"),
       name: "",
       os: "unix",
     });
@@ -165,7 +160,7 @@ describe("tunnelCommand", () => {
   it("uses -fsSL for public relays and guards option-like targets behind --", () => {
     const { command } = buildTunnelCommandParts({
       currentOrigin: "https://relay.example.com",
-      target: "--serve=.",
+      share: classifyShareInput("--serve=."),
       name: "my-app",
       os: "unix",
     });

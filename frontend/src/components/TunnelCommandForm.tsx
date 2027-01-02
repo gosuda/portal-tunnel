@@ -45,11 +45,9 @@ export function TunnelCommandForm(): JSX.Element {
   const share = classifyShareInput(target);
   const { installBlock, runBlock, command } = buildTunnelCommandParts({
     currentOrigin,
-    target: share.target,
+    share,
     name,
     os,
-    shareKind: share.kind,
-    servePath: share.path,
   });
   const copied = copiedKey === command;
 
@@ -160,7 +158,9 @@ export function TunnelCommandForm(): JSX.Element {
           </button>
         </div>
         <p className="text-xs leading-5 text-muted-foreground dark:text-zinc-500">
-          Run <code>portal expose --help</code> for auth, routing, TLS, and TCP/UDP flags.
+          This command makes your app public without Portal sign-in. Relay discovery
+          is on, so other relays may also serve your app. Run{" "}
+          <code>portal expose --help</code> for access controls and relay options.
         </p>
       </div>
     </div>
