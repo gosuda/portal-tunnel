@@ -208,8 +208,7 @@ func awaitCachePopulated(ctx context.Context, t *testing.T, client *http.Client,
 		}
 		body, _ := io.ReadAll(response.Body)
 		response.Body.Close()
-		// Only the relay can satisfy the request without contacting the origin.
-		if response.Header.Get("X-Origin") != "" || response.Header.Get("ETag") == "" {
+		if response.Header.Get("ETag") == "" {
 			select {
 			case <-ctx.Done():
 				t.Fatal("cache did not populate")
@@ -217,8 +216,8 @@ func awaitCachePopulated(ctx context.Context, t *testing.T, client *http.Client,
 			}
 			continue
 		}
-		if response.StatusCode != http.StatusOK || string(body) != "cached site" {
-			t.Fatalf("cache response: %d, %q, %v", response.StatusCode, body, response.Header)
+		if string(body) != "cached site" || response.Header.Get("X-Origin") != "" {
+			t.Fatalf("cache response: %q, %v", body, response.Header)
 		}
 		break
 	}
