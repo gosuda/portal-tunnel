@@ -6,23 +6,28 @@ import (
 	"net"
 	"sync"
 	"time"
+
+	"github.com/quic-go/quic-go"
 )
 
 var errReverseConnectionIsRequired = errors.New("reverse connection is required")
 
 var (
-	errPoolFull   = errors.New("reverse ready queue full")
-	errPoolPaused = errors.New("reverse pool paused")
+	errPoolFull       = errors.New("reverse ready queue full")
+	errPoolPaused     = errors.New("reverse pool paused")
+	errPoolQUICActive = errors.New("reverse pool served by quic")
 )
 
-// ReversePool owns idle connections until Acquire transfers them to a caller.
-// Idle keepalives detect disconnected peers; activation framing and carriers
-// belong to the caller.
+// ReversePool owns idle connections and an optional authenticated QUIC stream
+// session until Acquire transfers a stream to a caller. Idle keepalives detect
+// disconnected TCP peers; activation framing and carriers belong to the caller.
 type ReversePool struct {
 	mu            sync.Mutex
 	cond          *sync.Cond
 	notify        chan struct{}
 	ready         []*pooledConn
+	quicConn      *quic.Conn
+	quicStop      func() bool
 	idleInterval  time.Duration
 	readyLimit    int
 	reserved      int
@@ -43,6 +48,7 @@ type pooledConn struct {
 type offerReservation struct {
 	pool     *ReversePool
 	conn     net.Conn
+	gen      uint64
 	finished bool
 }
 
@@ -77,11 +83,14 @@ func (p *ReversePool) ReserveOffer(conn net.Conn) (*offerReservation, error) {
 	if p.closing {
 		return nil, net.ErrClosed
 	}
+	if p.hasActiveQUICLocked() {
+		return nil, errPoolQUICActive
+	}
 	if p.readyLimit > 0 && len(p.ready)+p.reserved+p.probing >= p.readyLimit {
 		return nil, errPoolFull
 	}
 	p.reserved++
-	return &offerReservation{pool: p, conn: conn}, nil
+	return &offerReservation{pool: p, conn: conn, gen: p.pauseGen}, nil
 }
 
 func (r *offerReservation) Commit() error {
@@ -96,6 +105,10 @@ func (r *offerReservation) Commit() error {
 	if p.paused {
 		p.cond.Broadcast()
 		return errPoolPaused
+	}
+	if p.hasActiveQUICLocked() || r.gen != p.pauseGen {
+		p.cond.Broadcast()
+		return errPoolQUICActive
 	}
 	// Close drains acknowledged reservations after their ownership transfers.
 	var nextKeepalive time.Time
@@ -120,6 +133,73 @@ func (r *offerReservation) Cancel() {
 	}
 }
 
+// AttachQUIC installs an authenticated QUIC session from which Acquire and
+// TryAcquire open bidirectional reverse streams on demand. Any previously
+// attached QUIC session is replaced and closed outside the pool lock.
+func (p *ReversePool) AttachQUIC(conn *quic.Conn) error {
+	if conn == nil {
+		return errQUICBackhaulConnectionIsRequired
+	}
+	p.mu.Lock()
+	if p.closing {
+		p.mu.Unlock()
+		return net.ErrClosed
+	}
+	if p.paused {
+		p.mu.Unlock()
+		return errPoolPaused
+	}
+	p.pauseGen++
+	old := p.detachQUICLocked()
+	idle := p.detachReadyLocked()
+	p.quicConn = conn
+	p.quicStop = context.AfterFunc(conn.Context(), func() {
+		p.detachQUICIfCurrent(conn)
+	})
+	p.signalLocked()
+	p.cond.Broadcast()
+	p.mu.Unlock()
+
+	closeDetached(idle)
+	if old != nil && old != conn {
+		_ = old.CloseWithError(0, "replaced")
+	}
+	return nil
+}
+
+func (p *ReversePool) hasActiveQUICLocked() bool {
+	if p.quicConn == nil {
+		return false
+	}
+	if p.quicConn.Context().Err() != nil {
+		_ = p.detachQUICLocked()
+		return false
+	}
+	return true
+}
+
+func (p *ReversePool) detachQUICLocked() *quic.Conn {
+	old := p.quicConn
+	p.quicConn = nil
+	if p.quicStop != nil {
+		p.quicStop()
+		p.quicStop = nil
+	}
+	return old
+}
+
+func (p *ReversePool) detachQUICIfCurrent(conn *quic.Conn) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.quicConn != conn {
+		return
+	}
+	p.quicConn = nil
+	p.quicStop = nil
+	p.signalLocked()
+	p.cond.Broadcast()
+}
+
 // Acquire transfers a ready connection to its caller with no concurrent idle
 // writes. It does not write a raw/TLS start frame or retain the connection.
 func (p *ReversePool) Acquire(ctx context.Context) (net.Conn, error) {
@@ -141,6 +221,18 @@ func (p *ReversePool) acquire(ctx context.Context, wait bool) (net.Conn, error) 
 		if p.closing {
 			p.mu.Unlock()
 			return nil, net.ErrClosed
+		}
+		var qc *quic.Conn
+		if !p.paused && p.hasActiveQUICLocked() {
+			qc = p.quicConn
+		}
+		if qc != nil {
+			p.mu.Unlock()
+			streamConn, retry := p.openQUICStream(ctx, qc, wait)
+			if retry {
+				continue
+			}
+			return streamConn, nil
 		}
 		if n := len(p.ready); n > 0 {
 			c := p.ready[n-1]
@@ -165,6 +257,32 @@ func (p *ReversePool) acquire(ctx context.Context, wait bool) (net.Conn, error) 
 	}
 }
 
+func (p *ReversePool) openQUICStream(ctx context.Context, conn *quic.Conn, wait bool) (net.Conn, bool) {
+	stream, err := conn.OpenStream()
+	if err != nil {
+		if conn.Context().Err() != nil {
+			p.detachQUICIfCurrent(conn)
+			return nil, true
+		}
+		if !wait {
+			return nil, false
+		}
+		stream, err = conn.OpenStreamSync(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				p.detachQUICIfCurrent(conn)
+			}
+			return nil, true
+		}
+	}
+	wrapped := WrapQUICStream(conn, stream)
+	if ctx.Err() != nil {
+		AbortReverseStream(wrapped)
+		return nil, true
+	}
+	return wrapped, false
+}
+
 func waitNotifyForAcquire(ctx context.Context, notify <-chan struct{}) error {
 	select {
 	case <-ctx.Done():
@@ -183,10 +301,16 @@ func (p *ReversePool) Pause() (closeIdle func()) {
 	p.paused = true
 	p.pauseGen++
 	ready := p.detachReadyLocked()
-	if len(ready) == 0 {
+	qc := p.detachQUICLocked()
+	if len(ready) == 0 && qc == nil {
 		return nil
 	}
-	return func() { closeDetached(ready) }
+	return func() {
+		closeDetached(ready)
+		if qc != nil {
+			_ = qc.CloseWithError(0, "lease paused")
+		}
+	}
 }
 
 // Resume accepts offers again after Pause.
@@ -206,6 +330,7 @@ func (p *ReversePool) Close() {
 		if stop != nil {
 			close(stop)
 		}
+		qc := p.detachQUICLocked()
 		p.signalLocked()
 		for p.reserved > 0 || p.probing > 0 {
 			p.cond.Wait()
@@ -213,6 +338,9 @@ func (p *ReversePool) Close() {
 		ready := p.detachReadyLocked()
 		p.mu.Unlock()
 		closeDetached(ready)
+		if qc != nil {
+			_ = qc.CloseWithError(0, "lease closed")
+		}
 		if done != nil {
 			<-done
 		}
@@ -234,7 +362,11 @@ func closeDetached(ready []*pooledConn) {
 func (p *ReversePool) ReadyCount() int {
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	return len(p.ready)
+	ready := len(p.ready)
+	if !p.closing && !p.paused && p.hasActiveQUICLocked() {
+		ready++
+	}
+	return ready
 }
 
 func (p *ReversePool) signalLocked() {
@@ -298,7 +430,7 @@ func (p *ReversePool) probeIdle(c *pooledConn, gen uint64, now time.Time) {
 	for {
 		err := WriteKeepalive(c.Conn)
 		p.mu.Lock()
-		if err == nil && !p.closing && !p.paused && p.pauseGen == gen {
+		if err == nil && !p.closing && !p.paused && !p.hasActiveQUICLocked() && p.pauseGen == gen {
 			c.nextKeepalive = time.Now().Add(p.idleInterval)
 			p.ready = append(p.ready, c)
 			p.signalLocked()
@@ -307,7 +439,7 @@ func (p *ReversePool) probeIdle(c *pooledConn, gen uint64, now time.Time) {
 			_ = c.Close()
 			p.mu.Lock()
 		}
-		if p.pauseGen != gen {
+		if p.pauseGen != gen || p.hasActiveQUICLocked() {
 			c = nil
 		} else {
 			c = p.takeDueLocked(now)

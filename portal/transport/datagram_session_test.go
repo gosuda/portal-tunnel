@@ -19,23 +19,17 @@ import (
 )
 
 func TestDatagramSessionClearDiscardsPreviousLease(t *testing.T) {
-	s := NewDatagramSession(4, false)
+	s := NewDatagramSession(nil)
 	defer s.Close("test")
 	if err := s.SendFrame(types.DatagramFrame{FlowID: 1}); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("missing ownership should be closed: %v", err)
 	}
 	oldLease := s.leaseDone
-	s.incoming <- types.DatagramFrame{FlowID: 1, Payload: []byte("stale"), LeaseDone: oldLease}
 	s.Clear("replacement lease")
 	select {
 	case <-oldLease:
 	default:
 		t.Fatal("old lease still live")
-	}
-	s.incoming <- types.DatagramFrame{FlowID: 1, Payload: []byte("current"), LeaseDone: s.leaseDone}
-	frame, err := s.Accept(nil)
-	if err != nil || string(frame.Payload) != "current" {
-		t.Fatalf("Accept = %+v, %v", frame, err)
 	}
 	if err := s.SendFrame(types.DatagramFrame{FlowID: 1, LeaseDone: oldLease}); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("stale reply not rejected before transport: %v", err)
@@ -43,7 +37,7 @@ func TestDatagramSessionClearDiscardsPreviousLease(t *testing.T) {
 }
 
 func TestDatagramSessionReconnectPreservesLease(t *testing.T) {
-	session := NewDatagramSession(4, false)
+	session := NewDatagramSession(nil)
 	defer session.Close("test")
 	lease := bindInitialSession(t, session)
 	peer := bindReconnectSession(t, session, lease)
@@ -102,7 +96,7 @@ func verifyLeaseReplacement(t *testing.T, session *DatagramSession, lease chan s
 }
 
 func TestDatagramSessionCloseInterruptsSending(t *testing.T) {
-	session := NewDatagramSession(4, false)
+	session := NewDatagramSession(nil)
 	defer session.Close("test")
 	conn, _ := newAuthTestConnections(t)
 	if _, err := session.Bind(conn); err != nil {
@@ -130,7 +124,7 @@ func TestDatagramSessionCloseInterruptsSending(t *testing.T) {
 }
 
 func TestDatagramSessionRejectsPeerWithoutDatagrams(t *testing.T) {
-	session := NewDatagramSession(4, false)
+	session := NewDatagramSession(nil)
 	defer session.Close("test")
 	conn, _ := newAuthTestConnections(t, &quic.Config{})
 	if _, err := session.Bind(conn); err == nil {
@@ -195,15 +189,10 @@ func openAuthListener(t *testing.T, key *ecdsa.PrivateKey, der []byte) *quic.Lis
 	return listener
 }
 
-func TestDatagramSessionCloseUnblocksAccept(t *testing.T) {
-	session := NewDatagramSession(1, false)
-	closed := make(chan error, 1)
-	go func() { _, err := session.Accept(nil); closed <- err }()
+func TestDatagramSessionCloseRejectsSend(t *testing.T) {
+	session := NewDatagramSession(nil)
 	session.Close("test complete")
 	session.Close("already closed")
-	if err := <-closed; !errors.Is(err, net.ErrClosed) {
-		t.Fatalf("Accept after Close: %v", err)
-	}
 	if err := session.Send(1, []byte("closed")); !errors.Is(err, net.ErrClosed) {
 		t.Fatalf("Send after Close: %v", err)
 	}

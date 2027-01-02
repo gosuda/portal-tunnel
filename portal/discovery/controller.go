@@ -51,7 +51,6 @@ type Controller struct {
 	requireUDP      bool
 	requireTCP      bool
 	requireOverlay  bool
-	localAddress    string
 	selectionKey    []byte
 }
 
@@ -201,18 +200,7 @@ func (c *Controller) SetOverlayRequirement(requireOverlay bool) {
 	c.signal()
 }
 
-// SetLocalAddress sets the ingress identity address used by MOLS route
-// selection to derive a deterministic row index.
-func (c *Controller) SetLocalAddress(address string) {
-	if c == nil {
-		return
-	}
-	c.mu.Lock()
-	c.localAddress = address
-	c.mu.Unlock()
-}
-
-// SetSelectionKey sets the per-client secret key mixed into all MOLS ranking
+// SetSelectionKey sets the per-client secret key mixed into rendezvous ranking
 // hashes, making rankings unpredictable to outside observers and immune to
 // relay URL grinding. The sdk derives a stable key from the identity private
 // key, so rankings stay stable across restarts.
@@ -305,7 +293,6 @@ func (c *Controller) buildRouteState() routeState {
 		RequireUDP:        c.requireUDP,
 		RequireTCP:        c.requireTCP,
 		RequireOverlay:    c.requireOverlay,
-		LocalAddress:      c.localAddress,
 		SelectionKey:      append([]byte(nil), c.selectionKey...),
 	}
 }

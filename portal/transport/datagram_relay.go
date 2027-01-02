@@ -64,7 +64,7 @@ func NewRelayDatagram(identityKey types.ServiceIdentityKey, port int) *RelayData
 		newFlows:    rate.NewLimiter(defaultUDPNewFlowsPerSecond, defaultUDPNewFlowBurst),
 		dropLogs:    rate.NewLimiter(rate.Every(time.Second), 1),
 	}
-	d.session = NewDatagramSessionWithHandler(func(_, _ <-chan struct{}, frame types.DatagramFrame) bool {
+	d.session = NewDatagramSession(func(_, _ <-chan struct{}, frame types.DatagramFrame) bool {
 		d.dispatch(frame)
 		return false
 	})
