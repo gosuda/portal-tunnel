@@ -1,171 +1,143 @@
 <p align="center">
-  <img src="./logo.png" alt="Portal" width="280" />
+  <img src="./logo.png" alt="" width="150" />
+</p>
+<h1 align="center">Portal</h1>
+<p align="center">
+  <strong>随时随地访问你的 localhost。</strong><br/>
+  支持 HTTP、TCP 和 UDP 的开源隧道。可以使用公共中继，也可以自建中继。<br/>
+  无需注册、申请 API 密钥或设置端口转发。
+</p>
+<p align="center">
+  <a href="https://github.com/gosuda/portal-tunnel/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/gosuda/portal-tunnel/actions/workflows/ci.yml/badge.svg" /></a>
+  <a href="https://github.com/gosuda/portal-tunnel/releases/latest"><img alt="最新版本" src="https://img.shields.io/github/v/release/gosuda/portal-tunnel" /></a>
+  <a href="./LICENSE"><img alt="MIT 许可证" src="https://img.shields.io/github/license/gosuda/portal-tunnel" /></a>
+  <a href="https://github.com/anderspitman/awesome-tunneling"><img alt="已收录于 awesome-tunneling" src="https://img.shields.io/badge/awesome--tunneling-listed-blue" /></a>
+</p>
+<p align="center">
+  <a href="#快速上手">快速上手</a> · <a href="#常用示例">常用示例</a> · <a href="#自建中继">自建中继</a> · <a href="https://gosuda.github.io/portal-tunnel/">文档</a> · <a href="./README.md">English</a>
 </p>
 
-# Portal - 面向 localhost 的自托管中继隧道
+```sh
+portal http 3000 --name myapp
+```
 
-[![CI](https://github.com/gosuda/portal-tunnel/actions/workflows/ci.yml/badge.svg)](https://github.com/gosuda/portal-tunnel/actions/workflows/ci.yml)
-[![GitHub Release](https://img.shields.io/github/v/release/gosuda/portal-tunnel)](https://github.com/gosuda/portal-tunnel/releases/latest)
-[![License](https://img.shields.io/github/license/gosuda/portal-tunnel)](./LICENSE)
-[![awesome-tunneling](https://img.shields.io/badge/awesome--tunneling-listed-blue)](https://github.com/anderspitman/awesome-tunneling)
-
-[English](./README.md) | [简体中文](./README.zh-CN.md)
-
-<p align="center"><b>通过自托管或公共中继公开本地服务。</b><br/>无需端口转发。无需入站防火墙规则。无需手动 DNS 配置。无需账户。</p>
-
-## 为什么选择 Portal？
-
-Portal 是一个本地隧道运行时和中继网络，用于将服务发布到 Agent 互联网。它通过自托管或公共中继发布本地应用、API、工具和 Agent，把路由和安全策略保留在本地隧道进程中，彻底避免了托管厂商账户或绑卡需求。
-
-- **自托管，完全开源** - 用一条命令运行你自己的中继。MIT 许可证，无任何遥测回传，无企业版门槛。
-- **匿名中继网络** - 连接公共中继，或把自托管中继与社区中继组合成具备高可用故障转移的中继池。
-- **端到端租户 TLS** - 对于未启用缓存的 HTTPS 流暴露，TLS 在本地隧道进程中终止；中继无法查看明文或会话密钥。
-- **基于 IVNP 的覆盖网络** - 需要增强路由隐私时，反向回程流可通过独立的 IVNP 覆盖网络进行传输。
-- **内置 MITM 检测** - 主动自探测机制对比两端导出的 TLS 密钥材料，及时发现中继侧 TLS 拦截；`--ban-mitm` 会自动封禁异常中继。
-- **无需账户，无需 API Key** - 身份认证采用本地 secp256k1 密钥对（`identity.json`）与 SIWE 挑战签名。
-- **原生 x402 支付** - 支持免 gas 的 Sui USDC、Casper wCSPR 或 Nano XNO 路由级小额支付，无需传统支付处理机构。
-
-> 📖 **查看完整功能清单**：
-> 如需查看 Portal 在 CLI、Agent、SDK 和 Relay 各端支持的全部 20+ 项功能、接口支持情况及信任边界，请参阅**[权威功能清单 (Feature Inventory)](https://gosuda.github.io/portal-tunnel/features)**。
-
-## 对比
-
-| | Portal | ngrok | Cloudflare Tunnel | frp |
-|---|---|---|---|---|
-| 公共 localhost URL | **支持** | 支持 | 支持 | 支持 |
-| 自托管 | **支持** | 仅企业版 | 不支持 | 支持 |
-| 开源协议 | **MIT** | 否 | 仅客户端 | Apache 2.0 |
-| 自定义域名 | **支持** | 付费方案 | 支持 | 支持 |
-| 端到端租户 TLS | **支持（未缓存流）** | 否 | 否 | 否 |
-| MITM 自探测 | **支持（导出 TLS 密钥材料）** | 否 | 否 | 否 |
-| 多中继故障转移 | **支持** | 托管式 | 内置 | 否 |
-| 需要账户 | **不需要** | 需要 | 需要 | 不需要 |
-| 原生 x402 支付 | **支持** | 否 | 否 | 否 |
+<p align="center"><code>localhost:3000</code> → <code>https://myapp.relay.example.com</code></p>
 
 ## 快速上手
 
-### 1. 公开本地服务
+按操作系统选择安装命令，也可以[直接下载可执行文件](https://github.com/gosuda/portal-tunnel/releases/latest)。
 
-**macOS / Linux:**
-```bash
+**macOS / Linux**
+
+```sh
 curl -fsSL https://github.com/gosuda/portal-tunnel/releases/latest/download/install.sh | bash
-portal http 3000
 ```
 
-**Windows (PowerShell):**
+**Windows (PowerShell)**
+
 ```powershell
-$ProgressPreference = 'SilentlyContinue';
-irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 | iex;
-portal http 3000
+irm https://github.com/gosuda/portal-tunnel/releases/latest/download/install.ps1 | iex
 ```
 
-隧道就绪后，Portal 会打印公共 HTTPS 网址。未指定 `--name` 时，Keyless HTTP 默认分配一个随机短网址（例如 `https://sunny-otter-k7m2q6rt3vx5z4ab.<relay-domain>/`），在当前运行及重连期间保持不变，下次重启时重新生成。如需稳定的短网址，可通过 `--name myapp` 选择服务名称：名称可用时，就绪消息会打印 `short URL`（JSON 日志中的 `alias_url`）`https://myapp.<relay-domain>/`，可选的中继静态缓存（`--cache`）也仅作用于该友好短网址；启用本地 TLS（`--tls-auto` 或 `--tls-cert`/`--tls-key`）时，还会额外提供绑定身份的规范网址 `https://myapp.<address>.<relay-domain>/`（永不经过中继静态缓存）。身份文件（`identity.json`）提供可复用的签名密钥：显式传入 `--name` 不会改写已有身份文件，不同服务名可共享同一签名密钥并保持独立租约；新创建的身份文件不再保存名称，旧身份文件中保存的名称仍作为未传 `--name` 时的默认值。详见 [身份名称与网址规则](https://gosuda.github.io/portal-tunnel/cli-reference#identity-names)。更多常用示例：
+**隧道默认对外公开。** 如果应用仅供特定人员使用，请在开启隧道前[限制允许登录的用户](https://gosuda.github.io/portal-tunnel/siwe-authentication)。
 
-```bash
-# 自定义名称与显式指定中继
-portal http 3000 --name myapp --relays https://portal.example.com --discovery=false
+在本地 3000 端口启动应用，然后打开一个新终端，运行与 CLI 版本对应的命令：
 
-# 在单个域名下挂载多个本地服务
-portal http --name myapp \
-  --route /api=http://127.0.0.1:3001 \
-  --route /=http://127.0.0.1:5173
+| 版本 | 命令 |
+| --- | --- |
+| v2.9.2 及以上 | `portal http 3000` |
+| [v2.9.1](https://github.com/gosuda/portal-tunnel/tree/v2.9.1#quick-start) | `portal expose 3000` |
 
-# 专用原生 TCP 或 UDP 端口（Minecraft、SSH、数据库、游戏服务器）
-portal tcp localhost:25565 --name minecraft
-portal udp localhost:19132 --name game
+在手机上打开终端输出的 **short URL**，或者把它发给同事。按 **Ctrl+C** 即可停止隧道。
 
-# 优先使用 IVNP 覆盖网络回程路径
-portal http 3000 --overlay
+下文示例使用 v2.9.2。运行 `portal version` 查看版本，也可以[从源码构建](./cmd/portal-tunnel/README.md#building-from-source)。
+
+## 常用示例
+
+| 使用场景 | 命令 |
+| --- | --- |
+| 预览静态网站，无需另启 Web 服务器 | `portal http --serve ./dist` |
+| 在本地查看收到的 Webhook 请求 | `portal http 8080 --inspect` |
+| 要求访客使用以太坊钱包登录 | `portal http 3000 --auth siwe` |
+| 通过 [Local TLS 网址](https://gosuda.github.io/portal-tunnel/security-model#local-tls-service-namespace) 将原生 gRPC 请求转发到 h2c 服务器 | `portal http 50051 --tls-auto` |
+| 分享 Minecraft Java 版服务器 | `portal tcp 25565` |
+| 分享 UDP 游戏服务器 | `portal udp 19132` |
+
+使用 [TCP 或 UDP](https://gosuda.github.io/portal-tunnel/tcp-udp-tunneling) 时，请分享中继主机名和分配到的端口。身份验证和加密由应用自行负责。
+
+## 为什么选择 Portal？
+
+- **身份由你保管。** Portal 在本机为注册请求签名。请妥善保管 `identity.json`，不要将它提交到代码仓库。新建 HTTP 隧道时默认随机生成名称。每次运行时指定 `--name myapp` 可以申请同一个名称，但离线期间不保留该名称。
+- **自由选择中继。** 你可以从[公共中继列表](./registry.json)开始，指定信任的中继，也可以同时连接多个中继。如果一个中继离线，访客仍可通过其他中继各自的网址访问应用。
+- **在本地处理 HTTP 路由。** 对于实时转发的 HTTPS 流量，本地隧道负责 TLS、路径匹配和访问控制。调整本地服务时无需修改中继配置。
+
+## 工作原理
+
+通过同一个 HTTPS 网址访问 5173 端口上的前端和 3001 端口上的 API：
+
+```sh
+portal http --route /api=3001 --route /=5173
 ```
 
-### 2. 使用本地 AI Agent 插件
+![浏览器通过 HTTPS 连接中继。中继把密文转发到本机的 Portal，隧道将 / 转发到 5173 端口，将 /api 转发到 3001 端口。](./docs/http-routing.svg)
 
-本仓库为 Codex、Claude Code 和 Cursor 提供了两个插件：`portal-tunnel`（包含 `portal-expose` 和 `portal-connect` 技能，用于发布和访问服务）和 `portal-relay`（用于运行中继）：
+Portal **从本机主动连接**中继。访客发起请求时，中继读取主机名，通过已建立的连接转发加密数据。Portal 在本机完成 TLS 握手，转发请求时去掉匹配的路径前缀，因此 `/api/users` 会到达 `http://127.0.0.1:3001/users`。
 
-```bash
-# GitHub CLI
-gh skill install gosuda/portal-tunnel portal-tunnel/portal-expose
+## 使用 AI 编程助手
 
-# skills CLI
+为 Codex、Claude Code 或 Cursor 安装 [Portal Tunnel 插件](./plugins/portal-tunnel/README.md)，也可以只安装用于发布服务的技能：
+
+```sh
 npx skills add gosuda/portal-tunnel --skill portal-expose
 ```
 
-对你的 Agent 说：*“用 Portal 把 3000 端口上的应用公开并验证公共网址。”* 详见 [plugins/portal-tunnel/README.md](plugins/portal-tunnel/README.md) 和 [plugins/portal-relay/README.md](plugins/portal-relay/README.md)。
+> 用 Portal 分享本机 3000 端口上的应用。打开公共网址，确认页面内容与本地一致。
 
-### 3. 使用 Portal Agent 管理常驻隧道
+对于需要长期运行的服务，[Portal Agent](https://gosuda.github.io/portal-tunnel/portal-agent) 可以独立于编程助手管理多条隧道。创建 Agent 配置文件后，运行 `portal agent run --config config.toml`。
 
-需要隧道在后台或作为系统服务持久运行时：
+## 自建中继
 
-```bash
-portal agent run --config config.toml
-portal agent dashboard --config config.toml
+准备一台公网服务器和一个自己控制的域名，按照[自托管指南](https://gosuda.github.io/portal-tunnel/self-hosting)配置 DNS、证书和 Docker。建议团队中继先设置 `APPROVAL_MODE=manual`，审核通过后才允许发布者使用你的公网 IP 和带宽。
+
+将示例域名换成自己的域名，并关闭公共中继发现，让隧道**只连接指定的中继**：
+
+```sh
+portal http 3000 --relays https://relay.example.com --discovery=false
 ```
 
-配置语法与服务安装说明请参阅 [Portal Agent 指南](https://gosuda.github.io/portal-tunnel/portal-agent)。
+参阅[部署指南](https://gosuda.github.io/portal-tunnel/deployment)或 [Portal Relay 插件](./plugins/portal-relay/README.md)。如需提供公共中继，欢迎提交 Pull Request 将中继网址添加到 `registry.json`。
 
-### 运行中继，保持掌控
+## 高级功能
 
-中继会在你的公网 IP 与域名上暴露公开入口。请提前规划出站带宽、计算与端口配额及故障恢复预案，并做好应对滥用投诉以及 IP、域名或 CA 信誉风险的准备。即使已获批准的发布者及其访客同样会产生流量与资源成本，按字节/秒的流速率限制并不能保证月度流量账单上限或免除法律责任。
+- **覆盖网络。** `portal http 3000 --overlay` 优先通过 IVNP 连接隧道和中继。若不允许回退到直连中继的方式，请使用 `--overlay-require`。
+- **Direct Connect。** `portal http 3000 --direct` 为 [portal connect](https://gosuda.github.io/portal-tunnel/cli-reference#portal-connect) 客户端增加一条独立通道。普通浏览器仍通过 HTTPS 中继访问。
+- **按路由收费。** [x402 支付](https://gosuda.github.io/portal-tunnel/concepts#in-flow-x402-payments)支持使用 Sui USDC、Casper wCSPR 或 Nano XNO 为不同路由设置价格。
 
-你可以选择 **公开模式（`auto`）** 默认接受注册，或选择 **人工审批（`manual`）** 在分配资源前审核已认证的服务身份。首次部署或容量受限的中继建议启用人工审批。实际生效的模式可在 `/admin` 或公开的 `/sdk/domain` 报告中查看；已持久化的 `policy.json` 优先于启动环境变量。
+## 方案对比
 
-在新部署的 `.env` 中设置 `APPROVAL_MODE=manual` 以启用审批请求：
+按照各项目的快速入门指南，首次分享本地 Web 应用时需要做哪些准备？
 
-```bash
-git clone https://github.com/gosuda/portal-tunnel
-cd portal-tunnel && cp .env.example .env
-# 首次启动前在 .env 中设置 APPROVAL_MODE=manual 和 ADMIN_TOKEN。
-docker compose up
-```
+| 工具 | 公网入口 | 准备工作 |
+| --- | --- | --- |
+| [Portal](#快速上手) | 公共或自建中继 | 运行 CLI，自动在本机创建身份，无需账户。 |
+| [ngrok](https://ngrok.com/docs/getting-started/) | ngrok | 使用控制台提供的 authtoken 配置客户端。 |
+| [Cloudflare Quick Tunnels](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/) | 临时 `trycloudflare.com` 网址 | 运行 `cloudflared`，无需账户或域名。 |
+| [frp](https://github.com/fatedier/frp#accessing-internal-web-services-with-custom-domains-in-lan) | 自建 `frps` 服务器 | 配置 `frps`、`frpc` 和 HTTP 域名的 DNS 解析。 |
 
-生产环境配置（ACME 自动化 DNS、TCP/UDP 端口范围及策略）请参阅 [Deployment 指南](https://gosuda.github.io/portal-tunnel/deployment)。
+## 安全与信任
 
-## 端到端加密工作原理
+对于未缓存的 HTTPS 流量，负责转发的中继能看到主机名，但不会收到会话密钥。使用 **Keyless TLS** 时，中继持有证书私钥，因此仍有能力冒充服务端。`--ban-mitm` 会在自探测发现拦截时封禁该中继，但自探测只是抽样检查，无法逐一验证所有访客连接。
 
-```text
-浏览器
-  -> 中继 SNI 路由器  (仅读取路由标识，转发加密密文)
-  -> 反向会话
-  -> Portal 隧道       (在本地完成 TLS 握手，派生会话密钥)
-  -> 本地服务
-```
+[Local TLS](https://gosuda.github.io/portal-tunnel/security-model#local-tls-service-namespace) 提供绑定服务身份的网址，证书私钥由本地隧道保管。该网址永不使用中继缓存。为短网址启用 `--serve --cache` 则意味着允许中继存储文件并终止浏览器的 TLS 连接。
 
-1. **SNI 路由**：中继接收连接，仅读取 TLS ClientHello 中的 SNI 主机名以匹配租约。
-2. **密文转发**：中继在不终止 TLS 的情况下，将原始加密字节流直接转入反向会话。
-3. **本地握手**：Portal 隧道在本地机器上完成 TLS 握手；会话密钥完全在本地派生。
-4. **无私钥签名**：针对中继托管域名，隧道通过中继的 `/v1/sign` 接口获取握手转录本签名，中继始终无法获取会话密钥。
-5. **密文保护**：握手完成后，中继继续双向转发密文，无法接触任何明文应用数据。
+为敏感服务选择中继前，请阅读[安全模型](https://gosuda.github.io/portal-tunnel/security-model)和 [Keyless TLS 设计](https://gosuda.github.io/portal-tunnel/keyless-tls)。
 
-Portal 致力于最大限度降低对中继的信任需求，但尚未完全消除中继信任：持有证书私钥的恶意中继仍可能冒充端点，且自探测仅抽样检查部分连接。保障范围与例外情况请参阅 [安全模型](https://gosuda.github.io/portal-tunnel/security-model#relay-trust-reduction)，设计原理请参阅 [无私钥 TLS 详解](https://gosuda.github.io/portal-tunnel/keyless-tls)。
+## 文档
 
-## 公共中继注册表
+[快速入门](https://gosuda.github.io/portal-tunnel/getting-started) · [CLI 参考](https://gosuda.github.io/portal-tunnel/cli-reference) · [功能清单](https://gosuda.github.io/portal-tunnel/features) · [配置参考](https://gosuda.github.io/portal-tunnel/configuration) · [SDK API](https://gosuda.github.io/portal-tunnel/api-reference/sdk) · [架构](./docs/maintainer/architecture.md)
 
-Portal 默认包含官方公共中继注册表：
+## 贡献与许可证
 
-```text
-https://raw.githubusercontent.com/gosuda/portal-tunnel/main/registry.json
-```
+请参阅[贡献指南](./CONTRIBUTING.md)。隧道客户端和中继服务端均采用 [MIT 许可证](./LICENSE)。
 
-如果你运营公共 Portal 中继，欢迎提交 Pull Request 将中继 URL 添加到 `registry.json`。
-
-## 文档导航
-
-- **[功能清单 (Feature Inventory)](https://gosuda.github.io/portal-tunnel/features)** - 所有产品功能、支持接口与边界的权威清单。
-- **[快速入门 (Getting Started)](https://gosuda.github.io/portal-tunnel/getting-started)** - 安装与首次公开教程。
-- **[核心概念 (Concepts)](https://gosuda.github.io/portal-tunnel/concepts)** - 中继与隧道所有权模型、传输模式与覆盖网络。
-- **[安全模型 (Security Model)](https://gosuda.github.io/portal-tunnel/security-model)** - 租户 TLS、无私钥签名与静态缓存信任边界。
-- **[无私钥 TLS 详解 (Keyless TLS Explained)](https://gosuda.github.io/portal-tunnel/keyless-tls)** - 转录本签名、MITM 自探测与委托机制详解。
-- **[CLI 参考 (CLI Reference)](https://gosuda.github.io/portal-tunnel/cli-reference)** - 完整命令行参数与使用说明。
-- **[Portal Agent](https://gosuda.github.io/portal-tunnel/portal-agent)** - 多隧道持久化管理与交互式仪表盘。
-- **[自托管指南 (Self-Hosting)](https://gosuda.github.io/portal-tunnel/self-hosting)** - 部署与管理自有中继。
-- **[配置参考 (Configuration)](https://gosuda.github.io/portal-tunnel/configuration)** - 环境变量与配置选项说明。
-- **[API 参考 (API Reference)](https://gosuda.github.io/portal-tunnel/api-reference)** - 中继网络协议与客户端 API。
-- **[维护者架构 (Maintainer Architecture)](docs/maintainer/architecture.md)** - 内部 Go 包结构与数据流说明。
-
-## 贡献
-
-请参阅 [CONTRIBUTING.md](CONTRIBUTING.md)。
-
-## 许可证
-
-MIT License - 详见 [LICENSE](LICENSE)。
+[![Built with Depot](https://depot.dev/badges/built-with-depot.svg)](https://depot.dev?utm_source=gosuda)

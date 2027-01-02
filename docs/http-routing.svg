@@ -1,0 +1,73 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 896 232" width="896" height="232" role="img" aria-labelledby="title desc">
+  <title id="title">One public HTTPS URL, two local services</title>
+  <desc id="desc">The relay passes the encrypted stream from the browser to Portal. On your machine, Portal terminates TLS and routes /api to port 3001 and other paths to port 5173.</desc>
+  <defs>
+    <pattern id="grid" width="16" height="16" patternUnits="userSpaceOnUse">
+      <circle cx="8" cy="8" r="1" fill="#34465d"/>
+    </pattern>
+    <radialGradient id="glow">
+      <stop stop-color="#0298d2" stop-opacity=".45"/>
+      <stop offset="1" stop-color="#0298d2" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="ring" x2=".8" y2="1">
+      <stop stop-color="#d5ffff"/>
+      <stop offset=".5" stop-color="#13ddff"/>
+      <stop offset="1" stop-color="#268cff"/>
+    </linearGradient>
+    <g id="lock" stroke="#5de8ed" stroke-width="2.5" fill="#102736">
+      <rect x="-17" y="-17" width="34" height="34" rx="17" stroke="#225967" stroke-width="1.5"/>
+      <path d="M-5-1v-4a5 5 0 0 1 10 0v4" fill="none"/>
+      <rect x="-8" y="-1" width="16" height="11" rx="3" fill="#5de8ed" stroke="none"/>
+    </g>
+    <g id="server">
+      <rect width="82" height="21" rx="5" fill="#142c40" stroke="#8cc9dd" stroke-width="2"/>
+      <circle cx="12" cy="10.5" r="3" fill="#5de8ed"/>
+      <path d="M47 10.5h23" stroke="#6892aa" stroke-width="3" stroke-linecap="round"/>
+    </g>
+  </defs>
+  <rect width="896" height="232" rx="18" fill="#0c1524"/>
+  <rect width="896" height="232" rx="18" fill="url(#grid)" opacity=".6"/>
+  <rect x="418" y="16" width="462" height="200" rx="14" stroke="#335369" stroke-width="1.5" fill="#101f30"/>
+  <ellipse cx="508" cy="112" rx="90" ry="96" fill="url(#glow)"/>
+  <path d="M133 111H509" fill="none" stroke="#4edce5" stroke-width="3" stroke-dasharray="5 7" stroke-linecap="round"/>
+  <use href="#lock" x="191" y="111"/>
+  <use href="#lock" x="391" y="111"/>
+  <g transform="translate(40 76)" stroke-linejoin="round">
+    <rect width="96" height="70" rx="9" fill="#142c40" stroke="#8cc9dd" stroke-width="2.5"/>
+    <path d="M0 18H96" stroke="#8cc9dd" stroke-width="2"/>
+    <path d="M11 9h1m7 0h1m7 0h1" stroke="#5de8ed" stroke-width="4" stroke-linecap="round"/>
+    <path d="M36 32 62 45 51 48 47 59Z" fill="#5de8ed" stroke="#5de8ed" stroke-width="2"/>
+  </g>
+  <use href="#server" x="250" y="75"/>
+  <use href="#server" x="250" y="101"/>
+  <use href="#server" x="250" y="127"/>
+  <g fill="none" stroke="#72d9bd" stroke-width="2.5">
+    <path d="M510 111H559Q579 111 579 91V86Q579 70 595 70H695"/>
+    <path d="M559 111Q579 111 579 131V136Q579 152 595 152H695"/>
+  </g>
+  <path d="M690 64l10 6-10 6zM690 146l10 6-10 6z" fill="#72d9bd"/>
+  <g transform="translate(508 111) rotate(17)" fill="none" stroke="url(#ring)">
+    <ellipse rx="26" ry="46" stroke-width="15" opacity=".12"/>
+    <ellipse rx="26" ry="46" stroke-width="6" fill="#082038"/>
+    <ellipse rx="22" ry="43" stroke-width="2" stroke="#bcffff"/>
+    <ellipse rx="16" ry="37" stroke-width="2" opacity=".45"/>
+  </g>
+  <g font-family="system-ui, sans-serif" text-anchor="middle" font-size="20" font-weight="600" fill="#eef6ff">
+    <text x="88" y="184">Browser</text>
+    <text x="291" y="184">Relay</text>
+    <text x="508" y="184">Portal</text>
+    <text x="646" y="41" font-size="14" letter-spacing="2" fill="#a6bbd0">YOUR MACHINE</text>
+  </g>
+  <g font-family="ui-monospace, Consolas, monospace" text-anchor="middle" font-size="20" fill="#9af3d9">
+    <rect x="612" y="55" width="40" height="30" rx="7" fill="#153737"/>
+    <text x="632" y="77">/</text>
+    <rect x="598" y="137" width="68" height="30" rx="7" fill="#153737"/>
+    <text x="632" y="159">/api</text>
+    <g fill="#172f39" stroke="#46796f" stroke-width="1.5">
+      <rect x="704" y="46" width="150" height="48" rx="9"/>
+      <rect x="704" y="128" width="150" height="48" rx="9"/>
+    </g>
+    <text x="779" y="77">Web :5173</text>
+    <text x="779" y="159">API :3001</text>
+  </g>
+</svg>
