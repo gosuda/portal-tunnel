@@ -31,7 +31,6 @@ type connectFlags struct {
 	expectedAddress string
 	relayedOnly     bool
 	lan             bool
-	inboundDirect   bool
 	ivnpListen      string
 	stateDir        string
 	participation   string
@@ -50,10 +49,9 @@ func registerConnectFlags(fs *flag.FlagSet, flags *connectFlags, env *cli.Env) {
 	fs.StringVar(&flags.expectedAddress, "expected-address", "", "Pin expected Portal 0x... service identity address and verify it against the DirectStatement signature")
 	env.Bool(fs, &flags.relayedOnly, "relayed-only", false, "Disable 0-hop direct and LAN shortcuts; use relayed IVNP hops only", "DIRECT_RELAYED_ONLY")
 	env.Bool(fs, &flags.lan, "lan", false, "Enable 0-hop local LAN direct discovery (ignored with --relayed-only)", "DIRECT_LAN")
-	fs.BoolVar(&flags.inboundDirect, "enable-inbound-direct", true, "Open an IVNP listener with AutoNAT for hole punching unless relayed-only or participation=client")
 	env.String(fs, &flags.ivnpListen, "ivnp-listen", "", "Optional IVNP transport bind address (host:port)", "DIRECT_LISTEN")
 	env.String(fs, &flags.stateDir, "state-dir", "", "Optional persistent IVNP state directory (NetDB cache and key)", "DIRECT_STATE_DIR")
-	env.String(fs, &flags.participation, "participation", "", "IVNP participation mode: client (outbound-only), off (inbound default), light, warm, or contributor", "DIRECT_PARTICIPATION")
+	env.String(fs, &flags.participation, "participation", "", "IVNP participation mode: off (default inbound hole-punching, no transit), client (outbound-only), light, warm, or contributor", "DIRECT_PARTICIPATION")
 	fs.IntVar(&flags.hops, "hops", ivnpnet.DefaultOverlayHops, "IVNP hops per direction (1-3)")
 	fs.BoolVar(&flags.i2pFallback, "i2p-fallback", false, "Enable public I2P (netId=2) as a non-contributing staggered fallback network")
 	env.String(fs, &flags.meshConfig, "mesh-config", "", "Optional dedicated IVNP mesh JSON configuration file", "DIRECT_MESH_CONFIG")
@@ -113,16 +111,15 @@ func runConnectCommand(args []string) error {
 
 	relayedOnly := flags.relayedOnly || target.RelayedOnly
 	dialer, err := direct.NewDialer(ctx, direct.DialerConfig{
-		StateDir:            flags.stateDir,
-		Listen:              flags.ivnpListen,
-		Participation:       part,
-		LAN:                 flags.lan,
-		RelayedOnly:         relayedOnly,
-		PrivateOnly:         !flags.defaultRelays,
-		EnableInboundDirect: flags.inboundDirect,
-		I2PFallback:         flags.i2pFallback,
-		Hops:                flags.hops,
-		MeshConfigPath:      flags.meshConfig,
+		StateDir:       flags.stateDir,
+		Listen:         flags.ivnpListen,
+		Participation:  part,
+		LAN:            flags.lan,
+		RelayedOnly:    relayedOnly,
+		PrivateOnly:    !flags.defaultRelays,
+		I2PFallback:    flags.i2pFallback,
+		Hops:           flags.hops,
+		MeshConfigPath: flags.meshConfig,
 	})
 	if err != nil {
 		return err

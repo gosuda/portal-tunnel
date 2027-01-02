@@ -1,7 +1,6 @@
 package discovery
 
 import (
-	"slices"
 	"strings"
 	"time"
 
@@ -47,42 +46,6 @@ const (
 	relayVerified
 )
 
-type percentileTracker struct {
-	samples []float64
-}
-
-func (pt *percentileTracker) add(rtt time.Duration) {
-	pt.samples = append(pt.samples, float64(rtt))
-	if len(pt.samples) > 100 {
-		pt.samples = pt.samples[1:]
-	}
-}
-
-func (pt *percentileTracker) get(p float64) time.Duration {
-	if len(pt.samples) == 0 {
-		return 0
-	}
-	if len(pt.samples) == 1 {
-		return time.Duration(pt.samples[0])
-	}
-	percent := p * 100
-	if !(percent > 0 && percent <= 100) {
-		return 0
-	}
-
-	var scratch [100]float64
-	samples := scratch[:len(pt.samples)]
-	copy(samples, pt.samples)
-	slices.Sort(samples)
-	rank := (percent / 100) * float64(len(samples)-1)
-	k := int(rank)
-	value := samples[k]
-	if k+1 < len(samples) {
-		value += (rank - float64(k)) * (samples[k+1] - samples[k])
-	}
-	return time.Duration(value)
-}
-
 type relayState struct {
 	Descriptor types.RelayDescriptor
 	Bootstrap  bool
@@ -93,7 +56,6 @@ type relayState struct {
 
 	DiscoveryRTT   time.Duration
 	DiscoveryRTTAt time.Time
-	RTTTracker     percentileTracker
 
 	discoveryFailures      int
 	activeFailures         int
@@ -120,16 +82,6 @@ func (state relayState) effectiveRTT() time.Duration {
 	return rtt
 }
 
-func (state relayState) pressure() float64 {
-	p50 := float64(state.RTTTracker.get(0.50))
-	p90 := float64(state.RTTTracker.get(0.90))
-
-	if p50 > 0 && p90 > p50 {
-		return (p90 - p50) / p50
-	}
-	return 0
-}
-
 func newRelayState(relayURL string) relayState {
 	return relayState{
 		Descriptor: types.RelayDescriptor{
@@ -149,7 +101,6 @@ type routeState struct {
 	RequireUDP        bool
 	RequireTCP        bool
 	RequireOverlay    bool
-	LocalAddress      string
 	SelectionKey      []byte
 }
 

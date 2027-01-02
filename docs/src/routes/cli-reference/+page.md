@@ -258,11 +258,10 @@ router port mappings for hole punching. This does not enable transit or
 floodfill service, even on a dedicated mesh. To relay other peers' traffic,
 explicitly select `light`, `warm`, or `contributor` participation.
 
-`--enable-inbound-direct=false`, `--participation=client`, and relayed-only
-connections (including a service's signed restriction) are outbound-only.
-`--participation=off` disables transit and never overrides an inbound opt-out.
-Outbound-only connections reject transit participation and `--lan`, except
-that relayed-only connections ignore `--lan`.
+`--participation=client` and relayed-only connections (including a service's
+signed restriction) run outbound-only without opening an inbound listener or
+mapping ports. Outbound-only connections reject transit participation and
+`--lan`, except that relayed-only connections ignore `--lan`.
 
 For private Direct Connect, set `--discovery=false` on `expose` and
 `--default-relays=false` on `connect`. Each side independently excludes public
@@ -300,7 +299,6 @@ tunnel runs.
 | `--expected-address` | string | | Pin expected Portal `0x...` service identity address and verify against the signed `direct_statement` |
 | `--relayed-only` | bool | `false` | Disable 0-hop direct and LAN shortcuts; use relayed IVNP hops only (env: `DIRECT_RELAYED_ONLY`) |
 | `--lan` | bool | `false` | Enable 0-hop local LAN direct discovery (ignored with `--relayed-only`, env: `DIRECT_LAN`) |
-| `--enable-inbound-direct` | bool | `true` | Open an inbound IVNP listener with AutoNAT unless relayed-only or using `--participation=client` |
 | `--ivnp-listen` | string | | Optional IVNP transport bind address (`IP:port` or `:port`, not a host name; env: `DIRECT_LISTEN`) |
 | `--state-dir` | path | | Optional persistent IVNP state directory (env: `DIRECT_STATE_DIR`) |
 | `--participation` | string | `off` | IVNP participation: `client` (outbound only), `off` (no transit), `light`, `warm`, or `contributor` (env: `DIRECT_PARTICIPATION`). Applies to public IVNP, LAN and dedicated meshes. |

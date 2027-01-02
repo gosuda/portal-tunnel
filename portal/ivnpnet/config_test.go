@@ -41,15 +41,23 @@ func TestConfigDefaultsAndRolePolicies(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Normalize(RoleEphemeralCLI): %v", err)
 	}
-	if cli.Participation != ParticipationClient || cli.EffectiveTransit() {
-		t.Fatalf("ephemeral CLI = part:%q transit:%v", cli.Participation, cli.EffectiveTransit())
+	if cli.Participation != ParticipationOff || cli.EffectiveTransit() {
+		t.Fatalf("default CLI = part:%q transit:%v", cli.Participation, cli.EffectiveTransit())
+	}
+
+	relayedCLI, err := (Config{Role: RoleEphemeralCLI, RelayedOnly: true}).Normalize()
+	if err != nil {
+		t.Fatalf("Normalize(RoleEphemeralCLI RelayedOnly): %v", err)
+	}
+	if relayedCLI.Participation != ParticipationClient || relayedCLI.EffectiveTransit() {
+		t.Fatalf("relayed CLI = part:%q transit:%v", relayedCLI.Participation, relayedCLI.EffectiveTransit())
 	}
 
 	if _, err := (Config{Role: RoleRelay, Participation: ParticipationClient}).Normalize(); !errors.Is(err, ErrInvalidParticipation) {
 		t.Fatalf("relay+client err = %v, want ErrInvalidParticipation", err)
 	}
-	if _, err := (Config{Role: RoleEphemeralCLI, Participation: ParticipationLight}).Normalize(); !errors.Is(err, ErrInvalidParticipation) {
-		t.Fatalf("outbound-only CLI+light err = %v, want ErrInvalidParticipation", err)
+	if _, err := (Config{Role: RoleEphemeralCLI, RelayedOnly: true, Participation: ParticipationLight}).Normalize(); !errors.Is(err, ErrInvalidParticipation) {
+		t.Fatalf("relayed-only CLI+light err = %v, want ErrInvalidParticipation", err)
 	}
 }
 

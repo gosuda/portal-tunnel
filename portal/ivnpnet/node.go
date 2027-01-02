@@ -200,8 +200,9 @@ func (n *Node) DialStream(ctx context.Context, destination, port string) (net.Co
 	return conn, nil
 }
 
-// ListenPacket opens an authenticated Datagram2 listener on the node's primary
-// overlay network (preferring a dedicated mesh or ivnp_net over lan).
+// ListenPacket opens an authenticated IVNP session datagram (protocol 241)
+// listener on the node's primary overlay network (preferring a dedicated mesh
+// or ivnp_net over lan).
 func (n *Node) ListenPacket(ctx context.Context, port string) (net.PacketConn, error) {
 	if n == nil || n.dest == nil {
 		return nil, net.ErrClosed
@@ -213,8 +214,8 @@ func (n *Node) ListenPacket(ctx context.Context, port string) (net.PacketConn, e
 	return n.ListenPacketNetwork(ctx, netName, port)
 }
 
-// ListenPacketNetwork opens an authenticated Datagram2 (protocol 19) listener
-// on a specific configured IVNP network handle (e.g. "ivnp_net", "lan", "mesh_200").
+// ListenPacketNetwork opens an authenticated IVNP session datagram (protocol 241)
+// listener on a specific configured IVNP network handle (e.g. "ivnp_net", "lan", "mesh_200").
 func (n *Node) ListenPacketNetwork(ctx context.Context, network, port string) (net.PacketConn, error) {
 	if n == nil || n.dest == nil {
 		return nil, net.ErrClosed
@@ -227,129 +228,7 @@ func (n *Node) ListenPacketNetwork(ctx context.Context, network, port string) (n
 	if !strings.HasPrefix(addr, ":") {
 		addr = ":" + addr
 	}
-	return n.dest.ListenPacketContext(ctx, netName+"-datagram2", addr)
-}
-
-// UnauthPacketConn wraps an IVNP claimed-source datagram socket (Datagram3,
-// protocol 20) with zero per-packet identity signing/verification while reusing
-// IVNP's established ECIES-X25519 ExistingSession ratchet (unlike Raw proto 18,
-// which forces an unbound NewSession handshake on every packet).
-// Callers must provide their own end-to-end session authentication and anti-replay layer.
-type UnauthPacketConn struct {
-	conn *ivnp.UnauthPacketConn
-}
-
-// ReadPacket reads one datagram payload into p.
-func (c *UnauthPacketConn) ReadPacket(p []byte) (int, error) {
-	if c == nil || c.conn == nil {
-		return 0, net.ErrClosed
-	}
-	n, _, err := c.conn.ReadPacket(p)
-	return n, err
-}
-
-// WriteTo sends one datagram payload to addr (created via ParsePacketAddr).
-func (c *UnauthPacketConn) WriteTo(p []byte, addr net.Addr) (int, error) {
-	if c == nil || c.conn == nil {
-		return 0, net.ErrClosed
-	}
-	var target ivnp.Addr
-	switch v := addr.(type) {
-	case ivnp.Addr:
-		target = v
-	case *ivnp.Addr:
-		if v != nil {
-			target = *v
-		}
-	default:
-		return 0, ErrMissingPeerIdentity
-	}
-	if target.Hash == (ivnp.Hash{}) || target.Port == 0 {
-		return 0, ErrMissingPeerIdentity
-	}
-	return c.conn.WriteTo(p, target)
-}
-
-// LocalPort returns the local virtual IVNP port bound by this socket.
-func (c *UnauthPacketConn) LocalPort() uint16 {
-	if c == nil || c.conn == nil {
-		return 0
-	}
-	return c.conn.LocalAddr().Port
-}
-
-// MaxPayloadSize returns the maximum payload size accepted by WriteTo.
-func (c *UnauthPacketConn) MaxPayloadSize() int {
-	if c == nil || c.conn == nil {
-		return 0
-	}
-	return c.conn.MaxPayloadSize()
-}
-
-// SetDeadline sets both read and write deadlines on the underlying socket.
-func (c *UnauthPacketConn) SetDeadline(t time.Time) error {
-	if c == nil || c.conn == nil {
-		return net.ErrClosed
-	}
-	return c.conn.SetDeadline(t)
-}
-
-// SetReadDeadline sets the read deadline on the underlying socket.
-func (c *UnauthPacketConn) SetReadDeadline(t time.Time) error {
-	if c == nil || c.conn == nil {
-		return net.ErrClosed
-	}
-	return c.conn.SetReadDeadline(t)
-}
-
-// SetWriteDeadline sets the write deadline on the underlying socket.
-func (c *UnauthPacketConn) SetWriteDeadline(t time.Time) error {
-	if c == nil || c.conn == nil {
-		return net.ErrClosed
-	}
-	return c.conn.SetWriteDeadline(t)
-}
-
-// Close closes the underlying packet socket.
-func (c *UnauthPacketConn) Close() error {
-	if c == nil || c.conn == nil {
-		return nil
-	}
-	return c.conn.Close()
-}
-
-// ListenDatagram3 opens an IVNP Datagram3 (protocol 20) packet socket on the
-// node's primary overlay network, matching ListenPacket's network selection.
-func (n *Node) ListenDatagram3(ctx context.Context, port string) (*UnauthPacketConn, error) {
-	if n == nil || n.dest == nil {
-		return nil, net.ErrClosed
-	}
-	netName := n.primaryPacketNetwork()
-	if netName == "" {
-		return nil, errors.New("ivnpnet: no IVNP network available for datagram3 listener")
-	}
-	return n.ListenDatagram3Network(ctx, netName, port)
-}
-
-// ListenDatagram3Network opens an IVNP Datagram3 (protocol 20) packet socket on
-// a specific configured IVNP network handle (e.g. "ivnp_net", "lan", "mesh_200").
-func (n *Node) ListenDatagram3Network(ctx context.Context, network, port string) (*UnauthPacketConn, error) {
-	if n == nil || n.dest == nil {
-		return nil, net.ErrClosed
-	}
-	netName := strings.TrimSpace(network)
-	if netName == "" {
-		return nil, errors.New("ivnpnet: network name is required for datagram3 listener")
-	}
-	addr := strings.TrimSpace(port)
-	if !strings.HasPrefix(addr, ":") {
-		addr = ":" + addr
-	}
-	conn, err := n.dest.ListenUnauthPacketContext(ctx, netName+"-datagram3", addr)
-	if err != nil {
-		return nil, err
-	}
-	return &UnauthPacketConn{conn: conn}, nil
+	return n.dest.ListenPacketContext(ctx, netName+"-session", addr)
 }
 
 func (n *Node) primaryPacketNetwork() string {
@@ -383,9 +262,7 @@ func ParsePacketAddr(destination, port string) (net.Addr, error) {
 	return ivnp.ParseAddr(net.JoinHostPort(dest, portStr))
 }
 
-// PacketSourceDestination extracts the cryptographically authenticated sender
-// .b32.i2p address from a Datagram2 net.Addr returned by PacketConn.ReadFrom.
-func PacketSourceDestination(addr net.Addr) (string, error) {
+func packetAddrValue(addr net.Addr) (ivnp.Addr, bool) {
 	var peer ivnp.Addr
 	switch v := addr.(type) {
 	case ivnp.Addr:
@@ -395,9 +272,27 @@ func PacketSourceDestination(addr net.Addr) (string, error) {
 			peer = *v
 		}
 	default:
-		return "", ErrMissingPeerIdentity
+		return ivnp.Addr{}, false
 	}
 	if peer.Hash == (ivnp.Hash{}) || peer.Port == 0 {
+		return ivnp.Addr{}, false
+	}
+	return peer, true
+}
+
+// PacketAddrEqual reports whether a and b are valid, identical IVNP packet
+// addresses matching both authenticated destination hash and virtual port.
+func PacketAddrEqual(a, b net.Addr) bool {
+	pa, okA := packetAddrValue(a)
+	pb, okB := packetAddrValue(b)
+	return okA && okB && pa == pb
+}
+
+// PacketSourceDestination extracts the cryptographically authenticated sender
+// .b32.i2p address from an IVNP net.Addr returned by PacketConn.ReadFrom.
+func PacketSourceDestination(addr net.Addr) (string, error) {
+	peer, ok := packetAddrValue(addr)
+	if !ok {
 		return "", ErrMissingPeerIdentity
 	}
 	host, _, err := net.SplitHostPort(peer.String())
@@ -516,6 +411,12 @@ func (n *Node) Close() error {
 // exceeded the caller's read buffer and was truncated.
 func IsMessageTruncated(err error) bool {
 	return errors.Is(err, ivnp.ErrMessageTruncated)
+}
+
+// IsAddressInUse reports whether err indicates the requested IVNP virtual port
+// is already bound on the destination.
+func IsAddressInUse(err error) bool {
+	return errors.Is(err, ivnp.ErrAddressInUse)
 }
 
 // PeerDestination extracts the cryptographically authenticated peer .b32.i2p address
@@ -706,7 +607,7 @@ func resolveListenAdvertise(cfg Config) (bindAddr, advAddr netip.AddrPort, err e
 }
 
 func isOutboundOnly(cfg Config) bool {
-	return cfg.Role == RoleEphemeralCLI && !cfg.EnableInboundDirect
+	return cfg.Participation == ParticipationClient
 }
 
 func overlayListenOptions(cfg Config, bindAddr netip.AddrPort) []ivnp.NetworkOption {
