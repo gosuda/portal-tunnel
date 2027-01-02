@@ -158,7 +158,7 @@ type Config struct {
 	PrivateOnly bool
 	// Participation sets ivnp_net contribution policy. Empty selects the role default:
 	// RoleRelay -> contributor (with DefaultRelayMaxTransitTunnels / DefaultRelayMaxTransitBPS),
-	// RoleAgent -> off, RoleEphemeralCLI -> client.
+	// RoleAgent and inbound CLI -> off, outbound-only CLI -> client.
 	Participation Participation
 	// MaxTransitTunnels bounds concurrent transit tunnels when transit is enabled.
 	// Zero uses the role default (512 on RoleRelay, 32 on RoleAgent light; uncapped on warm).
@@ -172,7 +172,7 @@ type Config struct {
 	// Public I2P always runs as ParticipationOnDemand (or ParticipationClient on CLI)
 	// and never contributes transit by default.
 	I2PFallback bool
-	// LAN enables the local direct LAN network (netId=109) for RoleAgent.
+	// LAN enables the local direct LAN network (netId=109) for listeners and inbound CLI.
 	LAN bool
 	// RelayedOnly disables 0-hop direct shortcuts and live roaming across LAN/ivnp_net.
 	// Always enforced on RoleRelay.
@@ -398,25 +398,32 @@ func (c Config) Normalize() (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
-	if part == "" {
-		switch c.Role {
-		case RoleRelay:
+	if c.Role == RoleRelay {
+		c.RelayedOnly = true
+		if part == ParticipationClient {
+			return Config{}, fmt.Errorf("%w: relay role cannot use client participation", ErrInvalidParticipation)
+		}
+		if part == "" {
 			part = ParticipationContributor
-		case RoleAgent:
-			part = ParticipationOff
-		case RoleEphemeralCLI:
-			if c.EnableInboundDirect {
-				part = ParticipationOff
-			} else {
-				part = ParticipationClient
-			}
 		}
 	}
-	if c.Role == RoleRelay && part == ParticipationClient {
-		return Config{}, fmt.Errorf("%w: relay role cannot use client participation", ErrInvalidParticipation)
+	if c.RelayedOnly {
+		c.LAN = false
 	}
-	if c.Role == RoleEphemeralCLI && !c.EnableInboundDirect && part != ParticipationClient {
-		return Config{}, fmt.Errorf("%w: outbound-only ephemeral CLI must use client participation", ErrInvalidParticipation)
+	if part == "" {
+		part = ParticipationOff
+	}
+	if c.Role == RoleEphemeralCLI {
+		c.EnableInboundDirect = c.EnableInboundDirect && !c.RelayedOnly && part != ParticipationClient
+		if !c.EnableInboundDirect {
+			if c.LAN {
+				return Config{}, errors.New("ivnpnet: LAN discovery requires inbound Direct Connect")
+			}
+			if part != ParticipationClient && part != ParticipationOff {
+				return Config{}, fmt.Errorf("%w: outbound-only CLI cannot participate in transit", ErrInvalidParticipation)
+			}
+			part = ParticipationClient
+		}
 	}
 	c.Participation = part
 
@@ -428,8 +435,6 @@ func (c Config) Normalize() (Config, error) {
 	}
 	switch c.Role {
 	case RoleRelay:
-		c.RelayedOnly = true
-		c.LAN = false
 		if c.Participation == ParticipationContributor || c.Participation == ParticipationLight {
 			if c.MaxTransitTunnels == 0 {
 				c.MaxTransitTunnels = DefaultRelayMaxTransitTunnels
@@ -438,7 +443,7 @@ func (c Config) Normalize() (Config, error) {
 				c.MaxTransitBPS = DefaultRelayMaxTransitBPS
 			}
 		}
-	case RoleAgent:
+	case RoleAgent, RoleEphemeralCLI:
 		if c.Participation == ParticipationLight {
 			if c.MaxTransitTunnels == 0 {
 				c.MaxTransitTunnels = DefaultAgentMaxTransitTunnels
@@ -486,7 +491,7 @@ func (c Config) Normalize() (Config, error) {
 		if c.Mesh != nil && !c.Mesh.ExclusiveEffective() {
 			return Config{}, errors.New("ivnpnet: private Direct Connect requires an exclusive mesh")
 		}
-		if c.Mesh == nil && (c.Role != RoleAgent || !c.LAN || c.RelayedOnly) {
+		if c.Mesh == nil && !c.LAN {
 			return Config{}, errors.New("ivnpnet: private Direct Connect requires an explicit LAN or exclusive mesh")
 		}
 	}
@@ -496,7 +501,7 @@ func (c Config) Normalize() (Config, error) {
 
 // EffectiveTransit reports whether this config accepts transit tunnels on any network.
 func (c Config) EffectiveTransit() bool {
-	if c.Mesh != nil && (c.Role != RoleEphemeralCLI || c.EnableInboundDirect) {
+	if c.Mesh != nil && c.Role != RoleEphemeralCLI {
 		return true
 	}
 	switch c.Participation {

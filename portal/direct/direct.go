@@ -344,13 +344,8 @@ type Dialer struct {
 
 // NewDialer starts an embedded IVNP node configured for Direct Connect dialing.
 func NewDialer(ctx context.Context, cfg DialerConfig) (*Dialer, error) {
-	role := ivnpnet.RoleEphemeralCLI
-	enableLAN := cfg.LAN && !cfg.RelayedOnly
-	if enableLAN || cfg.EnableInboundDirect || (cfg.Participation != "" && cfg.Participation != ivnpnet.ParticipationClient) {
-		role = ivnpnet.RoleAgent
-	}
 	nodeCfg := ivnpnet.Config{
-		Role:                role,
+		Role:                ivnpnet.RoleEphemeralCLI,
 		PrivateOnly:         cfg.PrivateOnly,
 		StateDir:            cfg.StateDir,
 		Listen:              cfg.Listen,
@@ -359,7 +354,7 @@ func NewDialer(ctx context.Context, cfg DialerConfig) (*Dialer, error) {
 		Participation:       cfg.Participation,
 		Hops:                cfg.Hops,
 		I2PFallback:         cfg.I2PFallback,
-		LAN:                 enableLAN,
+		LAN:                 cfg.LAN,
 		RelayedOnly:         cfg.RelayedOnly,
 		EnableInboundDirect: cfg.EnableInboundDirect,
 		Mesh:                cfg.Mesh,

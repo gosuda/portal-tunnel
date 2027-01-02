@@ -253,10 +253,16 @@ for why endpoint policy and network routing are separate, and
 
 ## `portal connect`
 
-`portal connect` now opens an inbound IVNP listener by default and may request
-router port mappings for hole punching. For outbound-only use, pass
-`--enable-inbound-direct=false` without LAN or transit participation.
-`--relayed-only` also disables the default inbound shortcut.
+`portal connect` opens an inbound IVNP listener by default and may request
+router port mappings for hole punching. This does not enable transit or
+floodfill service, even on a dedicated mesh. To relay other peers' traffic,
+explicitly select `light`, `warm`, or `contributor` participation.
+
+`--enable-inbound-direct=false`, `--participation=client`, and relayed-only
+connections (including a service's signed restriction) are outbound-only.
+`--participation=off` disables transit and never overrides an inbound opt-out.
+Outbound-only connections reject transit participation and `--lan`, except
+that relayed-only connections ignore `--lan`.
 
 For private Direct Connect, set `--discovery=false` on `expose` and
 `--default-relays=false` on `connect`. Each side independently excludes public
@@ -297,7 +303,7 @@ tunnel runs.
 | `--enable-inbound-direct` | bool | `true` | Open an inbound IVNP listener with AutoNAT unless relayed-only or using `--participation=client` |
 | `--ivnp-listen` | string | | Optional IVNP transport bind address (`IP:port` or `:port`, not a host name; env: `DIRECT_LISTEN`) |
 | `--state-dir` | path | | Optional persistent IVNP state directory (env: `DIRECT_STATE_DIR`) |
-| `--participation` | string | `off` | IVNP participation: `client` (outbound-only default when inbound and LAN are disabled), `off`, `light`, `warm`, or `contributor` (env: `DIRECT_PARTICIPATION`). Inbound dedicated mesh nodes contribute transit within the mesh. |
+| `--participation` | string | `off` | IVNP participation: `client` (outbound only), `off` (no transit), `light`, `warm`, or `contributor` (env: `DIRECT_PARTICIPATION`). Applies to public IVNP, LAN and dedicated meshes. |
 | `--hops` | int | `1` | IVNP hops per direction (`1..3`) |
 | `--i2p-fallback` | bool | `false` | Enable public I2P (`netId=2`) as a non-contributing staggered fallback network |
 | `--mesh-config` | path | | Optional dedicated IVNP mesh JSON configuration file (env: `DIRECT_MESH_CONFIG`) |
