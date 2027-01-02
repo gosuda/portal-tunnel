@@ -127,7 +127,7 @@ func TestHTTPRouteReusesConnectionsAndDropsThemBeforeTheAppDoes(t *testing.T) {
 			t.Fatal(err)
 		}
 		proxy := routes.routes[0].handler.(*httputil.ReverseProxy)
-		proxy.Transport.(*upstreamTransport).http1.DialContext = app.Client().Transport.(*http.Transport).DialContext
+		proxy.Transport.(*upstreamTransport).standard.DialContext = app.Client().Transport.(*http.Transport).DialContext
 
 		for range 3 {
 			var round sync.WaitGroup
@@ -482,9 +482,14 @@ func TestHTTPRoutesForwardCleartextGRPCAndKeepHTTP1Siblings(t *testing.T) {
 
 	client := edge.Client()
 
-	// 1. Native bidirectional gRPC over HTTP/2 -> cleartext h2c with trailers.
+	// The origin flushes its headers before the client sends any body bytes.
+	// Bound both sides of the exchange if a proxy starts buffering again.
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
 	pr, pw := io.Pipe()
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, edge.URL+"/polycentric.v2.FeedsService/Stream", pr)
+	defer pr.Close()
+	defer pw.Close()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, edge.URL+"/polycentric.v2.FeedsService/Stream", pr)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -523,14 +528,19 @@ func TestHTTPRoutesForwardCleartextGRPCAndKeepHTTP1Siblings(t *testing.T) {
 		t.Fatalf("Grpc-Message trailer = %q, want ok", got)
 	}
 
-	// 2. gRPC-Web and plain HTTP on the same HTTP/2 edge stay on HTTP/1.1 upstream.
+	// A gRPC media type alone must not switch non-POST requests to h2c.
 	for _, tc := range []struct {
 		method, path, ct string
 	}{
 		{http.MethodPost, "/grpc-web", "application/grpc-web+proto"},
+		{http.MethodPost, "/grpc-web-text", "application/grpc-web-text"},
+		{http.MethodPost, "/empty-codec", "application/grpc+"},
 		{http.MethodGet, "/status", ""},
+		{http.MethodGet, "/get", "application/grpc"},
+		{http.MethodHead, "/head", "application/grpc+proto"},
+		{http.MethodOptions, "/options", "application/grpc"},
 	} {
-		sibReq, err := http.NewRequestWithContext(t.Context(), tc.method, edge.URL+tc.path, nil)
+		sibReq, err := http.NewRequestWithContext(ctx, tc.method, edge.URL+tc.path, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -541,10 +551,23 @@ func TestHTTPRoutesForwardCleartextGRPCAndKeepHTTP1Siblings(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s Do() error = %v", tc.path, err)
 		}
-		body, _ := io.ReadAll(sibResp.Body)
+		body, err := io.ReadAll(sibResp.Body)
 		_ = sibResp.Body.Close()
-		if sibResp.StatusCode != http.StatusOK || sibResp.ProtoMajor != 2 || string(body) != "http1:"+tc.path {
-			t.Fatalf("%s: status=%d proto=%s body=%q", tc.path, sibResp.StatusCode, sibResp.Proto, body)
+		want := "http1:" + tc.path
+		if tc.method == http.MethodHead {
+			want = ""
 		}
+		if err != nil || sibResp.StatusCode != http.StatusOK || sibResp.ProtoMajor != 2 || string(body) != want {
+			t.Fatalf("%s: status=%d proto=%s body=%q err=%v", tc.path, sibResp.StatusCode, sibResp.Proto, body, err)
+		}
+	}
+
+	// An HTTP/1.1 POST with the same content type is not native gRPC either.
+	h1 := httptest.NewRequestWithContext(ctx, http.MethodPost, "/legacy", nil)
+	h1.Header.Set("Content-Type", "application/grpc")
+	rec := httptest.NewRecorder()
+	routes.ServeHTTP(rec, h1)
+	if rec.Code != http.StatusOK || rec.Body.String() != "http1:/legacy" {
+		t.Fatalf("HTTP/1.1 POST: status=%d body=%q", rec.Code, rec.Body.String())
 	}
 }

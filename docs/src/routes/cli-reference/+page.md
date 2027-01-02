@@ -214,8 +214,8 @@ without buffering the entire request or response. Binary/compressed previews
 are not decoded. Incomplete, uncaptured, or oversized request bodies cannot be
 replayed. At most 16 transactions are captured concurrently; when busy, normal
 traffic continues without capture. Streaming responses continue to flush, SSE
-body previews are skipped, and upgrades/CONNECT and SSE transactions cannot be
-replayed. Long-lived transactions appear only after they finish.
+body previews are skipped, and upgrades/CONNECT, SSE and native gRPC calls cannot
+be replayed. Long-lived transactions appear only after they finish.
 
 Select a transaction and choose **Replay to local upstream**, then confirm.
 Replay uses the saved method, path/query, eligible headers and complete captured

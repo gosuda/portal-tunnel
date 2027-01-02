@@ -36,9 +36,13 @@ bindings. Standard browser JavaScript cannot obtain the exporter and has no
 identical authentication proof. Relay-cached sessions are outside this
 live tunnel-terminated channel-binding guarantee.
 
-Local HTTP handlers support HTTP/2 with HTTP/1.1 backend translation, and retain
-HTTP/1.1. Raw decrypted stream consumers do not gain HTTP/2 merely from ALPN.
+Local HTTP handlers support HTTP/1.1 and HTTP/2. For `http://` upstreams,
+native gRPC POSTs received over HTTP/2 use cleartext HTTP/2 (h2c) on the
+tunnel-to-app connection. The upstream must accept h2c without an upgrade.
+Other requests, including gRPC-Web, use HTTP/1.1 on that connection.
+Raw decrypted stream consumers do not gain HTTP/2 merely from ALPN.
 Neither the friendly Keyless path nor relay-cache/control-plane ALPN changes.
+
 ## Opt-in Static Cache
 
 Cache publication is bound to the currently owned friendly alias. A new owner
