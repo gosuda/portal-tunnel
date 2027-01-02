@@ -1,0 +1,9 @@
+{
+  "name": "portal-webupgrade",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@noble/hashes": "2.5.0",
+    "@noble/secp256k1": "3.3.0"
+  }
+}

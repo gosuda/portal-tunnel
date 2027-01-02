@@ -68,6 +68,17 @@ func requireBrowser(t *testing.T) string {
 			return path
 		}
 	}
+	for _, winPath := range []string{
+		filepath.Join(os.Getenv("ProgramFiles"), "Google", "Chrome", "Application", "chrome.exe"),
+		filepath.Join(os.Getenv("ProgramFiles(x86)"), "Google", "Chrome", "Application", "chrome.exe"),
+		filepath.Join(os.Getenv("LocalAppData"), "Google", "Chrome", "Application", "chrome.exe"),
+	} {
+		if winPath != "" {
+			if info, err := os.Stat(winPath); err == nil && !info.IsDir() {
+				return winPath
+			}
+		}
+	}
 	if os.Getenv("CI") != "" {
 		t.Fatal("Chrome or Chromium is required for the browser tests")
 	}

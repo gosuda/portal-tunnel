@@ -16,6 +16,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/portal/ivnpnet"
 	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
 	"github.com/gosuda/portal-tunnel/v2/sdk/appauth"
+	"github.com/gosuda/portal-tunnel/v2/sdk/webupgrade"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
@@ -67,6 +68,10 @@ type Config struct {
 	DirectStateDir      string `toml:"direct_state_dir,omitempty"`
 	DirectParticipation string `toml:"direct_participation,omitempty"`
 	DirectMeshConfig    string `toml:"direct_mesh_config,omitempty"`
+
+	// Programmatic only until a browser transport ships with the tunnel.
+	UpgradePaths   []string `toml:"-" json:"-"`
+	UpgradeMinSize int64    `toml:"-" json:"-"`
 
 	types.LeaseMetadata
 	AuthConfig
@@ -143,6 +148,15 @@ func (c *Config) Normalize() error {
 	c.DirectStateDir = strings.TrimSpace(c.DirectStateDir)
 	c.DirectParticipation = strings.TrimSpace(c.DirectParticipation)
 	c.DirectMeshConfig = strings.TrimSpace(c.DirectMeshConfig)
+	if len(c.UpgradePaths) > 0 {
+		upgradePaths, err := webupgrade.NormalizePaths(c.UpgradePaths)
+		if err != nil {
+			return err
+		}
+		c.UpgradePaths = upgradePaths
+	} else {
+		c.UpgradePaths = nil
+	}
 	c.Description = strings.TrimSpace(c.Description)
 	c.Owner = strings.TrimSpace(c.Owner)
 	c.Thumbnail = strings.TrimSpace(c.Thumbnail)
@@ -173,6 +187,7 @@ func (c Config) Resolve() (Config, error) {
 func (c Config) usesHTTP() bool {
 	return c.Inspect || c.TLSAuto || c.TLSCert != "" || c.Replica || c.Serve != "" || len(c.HTTPRoutes) > 0 ||
 		!c.IsZero() || c.Cache != nil || len(c.StripRequestHeaders) > 0 ||
+		len(c.UpgradePaths) > 0 || c.UpgradeMinSize != 0 ||
 		(!c.TCPEnabled && !c.UDPEnabled && strings.Contains(c.TargetAddr, "://"))
 }
 
@@ -229,6 +244,20 @@ func (c Config) validate() error {
 	}
 	if c.Direct && c.Cache != nil {
 		return fmt.Errorf("direct connect cannot be combined with relay cache")
+	}
+	if c.UpgradeMinSize < 0 {
+		return fmt.Errorf("upgrade_min_size cannot be negative")
+	}
+	if c.UpgradeMinSize > 0 && len(c.UpgradePaths) == 0 {
+		return fmt.Errorf("upgrade_min_size requires at least one upgrade_path")
+	}
+	if len(c.UpgradePaths) > 0 {
+		if c.Cache != nil {
+			return fmt.Errorf("browser download upgrade cannot be combined with relay cache")
+		}
+		if !c.IsZero() {
+			return fmt.Errorf("browser download upgrade requires public routes and cannot be combined with application auth")
+		}
 	}
 	if c.UDPEnabled && c.OverlayRequire {
 		return fmt.Errorf("strict relay overlay cannot be combined with UDP transport")
@@ -334,6 +363,13 @@ func (c Config) validate() error {
 		}
 		if route.Amount == "" && len(route.Methods) > 0 {
 			return fmt.Errorf("HTTP route %q methods require a payment amount", route.Prefix)
+		}
+		if route.Amount != "" && (len(route.Methods) == 0 || slices.Contains(route.Methods, "GET") || slices.Contains(route.Methods, "HEAD")) {
+			for _, upgradePath := range c.UpgradePaths {
+				if webupgrade.PathsOverlap(upgradePath, route.Prefix) {
+					return fmt.Errorf("upgrade path %q cannot overlap paid HTTP route %q", upgradePath, route.Prefix)
+				}
+			}
 		}
 	}
 	if len(c.StripRequestHeaders) > 0 {

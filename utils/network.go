@@ -744,6 +744,34 @@ func NormalizeHostname(host string) string {
 	return host
 }
 
+// NormalizeHTTPSAuthority canonicalizes an HTTP authority (`host[:port]`) or
+// root `https://host[:port][/]` URL into lowercase `host[:port]` with any
+// trailing dot and default `:443` port stripped. Non-HTTPS schemes, userinfo,
+// non-root paths, queries, and fragments are rejected.
+func NormalizeHTTPSAuthority(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", errors.New("HTTPS authority is required")
+	}
+	if !strings.Contains(raw, "://") {
+		if strings.ContainsAny(raw, "/?#") {
+			return "", errors.New("HTTPS authority must not contain path, query, or fragment")
+		}
+		raw = "https://" + raw
+	}
+	parsed, err := url.Parse(raw)
+	if err != nil {
+		return "", err
+	}
+	validAuthority := strings.EqualFold(parsed.Scheme, "https") && parsed.Host != "" && parsed.Hostname() != "" && parsed.User == nil
+	rootPath := parsed.Path == "" || parsed.Path == "/"
+	if !validAuthority || !rootPath || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return "", errors.New("expected an HTTPS authority or root URL")
+	}
+	host := strings.TrimSuffix(strings.ToLower(parsed.Host), ":443")
+	return strings.TrimSuffix(host, "."), nil
+}
+
 // NormalizeHostWithoutPort normalizes a hostname and drops its port, if any.
 func NormalizeHostWithoutPort(hostname string) string {
 	hostname = strings.TrimSpace(hostname)
