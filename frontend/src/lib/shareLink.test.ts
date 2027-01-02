@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { classifyShareInput } from "@/lib/shareLink";
-import { formatToken } from "@/lib/tunnelShell";
+import { classifyShareInput } from "../../../shared/tunnel/share-input";
+import { formatToken } from "../../../shared/tunnel/shell";
 import vectors from "../../../shared/tunnel/vectors.json";
 
 describe("classifyShareInput", () => {
