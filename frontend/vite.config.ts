@@ -31,7 +31,7 @@ export default defineConfig({
           if (/\/node_modules\/(react|react-dom|react-router|react-router-dom|scheduler)\//.test(path)) {
             return "react-vendor";
           }
-          if (/\/node_modules\/(@radix-ui|lucide-react|@ssgoi)\//.test(path)) {
+          if (/\/node_modules\/(@radix-ui|lucide-react)\//.test(path)) {
             return "ui-vendor";
           }
           return undefined;

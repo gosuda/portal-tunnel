@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { normalizeExposeName } from "@/lib/exposeName";
+import { normalizeExposeName } from "../../../shared/tunnel/expose-name";
 import vectors from "../../../shared/tunnel/vectors.json";
 
 describe("normalizeExposeName", () => {
