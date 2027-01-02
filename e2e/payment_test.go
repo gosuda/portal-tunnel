@@ -243,7 +243,9 @@ func testSuiPayment(t *testing.T, start startTunnel) {
 	testPayment(t, start, paywall.Config{Network: price.Network, PayTo: price.PayTo, Endpoints: []string{"http://" + listener.Addr().String()}}, price, payments)
 }
 
-type suiState struct{ suirpc.UnimplementedStateServiceServer }
+type suiState struct {
+	suirpc.UnimplementedStateServiceServer
+}
 
 func (suiState) GetBalance(context.Context, *suirpc.GetBalanceRequest) (*suirpc.GetBalanceResponse, error) {
 	return &suirpc.GetBalanceResponse{Balance: &suirpc.Balance{
@@ -251,7 +253,9 @@ func (suiState) GetBalance(context.Context, *suirpc.GetBalanceRequest) (*suirpc.
 	}}, nil
 }
 
-type suiLedger struct{ suirpc.UnimplementedLedgerServiceServer }
+type suiLedger struct {
+	suirpc.UnimplementedLedgerServiceServer
+}
 
 func (suiLedger) GetServiceInfo(context.Context, *suirpc.GetServiceInfoRequest) (*suirpc.GetServiceInfoResponse, error) {
 	return &suirpc.GetServiceInfoResponse{Epoch: new(uint64(42))}, nil
