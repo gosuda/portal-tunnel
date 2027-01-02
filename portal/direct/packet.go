@@ -27,15 +27,15 @@ const (
 	maxDirectUDPSessions        = 1024
 	maxDirectUDPSessionsPerPeer = 16
 	directUDPSessionIdle        = 2 * time.Minute
-	directUDPUnansweredIdle     = 30 * time.Second
 	directUDPReapPeriod         = 30 * time.Second
 	directUDPWriteTimeout       = 10 * time.Second
 	directUDPBufSize            = 65536
 	directUDPEphemeralPortBase  = 49152
 	directUDPEphemeralPortSpan  = 65535 - directUDPEphemeralPortBase + 1
-	// Quarantine released client virtual ports past the server's worst-case
-	// idle retention (2m idle + two 30s reaper intervals) so a new local UDP
-	// client never inherits an earlier client's server session or late replies.
+	// Quarantine released client virtual ports past the server's idle retention
+	// once bidirectional traffic stops (2m idle + two 30s reaper intervals),
+	// while the 16,384-port rotating cursor minimizes wraparound reuse if an
+	// upstream target keeps streaming unilaterally after client closure.
 	directUDPPortQuarantine = directUDPSessionIdle + 2*directUDPReapPeriod
 )
 
@@ -240,14 +240,15 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 				if rn == 0 || rn > ivnpnet.MaxPacketSize {
 					continue
 				}
-				sess.touch()
 				_ = sess.packetConn.SetWriteDeadline(time.Now().Add(directUDPWriteTimeout))
 				if _, werr := sess.packetConn.WriteTo(replyBuf[:rn], sess.peerAddr); werr != nil {
 					if errors.Is(werr, net.ErrClosed) || runCtx.Err() != nil {
 						return
 					}
 					log.Debug().Err(werr).Str("network", netName).Str("peer", clientDest).Msg("direct connect udp reply write failed")
+					continue
 				}
+				sess.touch()
 			}
 		})
 		return sess
@@ -305,13 +306,12 @@ func (l *Listener) ProxyUDP(ctx context.Context, targetAddr string) error {
 }
 
 type directClientUDPSession struct {
-	key             string
-	localAddr       net.Addr
-	virtualPort     uint16
-	remoteConn      net.PacketConn
-	lastActive      atomic.Int64
-	unansweredSince atomic.Int64
-	closeOnce       sync.Once
+	key         string
+	localAddr   net.Addr
+	virtualPort uint16
+	remoteConn  net.PacketConn
+	lastActive  atomic.Int64
+	closeOnce   sync.Once
 }
 
 type udpPortAllocator struct {
@@ -372,23 +372,32 @@ func (s *directClientUDPSession) touch() {
 	s.lastActive.Store(time.Now().UnixNano())
 }
 
-func (s *directClientUDPSession) noteSend() {
-	now := time.Now().UnixNano()
-	s.lastActive.Store(now)
-	s.unansweredSince.CompareAndSwap(0, now)
-}
-
-func (s *directClientUDPSession) noteRecv() {
-	s.lastActive.Store(time.Now().UnixNano())
-	s.unansweredSince.Store(0)
-}
-
 func (s *directClientUDPSession) close() {
 	s.closeOnce.Do(func() {
 		if s.remoteConn != nil {
 			_ = s.remoteConn.Close()
 		}
 	})
+}
+
+func reapClientUDPSessionsLocked(
+	sessions map[string]*directClientUDPSession,
+	ports *udpPortAllocator,
+	now time.Time,
+) []*directClientUDPSession {
+	nowNano := now.UnixNano()
+	cutoff := now.Add(-directUDPSessionIdle).UnixNano()
+	quarantineUntil := now.Add(directUDPPortQuarantine).UnixNano()
+	ports.pruneLocked(nowNano)
+	var stale []*directClientUDPSession
+	for k, s := range sessions {
+		if s.lastActive.Load() < cutoff {
+			stale = append(stale, s)
+			delete(sessions, k)
+			ports.releaseLocked(s.virtualPort, quarantineUntil)
+		}
+	}
+	return stale
 }
 
 // ResolvePacketPort determines the target IVNP UDP port for target.
@@ -467,23 +476,8 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 			case <-reapDone:
 				return
 			case <-ticker.C:
-				now := time.Now()
-				nowNano := now.UnixNano()
-				cutoff := now.Add(-directUDPSessionIdle).UnixNano()
-				unansweredCutoff := now.Add(-directUDPUnansweredIdle).UnixNano()
-				quarantineUntil := now.Add(directUDPPortQuarantine).UnixNano()
-				var stale []*directClientUDPSession
 				mu.Lock()
-				ports.pruneLocked(nowNano)
-				for k, s := range sessions {
-					unanswered := s.unansweredSince.Load()
-					blackholed := unanswered > 0 && unanswered < unansweredCutoff
-					if s.lastActive.Load() < cutoff || blackholed {
-						stale = append(stale, s)
-						delete(sessions, k)
-						ports.releaseLocked(s.virtualPort, quarantineUntil)
-					}
-				}
+				stale := reapClientUDPSessionsLocked(sessions, &ports, time.Now())
 				mu.Unlock()
 				for _, s := range stale {
 					s.close()
@@ -579,7 +573,7 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 				if rn == 0 || !ivnpnet.PacketAddrEqual(fromAddr, remoteAddr) {
 					continue
 				}
-				sess.noteRecv()
+				sess.touch()
 				if _, werr := localConn.WriteTo(replyBuf[:rn], sess.localAddr); werr != nil {
 					if errors.Is(werr, net.ErrClosed) || ctx.Err() != nil {
 						return
@@ -628,7 +622,7 @@ func (d *Dialer) ServeUDPForward(ctx context.Context, localConn net.PacketConn, 
 		if sess == nil {
 			continue
 		}
-		sess.noteSend()
+		sess.touch()
 		_ = sess.remoteConn.SetWriteDeadline(time.Now().Add(directUDPWriteTimeout))
 		if _, werr := sess.remoteConn.WriteTo(buf[:n], remoteAddr); werr != nil {
 			if ctx.Err() != nil {

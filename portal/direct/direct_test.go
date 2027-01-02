@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -655,5 +656,217 @@ func TestUDPVirtualPortAllocatorQuarantinesReleasedPorts(t *testing.T) {
 	}
 	if got, err := alloc.reserveLocked(nowNano); !errors.Is(err, errNoUDPVirtualPorts) {
 		t.Fatalf("reserve with full quarantine = (%d, %v), want errNoUDPVirtualPorts", got, err)
+	}
+}
+
+func TestClientUDPReaperPreservesActiveOneWayFlows(t *testing.T) {
+	t.Parallel()
+
+	const oneWayFlows = 10
+	ports := newUDPPortAllocator()
+	ports.cursor = 0
+	sessions := make(map[string]*directClientUDPSession, oneWayFlows)
+	t0 := time.Now()
+
+	reservedPorts := make([]uint16, 0, oneWayFlows)
+	for i := range oneWayFlows {
+		port, err := ports.reserveLocked(t0.UnixNano())
+		if err != nil {
+			t.Fatalf("reserve port %d: %v", i, err)
+		}
+		reservedPorts = append(reservedPorts, port)
+		key := fmt.Sprintf("127.0.0.1:%d", 50000+i)
+		sess := &directClientUDPSession{
+			key:         key,
+			virtualPort: port,
+		}
+		sess.lastActive.Store(t0.UnixNano())
+		sessions[key] = sess
+	}
+
+	// Simulate sustained one-way outbound traffic at +45s and +90s (well past 30s)
+	// with zero inbound replies. Active one-way flows must NOT be reaped or rotate
+	// virtual ports while traffic continues within directUDPSessionIdle (2m).
+	for _, elapsed := range []time.Duration{45 * time.Second, 90 * time.Second} {
+		tick := t0.Add(elapsed)
+		for _, s := range sessions {
+			s.lastActive.Store(tick.UnixNano())
+		}
+		if stale := reapClientUDPSessionsLocked(sessions, &ports, tick); len(stale) != 0 {
+			t.Fatalf("reaped %d active one-way sessions at +%s, want 0", len(stale), elapsed)
+		}
+		if len(sessions) != oneWayFlows {
+			t.Fatalf("remaining active one-way sessions at +%s = %d, want %d", elapsed, len(sessions), oneWayFlows)
+		}
+	}
+
+	// Boundary variant: once outbound traffic stops at +90s, flows stay alive just
+	// before directUDPSessionIdle and are reaped + quarantined once idle > 2m.
+	lastSend := t0.Add(90 * time.Second)
+	if stale := reapClientUDPSessionsLocked(sessions, &ports, lastSend.Add(directUDPSessionIdle)); len(stale) != 0 {
+		t.Fatalf("reaped %d sessions at exact idle boundary, want 0", len(stale))
+	}
+	idleExpired := lastSend.Add(directUDPSessionIdle + time.Nanosecond)
+	stale := reapClientUDPSessionsLocked(sessions, &ports, idleExpired)
+	if len(stale) != oneWayFlows || len(sessions) != 0 {
+		t.Fatalf("reaped = %d (remaining = %d) past idle expiry, want %d (remaining = 0)", len(stale), len(sessions), oneWayFlows)
+	}
+
+	ports.cursor = 0
+	nextPort, err := ports.reserveLocked(idleExpired.Add(time.Minute).UnixNano())
+	if err != nil {
+		t.Fatalf("reserve after reap: %v", err)
+	}
+	for _, oldPort := range reservedPorts {
+		if nextPort == oldPort {
+			t.Fatalf("allocator reused quarantined port %d before quarantine expiry", nextPort)
+		}
+	}
+}
+
+func TestDirectConnectUDPOneWayMultiFlowForwarding(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+
+	// Silent one-way UDP sink: records (upstream source addr, payload) and never replies.
+	type receivedPacket struct {
+		from    string
+		payload string
+	}
+	const (
+		flowCount      = 10
+		packetsPerFlow = 2
+	)
+	sinkCh := make(chan receivedPacket, flowCount*packetsPerFlow)
+	sinkConn, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen silent UDP sink: %v", err)
+	}
+	defer sinkConn.Close()
+	go func() {
+		buf := make([]byte, 4096)
+		for {
+			n, from, rerr := sinkConn.ReadFrom(buf)
+			if rerr != nil {
+				return
+			}
+			sinkCh <- receivedPacket{
+				from:    from.String(),
+				payload: string(buf[:n]),
+			}
+		}
+	}()
+
+	serviceID, err := identity.Generate("direct-udp-oneway")
+	if err != nil {
+		t.Fatalf("Generate identity: %v", err)
+	}
+	disableLAN := false
+	serverLn, err := Listen(ctx, ListenerConfig{
+		Identity:          serviceID,
+		Listen:            "127.0.0.1:0",
+		Advertise:         "127.0.0.1:0",
+		DisableAutoNAT:    true,
+		Participation:     ivnpnet.ParticipationContributor,
+		LAN:               &disableLAN,
+		EnableUDP:         true,
+		AllowPrivatePeers: true,
+		DisableReseed:     true,
+	})
+	if err != nil {
+		t.Fatalf("Listen(EnableUDP): %v", err)
+	}
+	t.Cleanup(func() { _ = serverLn.Close() })
+
+	dialer, err := NewDialer(ctx, DialerConfig{
+		Listen:            "127.0.0.1:0",
+		Advertise:         "127.0.0.1:0",
+		DisableAutoNAT:    true,
+		Participation:     ivnpnet.ParticipationContributor,
+		AllowPrivatePeers: true,
+		DisableReseed:     true,
+	})
+	if err != nil {
+		t.Fatalf("NewDialer(): %v", err)
+	}
+	t.Cleanup(func() { _ = dialer.Close() })
+
+	connectLoopbackNodes(t, ctx, serverLn.Node(), dialer.Node())
+	if err := serverLn.WaitReady(ctx); err != nil {
+		t.Fatalf("serverLn.WaitReady(): %v", err)
+	}
+	if err := dialer.WaitReady(ctx); err != nil {
+		t.Fatalf("dialer.WaitReady(): %v", err)
+	}
+
+	srvCtx, srvCancel := context.WithCancel(ctx)
+	defer srvCancel()
+	proxyErr := make(chan error, 1)
+	go func() {
+		proxyErr <- serverLn.ProxyUDP(srvCtx, sinkConn.LocalAddr().String())
+	}()
+
+	localFwdConn, err := (&net.ListenConfig{}).ListenPacket(ctx, "udp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen local UDP forwarder: %v", err)
+	}
+	fwdCtx, fwdCancel := context.WithCancel(ctx)
+	defer fwdCancel()
+	fwdErr := make(chan error, 1)
+	go func() {
+		fwdErr <- dialer.ServeUDPForward(fwdCtx, localFwdConn, Target{
+			Destination: serverLn.Destination(),
+			PacketPort:  types.DirectConnectPacketPort,
+		})
+	}()
+
+	clients := make([]net.Conn, 0, flowCount)
+	for i := range flowCount {
+		c, err := (&net.Dialer{}).DialContext(ctx, "udp4", localFwdConn.LocalAddr().String())
+		if err != nil {
+			t.Fatalf("dial one-way client %d: %v", i, err)
+		}
+		defer c.Close()
+		clients = append(clients, c)
+	}
+
+	for wave := range packetsPerFlow {
+		for i, c := range clients {
+			msg := fmt.Sprintf("flow-%02d-wave-%d", i, wave)
+			if _, err := c.Write([]byte(msg)); err != nil {
+				t.Fatalf("write %q: %v", msg, err)
+			}
+		}
+	}
+
+	upstreamAddrByFlow := make(map[int]string, flowCount)
+	distinctUpstreamAddrs := make(map[string]int, flowCount)
+	for range flowCount * packetsPerFlow {
+		select {
+		case pkt := <-sinkCh:
+			var flowIdx, waveIdx int
+			if _, err := fmt.Sscanf(pkt.payload, "flow-%02d-wave-%d", &flowIdx, &waveIdx); err != nil {
+				t.Fatalf("unexpected sink payload %q: %v", pkt.payload, err)
+			}
+			if prev, ok := upstreamAddrByFlow[flowIdx]; ok && prev != pkt.from {
+				t.Fatalf("flow %d changed upstream source addr %q -> %q", flowIdx, prev, pkt.from)
+			}
+			if owner, ok := distinctUpstreamAddrs[pkt.from]; ok && owner != flowIdx {
+				t.Fatalf("upstream source addr %q shared between flow %d and %d", pkt.from, owner, flowIdx)
+			}
+			upstreamAddrByFlow[flowIdx] = pkt.from
+			distinctUpstreamAddrs[pkt.from] = flowIdx
+		case <-time.After(15 * time.Second):
+			t.Fatal("timed out waiting for one-way UDP packets at silent sink")
+		}
+	}
+
+	fwdCancel()
+	srvCancel()
+	if err := <-fwdErr; err != nil {
+		t.Fatalf("ServeUDPForward() error = %v", err)
+	}
+	if err := <-proxyErr; err != nil {
+		t.Fatalf("ProxyUDP() error = %v", err)
 	}
 }
