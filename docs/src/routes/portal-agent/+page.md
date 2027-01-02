@@ -5,14 +5,14 @@ description: Run durable multi-tunnel Portal services from a local config file.
 
 # Portal Agent
 
-`portal agent` is the long-lived version of `portal expose`. It runs one local
-agent process, reads a TOML config file, and keeps every declared tunnel
-registered with the selected relays.
+`portal agent` is the long-lived multi-tunnel companion to `portal http`,
+`portal tcp`, and `portal udp`. It runs one local agent process, reads a TOML
+config file, and keeps every declared tunnel registered with the selected relays.
 
 Use the agent when tunnels should survive terminal closes, login sessions, or
-manual restarts. Use `portal expose` for one-off development sessions.
-Applications that own a subprocess tunnel's lifetime can use
-[`portal expose --exit-on-stdin-eof`](/cli-reference#application-owned-tunnel-lifetime)
+manual restarts. Use `portal http`, `portal tcp`, or `portal udp` for one-off
+development sessions. Applications that own a subprocess tunnel's lifetime can use
+[`portal http --exit-on-stdin-eof`](/cli-reference#application-owned-tunnel-lifetime)
 to stop it when their stdin pipe closes, including after an application crash.
 The agent instead runs independently of the calling application.
 
@@ -77,7 +77,7 @@ serve = "./dist"
 `serve` accepts a directory containing `index.html` or an HTML file such as
 `./dist/main.html`. Relative paths resolve from the directory containing
 `config.toml`. The file's parent directory is served when a file is selected;
-unknown request paths fall back to the entry file, as with `portal expose --serve`.
+unknown request paths fall back to the entry file, as with `portal http --serve`.
 The entry file must exist when the tunnel starts. Edit `serve` in TOML and
 restart the tunnel or agent to change the site path.
 
@@ -92,7 +92,7 @@ email address and `email` for email links, as
 first. An agent tunnel cannot send the `X-Portal-Proof` identity proof yet: the
 tunnel config has no key for it, and the agent does not read the CLI's
 `AUTH_IDENTITY_PROOF` variable. When the application needs to verify the
-identity headers, run the tunnel with `portal expose` and `AUTH_IDENTITY_PROOF`
+identity headers, run the tunnel with `portal http` and `AUTH_IDENTITY_PROOF`
 instead ([details](/siwe-authentication#verifying-the-identity-headers)).
 
 `oidc` also needs `auth_oidc_issuer` and `auth_oidc_client_id`, and accepts an optional `auth_oidc_client_secret`. The agent takes them from the tunnel config, not from the CLI's `AUTH_OIDC_*` variables:
@@ -229,7 +229,7 @@ the default state directory or an explicit `--state-dir`.
 ### Docker Compose
 
 The [bundled Compose setup](https://github.com/gosuda/portal-tunnel/blob/main/cmd/portal-tunnel/README.md#docker-compose)
-runs `portal expose`, not the agent. Its instructions cover the persistent identity
+runs `portal http`, not the agent. Its instructions cover the persistent identity
 and host directory permissions.
 
 ## Remote Access to a Home Service
@@ -306,7 +306,10 @@ by default. It polls agent status every two seconds and edits the same TOML
 config file that the service uses. It is laid out for a terminal of at least
 80 columns by 24 rows and uses the extra room of a larger one.
 
-For a ready tunnel, the Relays pane displays and opens the short URL
+For TCP and UDP, the Relays pane shows the assigned `tcp_addr` or `udp_addr`,
+including the port. Clicking a row selects it without opening a browser.
+
+For a ready HTTP tunnel, the Relays pane displays and opens the short URL
 without an Ethereum address when the relay granted one. Otherwise it uses
 `public_url`. In `/agent/status`, `public_url` is the short URL, or the canonical
 URL with Local TLS, and `alias_url` is set only for a ready relay with an assigned short name.
@@ -352,7 +355,7 @@ every function key has a letter or key alias:
 | `F8` / `delete` | In the Tunnels pane, delete the selected tunnel after you confirm with `y`; `n`, `esc`, `q` or `F10` keeps it |
 | `c` | Connect the selected relay in the Relays pane |
 | `d` / `delete` | Disconnect the selected relay in the Relays pane |
-| `o` | Open the selected public tunnel URL |
+| `o` | Open the selected public tunnel URL (HTTP only) |
 | `esc` | Cancel the form or a question, or return to the Tunnels pane |
 | `F10` / `q` / `ctrl+c` | Exit the dashboard. Under `portal agent run --foreground` this also stops the agent and every tunnel, so `F10` and `q` ask first (`y` stops it, `n`, `esc`, `q` or `F10` keeps it running) and `ctrl+c` stops it at once |
 
@@ -469,9 +472,10 @@ Common fields:
 | Field | Description |
 |-------|-------------|
 | `id` | Stable local tunnel ID used by the dashboard and control API |
+| `protocol` | Tunnel protocol: `http` (default), `tcp`, or `udp` |
 | `name` | Selects this service under the signing key; overrides a legacy saved name without rewriting the identity file |
-| `target` | Local TCP target, equivalent to `portal expose <target>` |
-| `http_routes` | Routed HTTP mappings; cannot be combined with `target`, `serve`, `tcp`, or `udp` |
+| `target` | Local target, equivalent to `portal http|tcp|udp <target>` |
+| `http_routes` | Routed HTTP mappings (`protocol = "http"`); cannot be combined with `target` or `serve` |
 | `serve` | Static site directory or HTML file; relative to the config file's directory |
 | `inspect` | Opt-in [local HTTP traffic inspector](/cli-reference#local-http-traffic-inspector), disabled by default; each tunnel gets its own ephemeral loopback listener |
 | `inspect_bodies` | Opt-in request/response body capture, up to 8 KiB each; may contain secrets; requires `inspect = true` |
@@ -486,9 +490,7 @@ Common fields:
 | `tls_auto`, `tls_state_dir`, `tls_require_local` | Automatic canonical Local TLS, persistent material, and required relay support for the Local TLS namespace; see [Local TLS configuration](/configuration#local-tls-services) |
 | `tls_cert`, `tls_key` | Manual exact canonical certificate/key pair, instead of automatic issuance |
 | `tls_monitor_state_dir`, `tls_monitor_baseline`, `tls_monitor_dns_resolver` | Optional warning-only CT/CAA observation; see [monitoring](/keyless-tls#certificate-monitoring) |
-| `udp`, `udp_addr` | UDP transport settings |
-| `tcp` | Dedicated raw TCP port setting |
-| `replica` | Join concurrent HTTP leases sharing this service identity key and URL; defaults to false; cannot combine with dedicated TCP/UDP ports, relay cache, overlay, email/SAML authentication, or Nano payments |
+| `replica` | Join concurrent HTTP leases sharing this service identity key and URL; defaults to false; cannot combine with `tcp`/`udp`, relay cache, overlay, email/SAML authentication, or Nano payments |
 | `ban_mitm` | Ban relays when the TLS self-probe detects termination; defaults to warning-only |
 | `description`, `tags`, `owner`, `thumbnail`, `hide` | Public relay metadata |
 | `auth` | Application login provider: `siwe`, `credential`, `oidc`, `saml`, or `email` |
@@ -522,10 +524,11 @@ cache options `cache` and `cache_ttl` are not supported in agent TOML.
 
 Constraints:
 
-- `target` cannot be combined with `http_routes`.
-- `serve` cannot be combined with `target`, `http_routes`, `tcp`, or `udp`.
-- `http_routes` cannot be combined with `tcp` or `udp`.
-- Application auth cannot be combined with `tcp` or `udp`; `auth_allowed_wallets`, `auth_email_list`, `auth_identity_headers`, and the `auth_oidc_*`, `auth_saml_*` and `auth_smtp_*` fields require `auth`, `auth_email_list` requires `auth = "oidc"`, `"saml"` or `"email"`, `auth_allowed_wallets` and `auth_email_list` cannot both be set, `auth = "email"` takes only `auth_email_list`, the `auth_oidc_*` fields require `auth = "oidc"`, the `auth_saml_*` fields require `auth = "saml"`, and the `auth_smtp_*` fields require `auth = "email"`.
+- `protocol` must be `http` (default), `tcp`, or `udp`; unknown TOML keys are rejected.
+- `http_routes`, `serve`, Local TLS, certificate monitoring, `replica`, `inspect`, `strip_request_headers`, application `auth`, and `x402_*` settings require `protocol = "http"`.
+- `overlay_require` cannot be combined with `protocol = "udp"`.
+- On `protocol = "http"`, choose exactly one of `target`, `http_routes`, or `serve`.
+- `auth_allowed_wallets`, `auth_email_list`, `auth_identity_headers`, and the `auth_oidc_*`, `auth_saml_*` and `auth_smtp_*` fields require `auth`, `auth_email_list` requires `auth = "oidc"`, `"saml"` or `"email"`, `auth_allowed_wallets` and `auth_email_list` cannot both be set, `auth = "email"` takes only `auth_email_list`, the `auth_oidc_*` fields require `auth = "oidc"`, the `auth_saml_*` fields require `auth = "saml"`, and the `auth_smtp_*` fields require `auth = "email"`.
 - `http_routes[].amount` requires `x402_pay_to`.
 - `http_routes[].methods` requires `http_routes[].amount`.
 
@@ -600,6 +603,9 @@ Control endpoints:
 | `DELETE` | `/agent/tunnels/{id}` | Bearer token | Delete a tunnel |
 | `POST` | `/agent/tunnels/{id}/relays` | Bearer token | Connect a relay |
 | `DELETE` | `/agent/tunnels/{id}/relays` | Bearer token | Disconnect a relay |
+
+`POST /agent/tunnels` requires `target_addr` for `protocol: "tcp"` and `protocol: "udp"`.
+Only HTTP (the default) uses `127.0.0.1:3000` when `target_addr`, `serve` and `http_routes` are all omitted.
 
 `POST /agent/tunnels` accepts the `auth`, `auth_allowed_wallets`, `auth_email_list`, `auth_identity_headers`, `auth_oidc_*`, `auth_saml_*`, `auth_smtp_*`, `x402_testnet`, `x402_network`, `x402_asset`, `x402_pay_to`, `x402_endpoints`, `x402_options`, and `x402_facilitator_token` fields, with the meaning they have in `config.toml`. `x402_facilitator_token` is write-only. It also accepts `strip_request_headers`, `overlay_require`, `direct`, and `direct_relayed_only`; set the other `direct_*` keys in `config.toml`. The agent does not write the settings that the request leaves out, such as `discovery` or `max_active_relays`, to `config.toml`. `GET /agent/status` reports their defaults. It also reports `overlay_require`, `direct`, and `direct_relayed_only` when set, and `direct_destination` and `direct_statement` while Direct Connect runs.
 

@@ -28,15 +28,15 @@ Installation changes user or system paths. Obtain approval before running it. A 
 
 ## Temporary exposure
 
-`portal expose` defaults `--identity-path` to `identity.json` in the process working directory. That file is created automatically and contains private key material. Always pass an absolute path outside the repository. The `IDENTITY_PATH` environment variable sets the same flag, and the same variable name means the identity directory for `relay-server`; on a host that runs both, prefer the explicit flag.
+`portal http`, `portal tcp`, and `portal udp` default `--identity-path` to `identity.json` in the process working directory. That file is created automatically and contains private key material. Always pass an absolute path outside the repository. The `IDENTITY_PATH` environment variable sets the same flag, and the same variable name means the identity directory for `relay-server`; on a host that runs both, prefer the explicit flag.
 
 An existing identity file supplies the signing key. Explicit `--name` selects a service without rewriting that file; omitting it keeps a legacy saved name, draws a random service name for Keyless HTTP, or uses the unnamed service for Local TLS and raw TCP/UDP. Distinct explicit service names may share a signing key while retaining independent leases and targets.
 
 Web app:
 
 ```sh
-portal expose 3000 --identity-path "$HOME/Library/Application Support/Portal Tunnel/identities/preview.json"
-portal expose 127.0.0.1:3000 --name my-app --identity-path /absolute/path/to/identity.json
+portal http 3000 --identity-path "$HOME/Library/Application Support/Portal Tunnel/identities/preview.json"
+portal http 127.0.0.1:3000 --name my-app --identity-path /absolute/path/to/identity.json
 ```
 
 On Linux, prefer `$XDG_CONFIG_HOME/portal-tunnel/identities/` or `~/.config/portal-tunnel/identities/`. Create the parent directory if needed.
@@ -44,8 +44,8 @@ On Linux, prefer `$XDG_CONFIG_HOME/portal-tunnel/identities/` or `~/.config/port
 Trusted static site or HTML entry:
 
 ```sh
-portal expose --serve ./site --name my-app --identity-path /absolute/path/to/identity.json
-portal expose --serve ./site/index.html --name my-app --identity-path /absolute/path/to/identity.json
+portal http --serve ./site --name my-app --identity-path /absolute/path/to/identity.json
+portal http --serve ./site/index.html --name my-app --identity-path /absolute/path/to/identity.json
 ```
 
 Static serving follows a symlink only when its target stays inside the selected directory; a symlink that points outside it answers `404`. Expose only a directory whose complete contents are intended to be public.
@@ -53,16 +53,16 @@ Static serving follows a symlink only when its target stays inside the selected 
 Multiple HTTP services:
 
 ```sh
-portal expose --name my-app \
+portal http --name my-app \
   --identity-path /absolute/path/to/identity.json \
-  --http-route /api=http://127.0.0.1:3001 \
-  --http-route /=http://127.0.0.1:5173
+  --route /api=http://127.0.0.1:3001 \
+  --route /=http://127.0.0.1:5173
 ```
 
 Specific relay only:
 
 ```sh
-portal expose 3000 \
+portal http 3000 \
   --identity-path /absolute/path/to/identity.json \
   --relays https://portal.example.com \
   --discovery=false
@@ -71,25 +71,23 @@ portal expose 3000 \
 Unlisted on relay screens:
 
 ```sh
-portal expose 3000 --hide --identity-path /absolute/path/to/identity.json
+portal http 3000 --hide --identity-path /absolute/path/to/identity.json
 ```
 
 Fail-closed MITM handling:
 
 ```sh
-portal expose 3000 --ban-mitm --identity-path /absolute/path/to/identity.json
+portal http 3000 --ban-mitm --identity-path /absolute/path/to/identity.json
 ```
 
 Raw transport, only on explicit request:
 
 ```sh
-portal expose 127.0.0.1:25565 --name game --tcp --identity-path /absolute/path/to/identity.json
-portal expose 127.0.0.1:19132 --name game --udp --identity-path /absolute/path/to/identity.json
+portal tcp 127.0.0.1:25565 --name game --identity-path /absolute/path/to/identity.json
+portal udp 127.0.0.1:19132 --name game --identity-path /absolute/path/to/identity.json
 ```
 
-`--udp` adds a UDP relay on the default stream lease for the positional target. For a UDP-only request, the positional target must be that UDP service. `--udp-addr` is only for an explicit combined stream-plus-UDP request, for example `portal expose 127.0.0.1:8080 --udp --udp-addr 127.0.0.1:19132`. Do not point the positional target at an unrelated HTTP app just to attach UDP.
-
-`--tcp` and `--udp` require relay-side support. `--http-route` cannot be combined with `--tcp` or `--udp`; `--serve` cannot be combined with a target, HTTP routes, TCP, or UDP. `--cache` requires `--serve` and cannot be combined with `--ban-mitm` or `--auth`; `--cache-ttl` requires `--cache` and must be `0` or between `1s` and `8760h`.
+`portal tcp` and `portal udp` require relay-side support and register only shared relay, identity, Direct Connect, liveness, and lifetime flags (excluding HTTP, TLS certificate, auth, x402, static site, and inspector flags). On `portal http`, choose exactly one of `<target>`, `--route`, or `--serve`. `--cache` requires `--serve` and cannot be combined with `--ban-mitm` or `--auth`; `--cache-ttl` requires `--cache` and must be `0` or between `1s` and `8760h`.
 
 ### Flags
 
@@ -100,7 +98,7 @@ The flag is `--description`, not `--desc`. Environment variables in the third co
 | `--relays` | | | Additional relay API URLs, comma-separated; a missing scheme means https |
 | `--discovery` | `true` | | Include bootstrap relays and discover more |
 | `--overlay` | `false` | `OVERLAY_ENABLED` | Prefer IVNP overlay transport when available |
-| `--overlay-require` | `false` | `OVERLAY_REQUIRE` | Use only relays with an IVNP overlay path; never fall back to direct transport. Not with `--udp` |
+| `--overlay-require` | `false` | `OVERLAY_REQUIRE` | Use only relays with an IVNP overlay path; never fall back to direct transport (`portal http` and `portal tcp`) |
 | `--direct` | `false` | `DIRECT_ENABLED` | Add an IVNP Direct Connect listener for `portal connect`; the HTTPS relay path stays the same. Not with `--cache` |
 | `--direct-relayed-only` | `false` | `DIRECT_RELAYED_ONLY` | Use only relayed IVNP paths for Direct Connect; turns on `--direct` |
 | `--direct-lan` | `true` | `DIRECT_LAN` | Let Direct Connect find peers on the local network; ignored with `--direct-relayed-only` |
@@ -112,7 +110,7 @@ The flag is `--description`, not `--desc`. Environment variables in the third co
 | `--identity-path` | `identity.json` | `IDENTITY_PATH` | Identity file, created when missing |
 | `--identity-json` | | `IDENTITY_JSON` | In-memory identity JSON; wins over the file |
 | `--name` | none | | Select a service and request `<name>.<relay-host>`; up to 63 normalized ASCII characters. Overrides a legacy saved name without changing the key file. Without it, a default HTTPS tunnel uses a legacy saved name or a random name that changes on every run; a Local TLS, TCP, or UDP tunnel is the unnamed service. When another identity holds the name, a default HTTPS tunnel fails with `hostname_conflict`; a Local TLS tunnel only loses the short URL |
-| `--replica` | `false` | | Join other `portal expose` processes that serve one HTTP service; all need the same `--name` and identity. Not with `--tcp`, `--udp`, `--cache`, overlay, `--auth email`, `--auth saml`, or Nano payments |
+| `--replica` | `false` | | Join other `portal http` processes that serve one HTTP service; all need the same `--name` and identity. Not with `--cache`, overlay, `--auth email`, `--auth saml`, or Nano payments |
 | `--tls-auto` | `false` | | Local TLS: also serve `https://<name>.<address>.<relay-host>` with a certificate whose key stays on this machine. Needs a relay that issues certificates for this service. HTTP only |
 | `--tls-state-dir` | the identity path plus `.tls` | | Certificate and key directory for `--tls-auto`; required with `--identity-json` |
 | `--tls-require-local` | `false` | | Require relay support for Local TLS; needs `--tls-auto` or `--tls-cert`, which already refuse a relay without it |
@@ -123,17 +121,14 @@ The flag is `--description`, not `--desc`. Environment variables in the third co
 | `--tls-monitor-dns-resolver` | `1.1.1.1:53` | | DNS resolver for certificate monitoring, `IP:port` |
 | `--description`, `--tags`, `--owner`, `--thumbnail` | | | Public listing metadata; `--tags` is comma-separated |
 | `--hide` | `false` | | Keep the service out of relay listings |
-| `--strip-request-header` | | | Client request header to remove before the app sees it, repeatable. HTTP only; not with `--serve`, and not for `Host` or `X-Forwarded-Proto` |
-| `--http-route` | | | `PATH=UPSTREAM [METHOD[,METHOD...]:AMOUNT]`, repeatable |
-| `--serve` | | | Serve a directory, or an HTML file as the SPA entry of its folder |
-| `--cache` | `false` | | Let selected relays store `--serve` content on the granted friendly alias `<name>.<relay-host>` and terminate browser TLS |
-| `--cache-ttl` | `0` | | Requested offline cache lifetime; `0` uses relay policy |
-| `--udp` | `false` | `UDP_ENABLED` | Add a public UDP relay |
-| `--udp-addr` | the target | `UDP_ADDR` | Local UDP target when it differs from the positional target |
-| `--tcp` | `false` | `TCP_ENABLED` | Request a dedicated raw TCP port, no TLS |
+| `--strip-request-header` | | | Client request header to remove before the app sees it (`portal http`), repeatable. Not with `--serve`, and not for `Host` or `X-Forwarded-Proto` |
+| `--route` | | | `PATH=UPSTREAM [METHOD[,METHOD...]:AMOUNT]` (`portal http`), repeatable |
+| `--serve` | | | Serve a directory, or an HTML file as the SPA entry of its folder (`portal http`) |
+| `--cache` | `false` | | Let selected relays store `--serve` content on the granted friendly alias `<name>.<relay-host>` and terminate browser TLS (`portal http`) |
+| `--cache-ttl` | `0` | | Requested offline cache lifetime (`portal http`); `0` uses relay policy |
 | `--max-active-relays` | `3` | `MAX_ACTIVE_RELAYS` | Cap on auto-selected relays kept connected |
 | `--health-addr` | | | Serve process liveness at `GET /healthz` on `host:port`, independent of relay readiness |
-| `--inspect` | `false` | | Show HTTP traffic in a local web UI on a random `127.0.0.1` port; the log's `inspector_url` has the address. Not with `--tcp`, `--udp`, or `--cache` |
+| `--inspect` | `false` | | Show HTTP traffic in a local web UI on a random `127.0.0.1` port (`portal http`); the log's `inspector_url` has the address. Not with `--cache` |
 | `--inspect-bodies` | `false` | | Also keep up to 8 KiB of each request and response body in memory; bodies may hold secrets. Needs `--inspect` |
 | `--log-format` | `text` | | `json` writes one JSON record per line on stdout; an integration reads relay readiness from the `"event":"relay_status"` records (`state`, `public_url`, `alias_url`, `approval`) instead of parsing log text |
 | `--exit-on-stdin-eof` | `false` | | Stop the tunnel when the stdin pipe closes; stdin must be a pipe or socket |
@@ -145,7 +140,7 @@ The flag is `--description`, not `--desc`. Environment variables in the third co
 
 `portal list` accepts `--relays` and `--default-relays` (default `true`) and prints one `RELAY  VERSION` row per resolved relay. It never lists services.
 
-`portal connect <target> [--listen 127.0.0.1:8080]` forwards a local TCP port to a service that runs `portal expose --direct`. The target is the public URL, `<name>:<0x address>`, `<0x address>`, a `portal-direct-v1...` statement, or a `.b32.i2p` address. The default `--listen` is a random loopback port. `--udp` forwards UDP on `--listen` instead, `--udp-listen` adds a UDP port beside TCP, and `--expected-address <0x address>` pins the service identity. `portal connect --help` lists the other flags.
+`portal connect <target> [--listen 127.0.0.1:8080]` forwards a local TCP port to a service that runs `portal http|tcp|udp --direct`. The target is the public URL, `<name>:<0x address>`, `<0x address>`, a `portal-direct-v1...` statement, or a `.b32.i2p` address. The default `--listen` is a random loopback port. `--udp` forwards UDP on `--listen` instead, `--udp-listen` adds a UDP port beside TCP, and `--expected-address <0x address>` pins the service identity. `portal connect --help` lists the other flags.
 
 `portal update [--version <version>]` replaces the installed binary with the latest or the given release. Obtain approval before running it.
 
@@ -231,7 +226,7 @@ Default config locations:
 
 `[agent]`: `state_dir` (defaults to the platform data directory), `control_addr` (default `127.0.0.1:4018`), `service_name` (default `portal-agent`), `allowed_wallets` (wallet addresses that may sign in to the loopback control API; empty allows any wallet, and such a session can only read `/agent/status`. Config and tunnel changes, and the dashboard, use the bearer token in `agent-endpoint.json`).
 
-`[[tunnels]]`: `id`, `name`, `target`, `serve` (static site directory or HTML file, relative to the config file's directory; cannot be combined with `target`, `http_routes`, `tcp`, or `udp`; the relay cache options have no TOML equivalent), `http_routes` (entries with `prefix`, `upstream`, `methods`, `amount`), `relays`, `discovery`, `overlay`, `overlay_require`, `direct`, `direct_relayed_only`, `direct_lan`, `direct_listen`, `direct_state_dir`, `direct_participation`, `direct_mesh_config`, `identity_path`, `identity_json`, `udp`, `udp_addr`, `tcp`, `replica`, `tls_auto`, `tls_state_dir`, `tls_require_local`, `tls_cert`, `tls_key`, `tls_monitor_state_dir`, `tls_monitor_baseline`, `tls_monitor_dns_resolver`, `inspect`, `inspect_bodies`, `ban_mitm`, `max_active_relays` (default `3`), `description`, `tags`, `owner`, `thumbnail`, `hide`, `x402_pay_to`, `x402_testnet`, `x402_network`, `x402_asset`, `x402_endpoints`, `x402_facilitator_token`, `x402_options` (a table of strings), `auth`, `auth_allowed_wallets`, `auth_email_list`, `auth_identity_headers`, `auth_oidc_issuer`, `auth_oidc_client_id`, `auth_oidc_client_secret`, `auth_saml_metadata_url`, `auth_saml_metadata_file`, `auth_saml_entity_id`, `auth_saml_subject_attribute`, `auth_smtp_addr`, `auth_smtp_username`, `auth_smtp_password`, `auth_smtp_from`, `strip_request_headers`. Apart from `id`, each key stands for a `portal expose` argument or flag (`target` is the positional target, `auth_allowed_wallets` is `--auth-allow`, `auth_email_list` is `--auth-email-list`, `strip_request_headers` is `--strip-request-header`). Some flags have no key, for example the relay cache options, `--health-addr`, `--log-format`, `--exit-on-stdin-eof` and `--auth-identity-proof`, and the agent does not read `AUTH_IDENTITY_PROOF`, so an agent tunnel cannot send the identity proof.
+`[[tunnels]]`: `id`, `protocol` (`http` default, `tcp`, or `udp`), `name`, `target`, `serve` (static site directory or HTML file under `protocol = "http"`, relative to the config file's directory; cannot be combined with `target` or `http_routes`; the relay cache options have no TOML equivalent), `http_routes` (entries with `prefix`, `upstream`, `methods`, `amount` under `protocol = "http"`), `relays`, `discovery`, `overlay`, `overlay_require`, `direct`, `direct_relayed_only`, `direct_lan`, `direct_listen`, `direct_state_dir`, `direct_participation`, `direct_mesh_config`, `identity_path`, `identity_json`, `replica`, `tls_auto`, `tls_state_dir`, `tls_require_local`, `tls_cert`, `tls_key`, `tls_monitor_state_dir`, `tls_monitor_baseline`, `tls_monitor_dns_resolver`, `inspect`, `inspect_bodies`, `ban_mitm`, `max_active_relays` (default `3`), `description`, `tags`, `owner`, `thumbnail`, `hide`, `x402_pay_to`, `x402_testnet`, `x402_network`, `x402_asset`, `x402_endpoints`, `x402_facilitator_token`, `x402_options` (a table of strings), `auth`, `auth_allowed_wallets`, `auth_email_list`, `auth_identity_headers`, `auth_oidc_issuer`, `auth_oidc_client_id`, `auth_oidc_client_secret`, `auth_saml_metadata_url`, `auth_saml_metadata_file`, `auth_saml_entity_id`, `auth_saml_subject_attribute`, `auth_smtp_addr`, `auth_smtp_username`, `auth_smtp_password`, `auth_smtp_from`, `strip_request_headers`. Apart from `id` and `protocol`, each key stands for a tunnel CLI argument or flag (`target` is the positional target, `http_routes` corresponds to `--route`, `auth_allowed_wallets` is `--auth-allow`, `auth_email_list` is `--auth-email-list`, `strip_request_headers` is `--strip-request-header`). Some flags have no key, for example the relay cache options, `--health-addr`, `--log-format`, `--exit-on-stdin-eof` and `--auth-identity-proof`, and the agent does not read `AUTH_IDENTITY_PROOF`, so an agent tunnel cannot send the identity proof.
 
 ## Output and readiness
 

@@ -9,7 +9,7 @@ Browser VS Code grants whoever passes its gate full filesystem and integrated-te
 - **Bind strictly to loopback.** Both `code serve-web` (`--host 127.0.0.1`) and any local gate proxy (`127.0.0.1:<port>`) listen on loopback only. Never bind either process to `0.0.0.0`.
 - **Keep authentication mandatory.** Always require visitor authentication before any request reaches `code serve-web`, and keep an internal random alphanumeric `--connection-token-file` on `code serve-web` itself so other local processes cannot open it unauthenticated. Verify anonymous `GET /` returns `401` (or `303` to Portal sign-in) on every public URL before handoff.
 - **Keep secrets out of argv, scripts, and git.** `code serve-web --connection-token` accepts only `[0-9a-zA-Z_-]` and renders a bare `403` text response instead of a password form. When the user requests a password (including special characters such as `!`), initialize `vscode-gate --init-stdin` over stdin so only an iterated salted SHA-256 hash is stored on disk. Keep Portal `--identity-path`, `state.json`, token files, and helper scripts in an owner-only directory outside every repository (`0700`/`0600` on Linux and macOS; inheritance-disabled user-only `icacls` ACL on Windows).
-- **Use routed HTTP and hide the listing.** Expose through `--http-route /=http://127.0.0.1:<gate-port>` (which sets `X-Forwarded-For` and `X-Forwarded-Proto: https` and forwards WebSocket upgrades) with `--hide` and a hard-to-guess `--name` (such as `vscode-<8hex>`). Tell the user `--hide` omits the lease from `GET <relay>/api/state` and relay directory pages, while anyone who learns both the hostname and the credential gets editor and shell access.
+- **Use `portal http` and hide the listing.** Expose through `portal http 127.0.0.1:<gate-port>` (which sets `X-Forwarded-For` and `X-Forwarded-Proto: https` and forwards WebSocket upgrades) with `--hide` and a hard-to-guess `--name` (such as `vscode-<8hex>`). Tell the user `--hide` omits the lease from `GET <relay>/api/state` and relay directory pages, while anyone who learns both the hostname and the credential gets editor and shell access.
 - **Verify relay protocol compatibility and RTT.** Check `portal version` and `GET <relay>/sdk/domain` (`supported_protocol_versions`). If an older installed `portal` binary fails lease registration with `relay sdk protocol version mismatch`, run `portal update` (with user approval) or build `./cmd/portal-tunnel` into the outside-repo state directory. Measure TCP connect RTT to port `443` across `auto`-approval relays and pin the 2-3 fastest relays with `--relays <csv> --discovery=false`.
 - **Detect active VPN detours without modifying host routing.** Inspect local network interfaces (`ip addr` / `ifconfig` / `Get-NetIPAddress`). When a full-tunnel VPN (such as ProtonVPN `10.2.0.x`, WireGuard, or corporate `tun`/`utun`) is active, traffic between the host and a nearby domestic relay detours through the VPN exit (and hair-pins 4 times when tested from a browser on the same machine, adding 100-250 ms per round-trip). Report the observed detour and recommend adding the `portal` binary to the VPN's Split Tunneling exclusion list; never alter VPN or routing rules directly.
 
@@ -28,11 +28,10 @@ Browser VS Code grants whoever passes its gate full filesystem and integrated-te
 4. **Multiple workspace tunnels and dynamic `?folder=` switching on one backend**:
    - Running multiple `code serve-web` processes wastes memory and risks `~/.vscode-server` lock contention. Instead, `vscode-gate` supervises **one** `code serve-web` instance (`127.0.0.1:18444`) and binds one or more loopback gate ports (`127.0.0.1:18443` for `/workspace`, `127.0.0.1:18453` for `/workspace/subproject` via `extra_listeners` in `state.json`), rewriting `folderUri.path` per listener and supporting `?folder=<subpath-or-abs-path>` on any tunnel URL (in addition to **File -> Open Folder...** inside the UI).
 
-Start `vscode-gate` first, confirm local health on `127.0.0.1:18443`, then expose each listener with `portal expose`. Choose the random part of the name once, for example with `openssl rand -hex 4`, and reuse the same name on every run, because a new name is a new URL:
+Start `vscode-gate` first, confirm local health on `127.0.0.1:18443`, then expose each listener with `portal http`. Choose the random part of the name once, for example with `openssl rand -hex 4`, and reuse the same name on every run, because a new name is a new URL:
 
 ```sh
-portal expose \
-  --http-route /=http://127.0.0.1:18443 \
+portal http 127.0.0.1:18443 \
   --relays https://<low-rtt-relay-1>,https://<low-rtt-relay-2> \
   --discovery=false \
   --hide \
@@ -40,7 +39,7 @@ portal expose \
   --identity-path /absolute/path/outside/repo/vscode-web.json
 ```
 
-When the user also wants Portal's built-in credential link, wallet, OIDC, SAML, or email sign-in (`references/application-auth.md`), pass `--auth <provider>` on `portal expose`. `vscode-gate` still asks for its password after that sign-in, because it has no option that turns the prompt off. Keep it in front of `code serve-web` for Gzip caching, `Keep-Alive` stripping, HTTPS CSP rewriting, and `vscode-tkn` injection.
+When the user also wants Portal's built-in credential link, wallet, OIDC, SAML, or email sign-in (`references/application-auth.md`), pass `--auth <provider>` on `portal http`. `vscode-gate` still asks for its password after that sign-in, because it has no option that turns the prompt off. Keep it in front of `code serve-web` for Gzip caching, `Keep-Alive` stripping, HTTPS CSP rewriting, and `vscode-tkn` injection.
 
 ## Settings, workspace guardrails, and extension sync
 

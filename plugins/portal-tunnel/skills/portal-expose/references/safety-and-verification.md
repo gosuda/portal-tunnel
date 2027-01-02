@@ -14,12 +14,12 @@ End-to-end transport encryption does not make an unauthenticated service private
 
 ## Secret handling
 
-- `portal expose` defaults `--identity-path` to `./identity.json` and writes `private_key`, `mnemonic`, and `token_secret` there. Always override it with an absolute path outside the repository. For `portal agent`, omit `identity_path` so identity stays under the agent state directory.
+- `portal http`, `portal tcp`, and `portal udp` default `--identity-path` to `./identity.json` and write `private_key`, `mnemonic`, and `token_secret` there. Always override it with an absolute path outside the repository. For `portal agent`, omit `identity_path` so identity stays under the agent state directory.
 - Never print or commit Portal identity JSON, private keys, access tokens, agent endpoint tokens, wallet material, payment facilitator tokens, installer credentials, OIDC client secrets, SMTP passwords (`AUTH_SMTP_PASSWORD`), identity proofs (`AUTH_IDENTITY_PROOF`), or credential links issued by `portal auth issue` (a credential is a bearer token for the app). The one exception is handing a redeem URL, once, to the user who asked for it, as `application-auth.md` describes; a client secret or an SMTP password is written to a file only as the persistent-agent section there describes.
 - Keep persistent identity and agent state outside the repository. If the user intentionally keeps state under the project, verify that its directory is ignored before creating files.
 - Pass secrets through the environment or an existing secret manager. Do not place them directly in commands, logs, skill output, or TOML unless the upstream workflow has no secret reference mechanism and the user explicitly accepts the storage risk. For an OIDC client secret or an SMTP password in an agent tunnel, have the user type it in the dashboard (`references/application-auth.md`) so you never handle it, after you have made the config file `0600` (a recent agent tightens the mode itself, an older one keeps it as it is).
 - Avoid environment dumps, `ps eww`, or other diagnostics that reveal process environments.
-- `IDENTITY_PATH`, `TCP_ENABLED`, and `UDP_ENABLED` are read by both `portal expose` and `relay-server` with different meanings (an identity file versus a state directory; a per-tunnel port request versus relay-wide transport); on a host that runs both, an environment variable set for the relay silently reconfigures `portal expose`. Prefer explicit flags.
+- `IDENTITY_PATH` is read by both `portal http|tcp|udp` and `relay-server` with different meanings (an identity file versus a state directory); on a host that runs both, an environment variable set for the relay reconfigures the tunnel CLI. Prefer explicit `--identity-path`.
 
 ## Verification matrix
 
@@ -40,7 +40,7 @@ For raw TCP or UDP, wait for `raw transport endpoints allocated` and protocol-pr
 The final response must distinguish:
 
 - App process started by this workflow versus an existing process.
-- Temporary foreground `portal expose` versus `portal agent --foreground` versus a managed OS service.
+- Temporary foreground `portal http|tcp|udp` versus `portal agent --foreground` versus a managed OS service.
 - Whether `portal agent stop`/`restart` would also take down other tunnels on that service.
 - Verified public URLs or raw endpoints versus values merely printed in logs.
 - Listed versus `--hide` visibility, and detect-only MITM versus `--ban-mitm`.

@@ -191,15 +191,12 @@ func newTunnelConfig(req AgentTunnelRequest) (TunnelConfig, error) {
 	if err := validateAgentPathComponent("tunnel id", id); err != nil {
 		return TunnelConfig{}, err
 	}
-	target := strings.TrimSpace(req.TargetAddr)
-	if target == "" && strings.TrimSpace(req.Serve) == "" && len(req.HTTPRoutes) == 0 {
-		target = defaultTargetAddr
-	}
 	x402 := req.X402Config
 	x402.FacilitatorToken = cmp.Or(strings.TrimSpace(req.X402FacilitatorToken), strings.TrimSpace(x402.FacilitatorToken))
-	return TunnelConfig{ID: id, Config: tunnel.Config{
+	cfg := TunnelConfig{ID: id, Config: tunnel.Config{
+		Protocol:            req.Protocol,
 		Name:                cmp.Or(name, id),
-		TargetAddr:          target,
+		TargetAddr:          strings.TrimSpace(req.TargetAddr),
 		Serve:               req.Serve,
 		HTTPRoutes:          req.HTTPRoutes,
 		StripRequestHeaders: req.StripRequestHeaders,
@@ -215,7 +212,11 @@ func newTunnelConfig(req AgentTunnelRequest) (TunnelConfig, error) {
 		MaxActiveRelays:     req.MaxActiveRelays,
 		AuthConfig:          req.AuthConfig,
 		X402Config:          x402,
-	}}, nil
+	}}
+	if cfg.ProtocolOrDefault() == tunnel.ProtocolHTTP && cfg.TargetAddr == "" && strings.TrimSpace(cfg.Serve) == "" && len(cfg.HTTPRoutes) == 0 {
+		cfg.TargetAddr = defaultTargetAddr
+	}
+	return cfg, nil
 }
 
 func AgentTunnelID(name string) string {
@@ -543,6 +544,9 @@ func (cfg *TunnelConfig) effectiveFacilitatorToken() string {
 	if token := strings.TrimSpace(cfg.FacilitatorToken); token != "" {
 		return token
 	}
+	if cfg.ProtocolOrDefault() != tunnel.ProtocolHTTP {
+		return ""
+	}
 	return strings.TrimSpace(os.Getenv("CSPR_CLOUD_API_KEY"))
 }
 
@@ -570,6 +574,7 @@ func (cfg TunnelConfig) renderTunnelStatus(runtime *tunnel.Runtime, done chan st
 	status := AgentTunnelStatus{
 		Address:                 address,
 		ID:                      cfg.ID,
+		Protocol:                cfg.ProtocolOrDefault(),
 		Name:                    cfg.Name,
 		State:                   state,
 		TargetAddr:              cfg.TargetAddr,
@@ -639,6 +644,7 @@ func agentRelayStatuses(relays []sdk.RelayStatus) []AgentRelayStatus {
 			PublicURL:        relay.PublicURL,
 			AliasURL:         aliasURL,
 			TCPAddr:          relay.TCPAddr,
+			UDPAddr:          relay.UDPAddr,
 			Version:          relay.Version,
 			State:            relay.State,
 			Failure:          relay.Failure,

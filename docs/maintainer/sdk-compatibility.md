@@ -92,7 +92,7 @@ verify overlay gateway descriptors against their own discovery version.
 Upgrade SDKs that use discovery or overlay gateways alongside the relays.
 Clients that name their relay or use a built-in one do not require relay discovery.
 
-Direct Connect (`portal expose --direct` and `portal connect`) keeps the
+Direct Connect (`--direct` on `portal http`, `portal tcp`, or `portal udp`, and `portal connect`) keeps the
 `portal-direct-v1` signed `DirectStatement` schema so `v2.9.0` and `v2.9.1`
 relays continue accepting lease registration, renewal, and `/api/services`
 directory entries without upgrading first, and TCP Direct Connect on virtual

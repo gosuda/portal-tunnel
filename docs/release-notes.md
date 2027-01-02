@@ -21,9 +21,24 @@ when offline and never fall back to cached content.
 
 ## Unreleased
 
+### Breaking change: `portal http`, `portal tcp`, and `portal udp` replace `portal expose`
+
+`portal expose` has been removed without compatibility aliases. Choose the
+protocol command directly:
+
+- `portal http 3000`, `portal http --serve ./dist`, or `portal http --route /api=3001 --route /=5173` (`--http-route` is now `--route`)
+- `portal tcp 25565` (`--tcp` and `TCP_ENABLED` CLI flags are removed)
+- `portal udp 19132` (`--udp`, `--udp-addr`, `UDP_ENABLED`, and `UDP_ADDR` CLI flags are removed)
+
+`portal agent` `config.toml` `[[tunnels]]` entries now also select one protocol
+via `protocol = "http" | "tcp" | "udp"` (default `"http"`), replacing the
+removed `tcp`, `udp`, and `udp_addr` keys (`config.toml` parsing fails closed
+on unknown keys). For the tunnel Helm chart, `protocol` likewise defaults to
+`http` and accepts `http`, `tcp`, or `udp`.
+
 ### Breaking change: tunnel liveness replaces client metrics
 
-`portal expose` no longer exports Go and process metrics. Replace `--metrics-addr`
+Tunnel commands no longer export Go and process metrics. Replace `--metrics-addr`
 with `--health-addr` and point liveness checks at `/healthz` instead of `/metrics`.
 The endpoint is off by default and does not indicate relay readiness.
 Upgrade the tunnel image and manifests together. For Helm, rename `metrics.enabled`

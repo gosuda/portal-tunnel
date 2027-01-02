@@ -55,7 +55,7 @@ spec:
           image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           args:
-            - expose
+            - {{ .Values.protocol | default "http" | quote }}
             {{- with .Values.name }}
             - --name
             - {{ . | quote }}

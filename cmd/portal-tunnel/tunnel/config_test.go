@@ -47,8 +47,8 @@ func TestInspectorRequiresLocalHTTPHandling(t *testing.T) {
 		{"http routes", Config{HTTPRoutes: []HTTPRoute{{Prefix: "/hooks", Upstream: "3000"}}, Inspect: true}, true},
 		{"explicit bodies", Config{TargetAddr: "3000", Inspect: true, InspectBodies: true}, true},
 		{"bodies without inspector", Config{TargetAddr: "3000", InspectBodies: true}, false},
-		{"raw tcp", Config{TargetAddr: "3000", Inspect: true, TCPEnabled: true}, false},
-		{"raw udp", Config{TargetAddr: "3000", Inspect: true, UDPEnabled: true}, false},
+		{"raw tcp", Config{Protocol: ProtocolTCP, TargetAddr: "3000", Inspect: true}, false},
+		{"raw udp", Config{Protocol: ProtocolUDP, TargetAddr: "3000", Inspect: true}, false},
 		{"relay cache", Config{Serve: ".", Inspect: true, Cache: &CacheConfig{}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -80,6 +80,21 @@ func TestUnresolvedConfigDoesNotPanic(t *testing.T) {
 	_ = buildExposureOptions(cfg)
 }
 
+func TestRawProtocolsRejectPaymentSettings(t *testing.T) {
+	for _, protocol := range []string{ProtocolTCP, ProtocolUDP} {
+		for _, payment := range []gateway.X402Config{
+			{Testnet: true}, {Network: "nano:mainnet"}, {Asset: "USDC"}, {PayTo: "recipient"},
+			{Endpoints: []string{"https://rpc.example"}}, {FacilitatorToken: "token"},
+			{Options: map[string]string{"nano_require_binding": "true"}},
+		} {
+			cfg := Config{Protocol: protocol, TargetAddr: "3000", X402Config: payment}
+			if _, err := cfg.Resolve(); err == nil || !strings.Contains(err.Error(), "HTTP settings") {
+				t.Errorf("%s with %+v: %v", protocol, payment, err)
+			}
+		}
+	}
+}
+
 func TestConfigResolveModes(t *testing.T) {
 	const wallet = "0x0000000000000000000000000000000000000001"
 	routes := []HTTPRoute{{Prefix: "/", Upstream: "http://localhost:3000"}}
@@ -89,28 +104,27 @@ func TestConfigResolveModes(t *testing.T) {
 		valid bool
 	}{
 		{name: "target", edit: func(c *Config) { c.TargetAddr = "localhost:3000" }, valid: true},
+		{name: "explicit http protocol", edit: func(c *Config) { c.Protocol, c.TargetAddr = " HTTP ", "localhost:3000" }, valid: true},
+		{name: "unknown protocol", edit: func(c *Config) { c.Protocol, c.TargetAddr = "quic", "localhost:3000" }},
 		{name: "target host without port", edit: func(c *Config) { c.TargetAddr = "abc" }, valid: true},
 		{name: "target port 65535", edit: func(c *Config) { c.TargetAddr = "localhost:65535" }, valid: true},
 		{name: "target port above 65535", edit: func(c *Config) { c.TargetAddr = "localhost:65536" }},
 		{name: "bare port above 65535", edit: func(c *Config) { c.TargetAddr = "65536" }},
 		{name: "HTTP target with a path", edit: func(c *Config) { c.TargetAddr = "http://localhost:3000/api" }, valid: true},
+		{name: "raw TCP", edit: func(c *Config) { c.Protocol, c.TargetAddr = ProtocolTCP, "localhost:25565" }, valid: true},
+		{name: "raw UDP", edit: func(c *Config) { c.Protocol, c.TargetAddr = ProtocolUDP, "localhost:19132" }, valid: true},
+		{name: "raw UDP rejects overlay_require", edit: func(c *Config) { c.Protocol, c.TargetAddr, c.OverlayRequire = ProtocolUDP, "19132", true }},
 		{name: "raw TCP cannot forward a URL path", edit: func(c *Config) {
-			c.TargetAddr, c.TCPEnabled = "https://localhost:8443/api", true
+			c.Protocol, c.TargetAddr = ProtocolTCP, "https://localhost:8443/api"
 		}},
 		{name: "raw UDP cannot forward a URL query", edit: func(c *Config) {
-			c.TargetAddr, c.UDPEnabled = "http://localhost:3000?tenant=a", true
-		}},
-		{name: "explicit TCP cannot disable HTTP inspection", edit: func(c *Config) {
-			c.TargetAddr, c.TCPEnabled, c.Inspect = "https://localhost:8443", true, true
+			c.Protocol, c.TargetAddr = ProtocolUDP, "http://localhost:3000?tenant=a"
 		}},
 		{name: "HTTP target with a base path and query", edit: func(c *Config) {
 			c.TargetAddr, c.Inspect = "http://localhost:3000/api?tenant=a", true
 		}, valid: true},
 		{name: "HTTP target port above 65535", edit: func(c *Config) {
-			c.TargetAddr, c.Inspect = "http://localhost:65536/api", true
-		}},
-		{name: "udp_addr port above 65535", edit: func(c *Config) {
-			c.TargetAddr, c.UDPEnabled, c.UDPAddr = "localhost:3000", true, "localhost:65536"
+			c.TargetAddr = "http://localhost:65536/api"
 		}},
 		{name: "name of 63 characters", edit: func(c *Config) { c.TargetAddr, c.Name = "localhost:3000", strings.Repeat("a", 63) }, valid: true},
 		{name: "name over 63 characters", edit: func(c *Config) { c.TargetAddr, c.Name = "localhost:3000", strings.Repeat("a", 64) }},
@@ -118,11 +132,11 @@ func TestConfigResolveModes(t *testing.T) {
 		{name: "static", edit: func(c *Config) { c.Serve = "./dist" }, valid: true},
 		{name: "static and target", edit: func(c *Config) { c.Serve, c.TargetAddr = "./dist", "localhost:3000" }},
 		{name: "static and routes", edit: func(c *Config) { c.Serve, c.HTTPRoutes = "./dist", routes }},
-		{name: "static and tcp", edit: func(c *Config) { c.Serve, c.TCPEnabled = "./dist", true }},
-		{name: "static and udp", edit: func(c *Config) { c.Serve, c.UDPEnabled = "./dist", true }},
+		{name: "static and tcp", edit: func(c *Config) { c.Protocol, c.Serve = ProtocolTCP, "./dist" }},
+		{name: "static and udp", edit: func(c *Config) { c.Protocol, c.Serve = ProtocolUDP, "./dist" }},
 		{name: "routes", edit: func(c *Config) { c.HTTPRoutes = routes }, valid: true},
-		{name: "routes and tcp", edit: func(c *Config) { c.HTTPRoutes, c.TCPEnabled = routes, true }},
-		{name: "routes and udp", edit: func(c *Config) { c.HTTPRoutes, c.UDPEnabled = routes, true }},
+		{name: "routes and tcp", edit: func(c *Config) { c.Protocol, c.HTTPRoutes = ProtocolTCP, routes }},
+		{name: "routes and udp", edit: func(c *Config) { c.Protocol, c.HTTPRoutes = ProtocolUDP, routes }},
 		{name: "paid route", edit: func(c *Config) {
 			c.PayTo, c.HTTPRoutes = "recipient", []HTTPRoute{{Prefix: "/paid", Upstream: "http://localhost:4000", Methods: []string{"GET"}, Amount: "1"}}
 		}, valid: true},
@@ -156,8 +170,8 @@ func TestConfigResolveModes(t *testing.T) {
 		{name: "static siwe", edit: func(c *Config) { c.Serve, c.Provider, c.Allow = "./dist", "siwe", []string{wallet} }, valid: true},
 		{name: "allowlist without provider", edit: func(c *Config) { c.TargetAddr, c.Allow = "localhost:3000", []string{wallet} }},
 		{name: "headers without provider", edit: func(c *Config) { c.TargetAddr, c.IdentityHeaders = "localhost:3000", true }},
-		{name: "auth and tcp", edit: func(c *Config) { c.TargetAddr, c.Provider, c.TCPEnabled = "localhost:3000", "siwe", true }},
-		{name: "auth and udp", edit: func(c *Config) { c.TargetAddr, c.Provider, c.UDPEnabled = "localhost:3000", "siwe", true }},
+		{name: "auth and tcp", edit: func(c *Config) { c.Protocol, c.TargetAddr, c.Provider = ProtocolTCP, "localhost:3000", "siwe" }},
+		{name: "auth and udp", edit: func(c *Config) { c.Protocol, c.TargetAddr, c.Provider = ProtocolUDP, "localhost:3000", "siwe" }},
 		{name: "oidc", edit: func(c *Config) {
 			c.TargetAddr, c.Provider, c.Allow = "localhost:3000", "oidc", []string{"alice@example.com"}
 			c.OIDCIssuerURL, c.OIDCClientID = "https://accounts.google.com", "client-123"
@@ -194,13 +208,13 @@ func TestConfigResolveModes(t *testing.T) {
 func TestReplicaConfigResolvesHTTPAndRejectsUnsupportedModes(t *testing.T) {
 	cfg := Config{Replica: true, TargetAddr: "localhost:3000"}
 	resolved, err := cfg.Resolve()
-	if err != nil || !resolved.usesHTTP() || !resolved.Replica {
+	if err != nil || resolved.Protocol != ProtocolHTTP || !resolved.Replica {
 		t.Fatalf("replica did not resolve to HTTP: %+v, %v", resolved, err)
 	}
 	for _, invalid := range []Config{
 		{Replica: true, TargetAddr: "localhost:3000", Overlay: true},
-		{Replica: true, TargetAddr: "localhost:3000", TCPEnabled: true},
-		{Replica: true, TargetAddr: "localhost:3000", UDPEnabled: true},
+		{Protocol: ProtocolTCP, Replica: true, TargetAddr: "localhost:3000"},
+		{Protocol: ProtocolUDP, Replica: true, TargetAddr: "localhost:3000"},
 		{Replica: true, Serve: ".", Cache: &CacheConfig{}},
 	} {
 		if _, err := invalid.Resolve(); err == nil {
@@ -285,37 +299,8 @@ func TestConfigResolveDefaults(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := resolved; *got.Discovery != tc.discovery || *got.BanMITM != tc.banMITM || got.MaxActiveRelays != tc.maxActive {
-				t.Fatalf("relays = %+v, want discovery=%v ban_mitm=%v max_active=%d", got, tc.discovery, tc.banMITM, tc.maxActive)
-			}
-		})
-	}
-}
-
-func TestConfigResolveHTTPMode(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		edit     func(*Config)
-		http     bool
-		auth     bool
-		hasError bool
-	}{
-		{name: "target", edit: func(c *Config) {}},
-		{name: "payment settings", edit: func(c *Config) { c.PayTo = "0x1" }},
-		{name: "provider", edit: func(c *Config) { c.Provider = "credential" }, http: true, auth: true},
-		{name: "identity headers alone", edit: func(c *Config) { c.IdentityHeaders = true }, http: true, auth: true, hasError: true},
-		{name: "saml setting alone", edit: func(c *Config) { c.SAMLEntityID = "urn:portal" }, http: true, auth: true, hasError: true},
-		{name: "strip request headers", edit: func(c *Config) { c.StripRequestHeaders = []string{"X-Tenant-User"} }, http: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			cfg := Config{TargetAddr: "localhost:3000"}
-			tc.edit(&cfg)
-			resolved, err := cfg.Resolve()
-			if (err != nil) != tc.hasError {
-				t.Fatalf("Resolve() error = %v, want error=%v", err, tc.hasError)
-			}
-			if (resolved.usesHTTP()) != tc.http || (resolved.usesHTTP() && !resolved.IsZero()) != tc.auth {
-				t.Fatalf("HTTP = %+v, want http=%v auth=%v", resolved, tc.http, tc.auth)
+			if got := resolved; got.Protocol != ProtocolHTTP || *got.Discovery != tc.discovery || *got.BanMITM != tc.banMITM || got.MaxActiveRelays != tc.maxActive {
+				t.Fatalf("relays = %+v, want protocol=http discovery=%v ban_mitm=%v max_active=%d", got, tc.discovery, tc.banMITM, tc.maxActive)
 			}
 		})
 	}
@@ -430,7 +415,7 @@ func TestLocalTLSCertificateConfiguration(t *testing.T) {
 		{"paired", Config{TargetAddr: "3000", TLSCert: " cert.pem ", TLSKey: " key.pem "}, false},
 		{"certificate only", Config{TargetAddr: "3000", TLSCert: "cert.pem"}, true},
 		{"key only", Config{TargetAddr: "3000", TLSKey: "key.pem"}, true},
-		{"raw TCP", Config{TargetAddr: "3000", TLSCert: "cert.pem", TLSKey: "key.pem", TCPEnabled: true}, true},
+		{"raw TCP", Config{Protocol: ProtocolTCP, TargetAddr: "3000", TLSCert: "cert.pem", TLSKey: "key.pem"}, true},
 		{"relay cache", Config{Serve: "site", TLSCert: "cert.pem", TLSKey: "key.pem", Cache: &CacheConfig{}}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -471,7 +456,7 @@ func TestAutomaticTLSConfiguration(t *testing.T) {
 		{"policy needs a mode", Config{TargetAddr: "3000", TLSRequireLocal: true}, "", true},
 		{"manual policy", Config{TargetAddr: "3000", TLSCert: "cert.pem", TLSKey: "key.pem", TLSRequireLocal: true}, "", false},
 		{"manual automatic conflict", Config{TargetAddr: "3000", TLSAuto: true, TLSStateDir: "certs", TLSCert: "cert.pem", TLSKey: "key.pem"}, "", true},
-		{"raw TCP", Config{TargetAddr: "3000", TLSAuto: true, TLSStateDir: "certs", TCPEnabled: true}, "", true},
+		{"raw TCP", Config{Protocol: ProtocolTCP, TargetAddr: "3000", TLSAuto: true, TLSStateDir: "certs"}, "", true},
 		{"cache", Config{Serve: "site", TLSAuto: true, TLSStateDir: "certs", Cache: &CacheConfig{}}, "certs", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -503,7 +488,7 @@ func TestCertificateMonitoringConfiguration(t *testing.T) {
 		{"baseline alone", Config{TargetAddr: "3000", TLSMonitorBaseline: "baseline.json"}, true},
 		{"resolver alone", Config{TargetAddr: "3000", TLSMonitorDNSResolver: "9.9.9.9:53"}, true},
 		{"invalid resolver", Config{TargetAddr: "3000", TLSMonitorStateDir: "evidence", TLSMonitorDNSResolver: "resolver.example:53"}, true},
-		{"raw TCP", Config{TargetAddr: "3000", TLSMonitorStateDir: "evidence", TCPEnabled: true}, true},
+		{"raw TCP", Config{Protocol: ProtocolTCP, TargetAddr: "3000", TLSMonitorStateDir: "evidence"}, true},
 		{"relay cache", Config{Serve: "site", TLSMonitorStateDir: "evidence", Cache: &CacheConfig{}}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -528,32 +513,5 @@ func TestCertificateMonitoringConfiguration(t *testing.T) {
 				t.Fatal("monitoring changed certificate provisioning policy")
 			}
 		})
-	}
-}
-
-func TestExplicitHTTPURLSelectsHTTPHandler(t *testing.T) {
-	for _, target := range []string{"http://localhost:3000/api?tenant=a", "https://localhost:8443/app"} {
-		resolved, err := Config{TargetAddr: target}.Resolve()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !resolved.usesHTTP() {
-			t.Fatalf("%s did not select HTTP handling", target)
-		}
-	}
-}
-
-func TestLocalTLSSelectsHTTPHandler(t *testing.T) {
-	for _, config := range []Config{
-		{TargetAddr: "3000", TLSAuto: true, TLSStateDir: "certs"},
-		{TargetAddr: "3000", TLSCert: "cert.pem", TLSKey: "key.pem"},
-	} {
-		resolved, err := config.Resolve()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if !resolved.usesHTTP() {
-			t.Fatal("Local TLS targets need HTTP handling for h2 translation")
-		}
 	}
 }

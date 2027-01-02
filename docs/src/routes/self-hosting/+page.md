@@ -132,7 +132,7 @@ gasless stablecoin address-balance flow.
 
 Tunnel paid routes do not use these relay settings. Route-level payment
 enforcement is configured separately by the tunnel with
-`portal expose --x402-pay-to` and optional `--x402-testnet`; relay
+`portal http --x402-pay-to` and optional `--x402-testnet`; relay
 `X402_PAY_TO` and `X402_TESTNET` are reserved for relay-owned control-plane
 resources.
 
@@ -141,7 +141,7 @@ resources.
 Point the `portal` CLI at your relay with the `--relays` flag:
 
 ```bash
-portal expose --relays https://relay.example.com --discovery=false localhost:3000
+portal http --relays https://relay.example.com --discovery=false localhost:3000
 ```
 
 The `--relays` flag accepts a comma-separated list of relay API URLs. If you omit the scheme, `https` is assumed.
@@ -149,7 +149,7 @@ The `--relays` flag accepts a comma-separated list of relay API URLs. If you omi
 To avoid typing `--relays` every time, use a shell alias:
 
 ```bash
-alias portal-relay='portal expose --relays https://relay.example.com --discovery=false'
+alias portal-relay='portal http --relays https://relay.example.com --discovery=false'
 portal-relay localhost:3000
 ```
 

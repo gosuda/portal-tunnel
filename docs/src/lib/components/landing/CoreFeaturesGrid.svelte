@@ -58,7 +58,7 @@
 			</h2>
 			<p class="max-w-3xl text-base leading-7 text-text-muted">
 				Publish through a public ingress while an independent overlay network owns the path
-				behind it. Try <code>portal expose 3000 --overlay</code>; direct reverse transport
+				behind it. Try <code>portal http 3000 --overlay</code>; direct reverse transport
 				remains the default and fallback.
 				<a href={resolve('/concepts#ivnp-backed-overlay-networking')} class="text-primary underline underline-offset-4">Explore IVNP-backed overlay networking</a>.
 			</p>

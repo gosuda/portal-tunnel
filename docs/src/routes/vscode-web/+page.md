@@ -14,7 +14,7 @@ Visual Studio Code ships a local browser server (`code serve-web`) that opens yo
 - **Keep everything on loopback.** Both `code serve-web` (`--host 127.0.0.1`) and any local gate proxy bind only to `127.0.0.1`, never `0.0.0.0`.
 - **Require authentication in front and on loopback.** Always require visitor authentication before requests reach `code serve-web`, and keep a random alphanumeric `--connection-token-file` between your local proxy and `code serve-web`.
 - **Keep secrets out of argv, scripts, and git.** `code serve-web --connection-token` accepts only `[0-9a-zA-Z_-]` and serves a plain `403` instead of a login page. When you want a password login prompt (including special characters), initialize `vscode-gate --init-stdin` over stdin so only an iterated salted SHA-256 hash is stored on disk. Keep Portal `--identity-path`, `state.json`, and helper scripts in an owner-only folder outside every repository.
-- **Use routed HTTP and `--hide`.** `--http-route /=http://127.0.0.1:18443` sets `X-Forwarded-For` and `X-Forwarded-Proto: https` and forwards WebSocket upgrades. Add `--hide` and a hard-to-guess `--name` so the hostname is omitted from `GET /api/state` and public relay directories.
+- **Use `portal http` and `--hide`.** `portal http 127.0.0.1:18443` (or `--route /=http://127.0.0.1:18443`) sets `X-Forwarded-For` and `X-Forwarded-Proto: https` and forwards WebSocket upgrades. Add `--hide` and a hard-to-guess `--name` so the hostname is omitted from `GET /api/state` and public relay directories.
 - **Pin low-RTT relays and exclude `portal` from full-tunnel VPNs.** Measure TCP RTT to `auto`-approval relays from `portal list` and pin the fastest relays with `--relays <csv> --discovery=false`. If a full-tunnel VPN (such as ProtonVPN or WireGuard) runs on the host, add the `portal` binary to the VPN's Split Tunneling exclusion list so domestic relay traffic does not detour overseas.
 
 ## Adapting `code serve-web` for remote tunnels
@@ -31,8 +31,7 @@ Visual Studio Code ships a local browser server (`code serve-web`) that opens yo
 After building and starting `vscode-gate` on `127.0.0.1:18443` (or pairing it with Portal's [application authentication](/siwe-authentication)), publish the gate through Portal. Choose the random part of the name once, for example with `openssl rand -hex 4`, and reuse the same name on every run, because a new name is a new URL:
 
 ```sh
-portal expose \
-  --http-route /=http://127.0.0.1:18443 \
+portal http 127.0.0.1:18443 \
   --relays https://portal.example.com \
   --discovery=false \
   --hide \

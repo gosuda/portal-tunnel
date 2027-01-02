@@ -16,19 +16,19 @@ describe("tunnelCommand", () => {
       fireEvent.click(screen.getByRole("button", { name }));
     const command = () => container.querySelector("pre")?.textContent ?? "";
 
-    expect(command()).toContain("portal expose 3000");
+    expect(command()).toContain("portal http 3000");
 
     selectButton(/^URL\b/);
-    expect(command()).toContain("portal expose http://localhost:3000/");
+    expect(command()).toContain("portal http http://localhost:3000/");
 
     selectButton(/^File\b/);
-    expect(command()).toContain("portal expose --serve index.html");
+    expect(command()).toContain("portal http --serve index.html");
 
     selectButton(/^Port\b/);
     fireEvent.change(screen.getByPlaceholderText("my-app"), {
       target: { value: "My App" },
     });
-    expect(command()).toContain("portal expose 3000 --name my-app");
+    expect(command()).toContain("portal http 3000 --name my-app");
 
     selectButton(/^Windows$/);
     expect(screen.getByText(/install\.ps1/)).toBeTruthy();
@@ -48,7 +48,7 @@ describe("tunnelCommand", () => {
       expect(writeText).toHaveBeenCalledWith([
         `$ProgressPreference = 'SilentlyContinue';`,
         `irm ${origin}/api/install.ps1 | iex;`,
-        `portal expose --serve index.html --relays ${origin}`,
+        `portal http --serve index.html --relays ${origin}`,
       ].join("\n"));
     } finally {
       vi.unstubAllGlobals();
@@ -66,7 +66,7 @@ describe("tunnelCommand", () => {
     expect(command).toBe(
       [
         `curl -fksSL https://localhost/api/install.sh | bash && export PATH="$HOME/.local/bin:$HOME/bin:$PATH"`,
-        "portal expose 3000 --name my-app --relays https://localhost",
+        "portal http 3000 --name my-app --relays https://localhost",
       ].join("\n")
     );
     expect(command).not.toContain(" \\\n");
@@ -85,7 +85,7 @@ describe("tunnelCommand", () => {
       [
         `$ProgressPreference = 'SilentlyContinue';`,
         `irm https://relay.example.com/api/install.ps1 | iex;`,
-        `portal expose localhost:3000 --name my-app --relays https://relay.example.com`,
+        `portal http localhost:3000 --name my-app --relays https://relay.example.com`,
       ].join("\n")
     );
   });
@@ -101,7 +101,7 @@ describe("tunnelCommand", () => {
     ).toBe(
       [
         `curl -fksSL https://localhost/api/install.sh | bash && export PATH="$HOME/.local/bin:$HOME/bin:$PATH"`,
-        "portal expose --serve /Users/me/site/main.html --name my-app --relays https://localhost",
+        "portal http --serve /Users/me/site/main.html --name my-app --relays https://localhost",
       ].join("\n")
     );
   });
@@ -113,7 +113,7 @@ describe("tunnelCommand", () => {
       name: "my-app",
       os: "unix",
     });
-    expect(command).toContain("portal expose '--serve=-my site' --name my-app");
+    expect(command).toContain("portal http '--serve=-my site' --name my-app");
     expect(command).not.toContain("--serve='-my site'");
   });
 
@@ -129,7 +129,7 @@ describe("tunnelCommand", () => {
         os: "unix",
         share: classifyShareInput("/Users/me/my site/main.html"),
       }).command
-    ).toContain("portal expose --serve '/Users/me/my site/main.html' --name my-app");
+    ).toContain("portal http --serve '/Users/me/my site/main.html' --name my-app");
 
     expect(
       buildTunnelCommandParts({
@@ -137,7 +137,7 @@ describe("tunnelCommand", () => {
         os: "windows",
         share: classifyShareInput("C:\\Users\\me\\site\\main.html"),
       }).command
-    ).toContain(`portal expose --serve 'C:\\Users\\me\\site\\main.html' --name my-app`);
+    ).toContain(`portal http --serve 'C:\\Users\\me\\site\\main.html' --name my-app`);
   });
 
   it("omits --name when name is blank", () => {
@@ -151,7 +151,7 @@ describe("tunnelCommand", () => {
     expect(command).toBe(
       [
         `curl -fksSL https://localhost/api/install.sh | bash && export PATH="$HOME/.local/bin:$HOME/bin:$PATH"`,
-        "portal expose 3000 --relays https://localhost",
+        "portal http 3000 --relays https://localhost",
       ].join("\n")
     );
     expect(command).not.toContain("--name");
@@ -168,7 +168,7 @@ describe("tunnelCommand", () => {
     expect(command).toBe(
       [
         `curl -fsSL https://relay.example.com/api/install.sh | bash && export PATH="$HOME/.local/bin:$HOME/bin:$PATH"`,
-        "portal expose --name my-app --relays https://relay.example.com -- --serve=.",
+        "portal http --name my-app --relays https://relay.example.com -- --serve=.",
       ].join("\n")
     );
   });

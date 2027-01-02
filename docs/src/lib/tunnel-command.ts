@@ -27,7 +27,7 @@ export function buildTunnelCommand(
 	} else {
 		runParts = [formatToken(target, os), ...flagArgs];
 	}
-	const run = 'portal expose ' + runParts.join(' ');
+	const run = 'portal http ' + runParts.join(' ');
 	const release = 'https://github.com/gosuda/portal-tunnel/releases/latest/download';
 	const install = os === 'windows'
 		? `$ProgressPreference = 'SilentlyContinue';\nirm ${release}/install.ps1 | iex;`

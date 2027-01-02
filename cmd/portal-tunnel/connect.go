@@ -75,14 +75,14 @@ func runConnectCommand(args []string) error {
 	if err := configureLogFormat(flags.logFormat); err != nil {
 		return err
 	}
-	if flags.udp && strings.TrimSpace(flags.udpListenAddr) != "" {
+	udpListen := strings.TrimSpace(flags.udpListenAddr)
+	if flags.udp && udpListen != "" {
 		return errors.New("--udp and --udp-listen cannot be combined")
 	}
 	if fs.NArg() != 1 {
 		printConnectUsage(os.Stderr)
 		return errors.New("connect requires exactly one target (<portal-url | name:0xaddr | 0xaddr | direct-statement | b32.i2p[:port]>)")
 	}
-	rawTarget := fs.Arg(0)
 	part, err := ivnpnet.NormalizeParticipation(flags.participation)
 	if err != nil {
 		return err
@@ -91,7 +91,7 @@ func runConnectCommand(args []string) error {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM, syscall.SIGQUIT)
 	defer stop()
 
-	target, err := direct.ResolveTarget(ctx, rawTarget, direct.ResolveOptions{
+	target, err := direct.ResolveTarget(ctx, fs.Arg(0), direct.ResolveOptions{
 		Relays:          utils.SplitCSV(flags.relayCSV),
 		DefaultRelays:   flags.defaultRelays,
 		ExpectedAddress: flags.expectedAddress,
@@ -99,12 +99,10 @@ func runConnectCommand(args []string) error {
 	if err != nil {
 		return err
 	}
-
-	enableUDP := flags.udp || strings.TrimSpace(flags.udpListenAddr) != ""
+	enableUDP := flags.udp || udpListen != ""
 	var packetPort string
 	if enableUDP {
-		packetPort, err = direct.ResolvePacketPort(target)
-		if err != nil {
+		if packetPort, err = direct.ResolvePacketPort(target); err != nil {
 			return err
 		}
 	}
@@ -132,23 +130,22 @@ func runConnectCommand(args []string) error {
 	}()
 
 	var (
+		lc      net.ListenConfig
 		tcpLn   net.Listener
 		udpConn net.PacketConn
 	)
 	if !flags.udp {
-		tcpLn, err = (&net.ListenConfig{}).Listen(ctx, "tcp", flags.listenAddr)
-		if err != nil {
+		if tcpLn, err = lc.Listen(ctx, "tcp", flags.listenAddr); err != nil {
 			return fmt.Errorf("listen tcp %s: %w", flags.listenAddr, err)
 		}
 		defer tcpLn.Close()
 	}
 	if enableUDP {
-		udpBind := strings.TrimSpace(flags.udpListenAddr)
+		udpBind := udpListen
 		if flags.udp {
 			udpBind = flags.listenAddr
 		}
-		udpConn, err = (&net.ListenConfig{}).ListenPacket(ctx, "udp", udpBind)
-		if err != nil {
+		if udpConn, err = lc.ListenPacket(ctx, "udp", udpBind); err != nil {
 			return fmt.Errorf("listen udp %s: %w", udpBind, err)
 		}
 		defer udpConn.Close()
@@ -159,12 +156,10 @@ func runConnectCommand(args []string) error {
 		Str("target_destination", target.Destination).
 		Bool("relayed_only", relayedOnly)
 	if tcpLn != nil {
-		ev = ev.Str("listen_addr", tcpLn.Addr().String()).
-			Str("target_stream_port", target.StreamPort)
+		ev = ev.Str("listen_addr", tcpLn.Addr().String()).Str("target_stream_port", target.StreamPort)
 	}
 	if udpConn != nil {
-		ev = ev.Str("listen_udp_addr", udpConn.LocalAddr().String()).
-			Str("target_packet_port", packetPort)
+		ev = ev.Str("listen_udp_addr", udpConn.LocalAddr().String()).Str("target_packet_port", packetPort)
 	}
 	if target.ExpectedAddress != "" {
 		ev = ev.Str("verified_service_address", target.ExpectedAddress)
@@ -185,22 +180,10 @@ func runConnectCommand(args []string) error {
 	default:
 		runCtx, cancel := context.WithCancel(ctx)
 		defer cancel()
-		var (
-			wg     sync.WaitGroup
-			tcpErr error
-			udpErr error
-		)
-		wg.Add(2)
-		go func() {
-			defer wg.Done()
-			tcpErr = dialer.ServeTCPForward(runCtx, tcpLn, target)
-			cancel()
-		}()
-		go func() {
-			defer wg.Done()
-			udpErr = dialer.ServeUDPForward(runCtx, udpConn, target)
-			cancel()
-		}()
+		var wg sync.WaitGroup
+		var tcpErr, udpErr error
+		wg.Go(func() { tcpErr = dialer.ServeTCPForward(runCtx, tcpLn, target); cancel() })
+		wg.Go(func() { udpErr = dialer.ServeUDPForward(runCtx, udpConn, target); cancel() })
 		wg.Wait()
 		if ctx.Err() != nil {
 			return nil
@@ -214,9 +197,7 @@ func printConnectUsage(w io.Writer) {
 		return
 	}
 	cli.WriteCommandUsage(w,
-		[]string{
-			"portal connect [flags] <portal-url | name:0xaddr | 0xaddr | direct-statement | b32.i2p[:port]>",
-		},
+		[]string{"portal connect [flags] <portal-url | name:0xaddr | 0xaddr | direct-statement | b32.i2p[:port]>"},
 		[]string{
 			"portal connect https://my-app.gosunuts.xyz --listen 127.0.0.1:8080",
 			"portal connect https://game.gosunuts.xyz --udp --listen 127.0.0.1:19132",

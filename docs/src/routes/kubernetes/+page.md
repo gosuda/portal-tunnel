@@ -341,7 +341,7 @@ kubectl create secret generic my-app-identity --from-file=identity.json
 The client derives the address and public key from the private key. The
 token secret keeps the tokens derived from the identity the same in every
 replica and across restarts; without it, each process generates its own. An
-`identity.json` that `portal expose` created elsewhere works too, and keeps
+`identity.json` that `portal http` created elsewhere works too, and keeps
 that service's URLs.
 
 ### With the chart
@@ -352,11 +352,12 @@ helm install my-app-tunnel oci://ghcr.io/gosuda/charts/portal-tunnel -f tunnel.v
 
 | Value | Effect |
 |---|---|
+| `protocol` | Tunnel protocol command: `http` (default), `tcp`, or `udp` |
 | `target` | Address to expose, such as `my-app.default.svc.cluster.local:8080` |
 | `name` | Service name for the short URL (`--name`). Optional for Keyless HTTP; a random name is chosen when the pod starts. The chart requires this value when `replicaCount` is above 1 |
 | `relays` | Relay URLs (`--relays`) |
-| `args` | Other `portal expose` flags, such as `--discovery=false`, `--tcp` or `--auth` |
-| `env`, `secretEnv`, `existingSecret` | Environment variables read by `portal expose`; secret ones, such as `AUTH_OIDC_CLIENT_SECRET`, go in a Secret |
+| `args` | Other `portal http|tcp|udp` flags, such as `--discovery=false` or `--auth` |
+| `env`, `secretEnv`, `existingSecret` | Environment variables read by the tunnel command; secret ones, such as `AUTH_OIDC_CLIENT_SECRET`, go in a Secret |
 | `identity.existingSecret`, `identity.key` | Secret holding the identity JSON, passed as `IDENTITY_JSON` |
 | `replicaCount` | Clients serving the URL; more than one adds `--replica` and requires both `name` and `identity.existingSecret` |
 | `persistence` | Volume for a generated identity; unused with `identity.existingSecret` |

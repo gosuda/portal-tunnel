@@ -28,6 +28,7 @@ type AgentStatusResponse struct {
 // without secrets, and its runtime state.
 type AgentTunnelStatus struct {
 	ID                string              `json:"id"`
+	Protocol          string              `json:"protocol,omitempty"`
 	Name              string              `json:"name,omitempty"`
 	Address           string              `json:"address,omitempty"`
 	State             string              `json:"state"`
@@ -71,6 +72,7 @@ type AgentRelayStatus struct {
 	PublicURL        string           `json:"public_url,omitempty"`
 	AliasURL         string           `json:"alias_url,omitempty"`
 	TCPAddr          string           `json:"tcp_addr,omitempty"`
+	UDPAddr          string           `json:"udp_addr,omitempty"`
 	Version          string           `json:"version,omitempty"`
 	State            sdk.RelayState   `json:"state"`
 	Failure          sdk.RelayFailure `json:"failure,omitempty"`
@@ -84,6 +86,7 @@ type AgentRelayStatus struct {
 // ones the agent config stores, under the same keys.
 type AgentTunnelRequest struct {
 	ID                  string             `json:"id"`
+	Protocol            string             `json:"protocol,omitempty"`
 	Name                string             `json:"name,omitempty"`
 	TargetAddr          string             `json:"target_addr,omitempty"`
 	Serve               string             `json:"serve,omitempty"`

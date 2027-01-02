@@ -49,16 +49,15 @@ go build -trimpath -ldflags "-s -w" -o portal ./cmd/portal-tunnel
 ## Command Surface
 
 ```text
-portal expose [flags] <target>
-portal expose [flags] --http-route "PATH=UPSTREAM [METHOD[,METHOD...]:AMOUNT]" [...]
-portal expose [flags] --serve <directory|html-file>
+portal http [flags] <target>
+portal http [flags] --route "PATH=UPSTREAM [METHOD[,METHOD...]:AMOUNT]" [...]
+portal http [flags] --serve <directory|html-file>
+portal tcp [flags] <port | host:port>
+portal udp [flags] <port | host:port>
 portal connect [flags] <portal-url | name:0xaddr | 0xaddr | direct-statement | b32.i2p[:port]>
 portal auth issue [flags] <host>
 portal list [flags]
-portal agent run [flags]
-portal agent dashboard [flags]
-portal agent stop [flags]
-portal agent restart [flags]
+portal agent {run|dashboard|stop|restart} [flags]
 portal version
 portal update
 ```
@@ -66,30 +65,31 @@ portal update
 ### Common Workflows
 
 ```bash
-portal expose 3000
-portal expose 3000 --auth siwe
-portal expose --serve ./dist
-portal expose localhost:25565 --tcp
+portal http 3000
+portal http 3000 --auth siwe
+portal http --serve ./dist
+portal tcp localhost:25565
+portal udp localhost:19132
 ```
 
-`portal expose --help` and `portal help expose` show common flags first, followed by advanced flags. Both groups work in the same command.
+`portal http --help` and `portal help http` show common flags first, followed by advanced flags. `portal tcp --help` and `portal udp --help` show only raw transport flags.
 
 ### Common Flags
 
 - `--name`: Select a service and request a short URL such as `https://myapp.<relay-domain>/`, without the Ethereum address (normalized DNS label, maximum 63 ASCII characters). When granted, it appears as `short URL` in readiness messages and `alias_url` in JSON logs. An explicit name overrides a legacy saved name without rewriting the key file; omitting it uses that saved default or a random name for Keyless HTTP; Local TLS and raw TCP/UDP keep an unnamed service. Different explicit names can share one signing key and have independent leases and targets.
-- `--relays`, `--discovery`, `--overlay`, `--overlay-require`: Select relays, and prefer or require an overlay path.
+- `--relays`, `--discovery`, `--overlay`, `--overlay-require`: Select relays, and prefer or require an overlay path (`--overlay-require` applies to `portal http` and `portal tcp`).
 - `--direct`: Also accept `portal connect` clients over IVNP; cannot be combined with `--cache`.
-- `--http-route`, `--serve`, `--tcp`, `--udp`: Choose routed HTTP, a static site, raw TCP, or UDP exposure.
-- `--auth siwe`, `--auth credential`, `--auth oidc`, `--auth saml`, or `--auth email`: Protect HTTP application access. `--auth-allow` restricts access for `siwe` (Ethereum wallets) and `credential` (credential subjects); repeatable. `--auth-email-list` is the list for `oidc` and `saml` (verified emails, `@example.com` domains, or `sub:` subjects) and `email` (emails and `@example.com` domains); these three require at least one entry; repeatable. `oidc` and `saml` also read `--auth-allow`. `--auth email` sends a one-time sign-in link through the SMTP server set by `--auth-smtp-addr`, from the sender set by `--auth-smtp-from`.
-- `--x402-pay-to`: Payment recipient for paid HTTP routes.
+- `--route`, `--serve` (`portal http`): Choose routed HTTP or a static site.
+- `--auth siwe`, `--auth credential`, `--auth oidc`, `--auth saml`, or `--auth email` (`portal http`): Protect HTTP application access. `--auth-allow` restricts access for `siwe` (Ethereum wallets) and `credential` (credential subjects); repeatable. `--auth-email-list` is the list for `oidc` and `saml` (verified emails, `@example.com` domains, or `sub:` subjects) and `email` (emails and `@example.com` domains); these three require at least one entry; repeatable. `oidc` and `saml` also read `--auth-allow`. `--auth email` sends a one-time sign-in link through the SMTP server set by `--auth-smtp-addr`, from the sender set by `--auth-smtp-from`.
+- `--x402-pay-to` (`portal http`): Payment recipient for paid HTTP routes.
 - `--ban-mitm`: Ban relays when the MITM self-probe detects relay-side TLS termination.
 - `--identity-path`: Identity file path; defaults to `identity.json` in the working directory and is created when missing.
 
 ### Advanced Flags
 
-The advanced section retains metadata (`--description`, `--tags`, `--owner`, `--thumbnail`, `--hide`), inline identity (`--identity-json`), upstream headers (`--auth-identity-headers`, `--auth-identity-proof`, `--strip-request-header`), x402 provider settings, static caching, `--udp-addr`, `--max-active-relays`, and `--health-addr`.
+The advanced section retains metadata (`--description`, `--tags`, `--owner`, `--thumbnail`, `--hide`), inline identity (`--identity-json`), upstream headers (`--auth-identity-headers`, `--auth-identity-proof`, `--strip-request-header`), x402 provider settings, static caching, `--inspect` / `--inspect-bodies`, `--max-active-relays`, and `--health-addr`.
 
-These flags remain available directly on `portal expose`; no configuration file is required. See the [CLI Reference](https://gosuda.github.io/portal-tunnel/cli-reference#flags) for the full flag reference, defaults, and detailed examples.
+These flags are available directly on `portal http` (and shared relay/identity/Direct Connect flags on `portal tcp` and `portal udp`); no configuration file is required. See the [CLI Reference](https://gosuda.github.io/portal-tunnel/cli-reference#flags) for the full flag reference, defaults, and detailed examples.
 
 ---
 
@@ -98,19 +98,20 @@ These flags remain available directly on `portal expose`; no configuration file 
 The CLI enforces the following contractual invariants at startup:
 
 1. **Target Exclusivity**:
-   - A positional `<target>` argument cannot be combined with `--http-route` or `--serve`.
-   - `--serve` cannot be combined with `--http-route`, `--tcp`, or `--udp`. The entry file must exist. Path traversal (`..`) is refused, and a symlink that points outside the served folder answers `404`.
+   - On `portal http`, choose exactly one of positional `<target>`, `--route`, or `--serve`.
+   - On `portal tcp` and `portal udp`, supply one positional `<port | host:port>` target.
+   - For `--serve`, the entry file must exist. Path traversal (`..`) is refused, and a symlink that points outside the served folder answers `404`.
 2. **Static Offload**:
    - `--cache` and `--cache-ttl` require `--serve`.
-   - `--cache` cannot be combined with `--ban-mitm` (caching intentionally trusts the relay with browser TLS).
-3. **Transport Exclusivity**:
-   - `--http-route` cannot be combined with `--tcp` or `--udp`.
-   - `--auth` cannot be combined with `--cache`, `--tcp`, or `--udp`.
+   - `--cache` cannot be combined with `--ban-mitm` or `--auth` (caching intentionally trusts the relay with browser TLS).
+3. **Protocol Isolation**:
+   - HTTP, TLS certificate, application auth, x402 payment, static serving, and HTTP inspector flags exist only on `portal http`.
+   - `--overlay-require` is not registered on `portal udp` because UDP datagram backhauls connect directly to the relay over QUIC.
 4. **Header Manipulation**:
-   - `--strip-request-header` requires a positional HTTP target or `--http-route`. For example, `portal expose --strip-request-header X-Foo 3000`.
+   - `--strip-request-header` requires a positional HTTP target or `--route` on `portal http` (for example, `portal http --strip-request-header X-Foo 3000`) and is incompatible with `--serve`.
    - `Host` and `X-Forwarded-Proto` are rejected by `--strip-request-header`.
 5. **x402 Requirements**:
-   - Route payment amounts defined in `--http-route` require `--x402-pay-to`.
+   - Route payment amounts defined in `--route` require `--x402-pay-to`.
    - Casper payments require `--x402-network casper:...` and `--x402-asset`.
 
 ---
@@ -120,7 +121,7 @@ The CLI enforces the following contractual invariants at startup:
 For a hostname you already have a certificate for, use:
 
 ```sh
-portal expose 3000 --relays https://relay.example.com --discovery=false \
+portal http 3000 --relays https://relay.example.com --discovery=false \
   --identity-path identity.json --tls-cert tenant-chain.pem --tls-key tenant-key.pem
 ```
 
@@ -170,7 +171,7 @@ certificate issuance, and a relay wildcard certificate covers friendly aliases, 
 
 ## Automatic tunnel certificates and service namespaces
 
-Opt in to tunnel-owned TLS with `portal expose 3000 --name blog --tls-auto
+Opt in to tunnel-owned TLS with `portal http 3000 --name blog --tls-auto
 --identity-path identity.json`. The new canonical URL is
 `blog.<40-lowercase-hex-address>.<relay-root>`. The address has no `0x` prefix.
 The relay root can contain several labels. An unnamed service uses the reserved
@@ -265,7 +266,7 @@ with `--tls-monitor-state-dir` alongside either Keyless, automatic, or manual
 local-certificate mode:
 
 ```sh
-portal expose 3000 --tls-auto --identity-path identity.json \
+portal http 3000 --tls-auto --identity-path identity.json \
   --tls-monitor-state-dir evidence --tls-monitor-baseline baseline.json
 ```
 

@@ -467,7 +467,7 @@ if err := sdk.Proxy(ctx, exposure, "127.0.0.1:3000"); err != nil {
 The CLI equivalent is:
 
 ```bash
-portal expose http://127.0.0.1:3000 --replica --name web \
+portal http http://127.0.0.1:3000 --replica --name web \
   --identity-path shared-service.json --relays https://relay.example --discovery=false
 ```
 
@@ -521,7 +521,7 @@ are not migrated or replayed after a client fails.
 ## Go Application Auth
 
 The tables above are the wire protocol. A Go program that embeds the SDK can also
-put the sign-in gate of `portal expose --auth` in front of its own handler.
+put the sign-in gate of `portal http --auth` in front of its own handler.
 Package `github.com/gosuda/portal-tunnel/v2/sdk/appauth` is that gate. It is a
 separate package so a program that does not use it, including a browser WASM
 build, does not compile the OIDC and SAML dependencies.
@@ -652,7 +652,7 @@ func publicHosts(exposure *sdk.Exposure) func() []appauth.PublicHost {
 
 ### What the gate cannot protect
 
-The gate protects the handler it wraps. `portal expose` refuses these
+The gate protects the handler it wraps. `portal http` refuses these
 combinations, but `New` cannot see how a program exposes itself, so a program must
 not combine them:
 

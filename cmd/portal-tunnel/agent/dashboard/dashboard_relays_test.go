@@ -76,6 +76,32 @@ func TestRelayDashboardVersion(t *testing.T) {
 	}
 }
 
+func TestRawRelayAddressDoesNotOpenBrowser(t *testing.T) {
+	for protocol, address := range map[string]string{"tcp": "relay.example:2222", "udp": "[::1]:5353"} {
+		t.Run(protocol, func(t *testing.T) {
+			m := newAgentDashboardModel("", "", newAgentDashboardTheme("amber", agentDashboardTerminal{}))
+			m.activePane = agentDashboardPaneRelays
+			m.status.Tunnels = []agent.AgentTunnelStatus{{
+				ID: "raw", Protocol: protocol,
+				Relays: []agent.AgentRelayStatus{{
+					RelayURL: "https://relay.example", AliasURL: "https://web.example",
+					TCPAddr: "relay.example:2222", UDPAddr: "[::1]:5353",
+				}},
+			}}
+			rows := strings.Join(m.renderRelaysSection(100, 10).lines, "\n")
+			if !strings.Contains(rows, address) || strings.Contains(rows, "web.example") {
+				t.Fatalf("wrong endpoint: %s", rows)
+			}
+			if strings.Contains(m.renderKeyBar(140), "o Open") {
+				t.Fatal("raw relay offers a browser shortcut")
+			}
+			if _, cmd := m.openRelayTunnelURL("raw", "https://relay.example"); cmd != nil {
+				t.Fatal("clicking a raw relay launched a browser command")
+			}
+		})
+	}
+}
+
 func TestRelayDashboardURL(t *testing.T) {
 	tests := []struct {
 		name  string
@@ -101,7 +127,7 @@ func TestRelayDashboardURL(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := relayDashboardURL(tt.relay)
+			got := relayDashboardEndpoint("http", tt.relay)
 			if got != tt.want {
 				t.Fatalf("url = %q, want %q", got, tt.want)
 			}

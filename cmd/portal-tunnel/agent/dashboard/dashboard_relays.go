@@ -13,6 +13,7 @@ import (
 	"github.com/charmbracelet/lipgloss"
 
 	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/agent"
+	"github.com/gosuda/portal-tunnel/v2/cmd/portal-tunnel/tunnel"
 	"github.com/gosuda/portal-tunnel/v2/sdk"
 )
 
@@ -51,9 +52,12 @@ func (m agentDashboardModel) openRelayTunnelURL(tunnelID, relayURL string) (tea.
 	if relayURL != "" {
 		m.selectRelay(relayURL)
 	}
-	_, relay, ok := m.selectedTunnelRelay()
-	publicURL := relayDashboardPublicURL(relayDashboardEndpoint(relay))
-	if !ok || publicURL == "" {
+	selected, relay, ok := m.selectedTunnelRelay()
+	if !ok || !isHTTPProtocol(selected.Protocol) {
+		return m, nil
+	}
+	publicURL := relayDashboardPublicURL(cmp.Or(relay.AliasURL, relay.PublicURL))
+	if publicURL == "" {
 		return m, nil
 	}
 	return m, agentDashboardRun(func(context.Context) error {
@@ -77,7 +81,11 @@ func (m agentDashboardModel) renderRelaysSection(width, rows int) agentDashboard
 		agentDashboardButton{label: "Disconnect", action: agentDashboardActionDisconnectRelay, disabled: disconnectDisabled},
 	)
 	rowWidth := width - agentDashboardRelayLead
-	header := agentDashboardRelayRow(rowWidth, "STATUS", "VERSION", "TUNNEL URL")
+	column := "TUNNEL URL"
+	if !isHTTPProtocol(tunnel.Protocol) {
+		column = strings.ToUpper(tunnel.Protocol) + " ADDRESS"
+	}
+	header := agentDashboardRelayRow(rowWidth, "STATUS", "VERSION", column)
 	pane.addLine(th.strong.Render(strings.Repeat(" ", agentDashboardRelayLead) + header))
 	if len(tunnel.Relays) == 0 {
 		pane.addStyled(width, th.muted, "no relays")
@@ -95,7 +103,7 @@ func (m agentDashboardModel) renderRelaysSection(width, rows int) agentDashboard
 		if i == selected {
 			marker = th.glyph.selected
 		}
-		line := marker + " " + agentDashboardRelayRow(width-agentDashboardRelayLead, relayDashboardMode(relay), relayDashboardVersion(relay), relayDashboardURL(relay))
+		line := marker + " " + agentDashboardRelayRow(rowWidth, relayDashboardMode(relay), relayDashboardVersion(relay), relayDashboardEndpoint(tunnel.Protocol, relay))
 		style := agentDashboardRelayStyle(th, i == selected, relay)
 		pane.addClickRow(line, width, style, agentDashboardActionOpenTunnelURL, tunnel.ID, relay.RelayURL)
 	}
@@ -125,15 +133,24 @@ func relayDashboardVersion(relay agent.AgentRelayStatus) string {
 	return "-"
 }
 
-func relayDashboardURL(relay agent.AgentRelayStatus) string {
-	if publicURL := relayDashboardPublicURL(relayDashboardEndpoint(relay)); publicURL != "" {
-		return publicURL
-	}
-	return relayDashboardRelayLabel(relay.RelayURL)
+func isHTTPProtocol(protocol string) bool {
+	return protocol == "" || protocol == tunnel.ProtocolHTTP
 }
 
-func relayDashboardEndpoint(relay agent.AgentRelayStatus) string {
-	return cmp.Or(relay.AliasURL, relay.PublicURL)
+func relayDashboardEndpoint(protocol string, relay agent.AgentRelayStatus) string {
+	var endpoint string
+	switch protocol {
+	case tunnel.ProtocolTCP:
+		endpoint = relay.TCPAddr
+	case tunnel.ProtocolUDP:
+		endpoint = relay.UDPAddr
+	default:
+		endpoint = relayDashboardPublicURL(cmp.Or(relay.AliasURL, relay.PublicURL))
+	}
+	if endpoint == "" {
+		return relayDashboardRelayLabel(relay.RelayURL)
+	}
+	return endpoint
 }
 
 func relayDashboardPublicURL(rawURL string) string {

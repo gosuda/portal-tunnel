@@ -42,7 +42,7 @@ Registration itself does not use the application `--auth` flag. The basic CLI
 command is:
 
 ```bash
-portal expose 3000 --name myapp
+portal http 3000 --name myapp
 ```
 
 To separately require a browser wallet before application requests are
@@ -53,7 +53,7 @@ Use a stable identity path when the lease identity must survive working
 directory changes:
 
 ```bash
-portal expose 3000 \
+portal http 3000 \
   --name myapp \
   --identity-path ~/.config/portal/myapp.identity.json
 ```

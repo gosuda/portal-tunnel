@@ -37,8 +37,15 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
 
 {{- define "portal-tunnel.validate" -}}
+{{- $protocol := .Values.protocol | default "http" }}
+{{- if not (has $protocol (list "http" "tcp" "udp")) }}
+{{- fail "protocol must be http, tcp, or udp" }}
+{{- end }}
 {{- if not (or .Values.target .Values.args) }}
 {{- fail "set target, or args that select what to expose" }}
+{{- end }}
+{{- if and (gt (int .Values.replicaCount) 1) (ne $protocol "http") }}
+{{- fail "replicaCount above 1 requires protocol: http" }}
 {{- end }}
 {{- if and (gt (int .Values.replicaCount) 1) (not .Values.identity.existingSecret) }}
 {{- fail "replicaCount above 1 needs identity.existingSecret: replicas serve one URL only with one identity" }}
