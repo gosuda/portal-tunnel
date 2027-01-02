@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -426,6 +427,75 @@ func TestAdminBearerEndpointsRateLimitFailedGuessesWithoutThrottlingValidPolls(t
 		handler.ServeHTTP(oracleRec, oracle)
 		if oracleRec.Code != http.StatusTooManyRequests {
 			t.Fatalf("third attacker bypassed per-source lockout under global saturation: status=%d", oracleRec.Code)
+		}
+	})
+}
+
+func TestAdminTokenSurvivesGuessesOfOthers(t *testing.T) {
+	const proxy, token = "172.31.240.2:5000", "0123456789abcdef0123456789abcdef"
+	request := func(h http.Handler, method, path, bearer, body, source string) int {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		if bearer != "" {
+			req.Header.Set("Authorization", bearer)
+		}
+		req.RemoteAddr = source
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	newHandler := func(t *testing.T) http.Handler {
+		api, _, err := newTestRelayAPI(t, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		api.adminToken = token
+		return api.Handler()
+	}
+
+	// Behind a TCP proxy, every visitor and the admin share one address.
+	t.Run("shared address", func(t *testing.T) {
+		h := newHandler(t)
+		for range 50 {
+			request(h, http.MethodGet, types.PathPolicy, "Bearer wrong", "", proxy)
+			request(h, http.MethodPost, types.PathAdminAuthLogin, "", `{"token":"wrong"}`, proxy)
+		}
+		if code := request(h, http.MethodGet, types.PathPolicy, "Bearer wrong", "", proxy); code != http.StatusTooManyRequests {
+			t.Fatalf("wrong token after 100 guesses = %d, want 429", code)
+		}
+		if code := request(h, http.MethodGet, types.PathPolicy, "Bearer "+token, "", proxy); code != http.StatusOK {
+			t.Fatalf("valid bearer token = %d, want 200", code)
+		}
+		if code := request(h, http.MethodPost, types.PathAdminAuthLogin, "", `{"token":"`+token+`"}`, proxy); code != http.StatusOK {
+			t.Fatalf("valid login = %d, want 200", code)
+		}
+	})
+	t.Run("credentials that are not admin tokens", func(t *testing.T) {
+		h := newHandler(t)
+		for range 50 {
+			if code := request(h, http.MethodGet, types.PathAdminAuthStatus, "Basic eDp5", "", proxy); code != http.StatusOK {
+				t.Fatalf("auth status with Basic credentials = %d, want 200", code)
+			}
+		}
+	})
+	// A short token can be guessed, so its source stays blocked, but guesses
+	// from other addresses must not block a login from a clean one.
+	t.Run("login during global saturation", func(t *testing.T) {
+		api, _, err := newTestRelayAPI(t, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := api.Handler()
+		for i := range 60 {
+			request(h, http.MethodPost, types.PathAdminAuthLogin, "", `{"token":"wrong"}`, fmt.Sprintf("203.0.113.%d:5000", i%6+1))
+		}
+		if code := request(h, http.MethodPost, types.PathAdminAuthLogin, "", `{"token":"admin-test"}`, "198.51.100.7:5000"); code != http.StatusOK {
+			t.Fatalf("login from a clean address = %d, want 200", code)
+		}
+		if code := request(h, http.MethodPost, types.PathAdminAuthLogin, "", `{"token":"admin-test"}`, "203.0.113.1:5000"); code != http.StatusTooManyRequests {
+			t.Fatalf("short token from a throttled address = %d, want 429", code)
 		}
 	})
 }

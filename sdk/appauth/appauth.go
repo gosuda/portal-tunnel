@@ -457,7 +457,9 @@ func stripApplicationAuthCookie(r *http.Request) {
 				return false
 			}
 		})
-		if header = strings.TrimSpace(strings.Join(pairs, ";")); header != "" {
+		// TrimSpace would also cut Unicode spaces, which turns a cookie that any
+		// site of the domain can set into a protected one such as __Host-session.
+		if header = strings.Trim(strings.Join(pairs, ";"), " \t"); header != "" {
 			r.Header.Add("Cookie", header)
 		}
 	}

@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gosuda/portal-tunnel/v2/types"
@@ -198,6 +199,9 @@ func setupReservationRace(t *testing.T) (*ReversePool, net.Conn, net.Conn, *offe
 	}
 	closed := make(chan struct{})
 	go func() { pool.Close(); close(closed) }()
+	if _, err := pool.Acquire(t.Context()); !errors.Is(err, net.ErrClosed) {
+		t.Fatalf("Acquire during shutdown: %v, want net.ErrClosed", err)
+	}
 	return pool, conn, peer, reservation, closed
 }
 
@@ -370,4 +374,88 @@ func TestReversePoolPauseBeatsAnOutstandingReservation(t *testing.T) {
 		t.Fatal("a paused pool parked a reserved connection")
 	}
 	reservation.Cancel()
+}
+
+func TestReversePoolTryAcquireSkipsBusyProbes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := NewReversePool(time.Second, 2)
+		defer pool.Close()
+		slow, blocked := net.Pipe()
+		defer blocked.Close()
+		fast, peer := net.Pipe()
+		defer peer.Close()
+		for _, c := range []net.Conn{slow, fast} {
+			if err := pool.Offer(c); err != nil {
+				t.Fatal(err)
+			}
+		}
+		time.Sleep(time.Second)
+		synctest.Wait()
+		ctx, cancel := context.WithTimeout(t.Context(), time.Millisecond)
+		defer cancel()
+		if c, err := pool.TryAcquire(ctx); c != nil || err != nil {
+			t.Fatalf("busy pool must allow immediate replica fallback: %v, %v", c, err)
+		}
+		if err := peer.SetReadDeadline(time.Now().Add(time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		var marker [1]byte
+		if _, err := io.ReadFull(peer, marker[:]); err != nil || marker[0] != types.ReverseMarkerKeepalive {
+			t.Fatalf("healthy probe blocked by slow peer: %x, %v", marker, err)
+		}
+		synctest.Wait()
+		c, err := pool.TryAcquire(ctx)
+		if err != nil || c != fast {
+			t.Fatalf("healthy connection unavailable: %v, %v", c, err)
+		}
+		_ = c.Close()
+	})
+}
+
+func TestReversePoolKeepaliveReparksHealthyAndEvictsBroken(t *testing.T) {
+	pool := NewReversePool(20*time.Millisecond, 2)
+	t.Cleanup(pool.Close)
+
+	goodLocal, goodRemote := net.Pipe()
+	t.Cleanup(func() { _ = goodRemote.Close() })
+	badLocal, badRemote := net.Pipe()
+	_ = badRemote.Close()
+
+	if err := pool.Offer(badLocal); err != nil {
+		t.Fatal(err)
+	}
+	if err := pool.Offer(goodLocal); err != nil {
+		t.Fatal(err)
+	}
+
+	seenKeepalive := make(chan byte, 1)
+	go func() {
+		var buf [1]byte
+		if _, err := io.ReadFull(goodRemote, buf[:]); err == nil {
+			seenKeepalive <- buf[0]
+		}
+	}()
+
+	select {
+	case marker := <-seenKeepalive:
+		if marker != types.ReverseMarkerKeepalive {
+			t.Fatalf("keepalive marker = %#x, want %#x", marker, types.ReverseMarkerKeepalive)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("did not observe idle keepalive frame")
+	}
+
+	for deadline := time.Now().Add(2 * time.Second); pool.ReadyCount() != 1; time.Sleep(2 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatalf("ready count = %d, want 1 healthy connection after evicting broken peer", pool.ReadyCount())
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	acquired, err := pool.Acquire(ctx)
+	if err != nil || acquired != goodLocal {
+		t.Fatalf("Acquire() = %v, %v; want goodLocal", acquired, err)
+	}
+	_ = acquired.Close()
 }

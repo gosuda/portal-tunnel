@@ -23,6 +23,7 @@ import (
 	"github.com/gosuda/portal-tunnel/v2/portal/discovery"
 	"github.com/gosuda/portal-tunnel/v2/portal/localtls"
 	"github.com/gosuda/portal-tunnel/v2/portal/namespace"
+	"github.com/gosuda/portal-tunnel/v2/portal/transport"
 	"github.com/gosuda/portal-tunnel/v2/types"
 	"github.com/gosuda/portal-tunnel/v2/utils"
 )
@@ -989,6 +990,10 @@ func (e *Exposure) publishRelayListenerLocked(relayURL string) (bool, error) {
 	if parentCtx == nil {
 		parentCtx = context.Background()
 	}
+	var onDatagram transport.DatagramReceiveHandler
+	if e.options.UDPEnabled {
+		onDatagram = e.enqueueDatagram
+	}
 	listener, err := newListener(parentCtx, relayURL, listenerConfig{
 		Replica:            e.options.Replica,
 		TLSCertFile:        e.options.TLSCertFile,
@@ -1002,6 +1007,7 @@ func (e *Exposure) publishRelayListenerLocked(relayURL string) (bool, error) {
 		OverlayRequire:     e.options.OverlayRequire,
 		Discovery:          e.discovery != nil,
 		UDPEnabled:         e.options.UDPEnabled,
+		OnDatagram:         onDatagram,
 		TCPEnabled:         e.options.TCPEnabled,
 		BanMITM:            e.options.BanMITM,
 		Metadata:           e.metadata.Copy(),
@@ -1077,13 +1083,6 @@ func (e *Exposure) runListenerAcceptLoop(listener *listener) {
 		go func() {
 			defer workers.Done()
 			e.forwardListenerStatuses(listener, relayURL, statusUpdates)
-		}()
-	}
-	if listener.udpEnabled {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			e.pumpListenerDatagrams(listener, relayURL)
 		}()
 	}
 	defer func() {
@@ -1164,33 +1163,18 @@ func (e *Exposure) retryDefaultName(relayURL string, owner *listener) bool {
 	return true
 }
 
-func (e *Exposure) pumpListenerDatagrams(listener *listener, relayURL string) {
-	for {
-		frame, err := listener.acceptDatagram()
-		if err != nil {
-			select {
-			case <-e.done:
-				return
-			default:
-			}
-			if errors.Is(err, net.ErrClosed) {
-				return
-			}
-			log.Warn().
-				Err(err).
-				Str("relay_url", relayURL).
-				Str("address", listener.identity.Address).
-				Msg("datagram accept failed")
-			return
-		}
-
-		select {
-		case <-e.done:
-			return
-		case <-listener.doneCh:
-			return
-		case e.datagrams <- frame:
-		}
+func (e *Exposure) enqueueDatagram(sessionDone, connDone <-chan struct{}, frame types.DatagramFrame) bool {
+	select {
+	case <-e.done:
+		return true
+	case <-sessionDone:
+		return true
+	case <-connDone:
+		return true
+	case <-frame.LeaseDone:
+		return false
+	case e.datagrams <- frame:
+		return false
 	}
 }
 

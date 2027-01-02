@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -53,6 +54,8 @@ func TestPortalStdinOwnerProcess(t *testing.T) {
 	}
 	fmt.Fprintf(os.Stdout, "{\"child_pid\":%d,\"holder_pid\":%d}\n", child.Process.Pid, holderPID)
 	_, _ = io.Copy(io.Discard, os.Stdin)
+	// A garbage collection would otherwise close the pipe, and portal would stop early.
+	runtime.KeepAlive(writer)
 	os.Exit(0)
 }
 
