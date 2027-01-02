@@ -86,7 +86,7 @@ func (s *Server) add(t Tenant, recipients map[[2]string]bool) error {
 	switch namespace, _, _ := strings.Cut(a.network, ":"); namespace {
 	case "nano":
 		if strings.TrimSpace(cfg.Options[nano.OptionNanoClaimsFile]) == "" {
-			return errors.New("Nano requires a durable nano_claims_file")
+			return errors.New("a durable nano_claims_file is required for Nano")
 		}
 		recipient, _ = nanoscheme.CanonicalAddress(a.payTo)
 	case "sui":
@@ -94,7 +94,7 @@ func (s *Server) add(t Tenant, recipients map[[2]string]bool) error {
 	case "casper":
 		recipient = casperscheme.NormalizeAddress(a.payTo)
 		if a.asset != strings.ToLower(a.asset) {
-			return errors.New("Casper asset must be lowercase")
+			return errors.New("the Casper asset must be lowercase")
 		}
 	}
 	if recipient != "" && a.payTo != recipient {

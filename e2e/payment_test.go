@@ -20,8 +20,8 @@ import (
 	x402http "github.com/gosuda/x402-facilitator/resource/http"
 	"github.com/gosuda/x402-facilitator/resource/paywall"
 	"github.com/gosuda/x402-facilitator/scheme/sui"
-	suihttp "github.com/gosuda/x402-facilitator/scheme/sui/http"
 	suirpc "github.com/gosuda/x402-facilitator/scheme/sui/grpc/pb/sui/rpc/v2"
+	suihttp "github.com/gosuda/x402-facilitator/scheme/sui/http"
 	x402types "github.com/gosuda/x402-facilitator/types"
 	"google.golang.org/grpc"
 

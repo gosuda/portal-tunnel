@@ -41,7 +41,7 @@ func Open(cfg paywall.Config) (paywall.Network, error) {
 	u, err := url.Parse(cfg.Options["relay_url"])
 	if err != nil || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" ||
 		(u.EscapedPath() != "" && u.EscapedPath() != "/") ||
-		(u.Scheme != "https" && !(u.Scheme == "http" && utils.IsLoopbackHost(u.Hostname()))) {
+		(u.Scheme != "https" && (u.Scheme != "http" || !utils.IsLoopbackHost(u.Hostname()))) {
 		return nil, errors.New("x402 requires relay_url set to a trusted HTTPS origin (HTTP only on loopback)")
 	}
 	if cfg.PayTo == "" || len(cfg.FacilitatorToken) < 32 {
