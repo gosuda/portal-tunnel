@@ -41,7 +41,7 @@ spec:
             - https://portal.example.com
             - --discovery=false
             - --replica
-            - --metrics-addr
+            - --health-addr
             - ":9090"
             - my-app.default.svc.cluster.local:8080
           env:
@@ -51,12 +51,12 @@ spec:
                   name: my-app-identity
                   key: identity.json
           ports:
-            - name: metrics
+            - name: health
               containerPort: 9090
           livenessProbe:
             httpGet:
-              path: /metrics
-              port: metrics
+              path: /healthz
+              port: health
             periodSeconds: 20
           securityContext:
             allowPrivilegeEscalation: false

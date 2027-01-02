@@ -19,6 +19,17 @@ when offline and never fall back to cached content.
 
 # Release notes
 
+## Unreleased
+
+### Breaking change: tunnel liveness replaces client metrics
+
+`portal expose` no longer exports Go and process metrics. Replace `--metrics-addr`
+with `--health-addr` and point liveness checks at `/healthz` instead of `/metrics`.
+The endpoint is off by default and does not indicate relay readiness.
+Upgrade the tunnel image and manifests together. For Helm, rename `metrics.enabled`
+and `metrics.port` to `health.enabled` and `health.port` and remove
+`metrics.podMonitor`. Relay metrics at `/api/admin/metrics` are unchanged.
+
 ## v2.9.1
 
 ### Relay: failed admin guesses block their address

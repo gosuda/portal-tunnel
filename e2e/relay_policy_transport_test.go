@@ -42,10 +42,11 @@ func serveTCPEchoTarget(t *testing.T) net.Listener {
 	return target
 }
 
-func launchTCPExpose(t *testing.T, portalBin, relayPort, targetAddr string) chan map[string]any {
+func launchTCPExpose(t *testing.T, portalBin, relayPort, targetAddr, healthAddr string) chan map[string]any {
 	t.Helper()
 	cmd := exec.Command(portalBin, "expose", "--log-format", "json", "--tcp",
 		"--relays", "https://localhost:"+relayPort, "--discovery=false",
+		"--health-addr", healthAddr,
 		"--identity-path", filepath.Join(t.TempDir(), "identity.json"), targetAddr)
 	stdout, stderr := exposeCommandPipes(t, cmd)
 	if err := cmd.Start(); err != nil {
@@ -146,8 +147,20 @@ func TestPortalExposeWaitsForRelayApproval(t *testing.T) {
 		"--max-port="+leasePort,
 	)
 	target := serveTCPEchoTarget(t)
-	records := launchTCPExpose(t, portalBin, base.Port(), target.Addr().String())
+	healthAddr := "127.0.0.1:" + strconv.Itoa(harnessPort(t, "127.0.0.1"))
+	records := launchTCPExpose(t, portalBin, base.Port(), target.Addr().String(), healthAddr)
 	assertApprovalWaiting(t, records)
+	probe := &http.Client{Timeout: 5 * time.Second}
+	for path, want := range map[string]int{"/healthz": http.StatusOK, "/metrics": http.StatusNotFound} {
+		resp, err := probe.Get("http://" + healthAddr + path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != want {
+			t.Fatalf("GET %s while awaiting approval: got %d, want %d", path, resp.StatusCode, want)
+		}
+	}
 	key, port := approveAndAwaitRawEndpoints(t, ctx, records, client, base)
 	burstRawConnections(t, port)
 	revokeAndAwaitReconnect(t, ctx, records, client, base, key)

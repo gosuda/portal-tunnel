@@ -59,14 +59,10 @@ persistence:
   storageClass: ""
   size: 64Mi
 
-metrics:
-  # Serves Prometheus /metrics (--metrics-addr), which the liveness probe uses.
+health:
+  # Probe process liveness at /healthz, independent of relay readiness.
   enabled: true
   port: 9090
-  podMonitor:
-    # Requires the Prometheus Operator CRDs.
-    enabled: false
-    interval: 30s
 
 resources: {}
 podAnnotations: {}
